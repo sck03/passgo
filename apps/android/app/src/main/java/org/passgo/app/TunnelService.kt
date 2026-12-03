@@ -20,6 +20,8 @@ class TunnelService : VpnService() {
         private val lifecycle = Executors.newSingleThreadExecutor()
     }
     private var tunnel: ParcelFileDescriptor? = null
+    private var ownedHandle = 0L
+    @Volatile private var lastStartId = 0
     private var packets = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
     private val changed = Runnable { val h = handle; if (h > 0) lifecycle.execute { Native.networkChanged(h) } }
@@ -31,7 +33,8 @@ class TunnelService : VpnService() {
     private var monitoring = false
     private fun notifyChange() { main.removeCallbacks(changed); main.postDelayed(changed, 300) }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent?.action == "stop") { stopSelf(); return START_NOT_STICKY }
+        lastStartId = startId
+        if (intent?.action == "stop") { stopCore(); return START_NOT_STICKY }
         val notifications = getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannel(NotificationChannel("tunnel", "连接状态", NotificationManager.IMPORTANCE_LOW))
         val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
@@ -40,6 +43,7 @@ class TunnelService : VpnService() {
         lifecycle.execute {
             if (handle != 0L) return@execute
             state.value = "正在连接"
+            if (packets.isShutdown) packets = Executors.newFixedThreadPool(2)
             var id = 0L
             try {
                 val store = ProfileStore(this)
@@ -58,6 +62,7 @@ class TunnelService : VpnService() {
                 builder.addDisallowedApplication(packageName)
                 tunnel = builder.establish() ?: error("VPN permission revoked")
                 handle = id
+                ownedHandle = id
                 getSystemService(ConnectivityManager::class.java).registerNetworkCallback(
                     NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), callback)
@@ -74,7 +79,7 @@ class TunnelService : VpnService() {
                             catch (error: ErrnoException) { if (retry(error)) continue else throw error }
                         if (n <= 0) break
                         if (n <= mtu && Native.input(id, data, n) == -1) break
-                    } } catch (_: Exception) {} finally { if (handle == id) stopSelf() }
+                    } } catch (_: Exception) {} finally { if (handle == id) stopCore() }
                 }
                 packets.execute {
                     try { while (handle == id) {
@@ -86,11 +91,11 @@ class TunnelService : VpnService() {
                             catch (error: ErrnoException) { if (!retry(error)) throw error }
                         }
                     } }
-                    catch (_: Exception) { if (handle == id) stopSelf() }
+                    catch (_: Exception) { if (handle == id) stopCore() }
                 }
                 state.value = "运行中"
             } catch (_: Exception) {
-                handle = 0; tunnel?.close(); tunnel = null
+                handle = 0; ownedHandle = 0; tunnel?.close(); tunnel = null
                 if (id > 0) Native.stop(id)
                 state.value = "连接失败，请检查配置、凭据和 VPN 授权"
                 stopSelf()
@@ -98,17 +103,26 @@ class TunnelService : VpnService() {
         }
         return START_NOT_STICKY
     }
-    override fun onRevoke() { state.value = "VPN 授权已撤销"; stopSelf() }
-    override fun onDestroy() {
+    override fun onRevoke() { state.value = "VPN 授权已撤销"; stopCore() }
+    private fun stopCore() {
+        val requestStart = lastStartId
         main.removeCallbacks(changed)
         lifecycle.execute {
             if (monitoring) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback) }
-            val id = handle; handle = 0
+            monitoring = false
+            val id = ownedHandle; ownedHandle = 0
+            if (handle == id) handle = 0
             runCatching { tunnel?.close() }; tunnel = null
             packets.shutdownNow()
             if (id > 0) Native.stop(id)
-            if (state.value == "运行中" || state.value == "正在连接") state.value = "已断开"
+            if (handle == 0L && (state.value == "运行中" || state.value == "正在连接")) state.value = "已断开"
+            main.post { if (lastStartId == requestStart && ownedHandle == 0L) {
+                stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(requestStart)
+            } }
         }
+    }
+    override fun onDestroy() {
+        stopCore()
         super.onDestroy()
     }
 }

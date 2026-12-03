@@ -76,7 +76,7 @@ class TunnelLifecycleTest {
                 assertEquals(5, it.getInputStream().read()); assertEquals(0, it.getInputStream().read())
             }
             assertEquals(0, Native.networkChanged(first))
-            context.stopService(Intent(context, TunnelService::class.java))
+            context.startService(Intent(context, TunnelService::class.java).setAction("stop"))
             until("first stop releases VPN") { TunnelService.handle == 0L && vpn() == null }
             context.startForegroundService(Intent(context, TunnelService::class.java))
             until("restart") { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
@@ -84,7 +84,7 @@ class TunnelLifecycleTest {
             assertTrue(snapshot().getBoolean("running"))
         } catch (error: Throwable) { originalFailure = error; throw error }
         finally {
-            context.stopService(Intent(context, TunnelService::class.java))
+            context.startService(Intent(context, TunnelService::class.java).setAction("stop"))
             try { until("final stop releases VPN") { TunnelService.handle == 0L && vpn() == null } }
             catch (error: Throwable) { if (originalFailure != null) originalFailure.addSuppressed(error) else throw error }
             store.profile.delete()
