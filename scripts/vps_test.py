@@ -56,6 +56,10 @@ port={ready['port']}
 server_name="localhost"
 ca_file="server.pem"
 token_env="PASSGO_BENCH_TOKEN"
+[[rules]]
+name="owned-echo"
+action="proxy"
+cidrs=["127.0.0.0/8","::1/128"]
 '''
         (local/'client.toml').write_text(config)
         env=os.environ.copy();env['PASSGO_BENCH_TOKEN']=token;env['TEMP']=str(ROOT/'.local/tmp');env['TMP']=env['TEMP']

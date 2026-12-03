@@ -45,6 +45,8 @@ pub async fn run(
     }
     let (tcp, udp) = (target(&tcp)?, target(&udp)?);
     let mut cfg = ClientConfig::load(&config)?;
+    crate::tools::require_proxy(&cfg, &tcp)?;
+    crate::tools::require_proxy(&cfg, &udp)?;
     let client = Client::new(cfg.clone())?;
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;

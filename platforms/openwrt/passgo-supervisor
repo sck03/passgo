@@ -1,6 +1,6 @@
 #!/bin/sh
 # procd owns lifecycle; this process owns only its tagged routing state.
-set -eu
+set -e
 umask 077
 CORE=/usr/bin/passgo
 CONFIG=/etc/passgo/client.toml
@@ -107,7 +107,7 @@ if [ "$1" = watch ]; then flock 9; else flock -n 9 || exit 1; fi
 recover
 [ "$1" = run ] || exit 0
 rm -f "$STATE/stop" "$STATE/confirmed"
-tag=passgo-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+tag=passgo-$(tr -d '-' < /proc/sys/kernel/random/uuid)
 prepare "$STATE" "$tag"
 tun=$(jsonfilter -i "$STATE/plan.json" -e '@.tun')
 for family in 4 6; do

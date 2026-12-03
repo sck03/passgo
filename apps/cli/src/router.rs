@@ -192,6 +192,14 @@ fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> 
             s += &format!("        meta l4proto {{ tcp, udp }} th dport 53 {dns_action}\n");
         }
         s += "        fib daddr type local return\n";
+        // FakeIP v6 is a ULA, but it must reach the core before the ordinary
+        // private-network bypass. Otherwise AAAA answers silently escape TUN.
+        let fake6 = if blocked || ipv6 == "block" {
+            "drop".to_owned()
+        } else {
+            format!("{mark} return")
+        };
+        s += &format!("        ip6 daddr fd00:7061:7373::/96 {fake6}\n");
         s += &rule("ip daddr", &bypass4, "return");
         s += &rule("ip6 daddr", &bypass6, "return");
         if ipv6 == "block" {
@@ -243,6 +251,16 @@ mod tests {
         assert!(nft.contains("meta mark & 0x00ffffff"));
         assert!(!nft.contains("hook output"));
         assert!(!p["blocked_nft"].as_str().expect("blocked").contains("dnat"));
+        assert!(
+            nft.find("fd00:7061:7373::/96").expect("FakeIP")
+                < nft.find("fc00::/7").expect("ULA bypass")
+        );
+        assert!(
+            p["blocked_nft"]
+                .as_str()
+                .expect("blocked")
+                .contains("ip6 daddr fd00:7061:7373::/96 drop")
+        );
     }
     #[test]
     fn rejects_injection_oversized_lists_empty_selection_and_invalid_families() {

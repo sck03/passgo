@@ -19,6 +19,10 @@ port={ready['port']}
 server_name="localhost"
 ca_file="server.pem"
 token_env="PASSGO_LOOPBACK_TOKEN"
+[[rules]]
+name="owned-echo"
+action="proxy"
+cidrs=["127.0.0.0/8","::1/128"]
 ''')
     env = os.environ.copy()
     env['PASSGO_LOOPBACK_TOKEN'] = (root / 'device-token.hex').read_text().strip()

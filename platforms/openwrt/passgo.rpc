@@ -1,6 +1,6 @@
 #!/bin/sh
 # rpcd authenticates callers against the narrowly scoped LuCI ACL.
-set -eu
+set -e
 umask 077
 . /usr/share/libubox/jshn.sh
 CORE=/usr/bin/passgo

@@ -65,6 +65,18 @@ pub struct Bench {
     pub udp: bool,
     pub output: Option<PathBuf>,
 }
+pub(crate) fn require_proxy(config: &ClientConfig, target: &Target) -> Result<()> {
+    if config
+        .routing
+        .decide(&config.rules, target)
+        .map(|r| r.action)
+        .unwrap_or_default()
+        != passgo_core::route::Action::Proxy
+    {
+        return Err("benchmark target must match a proxy rule; direct/rejected routes are not protocol measurements".into());
+    }
+    Ok(())
+}
 pub async fn bench(b: Bench) -> Result<()> {
     if !(1..=8).contains(&b.parallel) || !(1..=536_870_912).contains(&b.bytes) {
         return Err("parallel must be 1..8 and bytes 1..536870912".into());
@@ -89,6 +101,7 @@ pub async fn bench(b: Bench) -> Result<()> {
         port.parse()?,
     )?;
     let mut config = ClientConfig::load(&b.config)?;
+    require_proxy(&config, &target)?;
     config.protocols = vec![protocol];
     config.carriers = vec![carrier];
     config.protocol_strategy = Strategy::Manual;
@@ -147,7 +160,9 @@ pub(crate) async fn echo(
                 .collect();
             let at = Instant::now();
             flow.send(data.clone().into()).await?;
-            let reply = tokio::time::timeout(Duration::from_secs(5), flow.recv()).await??;
+            let reply = tokio::time::timeout(Duration::from_secs(5), flow.recv())
+                .await
+                .map_err(|_| format!("UDP echo timed out after {completed} verified payload bytes; delivery is unknown and was not replayed"))??;
             if reply.as_ref() != data {
                 return Err("UDP echo payload mismatch".into());
             }

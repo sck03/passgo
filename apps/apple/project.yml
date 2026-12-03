@@ -70,23 +70,29 @@ targets:
     platform: iOS
     info:
       properties:
-        PassGoTunnelIdentifier: org.passgo.Tunnel-iOS
+        PassGoTunnelIdentifier: org.passgo.PassGo-iOS.Tunnel
     dependencies:
       - target: Tunnel-iOS
   Tunnel-iOS:
     templates: [Tunnel]
     platform: iOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.passgo.PassGo-iOS.Tunnel
   PassGo-macOS:
     templates: [App]
     platform: macOS
     info:
       properties:
-        PassGoTunnelIdentifier: org.passgo.Tunnel-macOS
+        PassGoTunnelIdentifier: org.passgo.PassGo-macOS.Tunnel
     dependencies:
       - target: Tunnel-macOS
   Tunnel-macOS:
     templates: [Tunnel]
     platform: macOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.passgo.PassGo-macOS.Tunnel
 schemes:
   PassGo-iOS:
     build:
