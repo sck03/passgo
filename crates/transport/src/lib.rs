@@ -1,7 +1,10 @@
 //! TLS 1.3 HTTP/2 and HTTP/3 extended CONNECT, request-scoped channels.
+mod admission;
 mod channel;
 mod h2_transport;
 mod h3_transport;
+#[cfg(test)]
+mod probes;
 mod socket;
 pub mod tls;
 mod url_test;
@@ -66,6 +69,9 @@ pub struct Gateway {
 pub type Authenticator = Arc<dyn Fn(&str) -> Option<Identity> + Send + Sync>;
 impl Gateway {
     pub(crate) fn authorize(&self, headers: &http::HeaderMap) -> Option<Identity> {
+        if headers.get_all(http::header::AUTHORIZATION).iter().count() != 1 {
+            return None;
+        }
         let s = headers
             .get(http::header::AUTHORIZATION)?
             .to_str()

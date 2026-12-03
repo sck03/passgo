@@ -14,7 +14,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"gateway":{},"save_gateway":{"text":"","apply":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"save_profile":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":""},"close_flow":{"id":""},"update_rules":{}}' ;;
+list) echo '{"status":{},"gateway":{},"save_gateway":{"text":"","apply":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"save_profile":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":""},"close_flow":{"id":""},"update_rules":{},"update_subscription":{}}' ;;
 call)
     case "${2:-}" in
     status)
@@ -124,6 +124,7 @@ call)
             case "$id" in ''|*[!0-9]*) exit 1 ;; esac
             [ "${#id}" -le 20 ] && control close-flow "$id" ;;
         update_rules) control update-rules ;;
+        update_subscription) control update-subscription ;;
         *) exit 1 ;;
         esac ;;
     esac ;;

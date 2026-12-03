@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 import shutil
+import time
 import unittest
 import uuid
 from network_supervisor import Journal, Linux
@@ -35,7 +36,16 @@ class Recovery(unittest.TestCase):
         self.journal = Journal(self.path, self.backend)
 
     def tearDown(self):
-        shutil.rmtree(self.directory)
+        for attempt in range(5):
+            try:
+                shutil.rmtree(self.directory)
+                return
+            except FileNotFoundError:
+                return
+            except OSError as error:
+                if getattr(error, 'winerror', None) not in (5, 32, 145) or attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
     def test_recovers_failure_after_os_write_before_ack(self):
         self.backend.fail = True

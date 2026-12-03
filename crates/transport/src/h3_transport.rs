@@ -281,22 +281,33 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
         .map_err(|_| Error::Timeout)?
         .map_err(|_| Error::Connect)?;
     let peer = conn.remote_address();
-    let mut driver = h3::server::builder()
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .max_field_section_size(8192)
-        .build(h3_quinn::Connection::new(conn.clone()))
-        .await
+    let mut admission = crate::admission::Admission::new();
+    let mut driver = admission
+        .wait(
+            h3::server::builder()
+                .enable_extended_connect(true)
+                .enable_datagram(true)
+                .max_field_section_size(8192)
+                .build(h3_quinn::Connection::new(conn.clone())),
+        )
+        .await?
         .map_err(|_| Error::Http)?;
     let routes = channel::routes();
     let _tasks = Tasks(vec![channel::datagram_router(conn.clone(), routes.clone())]);
-    while let Some(resolver) = driver.accept().await.map_err(|_| Error::Closed)? {
-        let (request, mut stream) =
-            tokio::time::timeout(Duration::from_secs(5), resolver.resolve_request())
-                .await
-                .map_err(|_| Error::Timeout)?
-                .map_err(|_| Error::Http)?;
-        let Some(identity) = gateway.authorize(request.headers()) else {
+    while let Some(resolver) = admission
+        .wait(driver.accept())
+        .await?
+        .map_err(|_| Error::Closed)?
+    {
+        let (request, mut stream) = admission
+            .wait(tokio::time::timeout(
+                Duration::from_secs(5),
+                resolver.resolve_request(),
+            ))
+            .await?
+            .map_err(|_| Error::Timeout)?
+            .map_err(|_| Error::Http)?;
+        let Some(identity) = admission.authorize(&gateway, request.headers()) else {
             let _ = stream
                 .send_response(
                     http::Response::builder()
@@ -306,6 +317,9 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
                 )
                 .await;
             let _ = stream.finish().await;
+            if admission.exhausted() {
+                break;
+            }
             continue;
         };
         if request.method() == http::Method::GET && request.uri().path() == "/capabilities" {

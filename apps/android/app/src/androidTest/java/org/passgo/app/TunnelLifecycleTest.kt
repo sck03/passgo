@@ -1,0 +1,90 @@
+package org.passgo.app
+
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.VpnService
+import androidx.test.core.app.ActivityScenario
+import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import java.net.InetSocketAddress
+import java.net.ServerSocket
+import java.net.Socket
+
+@RunWith(AndroidJUnit4::class)
+class TunnelLifecycleTest {
+    private fun until(condition: () -> Boolean) {
+        val end = System.nanoTime() + 10_000_000_000L
+        while (!condition()) {
+            check(System.nanoTime() < end) { "lifecycle deadline" }
+            Thread.sleep(50)
+        }
+    }
+    @Test fun vpnUsesOneCoreAndSurvivesActivityExit() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val store = ProfileStore(context)
+        val port = ServerSocket(0).use { it.localPort }
+        val profile = """
+            listen=["127.0.0.1:$port"]
+            [[nodes]]
+            name="fixture"
+            host="192.0.2.1"
+            port=443
+            server_name="example.com"
+            token_env="TOKEN"
+            [dns]
+            listen="127.0.0.1:1053"
+            direct_resolver="192.0.2.1:53"
+            proxy_resolver="192.0.2.1:53"
+            [tun]
+            name="passgo"
+            ipv4="198.19.255.1/30"
+            ipv6="fd00:7061:7373::1/126"
+            dns_hijack=true
+        """.trimIndent()
+        store.saveProfile(profile.toByteArray())
+        store.saveSecrets(JSONObject().put("TOKEN", "ab".repeat(32)).toString())
+        assertNull("CI emulator must authorize VPN before the test", VpnService.prepare(context))
+        val networks = context.getSystemService(ConnectivityManager::class.java)
+        fun vpn() = networks.allNetworks.firstOrNull {
+            networks.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        }
+        fun snapshot() = JSONObject(String(Native.command(TunnelService.handle,
+            """{"version":1,"command":{"type":"snapshot"}}""".toByteArray()))).getJSONObject("snapshot")
+        var first = 0L
+        try {
+            ActivityScenario.launch(MainActivity::class.java).use {
+                context.startForegroundService(Intent(context, TunnelService::class.java))
+                until { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
+                first = TunnelService.handle
+                assertTrue(snapshot().getBoolean("running"))
+                until { vpn() != null }
+                val link = networks.getLinkProperties(vpn()!!)!!
+                assertTrue(link.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet4Address })
+                assertTrue(link.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet6Address })
+                assertEquals(2, link.dnsServers.size)
+            }
+            assertEquals("Activity exit must not stop the daemon", first, TunnelService.handle)
+            Socket().use {
+                it.connect(InetSocketAddress("127.0.0.1", port), 2000); it.soTimeout = 2000
+                it.getOutputStream().write(byteArrayOf(5, 1, 0))
+                assertEquals(5, it.getInputStream().read()); assertEquals(0, it.getInputStream().read())
+            }
+            assertEquals(0, Native.networkChanged(first))
+            context.stopService(Intent(context, TunnelService::class.java))
+            until { TunnelService.handle == 0L && vpn() == null }
+            context.startForegroundService(Intent(context, TunnelService::class.java))
+            until { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
+            assertNotEquals(first, TunnelService.handle)
+            assertTrue(snapshot().getBoolean("running"))
+        } finally {
+            context.stopService(Intent(context, TunnelService::class.java))
+            until { TunnelService.handle == 0L && vpn() == null }
+            store.profile.delete()
+        }
+    }
+}

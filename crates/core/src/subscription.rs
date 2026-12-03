@@ -1,0 +1,226 @@
+//! Bounded HTTPS node feeds. Local policy, trust and credentials remain locally owned.
+use crate::{
+    Error, Result,
+    config::{ClientConfig, MAX_CONFIG, Node, Strategy},
+};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Settings {
+    pub url: String,
+    /// Zero disables periodic updates. Manual refresh remains available.
+    #[serde(default)]
+    pub interval_hours: u32,
+}
+impl Settings {
+    pub fn validate(&self) -> Result<()> {
+        source(&self.url)?;
+        if self.interval_hours > 8760 {
+            return Err(Error::Config("invalid subscription interval"));
+        }
+        Ok(())
+    }
+}
+pub fn source(input: &str) -> Result<reqwest::Url> {
+    if input.len() > 4096 {
+        return Err(Error::Config("subscription URL too long"));
+    }
+    let url =
+        reqwest::Url::parse(input.trim()).map_err(|_| Error::Config("invalid subscription URL"))?;
+    if url.scheme() != "https"
+        || url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(Error::Config(
+            "expected HTTPS without user info or fragment",
+        ));
+    }
+    Ok(url)
+}
+pub async fn download(http: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u8>> {
+    let mut response = http
+        .get(url)
+        .send()
+        .await
+        .map_err(|_| Error::Config("subscription unavailable"))?;
+    // Redirects, partial responses and cache-only responses are not complete feeds.
+    if response.status() != reqwest::StatusCode::OK
+        || response
+            .content_length()
+            .is_some_and(|n| n > MAX_CONFIG as u64)
+    {
+        return Err(Error::Config("subscription refused or too large"));
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| Error::Config("subscription interrupted"))?
+    {
+        if chunk.len() > MAX_CONFIG - bytes.len() {
+            return Err(Error::Config("subscription too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Feed {
+    nodes: Vec<Node>,
+}
+
+pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig> {
+    if bytes.len() > MAX_CONFIG {
+        return Err(Error::Config("subscription too large"));
+    }
+    let text = std::str::from_utf8(bytes).map_err(|_| Error::Config("invalid subscription"))?;
+    // A native node-only feed or an existing PassGo profile; only nodes are imported.
+    let mut nodes = match toml::from_str::<Feed>(text) {
+        Ok(feed) => feed.nodes,
+        Err(_) => {
+            toml::from_str::<ClientConfig>(text)
+                .map_err(|_| Error::Config("invalid subscription"))?
+                .nodes
+        }
+    };
+    if nodes.is_empty() || nodes.len() > 16 {
+        return Err(Error::Config("invalid subscription nodes"));
+    }
+    for node in &mut nodes {
+        if node.ca_file.is_some() || !current.nodes.iter().any(|n| n.token_env == node.token_env) {
+            return Err(Error::Config(
+                "subscription cannot introduce trust files or credentials",
+            ));
+        }
+        node.ca_file = current
+            .nodes
+            .iter()
+            .find(|n| n.name == node.name)
+            .and_then(|n| n.ca_file.clone());
+    }
+    if current.node_strategy == Strategy::Manual {
+        let selected = &current.nodes[0].name;
+        let index = nodes
+            .iter()
+            .position(|n| &n.name == selected)
+            .ok_or(Error::Config("subscription removed selected node"))?;
+        nodes.swap(0, index);
+    }
+    let mut next = current.clone();
+    next.nodes = nodes;
+    next.validate()?;
+    Ok(next)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    pub(super) fn config() -> ClientConfig {
+        toml::from_str(
+            r#"
+listen = ["127.0.0.1:1080"]
+[[nodes]]
+name = "primary"
+host = "192.0.2.1"
+port = 443
+server_name = "example.com"
+token_env = "TOKEN"
+[subscription]
+url = "https://example.com/feed?secret=hidden"
+"#,
+        )
+        .expect("config")
+    }
+    fn feed(name: &str) -> String {
+        format!(
+            r#"[[nodes]]
+name = "{name}"
+host = "2001:db8::2"
+port = 443
+server_name = "example.com"
+token_env = "TOKEN"
+"#
+        )
+    }
+    #[test]
+    fn feeds_preserve_local_policy_trust_and_identity() {
+        let mut current = config();
+        current.nodes[0].ca_file = Some("local-ca.pem".into());
+        let mut remote = current.clone();
+        remote.nodes[0].ca_file = None;
+        remote.listen = vec!["127.0.0.1:9999".parse().expect("address")];
+        remote.upload_bytes_per_second = 999999;
+        remote.routing.mode = crate::route::OutboundMode::Direct;
+        let next = merge(
+            &current,
+            toml::to_string(&remote).expect("profile").as_bytes(),
+        )
+        .expect("merge");
+        assert_eq!(next.listen, current.listen);
+        assert_eq!(
+            next.upload_bytes_per_second,
+            current.upload_bytes_per_second
+        );
+        assert_eq!(next.routing.mode, current.routing.mode);
+        assert_eq!(next.nodes[0].ca_file, current.nodes[0].ca_file);
+        assert_eq!(
+            next.subscription.as_ref().expect("subscription").url,
+            current.subscription.as_ref().expect("subscription").url
+        );
+    }
+    #[test]
+    fn invalid_feeds_cannot_remove_pins_rules_or_introduce_local_files() {
+        let mut current = config();
+        current.node_strategy = Strategy::Manual;
+        assert!(merge(&current, feed("other").as_bytes()).is_err());
+        assert!(
+            merge(
+                &current,
+                (feed("primary") + "ca_file = 'arbitrary.pem'").as_bytes()
+            )
+            .is_err()
+        );
+        assert!(
+            merge(
+                &current,
+                feed("primary").replace("TOKEN", "NEW_TOKEN").as_bytes()
+            )
+            .is_err()
+        );
+        assert!(merge(&current, (feed("primary") + &feed("primary")).as_bytes()).is_err());
+        assert!(merge(&current, b"nodes = []").is_err());
+        assert!(merge(&current, feed("primary").repeat(17).as_bytes()).is_err());
+        current.node_strategy = Strategy::Fallback;
+        current.rules =
+            vec![toml::from_str("name = 'pin'\nnode = 'primary'\naction = 'proxy'").expect("rule")];
+        current.validate().expect("valid pin");
+        assert!(merge(&current, feed("other").as_bytes()).is_err());
+    }
+    #[test]
+    fn subscription_urls_and_intervals_are_bounded() {
+        let mut random_listener = config();
+        random_listener.listen[0].set_port(0);
+        assert!(random_listener.validate().is_err());
+        for invalid in [
+            "http://example.com/feed",
+            "https://user:password@example.com/feed",
+            "https://example.com/#secret",
+        ] {
+            assert!(source(invalid).is_err());
+        }
+        assert!(source(&format!("https://example.com/{}", "x".repeat(4096))).is_err());
+        assert!(
+            Settings {
+                url: "https://example.com/feed".into(),
+                interval_hours: 8761
+            }
+            .validate()
+            .is_err()
+        );
+    }
+}

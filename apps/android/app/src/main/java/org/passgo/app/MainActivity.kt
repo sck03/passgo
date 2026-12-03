@@ -38,12 +38,11 @@ class MainActivity : ComponentActivity() {
         val scope = rememberCoroutineScope()
         val owner = LocalLifecycleOwner.current
         val store = remember { ProfileStore(this) }
-        suspend fun request(command: JSONObject): JSONObject = withContext(Dispatchers.IO) {
-            val handle = TunnelService.handle
-            check(handle > 0) { "服务未连接" }
-            val result = JSONObject(String(Native.command(handle, JSONObject().put("version", 1).put("command", command).toString().toByteArray())))
-            check(result.isNull("error")) { result.optString("error") }
-            result.getJSONObject("snapshot")
+        val control = remember { CoreControl() }
+        fun publish(next: JSONObject) {
+            val previous = state
+            if (previous == null || previous.optString("instance") != next.optString("instance") ||
+                next.optLong("sequence") >= previous.optLong("sequence")) state = next
         }
         fun send(type: String, values: Map<String, Any> = emptyMap()) {
             if (pending) return
@@ -52,7 +51,7 @@ class MainActivity : ComponentActivity() {
                 try {
                     val command = JSONObject().put("type", type).put("expected_generation", state?.getLong("generation") ?: 0)
                     values.forEach { (key, value) -> command.put(key, value) }
-                    state = request(command); error = ""
+                    publish(control.request(command)); error = ""
                 } catch (e: Exception) { error = e.message ?: "操作失败" }
                 finally { pending = false }
             }
@@ -61,7 +60,7 @@ class MainActivity : ComponentActivity() {
             owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 while (isActive) {
                     if (TunnelService.handle > 0) {
-                        try { state = request(JSONObject().put("type", "snapshot")) }
+                        try { publish(control.request(JSONObject().put("type", "snapshot"))) }
                         catch (_: Exception) { state = null }
                     } else state = null
                     delay(1000)
@@ -110,6 +109,8 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     2 -> {
+                        item { Text("订阅更新："+(state?.optString("subscription_update_status") ?: "未连接")) }
+                        item { Button(onClick = { send("update_subscription") }, enabled = state?.optBoolean("subscription_configured") == true && state?.optBoolean("subscription_update_running") != true && !pending) { Text("刷新订阅节点") } }
                         item { Button(onClick = { importer.launch(arrayOf("*/*")) }, enabled = TunnelService.handle == 0L) { Text("导入 TOML 配置") } }
                         item { Text("凭据格式：JSON 对象，键与配置中的 token_env 对应。保存在系统密钥库加密文件中。") }
                         item { OutlinedTextField(value = credentials, onValueChange = { if (it.length <= 16384) credentials = it }, label = { Text("凭据 JSON") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth()) }

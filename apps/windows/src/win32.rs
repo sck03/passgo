@@ -101,6 +101,8 @@ const SCAN: usize = 125;
 const SUBSCRIPTION: usize = 211;
 const SUBSCRIPTION_LABEL: usize = 418;
 const ADVANCED: usize = 126;
+const UPDATE_SUBSCRIPTION: usize = 127;
+const SUBSCRIPTION_STATUS: usize = 419;
 
 struct Control {
     id: usize,
@@ -562,7 +564,7 @@ impl App {
             self.label(
                 h,
                 SUBSCRIPTION_LABEL,
-                "订阅配置 · 本机直连 HTTPS 下载",
+                "订阅配置 · 首次下载与节点刷新",
                 2,
                 true,
                 false,
@@ -583,6 +585,8 @@ impl App {
             );
             self.button(h, DOWNLOAD, "下载新版");
             self.button(h, SCAN, "读二维码");
+            self.button(h, UPDATE_SUBSCRIPTION, "刷新订阅节点");
+            self.label(h, SUBSCRIPTION_STATUS, "未配置自动订阅", 1, false, true);
             self.combo(h, NODES, &[]);
             let strategies = Strategy::ALL.map(Strategy::label);
             self.combo(h, NODE_STRATEGY, &strategies);
@@ -764,7 +768,7 @@ impl App {
             || Some(id) == self.mode_button()
     }
     /// Inputs that affect the enabled state of native controls.
-    fn availability(&self) -> [bool; 5] {
+    fn availability(&self) -> [bool; 6] {
         let snapshot = self.snapshot.as_ref();
         [
             !self.pending,
@@ -772,11 +776,14 @@ impl App {
             snapshot.is_some_and(|s| s.running),
             snapshot.is_some_and(|s| s.running && !s.rule_update_running),
             self.mode_button().is_some(),
+            snapshot.is_some_and(|s| {
+                s.running && s.subscription_configured && !s.subscription_update_running
+            }),
         ]
     }
     unsafe fn enable(&self) {
         unsafe {
-            let [ready, connected, running, rules, modes] = self.availability();
+            let [ready, connected, running, rules, modes, subscription] = self.availability();
             for id in [SCAN, DOWNLOAD] {
                 EnableWindow(self.h(id), ready as i32);
             }
@@ -794,6 +801,7 @@ impl App {
                 EnableWindow(self.h(id), (ready && (id == CONNECT || connected)) as i32);
             }
             EnableWindow(self.h(UPDATE_RULES), (ready && rules) as i32);
+            EnableWindow(self.h(UPDATE_SUBSCRIPTION), (ready && subscription) as i32);
             for id in [MODE_RULE, MODE_GLOBAL, MODE_DIRECT] {
                 EnableWindow(self.h(id), (ready && modes) as i32);
             }
@@ -1016,6 +1024,16 @@ impl App {
                             )
                         } else {
                             s.rule_update_status.clone()
+                        },
+                    );
+                    self.set(
+                        SUBSCRIPTION_STATUS,
+                        if !s.subscription_configured {
+                            "未配置自动订阅"
+                        } else if s.subscription_update_status.is_empty() {
+                            "订阅已配置"
+                        } else {
+                            &s.subscription_update_status
                         },
                     );
                     let new_instance = self
@@ -1355,6 +1373,9 @@ impl App {
                         .into(),
                     },
                     UPDATE_RULES => Command::UpdateRules {
+                        expected_generation,
+                    },
+                    UPDATE_SUBSCRIPTION => Command::UpdateSubscription {
                         expected_generation,
                     },
                     CONNECT => {

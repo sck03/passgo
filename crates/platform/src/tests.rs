@@ -5,6 +5,8 @@ fn lifecycle_bounds_credentials_stale_handles_and_cancelled_reads() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests/platform");
     std::fs::create_dir_all(&root).expect("platform test");
     let path = root.join("client.toml");
+    let occupied = std::net::TcpListener::bind("127.0.0.1:0").expect("occupied listener");
+    let address = occupied.local_addr().expect("address");
     std::fs::write(
         &path,
         r#"
@@ -24,7 +26,8 @@ name = "passgo"
 ipv4 = "198.19.255.1/30"
 ipv6 = "fd00:7061:7373::1/126"
 dns_hijack = true
-"#,
+"#
+        .replace("127.0.0.1:0", &address.to_string()),
     )
     .expect("platform test");
     let path = path.to_str().expect("platform test").as_bytes();
@@ -36,6 +39,16 @@ dns_hijack = true
             -1
         );
         assert_eq!(pg_start(path.as_ptr(), path.len(), b"{}".as_ptr(), 2), -1);
+        assert_eq!(
+            pg_start(
+                path.as_ptr(),
+                path.len(),
+                credentials.as_ptr(),
+                credentials.len()
+            ),
+            -1
+        );
+        drop(occupied);
         let id = pg_start(
             path.as_ptr(),
             path.len(),
@@ -43,6 +56,17 @@ dns_hijack = true
             credentials.len(),
         );
         assert!(id > 0);
+        {
+            use std::io::{Read, Write};
+            let mut socket = std::net::TcpStream::connect(address).expect("mobile SOCKS listener");
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            socket.write_all(&[5, 1, 0]).expect("greeting");
+            let mut reply = [0; 2];
+            socket.read_exact(&mut reply).expect("SOCKS response");
+            assert_eq!(reply, [5, 0]);
+        }
         let id = id as u64;
         assert_eq!(
             pg_start(
@@ -91,6 +115,7 @@ dns_hijack = true
             pg_output(id, output.as_mut_ptr(), output.len())
         });
         assert_eq!(pg_stop(id), 0);
+        assert!(std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
         assert_eq!(read.join().expect("platform test"), -1);
         assert_eq!(pg_stop(id), -1);
         let next = pg_start(

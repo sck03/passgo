@@ -3,6 +3,7 @@ mod control;
 mod flows;
 mod quality;
 mod rules;
+mod subscription;
 mod telemetry;
 mod udp;
 mod url_test;
@@ -74,6 +75,7 @@ pub struct Client {
     probe_slots: Semaphore,
     pub fake_ip: Arc<crate::dns::FakeIp>,
     rule_updates: rules::UpdateState,
+    subscription_updates: rules::UpdateState,
 }
 #[derive(Clone)]
 pub(super) struct Context {
@@ -175,6 +177,7 @@ impl Client {
             probe_slots: Semaphore::new(4),
             fake_ip: Arc::new(fake_ip),
             rule_updates: rules::UpdateState::default(),
+            subscription_updates: rules::UpdateState::default(),
         }))
     }
     pub fn config(&self) -> ClientConfig {

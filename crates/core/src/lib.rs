@@ -9,6 +9,7 @@ pub mod selector;
 pub mod server;
 mod session;
 pub mod socks;
+pub mod subscription;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("{0}")]

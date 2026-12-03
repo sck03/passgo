@@ -159,16 +159,18 @@ impl Layout {
                 l.put(BROWSE, right - inset - 240, 146, 66, 34);
                 l.put(EDIT, right - inset - 167, 146, 62, 34);
                 l.put(APPLY, right - inset - 96, 146, 96, 34);
-                l.card(x, 202, width, 102);
+                l.card(x, 202, width, 146);
                 l.put(SUBSCRIPTION_LABEL, left, 214, inner, 24);
                 l.put(SUBSCRIPTION, left, 254, inner - 210, 28);
                 l.put(SCAN, right - inset - 200, 250, 92, 34);
                 l.put(DOWNLOAD, right - inset - 100, 250, 100, 34);
-                l.card(x, 316, width, 118);
-                l.put(TEMPLATE_LABEL, left, 326, inner, 22);
-                l.put(RULE_NOTE, left, 354, inner, 21);
-                l.put(PROFILES, left, 389, inner - 118, 160);
-                l.put(PROFILE, right - inset - 106, 385, 106, 34);
+                l.put(UPDATE_SUBSCRIPTION, left, 300, 132, 34);
+                l.put(SUBSCRIPTION_STATUS, left + 144, 304, inner - 144, 24);
+                l.card(x, 360, width, 118);
+                l.put(TEMPLATE_LABEL, left, 370, inner, 22);
+                l.put(RULE_NOTE, left, 398, inner, 21);
+                l.put(PROFILES, left, 433, inner - 118, 160);
+                l.put(PROFILE, right - inset - 106, 429, 106, 34);
             }
             Page::Connections => {
                 l.put(COUNT, x, 80, 82, 28);

@@ -14,9 +14,10 @@ class TunnelService : VpnService() {
     companion object {
         @Volatile var handle = 0L; private set
         val state = MutableStateFlow("已断开")
+        // A replacement Service must wait for the previous core's stop to finish.
+        private val lifecycle = Executors.newSingleThreadExecutor()
     }
     private var tunnel: ParcelFileDescriptor? = null
-    private val lifecycle = Executors.newSingleThreadExecutor()
     private var packets = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
     private val changed = Runnable { val h = handle; if (h > 0) lifecycle.execute { Native.networkChanged(h) } }
@@ -93,7 +94,6 @@ class TunnelService : VpnService() {
             if (id > 0) Native.stop(id)
             if (state.value == "运行中" || state.value == "正在连接") state.value = "已断开"
         }
-        lifecycle.shutdown()
         super.onDestroy()
     }
 }

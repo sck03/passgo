@@ -58,6 +58,8 @@ pub async fn run(
     let start = Instant::now();
     let deadline = start + Duration::from_secs(seconds);
     let (mut iterations, mut failed) = (0u64, 0u64);
+    let mut case_counts = [[0u64; 3]; 2];
+    let mut last_report = start;
     let mut cancelled = false;
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
@@ -67,8 +69,8 @@ pub async fn run(
         json!({"schema":1,"kind":"start","requested_seconds":seconds,"shared_budget_bps":cfg.upload_bytes_per_second,"bytes":bytes,"wan_bytes_measured":false})
     )?;
     'run: while Instant::now() < deadline {
-        for carrier in [Carrier::H2, Carrier::H3] {
-            for protocol in Protocol::ALL {
+        for (carrier_index, carrier) in [Carrier::H2, Carrier::H3].into_iter().enumerate() {
+            for (protocol_index, protocol) in Protocol::ALL.into_iter().enumerate() {
                 cfg.protocols = vec![protocol];
                 cfg.carriers = vec![carrier];
                 cfg.protocol_strategy = Strategy::Manual;
@@ -97,15 +99,21 @@ pub async fn run(
                     Err(_) => (false, json!(null), Some("TIMEOUT")),
                 };
                 iterations += 1;
+                case_counts[carrier_index][protocol_index] += 1;
                 if !passed {
                     failed += 1;
                 }
-                writeln!(
-                    log,
-                    "{}",
-                    json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"samples":samples,"encoded_upload_bytes":client.budget.charged.load(Ordering::Relaxed),"resource":resource()})
-                )?;
-                log.flush()?;
+                // Keep long acceptance runs bounded: retain every failure and a
+                // periodic successful sample, while counting every business case.
+                if !passed || iterations <= 6 || last_report.elapsed() >= Duration::from_secs(10) {
+                    last_report = Instant::now();
+                    writeln!(
+                        log,
+                        "{}",
+                        json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"samples":samples,"encoded_upload_bytes":client.budget.charged.load(Ordering::Relaxed),"resource":resource()})
+                    )?;
+                    log.flush()?;
+                }
                 if Instant::now() >= deadline {
                     break;
                 }
@@ -123,7 +131,7 @@ pub async fn run(
     let idle = client.budget.charged.load(Ordering::Relaxed) == before
         && client.snapshot().flows.is_empty();
     let completed = !cancelled && Instant::now() >= deadline && failed == 0 && idle;
-    let summary = json!({"kind":"summary","completed":completed,"cancelled":cancelled,"requested_seconds":seconds,"elapsed_seconds":start.elapsed().as_secs_f64(),"iterations":iterations,"failed":failed,"idle_after_drain":idle,"resource":resource()});
+    let summary = json!({"kind":"summary","completed":completed,"cancelled":cancelled,"requested_seconds":seconds,"elapsed_seconds":start.elapsed().as_secs_f64(),"iterations":iterations,"failed":failed,"case_counts_h2_h3_anchor_quota_folio":case_counts,"idle_after_drain":idle,"resource":resource()});
     writeln!(log, "{summary}")?;
     log.sync_all()?;
     println!("{summary}");

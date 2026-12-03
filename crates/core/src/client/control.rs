@@ -63,6 +63,14 @@ impl Client {
                 .expect("rule status")
                 .clone(),
             rule_update_running: self.rule_updates.running.load(Ordering::Acquire),
+            subscription_configured: config.subscription.is_some(),
+            subscription_update_running: self.subscription_updates.running.load(Ordering::Acquire),
+            subscription_update_status: self
+                .subscription_updates
+                .status
+                .read()
+                .expect("subscription status")
+                .clone(),
         }
     }
     /// OS notifications share the writer lock with user edits without consuming a configuration revision.
@@ -100,12 +108,18 @@ impl Client {
         self.event(None, "NETWORK_CHANGED");
         Ok(())
     }
-    async fn clear_health(&self) {
+    pub(super) async fn clear_health(&self) {
         self.selector.lock().await.network_changed();
         self.node_selector.lock().await.network_changed();
         self.address_selector.lock().await.network_changed();
     }
     pub async fn command(self: &Arc<Self>, command: Command) -> Response {
+        if let Command::UpdateSubscription {
+            expected_generation,
+        } = command
+        {
+            return self.start_subscription_update(expected_generation).await;
+        }
         if let Command::TestNode {
             expected_generation,
             name,

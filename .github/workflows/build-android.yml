@@ -1,6 +1,7 @@
 name: Build Android
 on:
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -24,7 +25,31 @@ jobs:
       - run: bash scripts/build-android.sh
         env:
           ANDROID_SDK_ROOT: ${{ env.ANDROID_HOME }}
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Verify native core and VPN lifecycle on Android
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          disable-animations: true
+          script: |
+            adb install -r apps/android/app/build/outputs/apk/debug/app-x86_64-debug.apk
+            adb shell appops set org.passgo.app ACTIVATE_VPN allow
+            gradle --no-daemon -p apps/android connectedDebugAndroidTest
+      - name: Preserve Android acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-emulator-test-results
+          path: apps/android/app/build/reports/androidTests
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: android-debug-apks
           path: dist/android
+          if-no-files-found: error
+          retention-days: 7

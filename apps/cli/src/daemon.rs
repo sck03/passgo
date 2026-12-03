@@ -35,6 +35,12 @@ pub async fn client(path: PathBuf, reload: bool) -> Result<()> {
         updater.run_rule_updates(update_stop).await;
         Ok(())
     });
+    let updater = client.clone();
+    let update_stop = cancel.clone();
+    tasks.spawn(async move {
+        updater.run_subscription_updates(update_stop).await;
+        Ok(())
+    });
     for addr in &config.listen {
         let listener = tokio::net::TcpListener::bind(addr).await?;
         println!("SOCKS5 {}", listener.local_addr()?);

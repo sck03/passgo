@@ -1,6 +1,7 @@
 name: Build OpenWrt
 on:
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -23,3 +24,5 @@ jobs:
         with:
           name: openwrt-${{ matrix.target }}
           path: dist/openwrt
+          if-no-files-found: error
+          retention-days: 7

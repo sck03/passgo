@@ -1,0 +1,27 @@
+name: Build packages
+on:
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to build
+        type: choice
+        default: all
+        options: [all, android, apple, openwrt, windows, linux]
+permissions:
+  contents: read
+jobs:
+  android:
+    if: inputs.platform == 'all' || inputs.platform == 'android'
+    uses: ./.github/workflows/build-android.yml
+  apple:
+    if: inputs.platform == 'all' || inputs.platform == 'apple'
+    uses: ./.github/workflows/build-apple.yml
+  openwrt:
+    if: inputs.platform == 'all' || inputs.platform == 'openwrt'
+    uses: ./.github/workflows/build-openwrt.yml
+  windows:
+    if: inputs.platform == 'all' || inputs.platform == 'windows'
+    uses: ./.github/workflows/build-windows.yml
+  linux:
+    if: inputs.platform == 'all' || inputs.platform == 'linux'
+    uses: ./.github/workflows/build-linux.yml

@@ -8,16 +8,7 @@ use std::{
 };
 const MAX: usize = 1024 * 1024;
 fn source(input: &str) -> Result<reqwest::Url> {
-    let url = reqwest::Url::parse(input.trim()).map_err(|_| "invalid subscription URL")?;
-    if url.scheme() != "https"
-        || url.host().is_none()
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("expected an HTTPS URL without user info or fragment".into());
-    }
-    Ok(url)
+    Ok(passgo_core::subscription::source(input)?)
 }
 fn stage(output: &Path, data: &[u8]) -> Result<()> {
     if output
@@ -66,26 +57,7 @@ fn client_builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(15))
 }
 async fn download(http: &reqwest::Client, url: reqwest::Url, output: &Path) -> Result<()> {
-    let mut response = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| "subscription unavailable")?;
-    if !response.status().is_success() || response.content_length().is_some_and(|n| n > MAX as u64)
-    {
-        return Err("subscription refused or too large".into());
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "subscription interrupted")?
-    {
-        if chunk.len() > MAX - bytes.len() {
-            return Err("subscription too large".into());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = passgo_core::subscription::download(http, url).await?;
     stage(output, &bytes)
 }
 #[cfg(test)]
@@ -122,7 +94,7 @@ mod tests {
         let data = include_bytes!("../../../examples/client.toml");
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
         let server = tokio::spawn(async move {
-            for status in [0, 302, 200] {
+            for status in [0, 302, 206, 200] {
                 let (tcp, _) = listener.accept().await.unwrap();
                 let result = acceptor.accept(tcp).await;
                 if status == 0 {
@@ -153,6 +125,8 @@ mod tests {
             .add_root_certificate(reqwest::Certificate::from_der(&cert).unwrap())
             .build()
             .unwrap();
+        assert!(download(&client, url.clone(), &path).await.is_err());
+        assert!(!path.exists());
         assert!(download(&client, url.clone(), &path).await.is_err());
         assert!(!path.exists());
         download(&client, url, &path).await.unwrap();

@@ -2,71 +2,6 @@ import SwiftUI
 import NetworkExtension
 import UniformTypeIdentifiers
 
-@MainActor final class Model: ObservableObject {
-    @Published var snapshot: [String: Any] = [:]
-    @Published var status = "未连接"
-    @Published var error = ""
-    @Published var busy = false
-    private var manager: NETunnelProviderManager?
-    private var observer: NSObjectProtocol?
-    var connected: Bool { manager?.connection.status == .connected }
-    var active: Bool { guard let s = manager?.connection.status else { return false }; return s != .disconnected && s != .invalid }
-    func load() async {
-        do {
-            let id = Bundle.main.object(forInfoDictionaryKey: "PassGoTunnelIdentifier") as! String
-            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
-            let manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == id } ?? NETunnelProviderManager()
-            self.manager = manager
-            if manager.protocolConfiguration == nil {
-                let config = NETunnelProviderProtocol()
-                config.providerBundleIdentifier = id; config.serverAddress = "PassGo"
-                manager.protocolConfiguration = config; manager.localizedDescription = "PassGo"
-            }
-            observer = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: manager.connection, queue: .main) { [weak self] _ in
-                Task { @MainActor in self?.refreshStatus() }
-            }
-            refreshStatus()
-        } catch { self.error = "读取 VPN 配置失败" }
-    }
-    private func refreshStatus() {
-        switch manager?.connection.status {
-        case .connected: status = "运行中"
-        case .connecting, .reasserting: status = "正在连接"
-        case .disconnecting: status = "正在断开"
-        default: status = "已断开"; snapshot = [:]
-        }
-    }
-    func toggle() async {
-        guard !busy, let manager else { return }
-        busy = true; defer { busy = false }
-        do {
-            if active { manager.connection.stopVPNTunnel() }
-            else {
-                _ = try ProfileStore.secrets()
-                manager.isEnabled = true
-                try await manager.saveToPreferences(); try await manager.loadFromPreferences()
-                try manager.connection.startVPNTunnel()
-            }
-            error = ""
-        } catch { self.error = "连接失败：请检查配置、签名和 VPN 授权" }
-    }
-    func command(_ type: String, values: [String: Any] = [:]) async {
-        guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
-        do {
-            var command = values; command["type"] = type
-            if type != "snapshot" { command["expected_generation"] = snapshot["generation"] }
-            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "command": command])
-            let response: Data? = try await withCheckedThrowingContinuation { continuation in
-                do { try session.sendProviderMessage(data) { continuation.resume(returning: $0) } }
-                catch { continuation.resume(throwing: error) }
-            }
-            guard let response, let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
-            if let message = object["error"] as? String { throw ProfileStore.failure(message) }
-            snapshot = object["snapshot"] as? [String: Any] ?? [:]
-            if type != "snapshot" { error = "" }
-        } catch { self.error = error.localizedDescription }
-    }
-}
 
 @main struct PassGoApp: App {
     var body: some Scene { WindowGroup { ContentView() } }
@@ -99,14 +34,17 @@ private struct ContentView: View {
     }
     private var profiles: some View {
         Form {
-            Button("导入 TOML 配置") { importing = true }
-            SecureField("凭据 JSON", text: $secrets)
+            Text("订阅更新：" + (model.snapshot["subscription_update_status"] as? String ?? "未连接"))
+            Button("刷新订阅节点") { Task { await model.command("update_subscription") } }
+                .disabled(!model.connected || model.snapshot["subscription_configured"] as? Bool != true || model.snapshot["subscription_update_running"] as? Bool == true)
+            Button("导入 TOML 配置") { importing = true }.disabled(model.active)
+            SecureField("凭据 JSON", text: $secrets).disabled(model.active)
             Button("保存凭据") {
                 do { try ProfileStore.saveSecrets(secrets); secrets = ""; model.error = "凭据已保存" }
                 catch { model.error = error.localizedDescription }
-            }
+            }.disabled(model.active)
             Text(model.error)
-        }.disabled(model.active)
+        }
     }
 }
 

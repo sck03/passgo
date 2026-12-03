@@ -1,0 +1,79 @@
+import SwiftUI
+import NetworkExtension
+
+@MainActor final class Model: ObservableObject {
+    @Published var snapshot: [String: Any] = [:]
+    @Published var status = "未连接"
+    @Published var error = ""
+    @Published var busy = false
+    private var manager: NETunnelProviderManager?
+    private var observer: NSObjectProtocol?
+    private var connectionRevision: UInt64 = 0
+    var connected: Bool { manager?.connection.status == .connected }
+    var active: Bool { guard let s = manager?.connection.status else { return false }; return s != .disconnected && s != .invalid }
+    func load() async {
+        do {
+            let id = Bundle.main.object(forInfoDictionaryKey: "PassGoTunnelIdentifier") as! String
+            let managers = try await NETunnelProviderManager.loadAllFromPreferences()
+            let manager = managers.first { ($0.protocolConfiguration as? NETunnelProviderProtocol)?.providerBundleIdentifier == id } ?? NETunnelProviderManager()
+            self.manager = manager
+            if manager.protocolConfiguration == nil {
+                let config = NETunnelProviderProtocol()
+                config.providerBundleIdentifier = id; config.serverAddress = "PassGo"
+                manager.protocolConfiguration = config; manager.localizedDescription = "PassGo"
+            }
+            observer = NotificationCenter.default.addObserver(forName: .NEVPNStatusDidChange, object: manager.connection, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshStatus() }
+            }
+            refreshStatus()
+        } catch { self.error = "读取 VPN 配置失败" }
+    }
+    private func refreshStatus() {
+        connectionRevision &+= 1
+        switch manager?.connection.status {
+        case .connected: status = "运行中"
+        case .connecting, .reasserting: status = "正在连接"
+        case .disconnecting: status = "正在断开"
+        default: status = "已断开"; snapshot = [:]
+        }
+    }
+    func toggle() async {
+        guard !busy, let manager else { return }
+        busy = true; defer { busy = false }
+        do {
+            if active { manager.connection.stopVPNTunnel() }
+            else {
+                _ = try ProfileStore.secrets()
+                manager.isEnabled = true
+                try await manager.saveToPreferences(); try await manager.loadFromPreferences()
+                try manager.connection.startVPNTunnel()
+            }
+            error = ""
+        } catch { self.error = "连接失败：请检查配置、签名和 VPN 授权" }
+    }
+    func command(_ type: String, values: [String: Any] = [:]) async {
+        guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
+        guard !busy else { return }
+        let mutation = type != "snapshot"
+        if mutation { busy = true }
+        defer { if mutation { busy = false } }
+        let revision = connectionRevision
+        do {
+            var command = values; command["type"] = type
+            if type != "snapshot" { command["expected_generation"] = snapshot["generation"] }
+            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "command": command])
+            let response = try await CoreControl.request(session, data: data)
+            guard connected, revision == connectionRevision else { return }
+            guard let response, let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
+            if let message = object["error"] as? String { throw ProfileStore.failure(message) }
+            let next = object["snapshot"] as? [String: Any] ?? [:]
+            let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value ?? 0
+            let previousSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
+            if next["instance"] as? String != snapshot["instance"] as? String ||
+                nextSequence >= previousSequence {
+                snapshot = next
+            }
+            if type != "snapshot" { error = "" }
+        } catch { if connected && revision == connectionRevision { self.error = error.localizedDescription } }
+    }
+}

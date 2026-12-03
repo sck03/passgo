@@ -3,13 +3,17 @@
 'require ui';
 'require baseclass';
 var status = rpc.declare({ object: 'passgo', method: 'status', expect: {} });
+var statusRequest;
 function method(name, params) { return rpc.declare({ object: 'passgo', method: name, params: params || [], expect: {} }); }
 function checked(result) {
     if (result.ok === false || result.error) throw new Error(result.code || result.error);
     return result;
 }
 return baseclass.extend({
-    status: status,
+    status: function() {
+        if (!statusRequest) statusRequest = status().then(checked).finally(function() { statusRequest = null; });
+        return statusRequest;
+    },
     call: function(name, args, params) { return method(name, params).apply(null, args || []).then(checked); },
     button: function(label, action, style) {
         return E('button', { 'class': 'cbi-button ' + (style || 'cbi-button-action'), 'click': function(ev) {

@@ -14,6 +14,7 @@ return view.extend({
                 ['核心配置 / 凭据', (g.configured ? '已导入' : '未导入') + ' / ' + (g.credentials ? '已保存' : '未保存')],
                 ['出站模式', c.outbound_mode], ['节点 / 协议策略', (c.node_strategy || '—') + ' / ' + (c.protocol_strategy || '—')],
                 ['到节点地址族', c.node_family], ['活动连接', (c.flows || []).length],
+                ['订阅更新', c.subscription_configured ? (c.subscription_update_status || '已配置') : '未配置'],
                 ['应用上传 / 下载', (c.application_upload_bytes || 0) + ' / ' + (c.application_download_bytes || 0) + ' B'],
                 ['共享上行限额', c.upload_bytes_per_second == null ? '—' : c.upload_bytes_per_second + ' B/s']
             ])]);

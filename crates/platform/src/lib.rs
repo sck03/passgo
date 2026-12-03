@@ -150,6 +150,27 @@ pub unsafe extern "C" fn pg_start(
         };
         let (port, runner) = passgo_net::packet_port();
         let cancel = CancellationToken::new();
+        // Updaters use the same loopback SOCKS path, routing and budget on every OS.
+        // Bind all endpoints before publishing a handle; a partial startup is an error.
+        let listeners = runtime.block_on(async {
+            let mut listeners = Vec::new();
+            for address in &config.listen {
+                listeners.push(tokio::net::TcpListener::bind(address).await?);
+            }
+            Ok::<_, std::io::Error>(listeners)
+        });
+        let Ok(listeners) = listeners else {
+            return ERROR;
+        };
+        for listener in listeners {
+            let c = client.clone();
+            let stop = cancel.clone();
+            runtime.spawn(async move {
+                let _ = passgo_core::socks::serve(listener, c.clone(), stop.clone()).await;
+                stop.cancel();
+                c.cancellation().cancel();
+            });
+        }
         let c = client.clone();
         let stop = cancel.clone();
         runtime.spawn(async move {
@@ -165,6 +186,11 @@ pub unsafe extern "C" fn pg_start(
         let stop = cancel.clone();
         runtime.spawn(async move {
             c.run_rule_updates(stop).await;
+        });
+        let c = client.clone();
+        let stop = cancel.clone();
+        runtime.spawn(async move {
+            c.run_subscription_updates(stop).await;
         });
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
         if id == 0 || id > isize::MAX as u64 {

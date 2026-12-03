@@ -1,6 +1,7 @@
 name: Build Windows
 on:
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 jobs:
@@ -17,3 +18,4 @@ jobs:
           name: windows-x86_64
           path: dist/windows
           if-no-files-found: error
+          retention-days: 7

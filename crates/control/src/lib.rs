@@ -78,6 +78,12 @@ pub struct Snapshot {
     pub rule_update_status: String,
     #[serde(default)]
     pub rule_update_running: bool,
+    #[serde(default)]
+    pub subscription_configured: bool,
+    #[serde(default)]
+    pub subscription_update_running: bool,
+    #[serde(default)]
+    pub subscription_update_status: String,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -135,6 +141,9 @@ pub enum Command {
         protocol: String,
     },
     UpdateRules {
+        expected_generation: u64,
+    },
+    UpdateSubscription {
         expected_generation: u64,
     },
     ApplyFile {

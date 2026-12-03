@@ -1,4 +1,4 @@
-param([switch]$Apply, [switch]$KeepTools)
+param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts)
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 $rootPrefix = $project.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
@@ -43,14 +43,28 @@ $relativeTargets = @(
     '.local/rules/cn-uncompressed.pgr', '.local/rules/cn.toml',
     # Superseded source downloads: native PGR packs and licenses remain in assets.
     '.local/rules/catalog', '.local/rules/upstream',
-    'target/x86_64-unknown-linux-gnu/release/examples'
+    'target/x86_64-unknown-linux-gnu/release/examples',
+    'apps/android/app/build', 'apps/android/build', 'apps/android/.gradle',
+    'apps/android/app/src/main/jniLibs', 'apps/apple/build'
 )
+if ($PruneOldArtifacts) {
+    $head = (git -C $project rev-parse --short=12 HEAD).Trim()
+    if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{12}$') { throw 'Cannot determine the current commit.' }
+    $currentArtifacts = SafeTarget "dist/ci/$head"
+    if (!$currentArtifacts) { throw 'Download and verify current-commit artifacts before pruning older builds.' }
+    $ci = SafeTarget 'dist/ci'
+    foreach ($directory in (Get-ChildItem -LiteralPath $ci -Directory -Force)) {
+        if ($directory.Name -match '^[0-9a-f]{12}$' -and $directory.Name -ne $head) {
+            $relativeTargets += "dist/ci/$($directory.Name)"
+        }
+    }
+}
 if (!$KeepTools) { $relativeTargets += '.local/tools' }
 foreach ($directory in @('target/release','target/x86_64-unknown-linux-gnu/release')) {
     $absolute = Join-Path $project $directory
     if (Test-Path -LiteralPath $absolute) {
         $relativeTargets += Get-ChildItem -LiteralPath $absolute -File -Force |
-            Where-Object Extension -in @('.d','.rlib','.rmeta','.pdb','.exp','.lib') |
+            Where-Object Extension -in @('.d','.rlib','.rmeta','.pdb','.exp','.lib','.a') |
             ForEach-Object { [IO.Path]::GetRelativePath($project,$_.FullName) }
     }
 }

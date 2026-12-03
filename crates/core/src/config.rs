@@ -51,7 +51,7 @@ pub enum Family {
     Ipv4Only,
     Ipv6Only,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
     pub name: String,
@@ -77,6 +77,7 @@ pub struct ClientConfig {
     #[serde(default)]
     pub protocol_strategy: Strategy,
     pub url_test: Option<UrlTestConfig>,
+    pub subscription: Option<crate::subscription::Settings>,
     #[serde(default = "path")]
     pub path: String,
     #[serde(default = "rate")]
@@ -223,6 +224,18 @@ impl ClientConfig {
     }
     pub fn validate(&self) -> Result<()> {
         check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
+        if let Some(subscription) = &self.subscription {
+            subscription.validate()?;
+            if self
+                .listen
+                .first()
+                .is_none_or(|address| address.port() == 0)
+            {
+                return Err(Error::Config(
+                    "subscription requires a fixed local SOCKS port",
+                ));
+            }
+        }
         if self.uses_url_test() && self.url_test.is_none() {
             return Err(Error::Config("URLTest requires [url_test].url"));
         }

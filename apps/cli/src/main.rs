@@ -146,6 +146,8 @@ enum Control {
         protocol: String,
     },
     UpdateRules,
+    /// Refresh only subscribed nodes, preserving local policy and credentials.
+    UpdateSubscription,
     Routing {
         profile: String,
     },
@@ -364,6 +366,9 @@ async fn control(endpoint: &str, action: Control) -> Result<()> {
             bytes_per_second,
         },
         Control::UpdateRules => ControlCommand::UpdateRules {
+            expected_generation,
+        },
+        Control::UpdateSubscription => ControlCommand::UpdateSubscription {
             expected_generation,
         },
         Control::Routing { profile } => ControlCommand::Routing {

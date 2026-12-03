@@ -209,25 +209,107 @@ pub async fn serve(
     let slots = Arc::new(Semaphore::new(64));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
-        tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},accepted=listener.accept()=>{
-         let(tcp,peer)=accepted?;if tcp.set_nodelay(true).is_err(){continue}let Ok(permit)=slots.clone().try_acquire_owned()else{continue};let acceptor=acceptor.clone();let gateway=gateway.clone();let cancel=cancel.clone();
-         tasks.spawn(async move{let _permit=permit;tokio::select!{_ = cancel.cancelled()=>{},_ = async{
-          let Ok(Ok(tls))=tokio::time::timeout(Duration::from_secs(5),acceptor.accept(tcp)).await else{return};
-          if tls.get_ref().1.alpn_protocol()!=Some(b"h2"){return}
-          let mut builder=h2::server::Builder::new();builder.enable_connect_protocol().max_concurrent_streams(32).initial_window_size(65536).initial_connection_window_size(2*1024*1024).max_header_list_size(8192);
-          let Ok(mut conn)=builder.handshake::<_,Bytes>(tls).await else{return};
-          while let Some(Ok((request,mut response)))=conn.accept().await{
-           let Some(identity)=gateway.authorize(request.headers())else{let _=response.send_response(http::Response::builder().status(401).body(()).expect("constant response"),true);continue};
-           if request.method()==http::Method::GET&&request.uri().path()=="/capabilities"{if let Ok(mut s)=response.send_response(http::Response::new(()),false){let _=s.send_data((gateway.capabilities)(&identity),true);}continue}
-           let p=request.extensions().get::<h2::ext::Protocol>().and_then(|p|Protocol::from_http(p.as_str()));
-           let Some(protocol)=p.filter(|_|request.method()==http::Method::CONNECT&&request.uri().path()==gateway.path)else{let _=response.send_response(http::Response::builder().status(404).body(()).expect("constant response"),true);continue};
-           let Ok(slot)=gateway.incoming.try_reserve()else{let _=response.send_response(http::Response::builder().status(429).body(()).expect("constant response"),true);continue};
-           if let Ok(send)=response.send_response(http::Response::new(()),false){slot.send(Incoming{identity,protocol,stream:bridge(send,request.into_body(),peer)});}
-          }
-         }=>{}}});
-        }}
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            accepted = listener.accept() => {
+                let (tcp, peer) = accepted?;
+                if tcp.set_nodelay(true).is_err() { continue; }
+                let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
+                let (acceptor, gateway, cancel) = (acceptor.clone(), gateway.clone(), cancel.clone());
+                tasks.spawn(async move {
+                    let _permit = permit;
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = handle(tcp, peer, acceptor, gateway) => {},
+                    }
+                });
+            }
+        }
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+async fn handle(
+    tcp: tokio::net::TcpStream,
+    peer: SocketAddr,
+    acceptor: tokio_rustls::TlsAcceptor,
+    gateway: Gateway,
+) -> Result<()> {
+    let tls = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp))
+        .await
+        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Tls)?;
+    if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
+        return Err(Error::Capability);
+    }
+    let mut admission = crate::admission::Admission::new();
+    let mut builder = h2::server::Builder::new();
+    builder
+        .enable_connect_protocol()
+        .max_concurrent_streams(32)
+        .initial_window_size(65536)
+        .initial_connection_window_size(2 * 1024 * 1024)
+        .max_header_list_size(8192);
+    let mut conn = admission
+        .wait(builder.handshake::<_, Bytes>(tls))
+        .await?
+        .map_err(|_| Error::Http)?;
+    while let Some(accepted) = admission.wait(conn.accept()).await? {
+        let (request, mut response) = accepted.map_err(|_| Error::Closed)?;
+        let Some(identity) = admission.authorize(&gateway, request.headers()) else {
+            let _ = response.send_response(
+                http::Response::builder()
+                    .status(401)
+                    .body(())
+                    .expect("constant response"),
+                true,
+            );
+            if admission.exhausted() {
+                break;
+            }
+            continue;
+        };
+        if request.method() == http::Method::GET && request.uri().path() == "/capabilities" {
+            if let Ok(mut stream) = response.send_response(http::Response::new(()), false) {
+                let _ = stream.send_data((gateway.capabilities)(&identity), true);
+            }
+            continue;
+        }
+        let protocol = request
+            .extensions()
+            .get::<h2::ext::Protocol>()
+            .and_then(|p| Protocol::from_http(p.as_str()));
+        let Some(protocol) = protocol.filter(|_| {
+            request.method() == http::Method::CONNECT && request.uri().path() == gateway.path
+        }) else {
+            let _ = response.send_response(
+                http::Response::builder()
+                    .status(404)
+                    .body(())
+                    .expect("constant response"),
+                true,
+            );
+            continue;
+        };
+        let Ok(slot) = gateway.incoming.try_reserve() else {
+            let _ = response.send_response(
+                http::Response::builder()
+                    .status(429)
+                    .body(())
+                    .expect("constant response"),
+                true,
+            );
+            continue;
+        };
+        if let Ok(send) = response.send_response(http::Response::new(()), false) {
+            slot.send(Incoming {
+                identity,
+                protocol,
+                stream: bridge(send, request.into_body(), peer),
+            });
+        }
+    }
     Ok(())
 }
