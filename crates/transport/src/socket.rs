@@ -94,7 +94,7 @@ mod tests {
 
     #[tokio::test]
     async fn paired_retry_is_bounded_and_keeps_fixed_ports_and_errors() {
-        let mut codes = vec![io::ErrorKind::AddrInUse.into()];
+        let mut codes: Vec<io::Error> = vec![io::ErrorKind::AddrInUse.into()];
         #[cfg(windows)]
         codes.push(io::Error::from_raw_os_error(10013));
         for error in codes.drain(..) {
