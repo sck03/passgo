@@ -4,6 +4,8 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 pub type Handler =
     Arc<dyn Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>;
 const MAX_MESSAGE: usize = 65536;
+#[cfg(unix)]
+mod unix;
 async fn read<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut reader = BufReader::new(io);
@@ -64,31 +66,12 @@ async fn request_io<S: AsyncRead + AsyncWrite + Unpin>(
 }
 #[cfg(unix)]
 pub async fn serve(path: &str, handler: Handler) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
     let path = std::path::Path::new(path);
-    let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    if !parent.exists() {
-        std::fs::create_dir_all(parent)?;
-        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-    }
-    if std::fs::metadata(parent)?.permissions().mode() & 0o077 != 0 {
-        return Err(io::ErrorKind::PermissionDenied.into());
-    }
-    let listener = tokio::net::UnixListener::bind(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-    let _cleanup = Cleanup(path.to_owned());
+    let (listener, _owner) = unix::bind(path).await?;
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},accepted=listener.accept()=>{let(io,_)=accepted?;let Ok(permit)=slots.clone().try_acquire_owned()else{continue};let h=handler.clone();tasks.spawn(async move{let _permit=permit;let _=serve_io(io,h).await;});}}
-    }
-}
-#[cfg(unix)]
-struct Cleanup(std::path::PathBuf);
-#[cfg(unix)]
-impl Drop for Cleanup {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
     }
 }
 #[cfg(unix)]
