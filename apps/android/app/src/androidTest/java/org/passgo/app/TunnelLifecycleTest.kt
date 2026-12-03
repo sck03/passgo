@@ -17,10 +17,10 @@ import java.net.Socket
 
 @RunWith(AndroidJUnit4::class)
 class TunnelLifecycleTest {
-    private fun until(condition: () -> Boolean) {
+    private fun until(label: String, condition: () -> Boolean) {
         val end = System.nanoTime() + 10_000_000_000L
         while (!condition()) {
-            check(System.nanoTime() < end) { "lifecycle deadline" }
+            check(System.nanoTime() < end) { "lifecycle deadline: $label; handle=" + TunnelService.handle + "; state=" + TunnelService.state.value }
             Thread.sleep(50)
         }
     }
@@ -56,13 +56,14 @@ class TunnelLifecycleTest {
         fun snapshot() = JSONObject(String(Native.command(TunnelService.handle,
             """{"version":1,"command":{"type":"snapshot"}}""".toByteArray()))).getJSONObject("snapshot")
         var first = 0L
+        var originalFailure: Throwable? = null
         try {
             ActivityScenario.launch(MainActivity::class.java).use {
                 context.startForegroundService(Intent(context, TunnelService::class.java))
-                until { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
+                until("first start") { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
                 first = TunnelService.handle
                 assertTrue(snapshot().getBoolean("running"))
-                until { vpn() != null }
+                until("VPN network exposed") { vpn() != null }
                 val link = networks.getLinkProperties(vpn()!!)!!
                 assertTrue(link.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet4Address })
                 assertTrue(link.routes.any { it.isDefaultRoute && it.destination.address is java.net.Inet6Address })
@@ -76,14 +77,16 @@ class TunnelLifecycleTest {
             }
             assertEquals(0, Native.networkChanged(first))
             context.stopService(Intent(context, TunnelService::class.java))
-            until { TunnelService.handle == 0L && vpn() == null }
+            until("first stop releases VPN") { TunnelService.handle == 0L && vpn() == null }
             context.startForegroundService(Intent(context, TunnelService::class.java))
-            until { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
+            until("restart") { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
             assertNotEquals(first, TunnelService.handle)
             assertTrue(snapshot().getBoolean("running"))
-        } finally {
+        } catch (error: Throwable) { originalFailure = error; throw error }
+        finally {
             context.stopService(Intent(context, TunnelService::class.java))
-            until { TunnelService.handle == 0L && vpn() == null }
+            try { until("final stop releases VPN") { TunnelService.handle == 0L && vpn() == null } }
+            catch (error: Throwable) { if (originalFailure != null) originalFailure.addSuppressed(error) else throw error }
             store.profile.delete()
         }
     }

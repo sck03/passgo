@@ -4,9 +4,11 @@ import android.app.*
 import android.content.Intent
 import android.net.*
 import android.os.*
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
 import kotlinx.coroutines.flow.MutableStateFlow
-import java.io.FileInputStream
-import java.io.FileOutputStream
 import java.util.concurrent.Executors
 import org.json.JSONObject
 
@@ -50,7 +52,7 @@ class TunnelService : VpnService() {
                     .addAddress(settings.getString("ipv6"), settings.getInt("ipv6_prefix"))
                     .addRoute("0.0.0.0", 0).addRoute("::", 0)
                     .addDnsServer(settings.getString("dns4")).addDnsServer(settings.getString("dns6"))
-                    .setBlocking(true)
+                    .setBlocking(false)
                 // Exclude the service UID before establishing the tunnel. This covers
                 // core TCP, QUIC, direct DNS, bootstrap and rule-update sockets alike.
                 builder.addDisallowedApplication(packageName)
@@ -60,17 +62,30 @@ class TunnelService : VpnService() {
                     NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), callback)
                 monitoring = true
-                val input = FileInputStream(tunnel!!.fileDescriptor)
-                val output = FileOutputStream(tunnel!!.fileDescriptor)
+                val descriptor = tunnel!!.fileDescriptor
+                val inputPoll = arrayOf(StructPollfd().apply { fd = descriptor; events = OsConstants.POLLIN.toShort() })
+                val outputPoll = arrayOf(StructPollfd().apply { fd = descriptor; events = OsConstants.POLLOUT.toShort() })
+                fun retry(error: ErrnoException) = error.errno == OsConstants.EAGAIN || error.errno == OsConstants.EINTR
                 val mtu = settings.getInt("mtu")
                 packets.execute {
                     try { val data = ByteArray(mtu + 1); while (handle == id) {
-                        val n = input.read(data); if (n < 0) break
+                        if (Os.poll(inputPoll, 250) == 0) continue
+                        val n = try { Os.read(descriptor, data, 0, data.size) }
+                            catch (error: ErrnoException) { if (retry(error)) continue else throw error }
+                        if (n <= 0) break
                         if (n <= mtu && Native.input(id, data, n) == -1) break
                     } } catch (_: Exception) {} finally { if (handle == id) stopSelf() }
                 }
                 packets.execute {
-                    try { while (handle == id) { val data = Native.output(id); if (data.isNotEmpty()) output.write(data) } }
+                    try { while (handle == id) {
+                        val data = Native.output(id)
+                        if (data.isEmpty()) continue
+                        while (handle == id) {
+                            if (Os.poll(outputPoll, 250) == 0) continue
+                            try { check(Os.write(descriptor, data, 0, data.size) == data.size); break }
+                            catch (error: ErrnoException) { if (!retry(error)) throw error }
+                        }
+                    } }
                     catch (_: Exception) { if (handle == id) stopSelf() }
                 }
                 state.value = "运行中"
