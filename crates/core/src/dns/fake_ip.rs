@@ -25,6 +25,8 @@ pub struct FakeIp {
     journal: Mutex<Journal>,
     writers: Arc<Semaphore>,
     capacity: u32,
+    #[cfg(test)]
+    journal_waiters: std::sync::atomic::AtomicUsize,
 }
 impl FakeIp {
     pub fn new(capacity: u32) -> Self {
@@ -37,6 +39,8 @@ impl FakeIp {
             }),
             writers: Arc::new(Semaphore::new(WRITERS)),
             capacity: capacity.min(131070),
+            #[cfg(test)]
+            journal_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
     }
     fn lookup(&self, name: &str) -> Result<Option<u32>> {
@@ -63,7 +67,14 @@ impl FakeIp {
         if let Some(id) = self.lookup(&host)? {
             return Ok(address(id, v6));
         }
-        let mut journal = self.journal.lock().map_err(|_| Error::Cancelled)?;
+        #[cfg(test)]
+        self.journal_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let locked = self.journal.lock();
+        #[cfg(test)]
+        self.journal_waiters
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        let mut journal = locked.map_err(|_| Error::Cancelled)?;
         if cancelled() {
             return Err(Error::Cancelled);
         }
@@ -258,7 +269,13 @@ mod tests {
             ));
         }
         tokio::time::timeout(Duration::from_secs(2), async {
-            while map.writers.available_permits() != 0 {
+            // Wait for actual blocking workers, not just permits acquired by
+            // async callers whose workers may not have been scheduled yet.
+            while map
+                .journal_waiters
+                .load(std::sync::atomic::Ordering::SeqCst)
+                != WRITERS
+            {
                 tokio::task::yield_now().await;
             }
         })
