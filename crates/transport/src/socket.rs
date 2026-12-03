@@ -28,9 +28,108 @@ pub(crate) fn udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     Ok(bound(addr, Type::DGRAM, Protocol::UDP)?.into())
 }
 
+/// Reserve the same explicit address for HTTP/2 and HTTP/3. Only a caller
+/// requesting an ephemeral port permits choosing another port on a collision.
+pub fn server_listeners(
+    addr: SocketAddr,
+    tls: std::sync::Arc<rustls::ServerConfig>,
+) -> crate::Result<(tokio::net::TcpListener, quinn::Endpoint, SocketAddr)> {
+    paired(addr, |actual| crate::h3_endpoint(actual, tls.clone()))
+}
+
+fn paired<T>(
+    addr: SocketAddr,
+    mut udp: impl FnMut(SocketAddr) -> crate::Result<T>,
+) -> crate::Result<(tokio::net::TcpListener, T, SocketAddr)> {
+    for attempt in 0..=16 {
+        let tcp = tcp_listener(addr)?;
+        let actual = tcp.local_addr()?;
+        match udp(actual) {
+            Ok(udp) => return Ok((tcp, udp, actual)),
+            Err(crate::Error::Io(error))
+                if addr.port() == 0 && attempt < 16 && port_conflict(&error) => {}
+            Err(error) => return Err(error),
+        }
+        // Drop this reservation before requesting another ephemeral TCP port.
+    }
+    unreachable!("last binding attempt returns its error")
+}
+
+fn port_conflict(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::AddrInUse
+        // Windows can reject a UDP port with WSAEACCES even though TCP selected
+        // it successfully (exclusive/reserved UDP bindings have a separate map).
+        || (cfg!(windows) && error.raw_os_error() == Some(10013))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn paired_ephemeral_retry_releases_tcp_and_preserves_udp_owner() {
+        let addr = "127.0.0.1:0".parse().expect("address");
+        let mut occupied = None;
+        let mut first = None;
+        let mut attempts = 0;
+        let (tcp, udp, actual) = paired(addr, |actual| {
+            attempts += 1;
+            if attempts == 1 {
+                first = Some(actual);
+                occupied = Some(udp_socket(actual)?);
+                return udp_socket(actual).map_err(crate::Error::from);
+            }
+            udp_socket(actual).map_err(crate::Error::from)
+        })
+        .expect("choose another TCP/UDP port");
+        assert!(attempts > 1);
+        assert_ne!(first, Some(actual));
+        assert_eq!(udp.local_addr().expect("UDP address"), actual);
+        assert_eq!(tcp.local_addr().expect("TCP address"), actual);
+        let first = first.expect("first attempt");
+        let _released = tcp_listener(first).expect("failed attempt released TCP");
+        assert!(udp_socket(first).is_err(), "other UDP owner remains bound");
+        drop(occupied);
+    }
+
+    #[tokio::test]
+    async fn paired_retry_is_bounded_and_keeps_fixed_ports_and_errors() {
+        let mut codes = vec![io::ErrorKind::AddrInUse.into()];
+        #[cfg(windows)]
+        codes.push(io::Error::from_raw_os_error(10013));
+        for error in codes.drain(..) {
+            let mut attempts = 0;
+            let result = paired::<()>("127.0.0.1:0".parse().expect("address"), |_| {
+                attempts += 1;
+                Err(crate::Error::Io(match error.raw_os_error() {
+                    Some(code) => io::Error::from_raw_os_error(code),
+                    None => error.kind().into(),
+                }))
+            });
+            assert!(matches!(result, Err(crate::Error::Io(_))));
+            assert_eq!(attempts, 17);
+        }
+        let reserved =
+            tcp_listener("127.0.0.1:0".parse().expect("address")).expect("reserve fixed address");
+        let fixed = reserved.local_addr().expect("address");
+        drop(reserved);
+        for (addr, kind) in [
+            (fixed, io::ErrorKind::AddrInUse),
+            (fixed, io::ErrorKind::PermissionDenied),
+            (
+                "127.0.0.1:0".parse().expect("address"),
+                io::ErrorKind::PermissionDenied,
+            ),
+        ] {
+            let mut attempts = 0;
+            let result = paired::<()>(addr, |_| {
+                attempts += 1;
+                Err(crate::Error::Io(kind.into()))
+            });
+            assert!(matches!(result, Err(crate::Error::Io(error)) if error.kind() == kind));
+            assert_eq!(attempts, 1);
+        }
+    }
 
     #[tokio::test]
     async fn tcp_listener_is_exclusive_and_restarts_after_active_close() {
@@ -61,11 +160,15 @@ mod tests {
 
     #[tokio::test]
     async fn wildcard_families_share_port_without_overlapping() {
-        let v4 = tcp_listener("0.0.0.0:0".parse().expect("address")).expect("IPv4 TCP");
-        let port = v4.local_addr().expect("local address").port();
-        let v6 = tcp_listener(SocketAddr::from(([0u16; 8], port))).expect("IPv6 TCP");
-        let udp4 = udp_socket(v4.local_addr().expect("address")).expect("IPv4 UDP");
-        let udp6 = udp_socket(v6.local_addr().expect("address")).expect("IPv6 UDP");
+        let (v4, (v6, udp4, udp6), addr) =
+            paired("0.0.0.0:0".parse().expect("address"), |actual| {
+                let v6 = tcp_listener(SocketAddr::from(([0u16; 8], actual.port())))?;
+                let udp4 = udp_socket(actual)?;
+                let udp6 = udp_socket(v6.local_addr()?)?;
+                Ok((v6, udp4, udp6))
+            })
+            .expect("paired IPv4/IPv6 listeners");
+        let port = addr.port();
         let _client4 = tokio::net::TcpStream::connect((std::net::Ipv4Addr::LOCALHOST, port))
             .await
             .expect("IPv4 connect");

@@ -14,7 +14,7 @@ pub use h2_transport::serve as serve_h2;
 pub use h3_transport::{endpoint as h3_endpoint, serve as serve_h3};
 use passgo_protocol::Protocol;
 use serde::{Deserialize, Serialize};
-pub use socket::tcp_listener;
+pub use socket::{server_listeners, tcp_listener};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;

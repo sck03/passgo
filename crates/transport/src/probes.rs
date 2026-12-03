@@ -85,11 +85,8 @@ async fn unauthenticated_probes_are_uniform_and_never_reach_core() {
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("loopback probe");
     let pem = cert.cert.pem();
     let key = cert.signing_key.serialize_pem();
-    let listener =
-        tcp_listener("127.0.0.1:0".parse().expect("loopback probe")).expect("loopback probe");
-    let address = listener.local_addr().expect("loopback probe");
-    let endpoint = h3_endpoint(
-        address,
+    let (listener, endpoint, address) = server_listeners(
+        "127.0.0.1:0".parse().expect("loopback probe"),
         tls::server(pem.as_bytes(), key.as_bytes(), b"h3").expect("loopback probe"),
     )
     .expect("loopback probe");
@@ -169,11 +166,8 @@ async fn unauthenticated_idle_connections_release_transport_slots() {
         rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("loopback probe");
     let pem = cert.cert.pem();
     let key = cert.signing_key.serialize_pem();
-    let listener =
-        tcp_listener("127.0.0.1:0".parse().expect("loopback probe")).expect("loopback probe");
-    let address = listener.local_addr().expect("loopback probe");
-    let endpoint = h3_endpoint(
-        address,
+    let (listener, endpoint, address) = server_listeners(
+        "127.0.0.1:0".parse().expect("loopback probe"),
         tls::server(pem.as_bytes(), key.as_bytes(), b"h3").expect("loopback probe"),
     )
     .expect("loopback probe");

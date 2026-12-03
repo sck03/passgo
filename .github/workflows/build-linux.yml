@@ -14,6 +14,9 @@ jobs:
       - run: bash scripts/build-linux.sh
       - name: Verify release dual-stack matrix and sustained business
         run: python3 -B scripts/soak-loopback.py --core target/release/passgo --seconds 180
+      - name: Verify 100 Anchor transport interruptions and carrier changes
+        timeout-minutes: 12
+        run: cargo test --locked --release -p passgo-core --test anchor_resilience -- --ignored --nocapture
       - name: Preserve release acceptance evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -23,6 +26,7 @@ jobs:
             .local/reports/loopback-*/results.json
             .local/reports/loopback-*/soak.jsonl
             .local/reports/loopback-*/resources.jsonl
+            .local/reports/anchor-recovery-*/results.json
           retention-days: 7
       - uses: actions/upload-artifact@v4
         with:

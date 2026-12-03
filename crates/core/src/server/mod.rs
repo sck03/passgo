@@ -101,24 +101,7 @@ impl Server {
         let mut listeners = Vec::new();
         let mut addresses = Vec::new();
         for addr in &config.listen {
-            // Ephemeral TCP and UDP ports are allocated independently. Retry an
-            // occupied UDP port only when the user explicitly requested port 0.
-            let mut attempts = 0;
-            let (tcp, quic, actual) = loop {
-                let tcp = passgo_transport::tcp_listener(*addr)?;
-                let actual = tcp.local_addr()?;
-                match passgo_transport::h3_endpoint(actual, h3tls.clone()) {
-                    Ok(quic) => break (tcp, quic, actual),
-                    Err(passgo_transport::Error::Io(e))
-                        if addr.port() == 0
-                            && e.kind() == std::io::ErrorKind::AddrInUse
-                            && attempts < 16 =>
-                    {
-                        attempts += 1;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            };
+            let (tcp, quic, actual) = passgo_transport::server_listeners(*addr, h3tls.clone())?;
             addresses.push(actual);
             listeners.push((tcp, quic));
         }
