@@ -12,10 +12,11 @@ for entry in 'aarch64-linux-android:arm64-v8a:aarch64-linux-android' 'x86_64-lin
     rustup target add "$target"
     key="${target//-/_}"
     upper="${key^^}"
-    env "CARGO_TARGET_${upper}_LINKER=$ndk/${compiler}26-clang" "CC_${key}=$ndk/${compiler}26-clang" "AR_${key}=$ndk/llvm-ar" RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384' cargo build --locked --release -p passgo-platform --target "$target"
+    env "CARGO_TARGET_${upper}_LINKER=$ndk/${compiler}26-clang" "CC_${key}=$ndk/${compiler}26-clang" "AR_${key}=$ndk/llvm-ar" RUSTFLAGS='-C link-arg=-Wl,-z,max-page-size=16384 -C link-arg=-Wl,-soname,libpassgo_platform.so' cargo build --locked --release -p passgo-platform --target "$target"
     mkdir -p "apps/android/app/src/main/jniLibs/$abi"
     cp "target/$target/release/libpassgo_platform.so" "apps/android/app/src/main/jniLibs/$abi/"
 done
 gradle --no-daemon -p apps/android assembleDebug
 find apps/android/app/build/outputs/apk/debug -name '*.apk' -exec cp '{}' dist/android/ \;
 python scripts/package-notices.py dist/android
+python3 scripts/check-android-libraries.py "$ndk/llvm-readelf" dist/android
