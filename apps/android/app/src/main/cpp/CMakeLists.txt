@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(passgo_android C)
+add_library(passgo_platform SHARED IMPORTED)
+set_target_properties(passgo_platform PROPERTIES IMPORTED_LOCATION "${CMAKE_CURRENT_SOURCE_DIR}/../jniLibs/${ANDROID_ABI}/libpassgo_platform.so")
+add_library(passgo_android SHARED bridge.c)
+target_include_directories(passgo_android PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../../../../../crates/platform/include")
+target_link_libraries(passgo_android passgo_platform)
+target_link_options(passgo_android PRIVATE "-Wl,-z,max-page-size=16384")

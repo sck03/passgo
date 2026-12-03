@@ -1,0 +1,210 @@
+use crate::{
+    Error, Result,
+    client::{Client, FlowOptions},
+};
+use bytes::Bytes;
+use passgo_protocol::{Error as Reject, Target};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+    sync::{Semaphore, mpsc},
+};
+use tokio_util::sync::CancellationToken;
+pub async fn serve(
+    listener: TcpListener,
+    client: Arc<Client>,
+    cancel: CancellationToken,
+) -> Result<()> {
+    let slots = Arc::new(Semaphore::new(64));
+    let mut tasks = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},accepted=listener.accept()=>{let(socket,peer)=accepted?;if !peer.ip().is_loopback(){continue}let Ok(permit)=slots.clone().try_acquire_owned()else{continue};let client=client.clone();let cancel=cancel.clone();tasks.spawn(async move{let _permit=permit;tokio::select!{_ = cancel.cancelled()=>{},_ = handle(socket,client)=>{}}});}}
+    }
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}
+async fn handshake(socket: &mut TcpStream) -> Result<(u8, Target)> {
+    let version = socket.read_u8().await?;
+    let count = socket.read_u8().await?;
+    if version != 5 || count == 0 {
+        return Err(Reject::Protocol.into());
+    }
+    let mut methods = vec![0; count as usize];
+    socket.read_exact(&mut methods).await?;
+    if !methods.contains(&0) {
+        socket.write_all(&[5, 255]).await?;
+        return Err(Reject::Auth.into());
+    }
+    socket.write_all(&[5, 0]).await?;
+    let version = socket.read_u8().await?;
+    let command = socket.read_u8().await?;
+    let reserved = socket.read_u8().await?;
+    if version != 5 || reserved != 0 {
+        return Err(Reject::Protocol.into());
+    }
+    let atyp = socket.read_u8().await?;
+    let host = match atyp {
+        1 => {
+            let mut b = [0; 4];
+            socket.read_exact(&mut b).await?;
+            Ipv4Addr::from(b).to_string()
+        }
+        4 => {
+            let mut b = [0; 16];
+            socket.read_exact(&mut b).await?;
+            Ipv6Addr::from(b).to_string()
+        }
+        3 => {
+            let size = socket.read_u8().await?;
+            let mut b = vec![0; size as usize];
+            socket.read_exact(&mut b).await?;
+            String::from_utf8(b).map_err(|_| Reject::Protocol)?
+        }
+        _ => return Err(Reject::Protocol.into()),
+    };
+    let port = socket.read_u16().await?;
+    let target = if command == 3 && port == 0 {
+        Target { host, port }
+    } else {
+        Target::new(host, port)?
+    };
+    Ok((command, target))
+}
+async fn reply(socket: &mut TcpStream, code: u8, addr: SocketAddr) -> Result<()> {
+    let mut b = vec![5, code, 0];
+    encode_address(
+        &Target {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+        },
+        &mut b,
+    )?;
+    socket.write_all(&b).await?;
+    Ok(())
+}
+async fn handle(mut socket: TcpStream, client: Arc<Client>) -> Result<()> {
+    socket.set_nodelay(true)?;
+    let (command, target) = tokio::time::timeout(Duration::from_secs(5), handshake(&mut socket))
+        .await
+        .map_err(|_| Reject::Timeout)??;
+    let bound = socket.local_addr()?;
+    match command {
+        1 => match client.open_tcp(target, FlowOptions::tcp()).await {
+            Ok(tunnel) => {
+                reply(&mut socket, 0, bound).await?;
+                tunnel.forward(socket).await
+            }
+            Err(e) => {
+                let code = match e {
+                    Error::Protocol(Reject::Denied) => 2,
+                    Error::Protocol(Reject::Dns) => 4,
+                    Error::Protocol(Reject::ModeUnavailable | Reject::Capability) => 7,
+                    _ => 1,
+                };
+                let _ = reply(&mut socket, code, bound).await;
+                Err(e)
+            }
+        },
+        3 => associate(socket, target, client).await,
+        _ => {
+            reply(&mut socket, 7, bound).await?;
+            Err(Reject::Capability.into())
+        }
+    }
+}
+pub fn encode_address(target: &Target, out: &mut Vec<u8>) -> Result<()> {
+    match target.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => {
+            out.push(1);
+            out.extend_from_slice(&ip.octets())
+        }
+        Ok(IpAddr::V6(ip)) => {
+            out.push(4);
+            out.extend_from_slice(&ip.octets())
+        }
+        Err(_) => {
+            if target.host.len() > 253 {
+                return Err(Reject::TooLarge.into());
+            }
+            out.extend_from_slice(&[3, target.host.len() as u8]);
+            out.extend_from_slice(target.host.as_bytes())
+        }
+    }
+    out.extend_from_slice(&target.port.to_be_bytes());
+    Ok(())
+}
+pub fn decode_address(bytes: &[u8]) -> Result<(Target, usize)> {
+    let mut at = 1;
+    let atyp = *bytes.first().ok_or(Reject::Protocol)?;
+    let host = match atyp {
+        1 => {
+            let b: [u8; 4] = bytes
+                .get(at..at + 4)
+                .ok_or(Reject::Protocol)?
+                .try_into()
+                .map_err(|_| Reject::Protocol)?;
+            at += 4;
+            Ipv4Addr::from(b).to_string()
+        }
+        4 => {
+            let b: [u8; 16] = bytes
+                .get(at..at + 16)
+                .ok_or(Reject::Protocol)?
+                .try_into()
+                .map_err(|_| Reject::Protocol)?;
+            at += 16;
+            Ipv6Addr::from(b).to_string()
+        }
+        3 => {
+            let n = *bytes.get(at).ok_or(Reject::Protocol)? as usize;
+            at += 1;
+            let s = std::str::from_utf8(bytes.get(at..at + n).ok_or(Reject::Protocol)?)
+                .map_err(|_| Reject::Protocol)?
+                .to_owned();
+            at += n;
+            s
+        }
+        _ => return Err(Reject::Protocol.into()),
+    };
+    let port = u16::from_be_bytes(
+        bytes
+            .get(at..at + 2)
+            .ok_or(Reject::Protocol)?
+            .try_into()
+            .map_err(|_| Reject::Protocol)?,
+    );
+    Ok((Target::new(host, port)?, at + 2))
+}
+async fn associate(mut control: TcpStream, request: Target, client: Arc<Client>) -> Result<()> {
+    let expected = control.peer_addr()?;
+    let local = control.local_addr()?;
+    let udp = Arc::new(UdpSocket::bind(SocketAddr::new(local.ip(), 0)).await?);
+    reply(&mut control, 0, udp.local_addr()?).await?;
+    let cancel = client.cancellation();
+    let children = CancellationToken::new();
+    let mut tasks = tokio::task::JoinSet::new();
+    let mut flows: HashMap<Target, mpsc::Sender<Bytes>> = HashMap::new();
+    let mut source = None;
+    let mut data = vec![0; 65536];
+    let mut byte = [0];
+    loop {
+        tokio::select! {_ = cancel.cancelled()=>break,_ = control.read(&mut byte)=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},packet=udp.recv_from(&mut data)=>{
+               let(n,peer)=packet?;if peer.ip()!=expected.ip()||request.port!=0&&peer.port()!=request.port||source.is_some_and(|s|s!=peer){continue}
+        if n<4||data[..3]!=[0,0,0]{continue}let Ok((target,used))=decode_address(&data[3..n])else{continue};source=Some(peer);let payload=Bytes::copy_from_slice(&data[3+used..n]);
+               flows.retain(|_,tx|!tx.is_closed());if !flows.contains_key(&target){if flows.len()>=8{continue}let(tx,mut rx)=mpsc::channel::<Bytes>(8);flows.insert(target.clone(),tx);let target=target.clone();let c=client.clone();let udp=udp.clone();let child=children.child_token();
+                tasks.spawn(async move{let Ok(mut tunnel)=c.open_udp(target.clone(),FlowOptions::udp(false)).await else{return};loop{tokio::select!{_ = child.cancelled()=>break,packet=rx.recv()=>{let Some(packet)=packet else{break};if tunnel.send(packet).await.is_err(){break}},packet=tunnel.recv()=>{let Ok(packet)=packet else{break};let mut reply=vec![0,0,0];if encode_address(&target,&mut reply).is_err(){break}reply.extend_from_slice(&packet);if udp.send_to(&reply,peer).await.is_err(){break}}}}let _=tokio::time::timeout(Duration::from_secs(1),tunnel.close()).await;});
+               }
+               if let Some(tx)=flows.get(&target){let _=tx.try_send(payload);}
+              }}
+    }
+    children.cancel();
+    while tasks.join_next().await.is_some() {}
+    Ok(())
+}

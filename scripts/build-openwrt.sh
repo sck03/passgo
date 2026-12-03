@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+target=${1:?Rust target required}
+case "$target" in
+    aarch64-unknown-linux-musl) arch=aarch64_generic ;;
+    x86_64-unknown-linux-musl) arch=x86_64 ;;
+    armv7-unknown-linux-musleabihf) arch=arm_cortex-a7_neon-vfpv4 ;;
+    *) echo 'Unsupported OpenWrt architecture' >&2; exit 2 ;;
+esac
+export TMPDIR="$PWD/.local/tmp"
+mkdir -p "$TMPDIR" dist/openwrt
+rustup target add "$target"
+cargo zigbuild --locked --release -p passgo --target "$target"
+package=$(mktemp -d "$PWD/target/package-$target.XXXXXX")
+data="$package/data"
+mkdir -p "$data/usr/bin" "$data/usr/libexec/rpcd" "$data/etc/init.d" "$data/etc/config" "$data/etc/passgo" "$data/usr/share/rpcd/acl.d" "$data/usr/share/luci/menu.d" "$data/www/luci-static/resources" "$data/lib/apk/packages"
+install -m755 "target/$target/release/passgo" "$data/usr/bin/passgo"
+install -m755 platforms/openwrt/passgo.init "$data/etc/init.d/passgo"
+install -m755 platforms/openwrt/passgo-supervisor "$data/usr/libexec/passgo-supervisor"
+install -m755 platforms/openwrt/passgo.rpc "$data/usr/libexec/rpcd/passgo"
+install -m600 platforms/openwrt/passgo.config "$data/etc/config/passgo"
+install -m644 platforms/openwrt/acl.json "$data/usr/share/rpcd/acl.d/luci-app-passgo.json"
+install -m644 platforms/openwrt/menu.json "$data/usr/share/luci/menu.d/luci-app-passgo.json"
+cp -R platforms/openwrt/resources/. "$data/www/luci-static/resources/"
+install -m600 examples/openwrt.toml "$data/etc/passgo/client.example.toml"
+python3 scripts/package-notices.py "$data/usr/share/passgo"
+printf '/etc/config/passgo\n/etc/passgo/client.toml\n/etc/passgo/environment\n' > "$data/lib/apk/packages/passgo.conffiles"
+cp platforms/openwrt/post-install "$package/post-install"
+cp platforms/openwrt/pre-deinstall "$package/pre-deinstall"
+chmod 755 "$package/post-install" "$package/pre-deinstall"
+apk_tool=${APK_TOOL:-$PWD/target/apk-tools/build/src/apk}
+test -x "$apk_tool" || { echo 'Run scripts/build-apk-tool.sh first, or set APK_TOOL to apk 3 with mkpkg.' >&2; exit 1; }
+arches=("${OPENWRT_ARCH:-$arch}")
+# The custom N1 25.12 image uses aarch64; upstream armsr uses aarch64_generic.
+if [[ "$target" == aarch64-unknown-linux-musl && -z "${OPENWRT_ARCH:-}" ]]; then arches+=(aarch64); fi
+for package_arch in "${arches[@]}"; do
+    [[ "$package_arch" =~ ^[A-Za-z0-9_-]+$ ]] || exit 2
+    fakeroot "$apk_tool" mkpkg --info 'name:passgo' --info 'version:0.1.0-r1' --info "arch:$package_arch" --info 'description:PassGo' --info 'license:MIT OR Apache-2.0' --info 'origin:passgo' --info 'maintainer:PassGo contributors' --info 'depends:kmod-tun ip-full nftables rpcd luci-base jsonfilter flock' --files "$data" --script "post-install:$package/post-install" --script "post-upgrade:$package/post-install" --script "pre-deinstall:$package/pre-deinstall" --output "$PWD/dist/openwrt/passgo-0.1.0-r1-$package_arch.apk"
+done
+cp "target/$target/release/passgo" "dist/openwrt/passgo-$target"
+cp scripts/install-openwrt.sh dist/openwrt/
+(cd dist/openwrt && sha256sum ./*.apk ./passgo-*-linux-* ./install-openwrt.sh > SHA256SUMS)

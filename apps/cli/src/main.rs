@@ -1,0 +1,438 @@
+mod daemon;
+mod profile;
+mod router;
+mod rules;
+mod tools;
+use clap::{Parser, Subcommand, ValueEnum};
+use passgo_control::{Command as ControlCommand, Request, Strategy, VERSION, ipc};
+use std::{path::PathBuf, process::ExitCode};
+
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+const STRATEGY_HELP: &str = "Selector (pin a member, alias: manual), Fallback (configured order), URLTest (lowest latency to [url_test].url), or Auto (observed traffic).";
+#[derive(Parser)]
+#[command(version, about = "PassGo shared Rust proxy core")]
+struct Args {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Clone, Copy, ValueEnum)]
+enum Role {
+    Client,
+    Server,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Validate OpenWrt UCI data and render bounded, owned nftables rules. No OS changes.
+    RouterPlan {
+        #[arg(long)]
+        network: PathBuf,
+        #[arg(long)]
+        settings: PathBuf,
+        #[arg(long)]
+        owner: String,
+    },
+    /// Emit validated, non-secret settings for an explicitly enabled host supervisor.
+    NetworkPlan {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+    /// Stage an HTTPS subscription in a NEW local TOML file. Read the URL from stdin.
+    FetchProfile {
+        #[arg(long)]
+        output: PathBuf,
+    },
+    Rules {
+        #[command(subcommand)]
+        action: rules::Rules,
+    },
+    /// Run the independent background core; Ctrl+C cleanly closes its listeners.
+    Client {
+        #[arg(short, long)]
+        config: PathBuf,
+        #[arg(long)]
+        reload: bool,
+    },
+    Server {
+        #[arg(short, long)]
+        config: PathBuf,
+        #[arg(long)]
+        reload: bool,
+    },
+    /// Validate configuration, TLS and credentials without connecting.
+    Check {
+        #[arg(value_enum)]
+        role: Role,
+        #[arg(short, long)]
+        config: PathBuf,
+    },
+    /// Create a random device credential and its server-side verifier.
+    Keygen {
+        #[arg(long)]
+        out_dir: PathBuf,
+    },
+    /// Create a local test certificate; clients must explicitly trust its public certificate.
+    DevCert {
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value = "localhost")]
+        name: Vec<String>,
+    },
+    Control {
+        #[arg(long)]
+        endpoint: String,
+        #[command(subcommand)]
+        action: Control,
+    },
+    /// Echo benchmark. The explicitly selected target must run a TCP/UDP echo service.
+    Bench {
+        #[arg(short, long)]
+        config: PathBuf,
+        #[arg(long)]
+        target: String,
+        #[arg(long, default_value = "anchor")]
+        protocol: String,
+        #[arg(long, default_value = "h2")]
+        carrier: String,
+        #[arg(long, default_value_t = 1048576)]
+        bytes: usize,
+        #[arg(long, default_value_t = 1)]
+        parallel: usize,
+        #[arg(long)]
+        udp: bool,
+        #[arg(long)]
+        output: Option<PathBuf>,
+    },
+}
+#[derive(Subcommand)]
+enum Control {
+    /// Default route for new requests; explicit rules retain priority.
+    Mode {
+        mode: String,
+    },
+    /// Measure one node and protocol through the configured URLTest endpoint.
+    TestNode {
+        name: String,
+        protocol: String,
+    },
+    UpdateRules,
+    Routing {
+        profile: String,
+    },
+    Status,
+    Start,
+    Stop,
+    Watch,
+    /// Invalidate observations and pending opens after an actual network change.
+    NetworkChanged,
+    /// Enable/disable opt-in bulk backoff from transport write backpressure.
+    Adaptive {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
+    /// Cancel one live flow without stopping the shared core.
+    CloseFlow {
+        flow_id: u64,
+    },
+    Family {
+        family: String,
+    },
+    SelectNode {
+        name: String,
+        #[arg(long, default_value = "Selector", help = STRATEGY_HELP)]
+        strategy: Strategy,
+    },
+    /// Set the shared upload ceiling in encoded bytes per second.
+    Limit {
+        bytes_per_second: u64,
+    },
+    Select {
+        protocol: String,
+        #[arg(long, default_value = "Selector", help = STRATEGY_HELP)]
+        strategy: Strategy,
+    },
+    Apply {
+        config: PathBuf,
+    },
+}
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run(Args::parse()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("passgo: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+async fn run(args: Args) -> Result<()> {
+    passgo_socket::configure_from_env()?;
+    match args.command {
+        Command::RouterPlan {
+            network,
+            settings,
+            owner,
+        } => router::run(&network, &settings, &owner),
+        Command::NetworkPlan { config } => {
+            let config = passgo_core::config::ClientConfig::load(&config)?;
+            let tun = config.tun.as_ref().ok_or("TUN configuration required")?;
+            let ipv6 = tun
+                .ipv6
+                .ok_or("managed capture requires IPv6 configuration")?;
+            if !tun.dns_hijack
+                || config.dns.is_none()
+                || tun.ipv4.prefix_len() > 30
+                || ipv6.prefix_len() > 126
+            {
+                return Err(
+                    "managed capture requires DNS interception and usable dual-stack peers".into(),
+                );
+            }
+            let peer4 = tun
+                .ipv4
+                .hosts()
+                .find(|ip| *ip != tun.ipv4.addr())
+                .ok_or("IPv4 peer unavailable")?;
+            let peer6 = ipv6
+                .hosts()
+                .find(|ip| *ip != ipv6.addr())
+                .ok_or("IPv6 peer unavailable")?;
+            println!(
+                "{}",
+                serde_json::json!({"version":1, "name":tun.name, "mtu":tun.mtu,
+                "ipv4":tun.ipv4.to_string(), "ipv6":ipv6.to_string(),
+                "dns4":peer4.to_string(), "dns6":peer6.to_string(), "control":config.control,
+                "nodes":config.nodes.iter().map(|node|node.host.clone()).collect::<Vec<_>>(),
+                "direct_resolver":config.dns.as_ref().map(|dns|dns.direct_resolver.ip().to_string())})
+            );
+            Ok(())
+        }
+        Command::FetchProfile { output } => profile::fetch(&output).await,
+        Command::Rules { action } => rules::run(action).await,
+        Command::Client { config, reload } => daemon::client(config, reload).await,
+        Command::Server { config, reload } => daemon::server(config, reload).await,
+        Command::Check { role, config } => {
+            match role {
+                Role::Client => {
+                    passgo_core::client::Client::new(passgo_core::config::ClientConfig::load(
+                        &config,
+                    )?)?;
+                }
+                Role::Server => {
+                    let c = passgo_core::config::ServerConfig::load(&config)?;
+                    passgo_core::policy::Policy::new(c.egress)?;
+                    passgo_transport::tls::server(
+                        &std::fs::read(c.certificate)?,
+                        &std::fs::read(c.private_key)?,
+                        b"h2",
+                    )?;
+                }
+            }
+            println!("configuration validated");
+            Ok(())
+        }
+        Command::Keygen { out_dir } => tools::keygen(&out_dir),
+        Command::DevCert { out_dir, name } => tools::certificate(&out_dir, name),
+        Command::Control { endpoint, action } => control(&endpoint, action).await,
+        Command::Bench {
+            config,
+            target,
+            protocol,
+            carrier,
+            bytes,
+            parallel,
+            udp,
+            output,
+        } => {
+            tools::bench(tools::Bench {
+                config,
+                target,
+                protocol,
+                carrier,
+                bytes,
+                parallel,
+                udp,
+                output,
+            })
+            .await
+        }
+    }
+}
+async fn request(endpoint: &str, command: ControlCommand) -> Result<passgo_control::Snapshot> {
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(35),
+        ipc::request(
+            endpoint,
+            Request {
+                version: VERSION,
+                command,
+            },
+        ),
+    )
+    .await??;
+    response.snapshot.ok_or_else(|| {
+        response
+            .error
+            .unwrap_or_else(|| "missing snapshot".into())
+            .into()
+    })
+}
+async fn control(endpoint: &str, action: Control) -> Result<()> {
+    let snapshot = request(endpoint, ControlCommand::Snapshot).await?;
+    let expected_generation = snapshot.generation;
+    let command = match action {
+        Control::Mode { mode } => ControlCommand::OutboundMode {
+            expected_generation,
+            mode,
+        },
+        Control::TestNode { name, protocol } => {
+            let response = ipc::request(
+                endpoint,
+                Request {
+                    version: VERSION,
+                    command: ControlCommand::TestNode {
+                        expected_generation,
+                        name,
+                        protocol,
+                    },
+                },
+            )
+            .await?;
+            let probe = response.probe.ok_or_else(|| {
+                response
+                    .error
+                    .unwrap_or_else(|| "missing measurement".into())
+            })?;
+            println!("{}", serde_json::to_string_pretty(&probe)?);
+            return Ok(());
+        }
+        Control::Adaptive { enabled } => ControlCommand::AdaptiveUpload {
+            expected_generation,
+            enabled,
+        },
+        Control::CloseFlow { flow_id } => ControlCommand::CloseFlow {
+            expected_generation,
+            flow_id,
+        },
+        Control::NetworkChanged => ControlCommand::NetworkChanged {
+            expected_generation,
+        },
+        Control::Family { family } => ControlCommand::Family {
+            expected_generation,
+            family,
+        },
+        Control::SelectNode { name, strategy } => ControlCommand::SelectNode {
+            expected_generation,
+            name,
+            strategy: strategy.key().into(),
+        },
+        Control::Limit { bytes_per_second } => ControlCommand::UploadLimit {
+            expected_generation,
+            bytes_per_second,
+        },
+        Control::UpdateRules => ControlCommand::UpdateRules {
+            expected_generation,
+        },
+        Control::Routing { profile } => ControlCommand::Routing {
+            expected_generation,
+            profile,
+        },
+        Control::Status => {
+            println!("{}", serde_json::to_string_pretty(&snapshot)?);
+            return Ok(());
+        }
+        Control::Start => ControlCommand::Start {
+            expected_generation,
+        },
+        Control::Stop => ControlCommand::Stop {
+            expected_generation,
+        },
+        Control::Select { protocol, strategy } => ControlCommand::Select {
+            expected_generation,
+            protocol,
+            strategy: strategy.key().into(),
+        },
+        Control::Apply { config } => ControlCommand::ApplyFile {
+            expected_generation,
+            path: config.canonicalize()?.to_string_lossy().into_owned(),
+        },
+        Control::Watch => {
+            let mut sequence = snapshot.sequence;
+            println!("{}", serde_json::to_string(&snapshot)?);
+            loop {
+                tokio::select! {
+                    _=tokio::signal::ctrl_c()=>return Ok(()),
+                    result=request(endpoint,ControlCommand::Watch{after_sequence:sequence})=>{let next=result?;sequence=next.sequence;println!("{}",serde_json::to_string(&next)?);}
+                }
+            }
+        }
+    };
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&request(endpoint, command).await?)?
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn both_select_commands_accept_group_labels_and_legacy_keys() {
+        for (action, member) in [("select", "anchor"), ("select-node", "Primary")] {
+            let base = ["passgo", "control", "--endpoint", "fixture", action, member];
+            for (arg, expected) in [
+                (None, Strategy::Manual),
+                (Some("manual"), Strategy::Manual),
+                (Some("Selector"), Strategy::Manual),
+                (Some("Fallback"), Strategy::Fallback),
+                (Some("URLTest"), Strategy::UrlTest),
+                (Some("url-test"), Strategy::UrlTest),
+                (Some("Auto"), Strategy::Auto),
+            ] {
+                let args = base
+                    .into_iter()
+                    .chain(arg.into_iter().flat_map(|s| ["--strategy", s]));
+                let Command::Control {
+                    action: Control::Select { strategy, .. } | Control::SelectNode { strategy, .. },
+                    ..
+                } = Args::try_parse_from(args).expect("group selection").command
+                else {
+                    panic!("wrong action")
+                };
+                assert_eq!(strategy, expected);
+            }
+            assert!(
+                Args::try_parse_from(base.into_iter().chain(["--strategy", "unknown"])).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_control_accepts_explicit_true_and_false() {
+        for (text, expected) in [("true", true), ("false", false)] {
+            let args = Args::try_parse_from([
+                "passgo",
+                "control",
+                "--endpoint",
+                "fixture",
+                "adaptive",
+                text,
+            ])
+            .expect("explicit boolean");
+            assert!(
+                matches!(args.command,Command::Control {action:Control::Adaptive {enabled},..} if enabled==expected)
+            );
+        }
+        assert!(
+            Args::try_parse_from([
+                "passgo",
+                "control",
+                "--endpoint",
+                "fixture",
+                "adaptive",
+                "invalid"
+            ])
+            .is_err()
+        );
+    }
+}

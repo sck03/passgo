@@ -1,0 +1,102 @@
+use super::*;
+
+#[test]
+fn lifecycle_bounds_credentials_stale_handles_and_cancelled_reads() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests/platform");
+    std::fs::create_dir_all(&root).expect("platform test");
+    let path = root.join("client.toml");
+    std::fs::write(
+        &path,
+        r#"
+listen = ["127.0.0.1:0"]
+[[nodes]]
+name = "fixture"
+host = "127.0.0.1"
+port = 443
+server_name = "localhost"
+token_env = "TOKEN"
+[dns]
+listen = "127.0.0.1:1053"
+direct_resolver = "127.0.0.1:5353"
+proxy_resolver = "127.0.0.1:5353"
+[tun]
+name = "passgo"
+ipv4 = "198.19.255.1/30"
+ipv6 = "fd00:7061:7373::1/126"
+dns_hijack = true
+"#,
+    )
+    .expect("platform test");
+    let path = path.to_str().expect("platform test").as_bytes();
+    let credentials =
+        serde_json::to_vec(&serde_json::json!({"TOKEN": "ab".repeat(32)})).expect("platform test");
+    unsafe {
+        assert_eq!(
+            pg_start(std::ptr::null(), 1, credentials.as_ptr(), credentials.len()),
+            -1
+        );
+        assert_eq!(pg_start(path.as_ptr(), path.len(), b"{}".as_ptr(), 2), -1);
+        let id = pg_start(
+            path.as_ptr(),
+            path.len(),
+            credentials.as_ptr(),
+            credentials.len(),
+        );
+        assert!(id > 0);
+        let id = id as u64;
+        assert_eq!(
+            pg_start(
+                path.as_ptr(),
+                path.len(),
+                credentials.as_ptr(),
+                credentials.len()
+            ),
+            -2
+        );
+        let mut out = vec![0; MAX_MESSAGE];
+        assert!(pg_settings(id, out.as_mut_ptr(), out.len()) > 0);
+        assert_eq!(pg_input(id, out.as_ptr(), 9001), -1);
+        assert_eq!(pg_input(id, std::ptr::null(), 1), -1);
+        assert_eq!(pg_output(id, out.as_mut_ptr(), 2), -3);
+        let snapshot = br#"{"version":1,"command":{"type":"snapshot"}}"#;
+        let n = pg_command(
+            id,
+            snapshot.as_ptr(),
+            snapshot.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        let response: Response = serde_json::from_slice(&out[..n as usize]).expect("platform test");
+        assert!(response.snapshot.expect("platform test").running);
+        assert!(!String::from_utf8_lossy(&out[..n as usize]).contains(&"ab".repeat(32)));
+        assert_eq!(pg_network_changed(id), 0);
+        let network = pg_command(
+            id,
+            snapshot.as_ptr(),
+            snapshot.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        let response: Response =
+            serde_json::from_slice(&out[..network as usize]).expect("platform test");
+        let state = response.snapshot.expect("platform test");
+        assert_eq!(state.generation, 1);
+        assert_eq!(state.network_generation, 2);
+        let read = std::thread::spawn(move || {
+            let mut output = [0; 9000];
+            pg_output(id, output.as_mut_ptr(), output.len())
+        });
+        assert_eq!(pg_stop(id), 0);
+        assert_eq!(read.join().expect("platform test"), -1);
+        assert_eq!(pg_stop(id), -1);
+        let next = pg_start(
+            path.as_ptr(),
+            path.len(),
+            credentials.as_ptr(),
+            credentials.len(),
+        );
+        assert!(next > id as i64);
+        assert_eq!(pg_input(id, out.as_ptr(), 40), -1);
+        assert_eq!(pg_stop(next as u64), 0);
+    }
+}

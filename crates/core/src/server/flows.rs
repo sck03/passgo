@@ -1,0 +1,464 @@
+use super::LeaseCommand;
+use crate::{
+    Error, Result,
+    budget::Budget,
+    policy::{EgressTcp, EgressUdp, Policy},
+    session::{self, Link, Negotiated, tcp::TcpState, udp::UdpState},
+};
+use bytes::Bytes;
+use passgo_protocol::{
+    Error as Reject, Mode, Protocol,
+    anchor::{Ownership, Phase},
+    wire::{Frame, Value as V},
+};
+use std::{sync::Arc, time::Duration};
+use tokio::{sync::mpsc, time::Instant};
+pub(super) enum Socket {
+    Tcp(EgressTcp),
+    Udp(EgressUdp),
+}
+pub(super) async fn run(
+    socket: Socket,
+    link: Link,
+    commands: mpsc::Receiver<LeaseCommand>,
+    policy: Arc<Policy>,
+) -> Result<()> {
+    match socket {
+        Socket::Tcp(socket) => tcp(socket, link, commands, policy).await,
+        Socket::Udp(socket) => udp(socket, link, commands, policy).await,
+    }
+}
+fn lost(e: &Error) -> bool {
+    matches!(
+        e,
+        Error::Transport(
+            passgo_transport::Error::Closed
+                | passgo_transport::Error::Eof
+                | passgo_transport::Error::Io(_)
+                | passgo_transport::Error::Connect
+                | passgo_transport::Error::Timeout
+        )
+    )
+}
+async fn status(
+    stream: passgo_transport::Stream,
+    owner: &Ownership,
+    budget: &Budget,
+    n: &Negotiated,
+) {
+    let state = if owner.phase == Phase::Attached {
+        "attached"
+    } else {
+        "detached"
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        session::send_control(
+            &stream,
+            budget,
+            n.budget_owner.clone(),
+            &Frame::new(
+                Protocol::Anchor,
+                "STATE",
+                vec![V::U(1), V::U(owner.epoch), V::from(state)],
+            ),
+        )
+        .await?;
+        stream.finish().await?;
+        Result::<()>::Ok(())
+    })
+    .await;
+}
+// The arguments form an atomic lease transition; none are independently mutable by another actor.
+#[allow(clippy::too_many_arguments)]
+async fn attach(
+    stream: passgo_transport::Stream,
+    frame: Frame,
+    n: &mut Negotiated,
+    budget: Arc<Budget>,
+    owner: &mut Ownership,
+    tx: Option<&passgo_protocol::anchor::ReplayBuffer>,
+    rx_cursor: u64,
+    rx_fin: Option<u64>,
+) -> Result<(Link, u64, Option<u64>)> {
+    let validation = (|| -> Result<_> {
+        if frame.uint(0)? != 1 {
+            return Err(Reject::Version.into());
+        }
+        let expected = frame.uint(2)?;
+        let attempt: [u8; 16] = frame
+            .data(3)?
+            .as_ref()
+            .try_into()
+            .map_err(|_| Reject::Protocol)?;
+        let cursor = frame.uint(4)?;
+        let fin = frame.get(5)?.opt_u()?;
+        if let Some(tx) = tx {
+            tx.validate_resume(cursor, fin)?;
+        } else if cursor != 0 || fin.is_some() {
+            return Err(Reject::Offset.into());
+        }
+        let modes = frame
+            .get(6)?
+            .a()?
+            .iter()
+            .map(|v| Mode::parse(v.t()?))
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if modes
+            .iter()
+            .enumerate()
+            .any(|(i, m)| !n.allowed.contains(m) || modes[..i].contains(m))
+        {
+            return Err(Reject::ModeUnavailable.into());
+        }
+        let mode = modes
+            .iter()
+            .copied()
+            .find(|m| *m != Mode::NativeDgram || stream.native_limit() > 256)
+            .ok_or(Reject::ModeUnavailable)?;
+        let epoch = owner.attach(expected, attempt)?;
+        Ok((cursor, fin, mode, epoch, modes))
+    })();
+    let (cursor, fin, mode, epoch, modes) = match validation {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                session::send_control(
+                    &stream,
+                    &budget,
+                    n.budget_owner.clone(),
+                    &Frame::failure(Protocol::Anchor, session::reason(&e)),
+                )
+                .await?;
+                stream.finish().await?;
+                Result::<()>::Ok(())
+            })
+            .await;
+            return Err(e);
+        }
+    };
+    // Persist narrowed modes even if ATTACHED is lost after ownership transfers.
+    n.mode = mode;
+    n.epoch = epoch;
+    n.allowed = modes;
+    if mode == Mode::NativeDgram {
+        n.max_packet = n
+            .max_packet
+            .min(session::native_payload(stream.native_limit()));
+    }
+    let link = Link {
+        stream,
+        n: n.clone(),
+        budget,
+    };
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        link.send(&Frame::new(
+            Protocol::Anchor,
+            "ATTACHED",
+            vec![
+                V::U(1),
+                V::U(epoch),
+                V::U(rx_cursor),
+                rx_fin.map_or(V::Null, V::U),
+                V::from(mode.text()),
+            ],
+        )),
+    )
+    .await
+    .map_err(|_| passgo_transport::Error::Timeout)??;
+    link.stream.activate_datagrams();
+    Ok((link, cursor, fin))
+}
+async fn tcp(
+    socket: EgressTcp,
+    first: Link,
+    mut commands: mpsc::Receiver<LeaseCommand>,
+    policy: Arc<Policy>,
+) -> Result<()> {
+    let peer = socket.peer_addr()?.ip();
+    let mut state = TcpState::new(Box::new(socket), &first)?;
+    let mut n = first.n.clone();
+    let budget = first.budget.clone();
+    let mut owner = Ownership::default();
+    let mut link = Some(first);
+    let mut deadline = Instant::now() + Duration::from_secs(15);
+    let mut changes = policy.subscribe();
+    loop {
+        if let Some(active) = &mut link {
+            if state.finished() {
+                // A reset can lose our final FIN_ACK even after both local
+                // directions finish. Only the peer's HTTP EOF confirms it is done.
+                let result = state.finish_confirmed(active).await;
+                match result {
+                    Ok(true) => return Ok(()),
+                    Ok(false) if n.p != Protocol::Anchor => return Ok(()),
+                    Ok(false) => {}
+                    Err(e) if n.p == Protocol::Anchor && lost(&e) => {}
+                    Err(e) => return Err(e),
+                }
+                owner.detach();
+                link = None;
+                deadline = Instant::now() + Duration::from_secs(15);
+                continue;
+            }
+            enum Next {
+                Command(Option<LeaseCommand>),
+                Input(Result<crate::session::tcp::Input>),
+                Policy,
+            }
+            let next = tokio::select! {biased;_ = changes.changed()=>Next::Policy,command=commands.recv(),if n.p==Protocol::Anchor=>Next::Command(command),input=state.next(active)=>Next::Input(input)};
+            match next {
+                Next::Policy => {
+                    if let Err(e) = policy.check(peer) {
+                        let _ = active
+                            .send(&active.bound("RESET", vec![V::from("DENIED")]))
+                            .await;
+                        return Err(e);
+                    }
+                }
+                Next::Command(Some(LeaseCommand::Status { stream })) => {
+                    status(stream, &owner, &budget, &n).await
+                }
+                Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
+                    policy.check(peer)?;
+                    match attach(
+                        stream,
+                        frame,
+                        &mut n,
+                        budget.clone(),
+                        &mut owner,
+                        Some(&state.tx),
+                        state.rx.written,
+                        state.rx.fin,
+                    )
+                    .await
+                    {
+                        Ok((new, cursor, fin)) => {
+                            link = Some(new);
+                            if let Some(new) = &link
+                                && let Err(e) = state.resume(cursor, fin, new).await
+                            {
+                                if lost(&e) {
+                                    owner.detach();
+                                    link = None;
+                                    deadline = Instant::now() + Duration::from_secs(15)
+                                } else {
+                                    return Err(e);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if lost(&e) {
+                                owner.detach();
+                                link = None;
+                                deadline = Instant::now() + Duration::from_secs(15)
+                            }
+                        }
+                    }
+                }
+                Next::Command(None) => return Err(Error::Cancelled),
+                Next::Input(input) => {
+                    policy.check(peer)?;
+                    let result = match input {
+                        Ok(input) => state.process(input, active).await,
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = result {
+                        if n.p == Protocol::Anchor && lost(&e) {
+                            owner.detach();
+                            link = None;
+                            deadline = Instant::now() + Duration::from_secs(15)
+                        } else {
+                            let _ =
+                                active
+                                    .send(&active.bound(
+                                        "RESET",
+                                        vec![V::T(session::reason(&e).to_string())],
+                                    ))
+                                    .await;
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        } else {
+            let command = tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return Err(Reject::Expired.into()),
+                _ = changes.changed() => { policy.check(peer)?; continue; },
+                command = commands.recv() => command.ok_or(Error::Cancelled)?,
+            };
+            match command {
+                LeaseCommand::Status { stream } => {
+                    tokio::time::timeout_at(deadline, status(stream, &owner, &budget, &n))
+                        .await
+                        .map_err(|_| Reject::Expired)?;
+                }
+                LeaseCommand::Attach { stream, frame } => {
+                    policy.check(peer)?;
+                    if let Ok((new, cursor, fin)) = tokio::time::timeout_at(
+                        deadline,
+                        attach(
+                            stream,
+                            frame,
+                            &mut n,
+                            budget.clone(),
+                            &mut owner,
+                            Some(&state.tx),
+                            state.rx.written,
+                            state.rx.fin,
+                        ),
+                    )
+                    .await
+                    .map_err(|_| Reject::Expired)?
+                    {
+                        match state.resume(cursor, fin, &new).await {
+                            Ok(()) => link = Some(new),
+                            Err(e) if lost(&e) => owner.detach(),
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+async fn udp(
+    socket: EgressUdp,
+    first: Link,
+    mut commands: mpsc::Receiver<LeaseCommand>,
+    policy: Arc<Policy>,
+) -> Result<()> {
+    let peer = socket.peer_addr()?.ip();
+    let mut state = UdpState::new(&first);
+    let mut n = first.n.clone();
+    let budget = first.budget.clone();
+    let mut owner = Ownership::default();
+    let mut link = Some(first);
+    let mut deadline = Instant::now() + Duration::from_secs(15);
+    let mut changes = policy.subscribe();
+    let mut buffer = vec![0u8; 65536];
+    let mut activity = Instant::now();
+    loop {
+        if let Some(active) = &mut link {
+            enum Next {
+                Command(Option<LeaseCommand>),
+                Wire(passgo_transport::Result<passgo_transport::Event>),
+                Packet(std::io::Result<usize>),
+                Tick,
+                Policy,
+            }
+            let next = tokio::select! {biased;_ = changes.changed()=>Next::Policy,command=commands.recv(),if n.p==Protocol::Anchor=>Next::Command(command),_ = tokio::time::sleep_until(state.deadline()),if state.pending()=>Next::Tick,event=active.stream.recv()=>Next::Wire(event),n=socket.recv(&mut buffer)=>Next::Packet(n),_=tokio::time::sleep_until(activity+Duration::from_secs(120))=>return Ok(())};
+            let result: Result<Vec<Bytes>> = match next {
+                Next::Policy => {
+                    policy.check(peer)?;
+                    Ok(vec![])
+                }
+                Next::Command(Some(LeaseCommand::Status { stream })) => {
+                    status(stream, &owner, &budget, &n).await;
+                    continue;
+                }
+                Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
+                    policy.check(peer)?;
+                    match attach(
+                        stream,
+                        frame,
+                        &mut n,
+                        budget.clone(),
+                        &mut owner,
+                        None,
+                        0,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok((new, _, _)) => {
+                            link = Some(new);
+                            state.reset_epoch();
+                        }
+                        Err(e) if lost(&e) => {
+                            owner.detach();
+                            link = None;
+                            deadline = Instant::now() + Duration::from_secs(15);
+                        }
+                        Err(_) => {}
+                    }
+                    continue;
+                }
+                Next::Command(None) => return Err(Error::Cancelled),
+                Next::Wire(event) => {
+                    activity = Instant::now();
+                    match event {
+                        Ok(event) => state.receive(event, active).await,
+                        Err(e) => Err(e.into()),
+                    }
+                }
+                Next::Packet(size) => {
+                    activity = Instant::now();
+                    let size = size?;
+                    if size > active.n.max_packet {
+                        continue;
+                    }
+                    state
+                        .send(Bytes::copy_from_slice(&buffer[..size]), active)
+                        .await
+                        .map(|_| vec![])
+                }
+                Next::Tick => state.tick(active).await,
+            };
+            match result {
+                Ok(packets) => {
+                    for b in packets {
+                        policy.check(peer)?;
+                        let sent = socket.send(&b).await?;
+                        if sent != b.len() {
+                            return Err(Reject::TooLarge.into());
+                        }
+                    }
+                    if state.closed {
+                        active.stream.finish().await?;
+                        return Ok(());
+                    }
+                }
+                Err(e) => {
+                    if n.p == Protocol::Anchor && lost(&e) {
+                        owner.detach();
+                        link = None;
+                        deadline = Instant::now() + Duration::from_secs(15)
+                    } else {
+                        let _ = active
+                            .send(
+                                &active.bound("RESET", vec![V::T(session::reason(&e).to_string())]),
+                            )
+                            .await;
+                        return Err(e);
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = tokio::time::sleep_until(deadline) => return Err(Reject::Expired.into()),
+                _ = changes.changed() => policy.check(peer)?,
+                command = commands.recv() => match command.ok_or(Error::Cancelled)? {
+                    LeaseCommand::Status { stream } => {
+                        tokio::time::timeout_at(deadline, status(stream, &owner, &budget, &n))
+                            .await.map_err(|_| Reject::Expired)?;
+                    },
+                    LeaseCommand::Attach { stream, frame } => {
+                        policy.check(peer)?;
+                        if let Ok((new, _, _)) = tokio::time::timeout_at(deadline,
+                            attach(stream, frame, &mut n, budget.clone(), &mut owner, None, 0, None))
+                            .await.map_err(|_| Reject::Expired)?
+                        {
+                            link = Some(new);
+                            state.reset_epoch();
+                            activity = Instant::now();
+                        }
+                    },
+                },
+                _ = socket.recv(&mut buffer) => {},
+            }
+        }
+    }
+}

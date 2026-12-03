@@ -1,0 +1,287 @@
+//! Durable FakeIP IDs, with lookup locks independent of journal I/O.
+use crate::{Error, Result};
+use passgo_protocol::{Error as Reject, Target};
+use std::{
+    collections::HashMap,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{Arc, Mutex, RwLock},
+};
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
+
+const WRITERS: usize = 8;
+#[derive(Default)]
+struct Maps {
+    forward: HashMap<Arc<str>, u32>,
+    reverse: HashMap<u32, Arc<str>>,
+}
+struct Journal {
+    next: u32,
+    file: Option<std::fs::File>,
+    failed: bool,
+}
+pub struct FakeIp {
+    maps: RwLock<Maps>,
+    journal: Mutex<Journal>,
+    writers: Arc<Semaphore>,
+    capacity: u32,
+}
+impl FakeIp {
+    pub fn new(capacity: u32) -> Self {
+        Self {
+            maps: RwLock::new(Maps::default()),
+            journal: Mutex::new(Journal {
+                next: 1,
+                file: None,
+                failed: false,
+            }),
+            writers: Arc::new(Semaphore::new(WRITERS)),
+            capacity: capacity.min(131070),
+        }
+    }
+    fn lookup(&self, name: &str) -> Result<Option<u32>> {
+        Ok(self
+            .maps
+            .read()
+            .map_err(|_| Error::Cancelled)?
+            .forward
+            .get(name)
+            .copied())
+    }
+    pub fn allocate(&self, name: &str, v6: bool) -> Result<IpAddr> {
+        self.allocate_host(Target::new(name, 53)?.host, v6, || false)
+    }
+    fn allocate_host(
+        &self,
+        host: String,
+        v6: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<IpAddr> {
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if let Some(id) = self.lookup(&host)? {
+            return Ok(address(id, v6));
+        }
+        let mut journal = self.journal.lock().map_err(|_| Error::Cancelled)?;
+        if cancelled() {
+            return Err(Error::Cancelled);
+        }
+        if let Some(id) = self.lookup(&host)? {
+            return Ok(address(id, v6));
+        }
+        if journal.failed {
+            return Err(Error::Config(
+                "FakeIP journal write failed; restart after repair",
+            ));
+        }
+        if journal.next > self.capacity {
+            return Err(Reject::Limit.into());
+        }
+        let id = journal.next;
+        if let Some(file) = &mut journal.file {
+            use std::io::Write;
+            if let Err(error) = writeln!(file, "{id} {host}").and_then(|()| file.sync_data()) {
+                journal.failed = true;
+                return Err(error.into());
+            }
+        }
+        // Publish only after durability succeeds. Readers never wait on disk I/O.
+        let mut maps = self.maps.write().map_err(|_| Error::Cancelled)?;
+        let host: Arc<str> = host.into();
+        maps.forward.insert(host.clone(), id);
+        maps.reverse.insert(id, host);
+        journal.next += 1;
+        Ok(address(id, v6))
+    }
+    pub(super) async fn allocate_dns(
+        self: Arc<Self>,
+        name: String,
+        v6: bool,
+        cancel: CancellationToken,
+        network: CancellationToken,
+    ) -> Result<IpAddr> {
+        let host = Target::new(name, 53)?.host;
+        if let Some(id) = self.lookup(&host)? {
+            return Ok(address(id, v6));
+        }
+        let permit = self
+            .writers
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Error::Cancelled)?;
+        tokio::task::spawn_blocking(move || {
+            // A cancelled async caller cannot release this permit while its
+            // non-cancellable blocking worker is still waiting on the journal.
+            let _permit = permit;
+            self.allocate_host(host, v6, || cancel.is_cancelled() || network.is_cancelled())
+        })
+        .await
+        .map_err(|_| Error::Cancelled)?
+    }
+    /// Corruption is a startup error; IDs are never reassigned after restart.
+    pub fn persistent(capacity: u32, path: &std::path::Path) -> Result<Self> {
+        use std::io::Read;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+            return Err(Error::Config("FakeIP journal must be a regular file"));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).read(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        file.try_lock()
+            .map_err(|_| Error::Config("FakeIP journal is already in use"))?;
+        let mut map = Self::new(capacity);
+        let max = u64::from(map.capacity) * 270;
+        if file.metadata()?.len() > max {
+            return Err(Error::Config("FakeIP journal is too large"));
+        }
+        let mut contents = String::new();
+        (&mut file).take(max + 1).read_to_string(&mut contents)?;
+        if contents.len() as u64 > max {
+            return Err(Error::Config("FakeIP journal is too large"));
+        }
+        if !contents.is_empty() && contents.as_bytes().last() != Some(&10) {
+            return Err(Error::Config("truncated FakeIP journal"));
+        }
+        let maps = map.maps.get_mut().map_err(|_| Error::Cancelled)?;
+        let journal = map.journal.get_mut().map_err(|_| Error::Cancelled)?;
+        for line in contents.lines() {
+            let (id, host) = line
+                .split_once(' ')
+                .ok_or(Error::Config("invalid FakeIP journal"))?;
+            let id: u32 = id
+                .parse()
+                .map_err(|_| Error::Config("invalid FakeIP identifier"))?;
+            let host = Target::new(host, 53)?.host;
+            if id != journal.next || id > map.capacity || maps.forward.contains_key(host.as_str()) {
+                return Err(Error::Config("invalid FakeIP journal sequence"));
+            }
+            let host: Arc<str> = host.into();
+            maps.forward.insert(host.clone(), id);
+            maps.reverse.insert(id, host);
+            journal.next += 1;
+        }
+        journal.file = Some(file);
+        Ok(map)
+    }
+    pub fn reverse(&self, ip: IpAddr) -> Option<String> {
+        let id = match ip {
+            IpAddr::V4(ip) if Self::synthetic(ip.into()) => {
+                u32::from(ip) - u32::from_be_bytes([198, 18, 0, 0])
+            }
+            IpAddr::V6(ip) if Self::synthetic(ip.into()) => {
+                let s = ip.segments();
+                ((s[6] as u32) << 16) | s[7] as u32
+            }
+            _ => return None,
+        };
+        self.maps
+            .read()
+            .ok()?
+            .reverse
+            .get(&id)
+            .map(|host| host.to_string())
+    }
+    pub fn synthetic(ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(ip) => {
+                let b = ip.octets();
+                b[0] == 198 && (b[1] == 18 || b[1] == 19)
+            }
+            IpAddr::V6(ip) => ip.segments()[..6] == [0xfd00, 0x7061, 0x7373, 0, 0, 0],
+        }
+    }
+}
+fn address(id: u32, v6: bool) -> IpAddr {
+    if v6 {
+        IpAddr::V6(Ipv6Addr::new(
+            0xfd00,
+            0x7061,
+            0x7373,
+            0,
+            0,
+            0,
+            (id >> 16) as u16,
+            id as u16,
+        ))
+    } else {
+        IpAddr::V4(Ipv4Addr::from(u32::from_be_bytes([198, 18, 0, 0]) + id))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn journal_serialization_does_not_lock_existing_mapping_reads() {
+        let map = FakeIp::new(8);
+        let ip = map.allocate("existing.example", false).unwrap();
+        let _writing = map.journal.lock().unwrap();
+        assert_eq!(map.reverse(ip).as_deref(), Some("existing.example"));
+        assert_eq!(map.allocate("existing.example", false).unwrap(), ip);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_dns_keeps_blocking_jobs_bounded_and_does_not_consume_ids() {
+        let map = Arc::new(FakeIp::new(32));
+        let ip = map.allocate("existing.example", false).unwrap();
+        let worker_map = map.clone();
+        let (locked, wait_locked) = tokio::sync::oneshot::channel();
+        let (release, wait_release) = std::sync::mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let _guard = worker_map.journal.lock().unwrap();
+            locked.send(()).unwrap();
+            wait_release.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        wait_locked.await.unwrap();
+        let cancel = CancellationToken::new();
+        let network = CancellationToken::new();
+        let mut jobs = tokio::task::JoinSet::new();
+        for i in 0..24 {
+            jobs.spawn(map.clone().allocate_dns(
+                format!("pending-{i}.example"),
+                false,
+                cancel.clone(),
+                network.clone(),
+            ));
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while map.writers.available_permits() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        cancel.cancel();
+        jobs.abort_all();
+        while jobs.join_next().await.is_some() {}
+        assert_eq!(map.writers.available_permits(), 0);
+        assert_eq!(map.reverse(ip).as_deref(), Some("existing.example"));
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while map.writers.available_permits() != WRITERS {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        writer.join().unwrap();
+        assert_eq!(
+            map.allocate("next.example", false).unwrap(),
+            address(2, false)
+        );
+        assert_eq!(map.maps.read().unwrap().forward.len(), 2);
+    }
+}

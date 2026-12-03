@@ -1,0 +1,100 @@
+#!/bin/sh
+# rpcd authenticates callers against the narrowly scoped LuCI ACL.
+set -eu
+umask 077
+. /usr/share/libubox/jshn.sh
+CORE=/usr/bin/passgo
+ENDPOINT=/var/run/passgo/control.sock
+STATE=/var/run/passgo-owned
+reply() { json_init; json_add_boolean ok "$1"; json_add_string code "${2:-}"; json_dump; }
+control() { "$CORE" control --endpoint "$ENDPOINT" "$@" 2>/dev/null; }
+load_input() {
+    input=$(head -c 65537)
+    [ "${#input}" -le 65536 ] || exit 1
+    json_load "$input"
+}
+case "${1:-}" in
+list) echo '{"status":{},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"save_profile":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":""},"close_flow":{"id":""},"update_rules":{}}' ;;
+call)
+    case "${2:-}" in
+    status)
+        core=$(control status || echo null)
+        phase=$(cat "$STATE/phase" 2>/dev/null || echo stopped)
+        pending=0
+        if [ "$phase" = active ] && [ ! -f "$STATE/confirmed" ]; then
+            pending=$(( $(cat "$STATE/deadline") - $(date +%s) )); [ "$pending" -ge 0 ] || pending=0
+        fi
+        json_init; json_add_string phase "$phase"; json_add_int pending "$pending"
+        json_add_boolean configured "$([ -f /etc/passgo/client.toml ] && echo 1 || echo 0)"
+        json_add_boolean credentials "$([ -f /etc/passgo/environment ] && echo 1 || echo 0)"
+        gateway=$(json_dump)
+        printf '{"core":%s,"gateway":%s}\n' "$core" "$gateway" ;;
+    profile)
+        value=$(head -c 65537 /etc/passgo/client.toml 2>/dev/null || true)
+        [ "${#value}" -le 65536 ] || exit 1
+        json_init; json_add_string text "$value"; json_dump ;;
+    *)
+        exec 8>/var/run/passgo-rpc.lock
+        flock -n 8 || { reply 0 BUSY; exit 0; }
+        case "$2" in
+        validate) /usr/libexec/passgo-supervisor validate >/dev/null 2>&1 && reply 1 || reply 0 INVALID_CONFIGURATION ;;
+        start|apply)
+            /usr/libexec/passgo-supervisor validate >/dev/null 2>&1 || { reply 0 INVALID_CONFIGURATION; exit 0; }
+            uci set passgo.main.enabled=1; uci commit passgo
+            /etc/init.d/passgo restart >/dev/null 2>&1
+            reply 1 START_REQUESTED ;;
+        stop)
+            uci set passgo.main.enabled=0; uci commit passgo
+            /etc/init.d/passgo stop >/dev/null 2>&1
+            /usr/libexec/passgo-supervisor recover >/dev/null 2>&1 || true
+            reply 1 STOP_REQUESTED ;;
+        confirm) /usr/libexec/passgo-supervisor confirm >/dev/null 2>&1 && reply 1 || reply 0 CONFIRM_REJECTED ;;
+        save_profile)
+            load_input; json_get_var value text
+            [ "${#value}" -gt 0 ] && [ "${#value}" -le 65536 ] || exit 1
+            if control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
+            mkdir -p /etc/passgo; chmod 700 /etc/passgo
+            printf '%s\n' "$value" > /etc/passgo/client.pending.toml
+            [ ! -f /etc/passgo/environment ] || { set -a; . /etc/passgo/environment; set +a; }
+            if "$CORE" check client --config /etc/passgo/client.pending.toml >/dev/null 2>&1; then
+                mv /etc/passgo/client.pending.toml /etc/passgo/client.toml; reply 1
+            else rm -f /etc/passgo/client.pending.toml; reply 0 INVALID_PROFILE_OR_CREDENTIALS; fi ;;
+        credentials)
+            load_input; json_get_var value text
+            [ "${#value}" -le 16384 ] || exit 1
+            if control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
+            json_load "$value"; json_get_keys keys
+            set -- $keys
+            [ "$#" -gt 0 ] && [ "$#" -le 16 ] || exit 1
+            mkdir -p /etc/passgo; chmod 700 /etc/passgo
+            : > /etc/passgo/environment.new
+            trap 'rm -f /etc/passgo/environment.new' EXIT
+            for key in $keys; do
+                [ "${#key}" -le 128 ] && printf '%s' "$key" | grep -Eq '^PASSGO_[A-Z0-9_]+_TOKEN$' || exit 1
+                json_get_var token "$key"
+                [ "${#token}" = 64 ] && printf '%s' "$token" | grep -Eq '^[a-fA-F0-9]{64}$' || exit 1
+                printf '%s=%s\n' "$key" "$token" >> /etc/passgo/environment.new
+            done
+            mv /etc/passgo/environment.new /etc/passgo/environment; reply 1 ;;
+        set)
+            load_input; json_get_var kind kind; json_get_var value value; json_get_var strategy strategy
+            case "$strategy" in ''|selector|fallback|urltest|auto) ;; *) exit 1 ;; esac
+            strategy=${strategy:-selector}
+            case "$kind" in
+            protocol) case "$value" in anchor|quota|folio) control select "$value" --strategy "$strategy" ;; *) exit 1 ;; esac ;;
+            node) [ "${#value}" -le 128 ] && [ -n "$value" ] && control select-node --strategy "$strategy" -- "$value" ;;
+            family) case "$value" in auto|ipv4-only|ipv6-only) control family "$value" ;; *) exit 1 ;; esac ;;
+            mode) case "$value" in rules|global|direct) control mode "$value" ;; *) exit 1 ;; esac ;;
+            limit) case "$value" in ''|*[!0-9]*) exit 1 ;; esac; [ "${#value}" -le 10 ] && control limit "$value" ;;
+            adaptive) case "$value" in true|false) control adaptive "$value" ;; *) exit 1 ;; esac ;;
+            *) exit 1 ;; esac ;;
+        close_flow)
+            load_input; json_get_var id id
+            case "$id" in ''|*[!0-9]*) exit 1 ;; esac
+            [ "${#id}" -le 20 ] && control close-flow "$id" ;;
+        update_rules) control update-rules ;;
+        *) exit 1 ;;
+        esac ;;
+    esac ;;
+*) exit 1 ;;
+esac

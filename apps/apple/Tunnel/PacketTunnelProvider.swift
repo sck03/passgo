@@ -1,0 +1,91 @@
+import NetworkExtension
+import Network
+
+final class PacketTunnelProvider: NEPacketTunnelProvider {
+    private let lifecycle = DispatchQueue(label: "org.passgo.lifecycle")
+    private let output = DispatchQueue(label: "org.passgo.output")
+    private let lock = NSLock()
+    private var core: Core?
+    private var monitor: NWPathMonitor?
+    private var pathWork: DispatchWorkItem?
+
+    private func current() -> Core? { lock.lock(); defer { lock.unlock() }; return core }
+    private func setCore(_ value: Core?) { lock.lock(); core = value; lock.unlock() }
+
+    override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
+        lifecycle.async {
+            do {
+                guard self.current() == nil else { throw ProfileStore.failure("隧道已运行") }
+                let core = try Core()
+                self.setCore(core)
+                let values = try core.settings()
+                guard let ipv4 = values["ipv4"] as? String, let ipv6 = values["ipv6"] as? String,
+                      let prefix4 = values["ipv4_prefix"] as? Int, let prefix6 = values["ipv6_prefix"] as? Int,
+                      let mtu = values["mtu"] as? Int,
+                      let dns4 = values["dns4"] as? String, let dns6 = values["dns6"] as? String else { throw ProfileStore.failure("双栈设置缺失") }
+                let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+                let mask = prefix4 == 0 ? UInt32(0) : UInt32.max << (32 - prefix4)
+                let netmask = [24, 16, 8, 0].map { String((mask >> $0) & 255) }.joined(separator: ".")
+                settings.ipv4Settings = NEIPv4Settings(addresses: [ipv4], subnetMasks: [netmask])
+                settings.ipv4Settings?.includedRoutes = [.default()]
+                settings.ipv6Settings = NEIPv6Settings(addresses: [ipv6], networkPrefixLengths: [NSNumber(value: prefix6)])
+                settings.ipv6Settings?.includedRoutes = [.default()]
+                settings.dnsSettings = NEDNSSettings(servers: [dns4, dns6])
+                settings.dnsSettings?.matchDomains = [""]
+                settings.mtu = NSNumber(value: mtu)
+                self.setTunnelNetworkSettings(settings) { error in
+                    self.lifecycle.async {
+                        if let error { self.stopCore(); completionHandler(error); return }
+                        guard self.current() === core else { completionHandler(ProfileStore.failure("连接已取消")); return }
+                        self.readPackets(core)
+                        self.output.async { self.writePackets(core) }
+                        let monitor = NWPathMonitor()
+                        var first = true
+                        monitor.pathUpdateHandler = { _ in
+                            if first { first = false; return }
+                            self.pathWork?.cancel()
+                            let task = DispatchWorkItem { if self.current() === core { core.changed() } }
+                            self.pathWork = task
+                            self.lifecycle.asyncAfter(deadline: .now() + 0.3, execute: task)
+                        }
+                        self.monitor = monitor
+                        monitor.start(queue: self.lifecycle)
+                        completionHandler(nil)
+                    }
+                }
+            } catch { self.stopCore(); completionHandler(error) }
+        }
+    }
+    private func readPackets(_ core: Core) {
+        packetFlow.readPackets { packets, _ in
+            guard self.current() === core else { return }
+            for packet in packets where core.input(packet) == -1 {
+                self.cancelTunnelWithError(ProfileStore.failure("核心包入口已关闭")); return
+            }
+            self.readPackets(core)
+        }
+    }
+    private func writePackets(_ core: Core) {
+        do {
+            while current() === core {
+                let packet = try core.output()
+                if let first = packet.first {
+                    let family = NSNumber(value: first >> 4 == 6 ? AF_INET6 : AF_INET)
+                    guard packetFlow.writePackets([packet], withProtocols: [family]) else { throw ProfileStore.failure("系统包出口失败") }
+                }
+            }
+        } catch { if current() === core { cancelTunnelWithError(error) } }
+    }
+    private func stopCore() {
+        monitor?.cancel(); monitor = nil
+        pathWork?.cancel(); pathWork = nil
+        let old = current(); setCore(nil); old?.stop()
+    }
+    override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
+        lifecycle.async { self.stopCore(); completionHandler() }
+    }
+    override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
+        lifecycle.async { completionHandler?(self.current()?.command(messageData)) }
+    }
+    override func wake() { lifecycle.async { self.current()?.changed() } }
+}

@@ -1,0 +1,18 @@
+'use strict';
+'require view';
+'require ui';
+'require passgo as pg';
+return view.extend({
+    load:function(){return pg.call('profile');},
+    render:function(data){
+        var profile=E('textarea',{'class':'cbi-input-textarea',rows:24,style:'width:100%;font-family:monospace',spellcheck:'false'},data.text || '');
+        var secrets=E('textarea',{'class':'cbi-input-textarea',rows:3,style:'width:100%',autocomplete:'off',spellcheck:'false',placeholder:'{"PASSGO_NODE_TOKEN":"64 位十六进制令牌"}'});
+        var upload=E('input',{type:'file',accept:'.toml',change:function(e){var f=e.target.files[0];if(!f)return;if(f.size>65536){ui.addNotification(null,E('p',{},'配置不得超过 64 KiB'),'error');return;}return f.text().then(function(t){profile.value=t;});}});
+        return E('div',{},[E('h2',{},'核心配置'),E('p',{},'先停止服务，再保存凭据和导入 TOML。配置校验通过才会替换文件。凭据只写入设备私有文件，不通过状态接口返回。'),
+            E('h3',{},'节点凭据'),secrets,pg.button('保存凭据',function(){return pg.call('credentials',[secrets.value],['text']).then(function(){secrets.value='';pg.confirmed();});}),
+            E('h3',{},'TOML 配置'),upload,profile,E('div',{'class':'cbi-page-actions'},[
+                pg.button('校验并保存配置',function(){return pg.call('save_profile',[profile.value],['text']).then(pg.confirmed);}), ' ',
+                pg.button('校验网关与核心配置',function(){return pg.call('validate').then(pg.confirmed);})]),
+            E('p',{},'控制端点固定为 /var/run/passgo/control.sock；TUN 同时配置 IPv4、IPv6 和 DNS 接管。配置及证书路径均由核心验证。')]);
+    },handleSaveApply:null,handleSave:null,handleReset:null
+});

@@ -1,0 +1,321 @@
+//! Demand-driven URLTest. Each immutable config/network revision owns its samples.
+use super::*;
+use crate::config::UrlTestConfig;
+use futures_util::future::try_join_all;
+
+pub(super) struct Plan<'a> {
+    pub node: &'a Node,
+    pub key: String,
+    pub paths: Vec<(String, (Protocol, Carrier))>,
+}
+
+#[derive(Clone, Copy)]
+enum Outcome {
+    Measured(Duration),
+    Unavailable,
+    Terminal(Reject),
+}
+type Sample = Option<(tokio::time::Instant, Outcome)>;
+type Entry = Arc<Mutex<Sample>>;
+#[derive(Default)]
+pub(super) struct Measurements {
+    // At most 16 configured nodes × 3 protocols × 2 carriers per revision.
+    samples: Mutex<HashMap<(String, Protocol, Carrier), Entry>>,
+}
+
+fn rank<T>(entries: &mut [(Duration, T)], current: impl Fn(&T) -> bool, tolerance: Duration) {
+    entries.sort_by_key(|(delay, _)| *delay);
+    if let Some((best, _)) = entries.first()
+        && let Some(i) = entries
+            .iter()
+            .position(|(delay, value)| current(value) && *delay <= *best + tolerance)
+    {
+        entries[..=i].rotate_right(1);
+    }
+}
+
+impl Client {
+    /// Explicit measurement of one configured member. Shares the cache, terminal
+    /// outcomes and concurrency bound with URLTest, without changing selection.
+    pub(super) async fn test_node(&self, generation: u64, name: &str, protocol: &str) -> Response {
+        let state = self.state();
+        if generation != state.generation {
+            return Response::error("CONFLICT");
+        }
+        if !state.running {
+            return Response::error("CORE_STOPPED");
+        }
+        let Some(config) = &state.config.url_test else {
+            return Response::error("URLTEST_CONFIG_REQUIRED");
+        };
+        let Some(node) = state.config.nodes.iter().find(|n| n.name == name) else {
+            return Response::error("NODE");
+        };
+        let Some(&protocol) = state
+            .config
+            .protocols
+            .iter()
+            .find(|p| format!("{p:?}").eq_ignore_ascii_case(protocol))
+        else {
+            return Response::error("PROTOCOL");
+        };
+        let measure = async {
+            for &carrier in &state.config.carriers {
+                match self
+                    .measure_path(&state, config, node, protocol, carrier)
+                    .await
+                {
+                    Ok(Some(delay)) => {
+                        return Ok(passgo_control::ProbeView {
+                            node: name.into(),
+                            protocol: format!("{protocol:?}"),
+                            carrier: format!("{carrier:?}"),
+                            delay_ms: delay.as_millis() as u64,
+                        });
+                    }
+                    Ok(None) => continue,
+                    Err(Error::Protocol(Reject::Denied)) => return Err("PROBE_DENIED"),
+                    Err(_) => return Err("PROBE_FAILED"),
+                }
+            }
+            Err("PROBE_UNAVAILABLE")
+        };
+        let result = tokio::select! { biased;
+            _ = state.cancel.cancelled() => Err("CORE_STOPPED"),
+            _ = state.network_cancel.cancelled() => Err("CONFLICT"),
+            result = tokio::time::timeout(Duration::from_secs(15), measure) => result.unwrap_or(Err("PROBE_TIMEOUT")),
+        };
+        let snapshot = self.snapshot();
+        if snapshot.generation != generation
+            || snapshot.network_generation != state.network_generation
+        {
+            return Response::error("CONFLICT");
+        }
+        match result {
+            Ok(probe) => {
+                let mut response = Response::ok(snapshot);
+                response.probe = Some(probe);
+                response
+            }
+            Err(code) => Response::error(code),
+        }
+    }
+
+    pub(super) async fn rank_nodes_by_url<'a>(
+        &self,
+        state: &ClientState,
+        scope: &str,
+        plans: Vec<Plan<'a>>,
+        test_paths: bool,
+    ) -> Result<Vec<Plan<'a>>> {
+        let mut pending = Vec::with_capacity(plans.len());
+        for mut plan in plans {
+            pending.push(async move {
+                let score = self.test_paths(state, &mut plan, test_paths).await?;
+                Ok::<_, Error>(score.map(|time| (time, plan)))
+            });
+        }
+        let mut scores: Vec<_> = try_join_all(pending).await?.into_iter().flatten().collect();
+        let config = state
+            .config
+            .url_test
+            .as_ref()
+            .ok_or(Error::Config("missing URLTest URL"))?;
+        let selector = self.node_selector.lock().await;
+        rank(
+            &mut scores,
+            |p| Some(p.key.as_str()) == selector.current(scope),
+            Duration::from_millis(config.tolerance_ms),
+        );
+        Ok(scores.into_iter().map(|(_, plan)| plan).collect())
+    }
+
+    pub(super) async fn test_paths(
+        &self,
+        state: &ClientState,
+        plan: &mut Plan<'_>,
+        test_all: bool,
+    ) -> Result<Option<Duration>> {
+        let config = state
+            .config
+            .url_test
+            .as_ref()
+            .ok_or(Error::Config("missing URLTest URL"))?;
+        let node = plan.node;
+        if !test_all {
+            // Preserve the protocol group's full ordering for business traffic.
+            for (_, (protocol, carrier)) in &plan.paths {
+                if let Some(delay) = self
+                    .measure_path(state, config, node, *protocol, *carrier)
+                    .await?
+                {
+                    return Ok(Some(delay));
+                }
+            }
+            return Ok(None);
+        }
+        let mut pending = Vec::with_capacity(plan.paths.len());
+        for path in std::mem::take(&mut plan.paths) {
+            pending.push(async move {
+                let (protocol, carrier) = path.1;
+                let delay = self
+                    .measure_path(state, config, node, protocol, carrier)
+                    .await?;
+                Ok::<_, Error>(delay.map(|d| (d, path)))
+            });
+        }
+        let mut scored: Vec<_> = try_join_all(pending).await?.into_iter().flatten().collect();
+        let selector = self.selector.lock().await;
+        rank(
+            &mut scored,
+            |p| Some(p.0.as_str()) == selector.current(&plan.key),
+            Duration::from_millis(config.tolerance_ms),
+        );
+        let first = scored.first().map(|entry| entry.0);
+        plan.paths = scored.into_iter().map(|(_, path)| path).collect();
+        Ok(first)
+    }
+
+    async fn measure_path(
+        &self,
+        state: &ClientState,
+        config: &UrlTestConfig,
+        node: &Node,
+        protocol: Protocol,
+        carrier: Carrier,
+    ) -> Result<Option<Duration>> {
+        let entry = {
+            let mut map = state.url_tests.samples.lock().await;
+            map.entry((node.name.clone(), protocol, carrier))
+                .or_default()
+                .clone()
+        };
+        let mut sample = entry.lock().await;
+        let outcome = match *sample {
+            Some((at, outcome)) if at.elapsed() < Duration::from_secs(config.interval_secs) => {
+                outcome
+            }
+            _ => {
+                let _permit = self
+                    .probe_slots
+                    .acquire()
+                    .await
+                    .expect("probe slots never close");
+                // Allocate the TCP/TLS driver's buffers only once a path obtains a probe slot.
+                let outcome =
+                    Box::pin(self.probe_url(state, config, node, protocol, carrier, &mut sample))
+                        .await;
+                *sample = Some((tokio::time::Instant::now(), outcome));
+                outcome
+            }
+        };
+        match outcome {
+            Outcome::Measured(delay) => Ok(Some(delay)),
+            Outcome::Unavailable => Ok(None),
+            Outcome::Terminal(reason) => Err(reason.into()),
+        }
+    }
+
+    async fn probe_url(
+        &self,
+        state: &ClientState,
+        config: &UrlTestConfig,
+        node: &Node,
+        protocol: Protocol,
+        carrier: Carrier,
+        sample: &mut Sample,
+    ) -> Outcome {
+        let target = config.url.target();
+        let mut options = FlowOptions::tcp();
+        if let Some(rule) = state.config.routing.decide(&state.config.rules, target) {
+            if rule.action != route::Action::Proxy {
+                return Outcome::Terminal(Reject::Denied);
+            }
+            if rule.node.as_ref().is_some_and(|v| v != &node.name)
+                || rule.protocol.is_some_and(|v| v != protocol)
+                || rule.requirements.apply(&mut options).is_err()
+                || !options.allows(protocol)
+            {
+                return Outcome::Unavailable;
+            }
+        }
+        let started = Instant::now();
+        // Only preparation errors can skip a candidate on the strength of a failed dial.
+        let prepare = async {
+            let token = token(node, &self.credentials).map_err(|_| Reject::Auth)?;
+            let key = connections::pool_key(state, node, carrier);
+            let (conn, caps) = self
+                .connection(&key, node, &token, carrier, state.config.family, false)
+                .await?;
+            if !caps.supports(protocol, &options) {
+                return Err(Reject::ModeUnavailable.into());
+            }
+            let stream = conn
+                .open(&authority(node), &state.config.path, &token, protocol)
+                .await?;
+            options.bind_path(stream.native_limit())?;
+            Ok::<_, Error>((conn, stream))
+        };
+        let (_conn, stream) = match tokio::time::timeout(Duration::from_secs(4), prepare).await {
+            Ok(Ok(ready)) => ready,
+            Ok(Err(Error::Transport(
+                passgo_transport::Error::Tls | passgo_transport::Error::Auth,
+            ))) => return Outcome::Terminal(Reject::Auth),
+            Ok(Err(Error::Protocol(reason @ (Reject::Denied | Reject::Auth)))) => {
+                return Outcome::Terminal(reason);
+            }
+            _ => return Outcome::Unavailable,
+        };
+        // On cancellation another waiter must see that this OPEN may have reached the target.
+        *sample = Some((
+            tokio::time::Instant::now(),
+            Outcome::Terminal(Reject::Timeout),
+        ));
+        let mut link = match tokio::time::timeout(
+            Duration::from_secs(4),
+            self.negotiate(stream, protocol, target, &options),
+        )
+        .await
+        {
+            Ok(Ok(link)) => link,
+            // A missing/invalid OK is ambiguous. Never retry this OPEN via another path.
+            Ok(Err(error)) => return Outcome::Terminal(session::reason(&error)),
+            Err(_) => return Outcome::Terminal(Reject::Timeout),
+        };
+        let result = tokio::time::timeout(Duration::from_secs(4), async {
+            let (http, pipe) = tokio::io::duplex(4096);
+            let mut state = session::tcp::TcpState::new(Box::new(pipe), &link)?;
+            let drive = async {
+                loop {
+                    let input = state.next(&mut link).await?;
+                    state.process(input, &link).await?;
+                    if state.finished() {
+                        return Ok::<_, Error>(());
+                    }
+                }
+            };
+            tokio::pin!(drive);
+            let head = config.url.head(http);
+            tokio::pin!(head);
+            tokio::select! { biased;
+                response = &mut head => response.map_err(Error::from),
+                closed = &mut drive => { closed?; head.await.map_err(Error::from) },
+            }
+        })
+        .await;
+        let delay = started.elapsed();
+        // Release the probe socket explicitly, including an Anchor lease after a short HEAD.
+        let reset = link.bound("RESET", vec![V::from("EXPIRED")]);
+        let _ = tokio::time::timeout(Duration::from_millis(250), link.send(&reset)).await;
+        match result {
+            Ok(Ok(())) => Outcome::Measured(delay),
+            Ok(Err(Error::Protocol(reason @ (Reject::Denied | Reject::Auth)))) => {
+                Outcome::Terminal(reason)
+            }
+            Ok(Err(Error::Transport(passgo_transport::Error::Tls))) => {
+                Outcome::Terminal(Reject::Auth)
+            }
+            _ => Outcome::Unavailable,
+        }
+    }
+}

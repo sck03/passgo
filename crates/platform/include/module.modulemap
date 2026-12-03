@@ -1,0 +1,4 @@
+module PassGoCore {
+    header "passgo.h"
+    export *
+}

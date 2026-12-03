@@ -1,0 +1,21 @@
+[package]
+name = "passgo-network-watch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+netlink-sys = "0.9"
+libc = "0.2"
+
+[lints.rust]
+unsafe_code = "deny"
+[lints.clippy]
+unwrap_used = "warn"

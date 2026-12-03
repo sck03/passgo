@@ -1,0 +1,270 @@
+//! OpenWrt's capture policy is separate from core outbound policy. Pure, bounded planning.
+use ipnet::IpNet;
+use serde_json::{Value, json};
+use std::{collections::BTreeSet, io::Read, net::IpAddr, path::Path};
+
+const MARK: &str = "0x39000000";
+const MASK: &str = "0xff000000";
+const BYPASS4: &[&str] = &[
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+];
+const BYPASS6: &[&str] = &["::/128", "::1/128", "fc00::/7", "fe80::/10", "ff00::/8"];
+
+fn read(path: &Path) -> crate::Result<Value> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(65537)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > 65536 {
+        return Err("router settings exceed 64 KiB".into());
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+pub fn run(network: &Path, settings: &Path, owner: &str) -> crate::Result<()> {
+    println!("{}", plan(&read(network)?, &read(settings)?, owner)?);
+    Ok(())
+}
+fn text<'a>(data: &'a Value, key: &str, default: &'a str) -> crate::Result<&'a str> {
+    match data.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_str().ok_or_else(|| "invalid setting type".into()),
+    }
+}
+fn list(data: &Value, key: &str) -> crate::Result<Vec<String>> {
+    let values = match data.get(key) {
+        None => Vec::new(),
+        Some(Value::String(s)) if s.is_empty() => Vec::new(),
+        Some(Value::String(s)) => vec![s.clone()],
+        Some(Value::Array(a)) if a.len() <= 128 => a
+            .iter()
+            .map(|v| v.as_str().map(str::to_owned).ok_or("invalid list item"))
+            .collect::<Result<_, _>>()?,
+        _ => return Err("invalid bounded list".into()),
+    };
+    if values.iter().any(|v| v.len() > 80) {
+        return Err("setting too long".into());
+    }
+    Ok(values
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+fn device(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 15
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+fn addresses(values: &[String]) -> crate::Result<(Vec<String>, Vec<String>)> {
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+    for value in values {
+        let network: IpNet = value
+            .parse()
+            .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))?;
+        let target = if network.addr().is_ipv4() {
+            &mut v4
+        } else {
+            &mut v6
+        };
+        target.push(network.trunc().to_string());
+    }
+    Ok((v4, v6))
+}
+fn macs(values: &[String]) -> crate::Result<Vec<String>> {
+    if values.iter().any(|s| {
+        s.len() != 17
+            || s.split(':').count() != 6
+            || !s
+                .split(':')
+                .all(|p| p.len() == 2 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+    }) {
+        return Err("invalid client MAC".into());
+    }
+    Ok(values.iter().map(|s| s.to_ascii_lowercase()).collect())
+}
+fn rule(field: &str, entries: &[String], action: &str) -> String {
+    if entries.is_empty() {
+        String::new()
+    } else {
+        format!("        {field} {{ {} }} {action}\n", entries.join(", "))
+    }
+}
+
+fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> {
+    if owner.len() != 39
+        || !owner.starts_with("passgo-")
+        || !owner[7..].bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("invalid owner".into());
+    }
+    let main = settings
+        .pointer("/values/main")
+        .ok_or("missing passgo.main UCI section")?;
+    let mode = text(main, "scope", "include")?;
+    let dns = text(main, "dns", "hijack")?;
+    let ipv6 = text(main, "ipv6", "capture")?;
+    let failure = text(main, "failure", "bypass")?;
+    if !["all", "include"].contains(&mode)
+        || !["hijack", "preserve"].contains(&dns)
+        || !["capture", "bypass", "block"].contains(&ipv6)
+        || !["bypass", "block"].contains(&failure)
+    {
+        return Err("invalid gateway policy".into());
+    }
+    let interfaces = list(main, "interfaces")?;
+    let tun = text(network, "name", "")?;
+    if interfaces.is_empty()
+        || interfaces.len() > 8
+        || !device(tun)
+        || interfaces
+            .iter()
+            .any(|v| !device(v) || v == tun || v == "lo")
+    {
+        return Err("select 1..8 distinct LAN devices, excluding loopback/TUN".into());
+    }
+    if text(network, "control", "")? != "/var/run/passgo/control.sock" {
+        return Err("OpenWrt requires its private control socket".into());
+    }
+    let dns4: IpAddr = text(network, "dns4", "")?.parse()?;
+    let dns6: IpAddr = text(network, "dns6", "")?.parse()?;
+    if !dns4.is_ipv4() || !dns6.is_ipv6() {
+        return Err("invalid DNS peer families".into());
+    }
+    let (include4, include6) = addresses(&list(main, "include_ip")?)?;
+    let include_mac = macs(&list(main, "include_mac")?)?;
+    let (exclude4, exclude6) = addresses(&list(main, "exclude_ip")?)?;
+    let exclude_mac = macs(&list(main, "exclude_mac")?)?;
+    if mode == "include" && include4.is_empty() && include6.is_empty() && include_mac.is_empty() {
+        return Err("selected-client mode requires at least one IP/CIDR or MAC".into());
+    }
+    let (extra4, extra6) = addresses(&list(main, "bypass_destination")?)?;
+    let bypass4: Vec<_> = BYPASS4
+        .iter()
+        .map(|s| s.to_string())
+        .chain(extra4)
+        .collect();
+    let bypass6: Vec<_> = BYPASS6
+        .iter()
+        .map(|s| s.to_string())
+        .chain(extra6)
+        .collect();
+    let interfaces_nft = interfaces
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mark = format!("meta mark set (meta mark & 0x00ffffff) | {MARK}");
+    let prefix = format!(
+        "table inet passgo_capture {{\n    comment \"{owner}\"\n    chain ingress {{\n        type filter hook prerouting priority -140; policy accept;\n        iifname {{ {interfaces_nft} }} jump clients\n    }}\n    chain clients {{\n__CLIENTS__"
+    );
+    let mut clients = rule("ip saddr", &exclude4, "return");
+    clients += &rule("ip6 saddr", &exclude6, "return");
+    clients += &rule("ether saddr", &exclude_mac, "return");
+    if mode == "include" {
+        clients += &rule("ip saddr", &include4, "goto selected");
+        clients += &rule("ip6 saddr", &include6, "goto selected");
+        clients += &rule("ether saddr", &include_mac, "goto selected");
+    } else {
+        clients += "        goto selected\n";
+    }
+    let before_dest = match ipv6 {
+        "bypass" => "        meta nfproto ipv6 return\n",
+        _ => "",
+    };
+    // Preserve device management and LAN destinations. DNS interception is opt-in by source.
+    let selected = |blocked: bool| {
+        let dns_action = if blocked {
+            "drop".to_owned()
+        } else {
+            format!("{mark} return")
+        };
+        let mut s = before_dest.to_owned();
+        if dns == "hijack" {
+            s += &format!("        meta l4proto {{ tcp, udp }} th dport 53 {dns_action}\n");
+        }
+        s += "        fib daddr type local return\n";
+        s += &rule("ip daddr", &bypass4, "return");
+        s += &rule("ip6 daddr", &bypass6, "return");
+        if ipv6 == "block" {
+            s += "        meta nfproto ipv6 drop\n";
+        }
+        s += if blocked { "        drop\n" } else { "" };
+        if !blocked {
+            s += &format!("        {mark}\n");
+        }
+        s
+    };
+    let render = |blocked: bool| {
+        let mut s = prefix.replace("__CLIENTS__", &clients);
+        s += &format!(
+            "    }}\n    chain selected {{\n{}    }}\n",
+            selected(blocked)
+        );
+        if !blocked && dns == "hijack" {
+            s += &format!(
+                "    chain dns {{\n        type nat hook prerouting priority -101; policy accept;\n        meta mark & {MASK} == {MARK} meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 dnat ip to {dns4}\n        meta mark & {MASK} == {MARK} meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport 53 dnat ip6 to {dns6}\n    }}\n"
+            );
+        }
+        s + "}\n"
+    };
+    Ok(
+        json!({"version":1,"owner":owner,"tun":tun,"interfaces":interfaces,"scope":mode,"dns":dns,"ipv6":ipv6,"failure":failure,"nft":render(false),"blocked_nft":render(true),"mark":MARK,"mask":MASK,"table":20391,"priority":12010}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn input() -> (Value, Value) {
+        (
+            json!({"name":"passgo-tun","control":"/var/run/passgo/control.sock","dns4":"198.19.255.2","dns6":"fd00::2"}),
+            json!({"values":{"main":{"interfaces":["br-lan"],"scope":"include","include_ip":["192.0.2.1"],"exclude_mac":["aa:bb:cc:dd:ee:ff"]}}}),
+        )
+    }
+    const OWNER: &str = "passgo-00000000000000000000000000000001";
+    #[test]
+    fn selected_clients_preserve_management_and_exclusions_precede_capture() {
+        let (n, s) = input();
+        let p = plan(&n, &s, OWNER).expect("plan");
+        let nft = p["nft"].as_str().expect("nft");
+        assert!(
+            nft.find("ether saddr").expect("exclude") < nft.find("192.0.2.1/32").expect("include")
+        );
+        assert!(nft.contains("fib daddr type local return"));
+        assert!(nft.contains("meta mark & 0x00ffffff"));
+        assert!(!nft.contains("hook output"));
+        assert!(!p["blocked_nft"].as_str().expect("blocked").contains("dnat"));
+    }
+    #[test]
+    fn rejects_injection_oversized_lists_empty_selection_and_invalid_families() {
+        let (n, s) = input();
+        for key in [
+            "interfaces",
+            "include_ip",
+            "include_mac",
+            "exclude_ip",
+            "bypass_destination",
+        ] {
+            let mut bad = s.clone();
+            bad["values"]["main"][key] = json!(["x; flush ruleset"]);
+            assert!(plan(&n, &bad, OWNER).is_err(), "{key}");
+        }
+        let mut bad = s.clone();
+        bad["values"]["main"]["include_ip"] = json!([]);
+        assert!(plan(&n, &bad, OWNER).is_err());
+        bad["values"]["main"]["include_ip"] = json!(vec!["192.0.2.1"; 129]);
+        assert!(plan(&n, &bad, OWNER).is_err());
+        let mut bad = n.clone();
+        bad["dns4"] = json!("::1");
+        assert!(plan(&bad, &s, OWNER).is_err());
+    }
+}

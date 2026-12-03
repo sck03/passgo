@@ -1,0 +1,98 @@
+name: PassGo
+options:
+  bundleIdPrefix: org.passgo
+  deploymentTarget:
+    iOS: "16.0"
+    macOS: "13.0"
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
+    CODE_SIGN_STYLE: Automatic
+    CURRENT_PROJECT_VERSION: 1
+    MARKETING_VERSION: 0.1.0
+targetTemplates:
+  App:
+    type: application
+    sources: [App, Shared]
+    entitlements:
+      path: App/PassGo.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.passgo.shared]
+        keychain-access-groups: [$(AppIdentifierPrefix)org.passgo.shared]
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.files.user-selected.read-only: true
+    info:
+      path: build/App-${target_name}.plist
+      properties:
+        CFBundleDisplayName: PassGo
+        PassGoAppGroup: group.org.passgo.shared
+        PassGoKeychainGroup: $(AppIdentifierPrefix)org.passgo.shared
+        UILaunchScreen: {}
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.passgo.${target_name}
+  Tunnel:
+    type: app-extension
+    sources: [Tunnel, Shared]
+    dependencies:
+      - framework: build/PassGoCore.xcframework
+        embed: false
+      - sdk: NetworkExtension.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.passgo.${target_name}
+        APPLICATION_EXTENSION_API_ONLY: true
+    entitlements:
+      path: Tunnel/PassGo.entitlements
+      properties:
+        com.apple.security.application-groups: [group.org.passgo.shared]
+        keychain-access-groups: [$(AppIdentifierPrefix)org.passgo.shared]
+        com.apple.developer.networking.networkextension: [packet-tunnel-provider]
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+    info:
+      path: build/Tunnel-${target_name}.plist
+      properties:
+        PassGoAppGroup: group.org.passgo.shared
+        PassGoKeychainGroup: $(AppIdentifierPrefix)org.passgo.shared
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).PacketTunnelProvider
+targets:
+  PassGo-iOS:
+    templates: [App]
+    platform: iOS
+    info:
+      properties:
+        PassGoTunnelIdentifier: org.passgo.Tunnel-iOS
+    dependencies:
+      - target: Tunnel-iOS
+  Tunnel-iOS:
+    templates: [Tunnel]
+    platform: iOS
+  PassGo-macOS:
+    templates: [App]
+    platform: macOS
+    info:
+      properties:
+        PassGoTunnelIdentifier: org.passgo.Tunnel-macOS
+    dependencies:
+      - target: Tunnel-macOS
+  Tunnel-macOS:
+    templates: [Tunnel]
+    platform: macOS
+schemes:
+  PassGo-iOS:
+    build:
+      targets:
+        PassGo-iOS: all
+  PassGo-macOS:
+    build:
+      targets:
+        PassGo-macOS: all

@@ -1,0 +1,59 @@
+{
+  "sites": {
+    "repo": "v2fly/domain-list-community",
+    "revision": "929dd312c5623cffd099c09e3a9b771a8641cbbe",
+    "license_sha256": "b9d84a22870d3f21c91a4c6e410c9cc51d00902f5233ad0c84011479244bf7d2",
+    "branch": "master",
+    "license": "MIT",
+    "sha256": "d1224f9ee6ce17b8073b6dd28cc3bde23d7bf9130f6059850abcf1ee39fad176"
+  },
+  "countries": {
+    "repo": "ipverse/country-ip-blocks",
+    "branch": "master",
+    "revision": "a12449ba7e6a8eef88fde48b934a70b77789689a",
+    "license_path": "LICENSE",
+    "license_sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+    "license": "CC0-1.0",
+    "sha256": "2f1e94b4b6e543202c1ebed6fa35b8a3633300dd32341e2c3610e9a180a63e3d"
+  },
+  "asn": {
+    "repo": "ipverse/as-ip-blocks",
+    "branch": "master",
+    "revision": "504390da46a9e9c469cda0667b48e5090eb6cd1c",
+    "license_path": "LICENSE",
+    "license_sha256": "a2010f343487d3f7618affe54f789f5487602331c0a8d03f49e9a7c547cf0499",
+    "license": "CC0-1.0",
+    "files": [
+      {
+        "asn": 714,
+        "name": "apple",
+        "sha256": "f372a32ed5cac13fa1449df32ed3f552cfa852e8d91e6e6883e1f4793050d72d"
+      },
+      {
+        "asn": 8075,
+        "name": "microsoft",
+        "sha256": "57bb2ed0f884bea5f73c15e1af13f7a848a551967f394a248ed2400f39d44b30"
+      },
+      {
+        "asn": 45090,
+        "name": "tencent",
+        "sha256": "b8e45a4e867d419966350374c958551ba0d5c17ec88270d74b9acfdc64f8a6c9"
+      }
+    ]
+  },
+  "cn": {
+    "repo": "felixonmars/dnsmasq-china-list",
+    "branch": "master",
+    "revision": "a30697b2725cbe2691312e12878ab3fea5697513",
+    "license_revision": "a30697b2725cbe2691312e12878ab3fea5697513",
+    "license": "WTFPL-2.0",
+    "license_sha256": "f9e00539c44942d94e3c6d20f0c90e63e810ea181b10f16a252c93e4ea5cefd7",
+    "files": [
+      {
+        "path": "accelerated-domains.china.conf",
+        "format": "dnsmasq",
+        "sha256": "614aa9da0bc26c4d956778ffc0657ac21cfde87f869d5c2430d660d5dd1dbb59"
+      }
+    ]
+  }
+}

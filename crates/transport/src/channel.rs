@@ -1,0 +1,211 @@
+use crate::{Error, Result};
+use bytes::{Buf, Bytes};
+use passgo_protocol::wire::{Decoder, Frame};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::AbortHandle,
+};
+pub(crate) struct Outgoing {
+    pub deadline: Option<tokio::time::Instant>,
+    pub bytes: Option<Bytes>,
+    pub done: oneshot::Sender<Result<()>>,
+}
+pub struct Event {
+    pub frame: Frame,
+    pub native: bool,
+}
+#[derive(Clone)]
+pub(crate) struct DatagramRoute {
+    pub tx: mpsc::Sender<Result<Event>>,
+    pub active: Arc<AtomicBool>,
+}
+pub(crate) type Routes = Arc<Mutex<HashMap<u64, DatagramRoute>>>;
+pub(crate) fn routes() -> Routes {
+    Arc::new(Mutex::new(HashMap::new()))
+}
+pub(crate) struct Route {
+    pub routes: Routes,
+    pub id: u64,
+}
+impl Drop for Route {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.routes.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+pub(crate) struct Tasks(pub Vec<AbortHandle>);
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        for task in &self.0 {
+            task.abort();
+        }
+    }
+}
+/// Cancelling an H3 writer must reset it; dropping Quinn's send half alone can
+/// emit a clean FIN even though core never confirmed the protocol half-closes.
+pub(crate) struct ResetOnDrop<T, F: FnMut(&mut T)> {
+    pub stream: T,
+    finished: bool,
+    reset: F,
+}
+impl<T, F: FnMut(&mut T)> ResetOnDrop<T, F> {
+    pub fn disarm(&mut self) {
+        self.finished = true;
+    }
+    pub fn new(stream: T, reset: F) -> Self {
+        Self {
+            stream,
+            finished: false,
+            reset,
+        }
+    }
+}
+impl<T, F: FnMut(&mut T)> Drop for ResetOnDrop<T, F> {
+    fn drop(&mut self) {
+        if !self.finished {
+            (self.reset)(&mut self.stream);
+        }
+    }
+}
+pub struct Stream {
+    pub carrier: crate::Carrier,
+    pub(crate) tx: mpsc::Sender<Outgoing>,
+    pub(crate) rx: mpsc::Receiver<Result<Event>>,
+    pub(crate) native_rx: Option<mpsc::Receiver<Result<Event>>>,
+    pub(crate) native_active: Arc<AtomicBool>,
+    pub(crate) datagram: Option<(quinn::Connection, h3::quic::StreamId)>,
+    pub(crate) _route: Option<Route>,
+    pub(crate) _tasks: Tasks,
+    pub(crate) _connection: Option<Arc<crate::ClientConnection>>,
+    pub peer: std::net::SocketAddr,
+}
+impl Stream {
+    /// Core enables incoming native traffic only after its OPEN/ATTACH succeeds.
+    pub fn activate_datagrams(&self) {
+        self.native_active
+            .store(self.datagram.is_some(), Ordering::Release);
+    }
+    pub fn native_limit(&self) -> usize {
+        self.datagram
+            .as_ref()
+            .map_or(0, |(conn, _)| native_limit(conn))
+    }
+    pub async fn send(&self, frame: &Frame) -> Result<()> {
+        self.send_encoded(frame.record()?).await
+    }
+    /// Send an already encoded record so the core can charge its exact size once.
+    pub async fn send_encoded(&self, record: Bytes) -> Result<()> {
+        self.send_record(Some(record)).await
+    }
+    /// Drop an expired whole UDP record before the writer begins it. Never
+    /// cancel/replay a reliable record after transmission has started.
+    pub async fn send_expiring(
+        &self,
+        bytes: Bytes,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<()> {
+        let (done, wait) = oneshot::channel();
+        let message = Outgoing {
+            bytes: Some(bytes),
+            done,
+            deadline,
+        };
+        if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, self.tx.send(message)).await {
+                Err(_) => return Ok(()),
+                Ok(result) => result.map_err(|_| Error::Closed)?,
+            }
+        } else {
+            self.tx.send(message).await.map_err(|_| Error::Closed)?;
+        }
+        wait.await.map_err(|_| Error::Closed)?
+    }
+    pub async fn finish(&self) -> Result<()> {
+        self.send_record(None).await
+    }
+    async fn send_record(&self, bytes: Option<Bytes>) -> Result<()> {
+        let (done, wait) = oneshot::channel();
+        self.tx
+            .send(Outgoing {
+                bytes,
+                done,
+                deadline: None,
+            })
+            .await
+            .map_err(|_| Error::Closed)?;
+        wait.await.map_err(|_| Error::Closed)?
+    }
+    pub async fn send_native(&self, frame: &Frame) -> Result<()> {
+        self.send_datagram(frame.encode()?).await
+    }
+    pub async fn send_datagram(&self, payload: Bytes) -> Result<()> {
+        let (conn, id) = self.datagram.as_ref().ok_or(Error::Capability)?;
+        if payload.len() > self.native_limit() {
+            return Err(Error::Wire(passgo_protocol::Error::TooLarge));
+        }
+        let mut d = h3_datagram::datagram::Datagram::new(*id, payload).encode();
+        conn.send_datagram_wait(d.copy_to_bytes(d.remaining()))
+            .await
+            .map_err(|_| Error::Closed)
+    }
+    pub async fn recv(&mut self) -> Result<Event> {
+        if let Some(native) = &mut self.native_rx {
+            tokio::select! {
+                biased;
+                event = self.rx.recv() => event.ok_or(Error::Closed)?,
+                event = native.recv() => event.ok_or(Error::Closed)?,
+            }
+        } else {
+            self.rx.recv().await.ok_or(Error::Closed)?
+        }
+    }
+}
+pub(crate) fn native_limit(conn: &quinn::Connection) -> usize {
+    conn.max_datagram_size().unwrap_or(0).saturating_sub(8)
+}
+pub(crate) async fn deliver(
+    decoder: &mut Decoder,
+    data: &[u8],
+    tx: &mpsc::Sender<Result<Event>>,
+) -> Result<()> {
+    decoder.push(data)?;
+    while let Some(frame) = decoder.next_frame()? {
+        tx.send(Ok(Event {
+            frame,
+            native: false,
+        }))
+        .await
+        .map_err(|_| Error::Closed)?;
+    }
+    Ok(())
+}
+pub(crate) fn datagram_router(conn: quinn::Connection, routes: Routes) -> AbortHandle {
+    tokio::spawn(async move {
+        while let Ok(raw) = conn.read_datagram().await {
+            let Ok(d) = h3_datagram::datagram::Datagram::decode(raw) else {
+                conn.close(0x33u32.into(), b"invalid datagram");
+                break;
+            };
+            let id = d.stream_id().into_inner();
+            let route = routes.lock().ok().and_then(|m| m.get(&id).cloned());
+            if let Some(route) = route.filter(|route| route.active.load(Ordering::Acquire)) {
+                let result = Frame::decode(d.payload())
+                    .map(|frame| Event {
+                        frame,
+                        native: true,
+                    })
+                    .map_err(Error::Wire);
+                let _ = route.tx.try_send(result);
+            }
+        }
+    })
+    .abort_handle()
+}

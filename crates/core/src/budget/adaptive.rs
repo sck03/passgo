@@ -1,0 +1,94 @@
+//! Conservative, opt-in bulk backoff from real transport write backpressure.
+//! It does not estimate WAN bandwidth or emit probes.
+use std::time::{Duration, Instant};
+
+pub(super) struct Controller {
+    pub enabled: bool,
+    pub permille: u64,
+    slow: u8,
+    fast: u8,
+    changed: Instant,
+}
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            permille: 1000,
+            slow: 0,
+            fast: 0,
+            changed: Instant::now(),
+        }
+    }
+}
+impl Controller {
+    pub fn observe(&mut self, elapsed: Duration, now: Instant) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if elapsed >= Duration::from_millis(100) {
+            self.slow = self.slow.saturating_add(1);
+            self.fast = 0;
+        } else if elapsed <= Duration::from_millis(25) {
+            self.fast = self.fast.saturating_add(1);
+            self.slow = 0;
+        } else {
+            self.slow = 0;
+            self.fast = 0;
+        }
+        if now.saturating_duration_since(self.changed) < Duration::from_secs(1) {
+            return false;
+        }
+        let previous = self.permille;
+        if self.slow >= 3 {
+            self.permille = (self.permille * 4 / 5).max(100);
+        }
+        if self.fast >= 5 {
+            self.permille = (self.permille + 25).min(1000);
+        }
+        if previous == self.permille {
+            return false;
+        }
+        self.slow = 0;
+        self.fast = 0;
+        self.changed = now;
+        true
+    }
+    pub fn enable(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            *self = Self {
+                enabled,
+                ..Self::default()
+            };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_sustained_observed_delay_reduces_bulk_and_recovery_is_bounded() {
+        let mut c = Controller::default();
+        let start = c.changed;
+        for _ in 0..5 {
+            c.observe(Duration::from_secs(1), start + Duration::from_secs(1));
+        }
+        assert_eq!(c.permille, 1000);
+        c.enable(true);
+        let start = c.changed;
+        for i in 1..=3 {
+            c.observe(Duration::from_millis(100), start + Duration::from_secs(i));
+        }
+        assert_eq!(c.permille, 800);
+        for i in 4..=8 {
+            c.observe(Duration::from_millis(1), start + Duration::from_secs(i));
+        }
+        assert_eq!(c.permille, 825);
+        for i in 9..=90 {
+            c.observe(Duration::from_secs(1), start + Duration::from_secs(i));
+        }
+        assert_eq!(c.permille, 100);
+        c.enable(false);
+        assert_eq!(c.permille, 1000);
+    }
+}

@@ -1,0 +1,27 @@
+//! Shared client/server policy, scheduling and socket ownership.
+pub mod budget;
+pub mod client;
+pub mod config;
+pub mod dns;
+pub mod policy;
+pub mod route;
+pub mod selector;
+pub mod server;
+mod session;
+pub mod socks;
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Protocol(#[from] passgo_protocol::Error),
+    #[error("{0}")]
+    Transport(#[from] passgo_transport::Error),
+    #[error("{0}")]
+    Rules(#[from] passgo_rules::Error),
+    #[error("I/O failure: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("configuration: {0}")]
+    Config(&'static str),
+    #[error("cancelled")]
+    Cancelled,
+}
+pub type Result<T> = std::result::Result<T, Error>;

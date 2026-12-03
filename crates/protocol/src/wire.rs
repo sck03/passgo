@@ -1,0 +1,465 @@
+//! Strict deterministic CBOR subset and minimal QUIC varint framing.
+use crate::{Error, MAX_COUNTER, MAX_RECORD, Protocol, Result, Target};
+use bytes::{Buf, Bytes, BytesMut};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Value {
+    U(u64),
+    B(Bytes),
+    T(String),
+    A(Vec<Value>),
+    Bool(bool),
+    Null,
+}
+impl Value {
+    pub fn u(&self) -> Result<u64> {
+        if let Self::U(v) = self {
+            Ok(*v)
+        } else {
+            Err(Error::Protocol)
+        }
+    }
+    pub fn b(&self) -> Result<&Bytes> {
+        if let Self::B(v) = self {
+            Ok(v)
+        } else {
+            Err(Error::Protocol)
+        }
+    }
+    pub fn t(&self) -> Result<&str> {
+        if let Self::T(v) = self {
+            Ok(v)
+        } else {
+            Err(Error::Protocol)
+        }
+    }
+    pub fn a(&self) -> Result<&[Value]> {
+        if let Self::A(v) = self {
+            Ok(v)
+        } else {
+            Err(Error::Protocol)
+        }
+    }
+    pub fn boolean(&self) -> Result<bool> {
+        if let Self::Bool(v) = self {
+            Ok(*v)
+        } else {
+            Err(Error::Protocol)
+        }
+    }
+    pub fn opt_u(&self) -> Result<Option<u64>> {
+        if matches!(self, Self::Null) {
+            Ok(None)
+        } else {
+            self.u().map(Some)
+        }
+    }
+}
+impl From<u64> for Value {
+    fn from(n: u64) -> Self {
+        Self::U(n)
+    }
+}
+impl From<&str> for Value {
+    fn from(s: &str) -> Self {
+        Self::T(s.into())
+    }
+}
+impl From<Bytes> for Value {
+    fn from(b: Bytes) -> Self {
+        Self::B(b)
+    }
+}
+impl From<bool> for Value {
+    fn from(b: bool) -> Self {
+        Self::Bool(b)
+    }
+}
+pub fn list(strings: &[&str]) -> Value {
+    Value::A(strings.iter().map(|s| Value::from(*s)).collect())
+}
+pub fn limits(max_dgram: usize, window: usize) -> Value {
+    Value::A(vec![
+        Value::U(MAX_RECORD as u64),
+        Value::U(max_dgram as u64),
+        Value::U(window as u64),
+    ])
+}
+pub fn encode_target(t: &Target) -> Value {
+    let (kind, host) = match t.host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => (4, Value::B(Bytes::copy_from_slice(&ip.octets()))),
+        Ok(IpAddr::V6(ip)) => (6, Value::B(Bytes::copy_from_slice(&ip.octets()))),
+        Err(_) => (0, Value::T(t.host.clone())),
+    };
+    Value::A(vec![Value::U(kind), host, Value::U(t.port as u64)])
+}
+pub fn decode_target(v: &Value) -> Result<Target> {
+    let a = v.a()?;
+    if a.len() != 3 {
+        return Err(Error::Protocol);
+    }
+    let host = match a[0].u()? {
+        0 => a[1].t()?.to_owned(),
+        4 => Ipv4Addr::from(<[u8; 4]>::try_from(a[1].b()?.as_ref()).map_err(|_| Error::Protocol)?)
+            .to_string(),
+        6 => Ipv6Addr::from(<[u8; 16]>::try_from(a[1].b()?.as_ref()).map_err(|_| Error::Protocol)?)
+            .to_string(),
+        _ => return Err(Error::Protocol),
+    };
+    Target::new(host, u16::try_from(a[2].u()?).map_err(|_| Error::Protocol)?)
+}
+
+#[derive(Clone)]
+pub struct Frame {
+    pub protocol: Protocol,
+    pub op: String,
+    pub fields: Vec<Value>,
+}
+// Syntax belongs to the wire layer; negotiated limits and state transitions do not.
+enum Field {
+    Uint,
+    Bytes,
+    Text,
+    Array,
+    Bool,
+    OptionalUint,
+}
+impl Field {
+    fn accepts(&self, value: &Value) -> bool {
+        matches!(
+            (self, value),
+            (Self::Uint | Self::OptionalUint, Value::U(_))
+                | (Self::Bytes, Value::B(_))
+                | (Self::Text, Value::T(_))
+                | (Self::Array, Value::A(_))
+                | (Self::Bool, Value::Bool(_))
+                | (Self::OptionalUint, Value::Null)
+        )
+    }
+}
+impl Frame {
+    pub fn new(protocol: Protocol, op: &str, fields: Vec<Value>) -> Self {
+        Self {
+            protocol,
+            op: op.into(),
+            fields,
+        }
+    }
+    pub fn get(&self, i: usize) -> Result<&Value> {
+        self.fields.get(i).ok_or(Error::Protocol)
+    }
+    pub fn uint(&self, i: usize) -> Result<u64> {
+        self.get(i)?.u()
+    }
+    pub fn data(&self, i: usize) -> Result<Bytes> {
+        self.get(i)?.b().cloned()
+    }
+    pub fn text(&self, i: usize) -> Result<&str> {
+        self.get(i)?.t()
+    }
+    pub fn failure(p: Protocol, e: Error) -> Self {
+        Self::new(p, p.error_op(), vec![Value::T(e.to_string())])
+    }
+    pub fn validate(&self) -> Result<()> {
+        use Field::{Array as A, Bool, Bytes as B, OptionalUint as O, Text as T, Uint as U};
+        let (p, o) = (self.protocol, self.op.as_str());
+        let fields: &[Field] = match (p, o) {
+            (Protocol::Anchor, "OPEN") => &[U, A, T, A, A],
+            (Protocol::Anchor, "OK") => &[U, B, U, T, A, U],
+            (Protocol::Anchor, "ATTACH") => &[U, B, U, B, U, O, A],
+            (Protocol::Anchor, "ATTACHED") => &[U, U, U, O, T],
+            (Protocol::Anchor, "STATUS") => &[U, B],
+            (Protocol::Anchor, "STATE") => &[U, U, T],
+            (Protocol::Anchor, "BYTES" | "PACKET") => &[U, U, B],
+            (Protocol::Anchor, "COMMIT") => &[U, U, Bool],
+            (Protocol::Anchor, "FIN" | "FIN_ACK") => &[U, U],
+            (Protocol::Anchor, "CLOSE" | "RESET") => &[U, T],
+            (Protocol::Anchor, "ERROR") => &[T],
+            (Protocol::Quota, "OFFER") => &[U, A, T, A, A, A],
+            (Protocol::Quota, "ACCEPT") => &[U, T, A, A, U, U],
+            (Protocol::Quota, "REJECT") => &[T],
+            (Protocol::Quota, "GRANT") => &[U],
+            (Protocol::Folio, "OPEN") => &[U, A, T, A, A, A],
+            (Protocol::Folio, "OK") => &[U, T, T, A],
+            (Protocol::Folio, "SYMBOL") => &[U, U, U, U, B],
+            (Protocol::Folio, "SEAL") => &[U, U, A, T],
+            (Protocol::Folio, "PARITY") => &[U, B],
+            (Protocol::Folio, "NEED") => &[U, U],
+            (Protocol::Folio, "FILL") => &[U, U, B],
+            (Protocol::Folio, "DONE" | "COMMIT") => &[U],
+            (Protocol::Quota | Protocol::Folio, "BYTES" | "PACKET") => &[U, B],
+            (Protocol::Quota | Protocol::Folio, "FIN" | "FIN_ACK") => &[U],
+            (Protocol::Quota | Protocol::Folio, "CLOSE" | "RESET") => &[T],
+            _ => return Err(Error::Protocol),
+        };
+        if self.fields.len() != fields.len()
+            || fields
+                .iter()
+                .zip(&self.fields)
+                .any(|(kind, value)| !kind.accepts(value))
+        {
+            return Err(Error::Protocol);
+        }
+        Ok(())
+    }
+    pub fn encode(&self) -> Result<Bytes> {
+        self.validate()?;
+        let mut b = Vec::new();
+        head(4, (self.fields.len() + 1) as u64, &mut b);
+        encode_value(
+            &Value::T(format!("{}_{}", self.protocol.prefix(), self.op)),
+            &mut b,
+            1,
+        )?;
+        for value in &self.fields {
+            encode_value(value, &mut b, 1)?;
+        }
+        Ok(b.into())
+    }
+    pub fn record(&self) -> Result<Bytes> {
+        let b = self.encode()?;
+        let mut out = Vec::with_capacity(b.len() + 8);
+        put_varint(b.len() as u64, &mut out)?;
+        out.extend_from_slice(&b);
+        Ok(out.into())
+    }
+    pub fn decode(b: &[u8]) -> Result<Self> {
+        if b.len() > MAX_RECORD {
+            return Err(Error::TooLarge);
+        }
+        let mut at = 0;
+        let v = decode_value(b, &mut at, 0)?;
+        if at != b.len() {
+            return Err(Error::Protocol);
+        }
+        let mut a = if let Value::A(a) = v {
+            a
+        } else {
+            return Err(Error::Protocol);
+        };
+        if a.is_empty() {
+            return Err(Error::Protocol);
+        }
+        let tag = a.remove(0);
+        let (p, op) = tag.t()?.split_once('_').ok_or(Error::Protocol)?;
+        let protocol = match p {
+            "A" => Protocol::Anchor,
+            "B" => Protocol::Quota,
+            "C" => Protocol::Folio,
+            _ => return Err(Error::Protocol),
+        };
+        let f = Self::new(protocol, op, a);
+        f.validate()?;
+        Ok(f)
+    }
+}
+fn head(major: u8, n: u64, out: &mut Vec<u8>) {
+    let m = major << 5;
+    if n < 24 {
+        out.push(m | n as u8)
+    } else if n <= 255 {
+        out.extend_from_slice(&[m | 24, n as u8])
+    } else if n <= 65535 {
+        out.push(m | 25);
+        out.extend_from_slice(&(n as u16).to_be_bytes())
+    } else if n <= u32::MAX as u64 {
+        out.push(m | 26);
+        out.extend_from_slice(&(n as u32).to_be_bytes())
+    } else {
+        out.push(m | 27);
+        out.extend_from_slice(&n.to_be_bytes())
+    }
+}
+fn encode_value(v: &Value, o: &mut Vec<u8>, depth: usize) -> Result<()> {
+    if depth > 8 || o.len() >= MAX_RECORD {
+        return Err(Error::TooLarge);
+    }
+    match v {
+        Value::U(n) => {
+            if *n > MAX_COUNTER {
+                return Err(Error::Protocol);
+            }
+            head(0, *n, o)
+        }
+        Value::B(b) => {
+            if b.len() > MAX_RECORD.saturating_sub(o.len()) {
+                return Err(Error::TooLarge);
+            }
+            head(2, b.len() as u64, o);
+            o.extend_from_slice(b)
+        }
+        Value::T(s) => {
+            if s.len() > 1024 || s.len() > MAX_RECORD.saturating_sub(o.len()) {
+                return Err(Error::TooLarge);
+            }
+            head(3, s.len() as u64, o);
+            o.extend_from_slice(s.as_bytes())
+        }
+        Value::A(a) => {
+            if a.len() > 32 {
+                return Err(Error::TooLarge);
+            }
+            head(4, a.len() as u64, o);
+            for v in a {
+                encode_value(v, o, depth + 1)?
+            }
+        }
+        Value::Bool(b) => o.push(if *b { 0xf5 } else { 0xf4 }),
+        Value::Null => o.push(0xf6),
+    }
+    if o.len() > MAX_RECORD {
+        Err(Error::TooLarge)
+    } else {
+        Ok(())
+    }
+}
+fn take<'a>(b: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
+    let end = at.checked_add(n).ok_or(Error::TooLarge)?;
+    let s = b.get(*at..end).ok_or(Error::Protocol)?;
+    *at = end;
+    Ok(s)
+}
+fn decode_value(b: &[u8], at: &mut usize, depth: usize) -> Result<Value> {
+    if depth > 8 {
+        return Err(Error::TooLarge);
+    }
+    let h = take(b, at, 1)?[0];
+    let major = h >> 5;
+    let ai = h & 31;
+    if major == 7 {
+        return match ai {
+            20 => Ok(Value::Bool(false)),
+            21 => Ok(Value::Bool(true)),
+            22 => Ok(Value::Null),
+            _ => Err(Error::Protocol),
+        };
+    }
+    let n = match ai {
+        0..=23 => ai as u64,
+        24..=27 => {
+            let size = 1usize << (ai - 24);
+            let raw = take(b, at, size)?;
+            let n = raw.iter().fold(0u64, |a, x| (a << 8) | *x as u64);
+            let min = match size {
+                1 => 24,
+                2 => 256,
+                4 => 65536,
+                _ => 1u64 << 32,
+            };
+            if n < min {
+                return Err(Error::Protocol);
+            }
+            n
+        }
+        _ => return Err(Error::Protocol),
+    };
+    if n > MAX_COUNTER {
+        return Err(Error::TooLarge);
+    }
+    match major {
+        0 => Ok(Value::U(n)),
+        2 => {
+            if n > MAX_RECORD as u64 {
+                return Err(Error::TooLarge);
+            }
+            Ok(Value::B(Bytes::copy_from_slice(take(b, at, n as usize)?)))
+        }
+        3 => {
+            if n > 1024 {
+                return Err(Error::TooLarge);
+            }
+            Ok(Value::T(
+                std::str::from_utf8(take(b, at, n as usize)?)
+                    .map_err(|_| Error::Protocol)?
+                    .to_owned(),
+            ))
+        }
+        4 => {
+            if n > 32 {
+                return Err(Error::TooLarge);
+            }
+            let mut a = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                a.push(decode_value(b, at, depth + 1)?)
+            }
+            Ok(Value::A(a))
+        }
+        _ => Err(Error::Protocol),
+    }
+}
+pub fn put_varint(n: u64, o: &mut Vec<u8>) -> Result<()> {
+    match n {
+        0..=63 => o.push(n as u8),
+        64..=16383 => o.extend_from_slice(&((n as u16) | 0x4000).to_be_bytes()),
+        16384..=1073741823 => o.extend_from_slice(&((n as u32) | 0x80000000).to_be_bytes()),
+        _ if n <= MAX_COUNTER => o.extend_from_slice(&(n | 0xc000000000000000).to_be_bytes()),
+        _ => return Err(Error::TooLarge),
+    }
+    Ok(())
+}
+pub fn get_varint(b: &[u8]) -> Result<Option<(u64, usize)>> {
+    let Some(first) = b.first() else {
+        return Ok(None);
+    };
+    let len = 1usize << (first >> 6);
+    if b.len() < len {
+        return Ok(None);
+    }
+    let n = b[1..len]
+        .iter()
+        .fold((first & 63) as u64, |a, x| (a << 8) | *x as u64);
+    let min = match len {
+        1 => 0,
+        2 => 64,
+        4 => 16384,
+        _ => 1073741824,
+    };
+    if n < min {
+        return Err(Error::Protocol);
+    }
+    Ok(Some((n, len)))
+}
+#[derive(Default)]
+pub struct Decoder {
+    buffer: BytesMut,
+    initial_limit: Option<usize>,
+}
+impl Decoder {
+    pub fn opening() -> Self {
+        Self {
+            buffer: BytesMut::new(),
+            initial_limit: Some(crate::MAX_OPEN),
+        }
+    }
+    pub fn push(&mut self, b: &[u8]) -> Result<()> {
+        if self.buffer.len() + b.len() > 2 * MAX_RECORD + 16 {
+            return Err(Error::TooLarge);
+        }
+        self.buffer.extend_from_slice(b);
+        Ok(())
+    }
+    pub fn next_frame(&mut self) -> Result<Option<Frame>> {
+        let Some((n, prefix)) = get_varint(&self.buffer)? else {
+            return Ok(None);
+        };
+        if n == 0 || n > self.initial_limit.unwrap_or(MAX_RECORD) as u64 {
+            return Err(Error::TooLarge);
+        }
+        let n = n as usize;
+        if self.buffer.len() < prefix + n {
+            return Ok(None);
+        }
+        self.buffer.advance(prefix);
+        let b = self.buffer.split_to(n);
+        self.initial_limit = None;
+        Frame::decode(&b).map(Some)
+    }
+    pub fn finish(&self) -> Result<()> {
+        if self.buffer.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::Protocol)
+        }
+    }
+}

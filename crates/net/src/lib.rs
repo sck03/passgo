@@ -1,0 +1,189 @@
+//! Bounded IP-packet ingress; route, DNS and protocol decisions remain in passgo-core.
+mod packet;
+mod udp;
+use bytes::Bytes;
+use futures_util::{SinkExt, StreamExt};
+use passgo_core::{
+    client::{Client, FlowOptions},
+    config::TunConfig,
+    dns,
+};
+use passgo_protocol::Target;
+use std::{io, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::{Semaphore, mpsc},
+};
+use tokio_util::sync::CancellationToken;
+
+/// Platform VPN extensions can feed these bounded channels without embedding a second core.
+pub struct PacketPort {
+    pub input: mpsc::Sender<Vec<u8>>,
+    pub output: mpsc::Receiver<Vec<u8>>,
+}
+pub struct PacketRunner {
+    input: mpsc::Receiver<Vec<u8>>,
+    output: mpsc::Sender<Vec<u8>>,
+}
+pub fn packet_port() -> (PacketPort, PacketRunner) {
+    let (tx, input) = mpsc::channel(64);
+    let (output, rx) = mpsc::channel(64);
+    (
+        PacketPort {
+            input: tx,
+            output: rx,
+        },
+        PacketRunner { input, output },
+    )
+}
+impl PacketRunner {
+    pub async fn run(
+        mut self,
+        client: Arc<Client>,
+        mtu: usize,
+        hijack_dns: bool,
+        cancel: CancellationToken,
+    ) -> io::Result<()> {
+        if !(1280..=9000).contains(&mtu) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
+            .enable_tcp(true)
+            .enable_udp(true)
+            .enable_icmp(false)
+            .mtu(mtu)
+            .stack_buffer_size(64)
+            .tcp_buffer_size(64)
+            .udp_buffer_size(64)
+            .tcp_recv_buffer_size(65536)
+            .tcp_send_buffer_size(65536)
+            .build()?;
+        let (mut stack_tx, mut stack_rx) = stack.split();
+        let mut tasks = tokio::task::JoinSet::<io::Result<()>>::new();
+        tasks.spawn(runner.ok_or(io::ErrorKind::Unsupported)?);
+        tasks.spawn(async move {
+            while let Some(p) = self.input.recv().await {
+                if packet::valid(&p, mtu) {
+                    stack_tx.send(p).await?;
+                }
+            }
+            Ok(())
+        });
+        tasks.spawn(async move {
+            while let Some(p) = stack_rx.next().await {
+                self.output
+                    .send(p?)
+                    .await
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+            Ok(())
+        });
+        let c = client.clone();
+        let mut listener = tcp.ok_or(io::ErrorKind::Unsupported)?;
+        tasks.spawn(async move{
+            let slots=Arc::new(Semaphore::new(64));let mut flows=tokio::task::JoinSet::new();
+            loop{tokio::select!{
+                Some(_)=flows.join_next(),if !flows.is_empty()=>{},
+                connection=listener.next()=>{let Some((mut stream,_source,target))=connection else{return Ok(())};let Ok(permit)=slots.clone().try_acquire_owned()else{continue};let c=c.clone();
+                    flows.spawn(async move{let _permit=permit;if hijack_dns&&target.port()==53{
+                        let _=tokio::time::timeout(Duration::from_secs(30),async{
+                            loop {let len=stream.read_u16().await? as usize;if len>4096{return Err::<(),_>(io::Error::from(io::ErrorKind::InvalidData));}
+                                let mut query=vec![0;len];stream.read_exact(&mut query).await?;
+                                let answer=dns::resolve_query(c.clone(),query.into(),true).await.map_err(io::Error::other)?;
+                                stream.write_u16(answer.len() as u16).await?;stream.write_all(&answer).await?;
+                            }
+                        }).await;
+                    }else if let Ok(target)=Target::new(target.ip().to_string(),target.port())&& let Ok(flow)=c.open_tcp(target,FlowOptions::tcp()).await{let _=flow.forward_io(Box::new(stream)).await;}});
+                }
+            }}
+        });
+        tasks.spawn(udp::forward(
+            udp.ok_or(io::ErrorKind::Unsupported)?,
+            client,
+            hijack_dns,
+        ));
+        let result = tokio::select! {_=cancel.cancelled()=>Ok(()),done=tasks.join_next()=>match done{Some(Ok(r))=>r,Some(Err(e))=>Err(io::Error::other(e)),None=>Ok(())}};
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+        result
+    }
+}
+
+/// Creates only the named adapter and its interface addresses. Host routes and DNS
+/// settings belong to the platform supervisor; callers must exclude node endpoints.
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
+pub async fn serve(
+    client: Arc<Client>,
+    config: TunConfig,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    config.validate().map_err(io::Error::other)?;
+    let mut builder = tun_rs::DeviceBuilder::new()
+        .name(&config.name)
+        .mtu(config.mtu)
+        .ipv4(config.ipv4.addr(), config.ipv4.prefix_len(), None);
+    if let Some(v6) = config.ipv6 {
+        builder = builder.ipv6(v6.addr(), v6.prefix_len());
+    }
+    #[cfg(windows)]
+    {
+        let dll = config.wintun_dll.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "TUN requires an explicit Wintun DLL path",
+            )
+        })?;
+        if !dll.is_absolute() || !dll.is_file() {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        builder = builder
+            .wintun_file(dll.to_string_lossy().into_owned())
+            .ring_capacity(1 << 20)
+            .with(|b| {
+                b.reuse_dev(false).persist(false);
+            });
+    }
+    #[cfg(target_os = "macos")]
+    {
+        builder = builder.with(|b| {
+            b.reuse_dev(false).persist(false).associate_route(false);
+        });
+    }
+    let device = Arc::new(builder.build_async()?);
+    let (port, runner) = packet_port();
+    let mut output = port.output;
+    let input = port.input;
+    let mut tasks = tokio::task::JoinSet::new();
+    let d = device.clone();
+    let mtu = config.mtu as usize;
+    tasks.spawn(async move {
+        let mut b = vec![0; mtu + 1];
+        loop {
+            let n = d.recv(&mut b).await?;
+            if n <= mtu {
+                input
+                    .send(b[..n].to_vec())
+                    .await
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+            }
+        }
+    });
+    tasks.spawn(async move {
+        while let Some(p) = output.recv().await {
+            device.send(&p).await?;
+        }
+        Ok::<_, io::Error>(())
+    });
+    tasks.spawn(runner.run(client, mtu, config.dns_hijack, cancel.clone()));
+    let result = tokio::select! {_=cancel.cancelled()=>Ok(()),done=tasks.join_next()=>match done{Some(Ok(r))=>r,Some(Err(e))=>Err(io::Error::other(e)),None=>Ok(())}};
+    tasks.abort_all();
+    while tasks.join_next().await.is_some() {}
+    result
+}
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+pub async fn serve(_: Arc<Client>, _: TunConfig, _: CancellationToken) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "use packet_port from the platform VPN extension",
+    ))
+}

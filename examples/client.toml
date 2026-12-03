@@ -1,0 +1,67 @@
+# Replace node.example and its credential variable before use.
+listen = ["127.0.0.1:1080", "[::1]:1080"]
+protocols = ["anchor", "quota", "folio"]
+carriers = ["h3", "h2"]
+family = "auto"
+node_strategy = "fallback"
+protocol_strategy = "fallback"
+upload_bytes_per_second = 2500000
+adaptive_upload = false # opt-in bulk backoff; no background speed tests
+control = '\\.\pipe\passgo-control'
+
+# To select the lowest-latency node, set node_strategy = "urltest" above.
+# protocol_strategy also accepts urltest. Choose each group's policy independently.
+# Uncomment and replace the URL with your own reachable endpoint returning 2xx to HEAD.
+# [url_test]
+# url = "https://health.example/check"
+# interval_secs = 180 # reuse on demand, 10..86400 seconds
+# tolerance_ms = 50  # keep the selected member within this margin, 0..5000
+
+[[nodes]]
+name = "Primary"
+host = "node.example"
+port = 443
+server_name = "node.example"
+token_env = "PASSGO_NODE_TOKEN"
+# ca_file = "../.local/certs/server.pem" # private CA only; public CA roots are the default
+
+[[rules]]
+name = "local-services"
+action = "direct"
+cidrs = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"]
+
+# Optional rule requirements (all matching happens before the business OPEN):
+# [[rules]]
+# name = "backup"
+# action = "proxy"
+# domains = ["backup.example"]
+# [rules.requirements]
+# class = "bulk" # bulk / normal / interactive
+# resumable = true # Anchor; mutually exclusive with repair / UDP queue limit
+# repair = true # Folio + H3 datagrams; use instead of resumable
+# native_udp = true
+# udp_queue_ms = 100 # Quota UDP only; use instead of resumable / repair
+
+[dns]
+listen = "127.0.0.1:1053"
+direct_resolver = "192.168.1.1:53" # replace with your actual local resolver
+proxy_resolver = "1.1.1.1:53"
+fake_ip = true
+cache_capacity = 0 # opt-in positive DNS cache, 0..512; independent of FakeIP
+fake_ip_store = "../.local/state/fakeip.db"
+real_ip_domains = ["stun.game.example"]
+real_ip_suffixes = ["voice.example", "game.example"]
+
+[[dns.rules]]
+suffixes = ["voice.example", "game.example"]
+answer = "real-ip"
+resolver = "proxy"
+
+# Optional TUN: requires platform permissions and externally managed routes.
+# [tun]
+# name = "passgo-tun"
+# ipv4 = "198.19.255.1/30"
+# ipv6 = "fd00:7061:7373:1::1/126"
+# mtu = 1500
+# dns_hijack = true
+# wintun_dll = "../.local/drivers/wintun.dll"

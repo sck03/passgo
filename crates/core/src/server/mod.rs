@@ -1,0 +1,425 @@
+mod flows;
+use crate::{
+    budget::Budget,
+    config::ServerConfig,
+    policy::Policy,
+    session::{self, Link},
+    *,
+};
+use bytes::Bytes;
+use passgo_protocol::{Kind, Protocol, wire::Frame};
+use passgo_transport::{Gateway, Identity, Incoming, Stream};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{Arc, Mutex, RwLock},
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{Semaphore, mpsc};
+use tokio_util::sync::CancellationToken;
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Capabilities {
+    pub instance: String,
+    pub generation: u64,
+    pub protocols: Vec<Protocol>,
+    pub tcp: bool,
+    pub udp: bool,
+    pub anchor_attach: bool,
+    pub folio_repair: bool,
+}
+struct DeviceState {
+    hash: [u8; 32],
+    identity: Identity,
+    slots: Arc<Semaphore>,
+}
+pub(super) enum LeaseCommand {
+    Attach { stream: Stream, frame: Frame },
+    Status { stream: Stream },
+}
+struct Lease {
+    device: String,
+    tx: mpsc::Sender<LeaseCommand>,
+}
+pub struct Server {
+    config: RwLock<ServerConfig>,
+    devices: RwLock<HashMap<String, Arc<DeviceState>>>,
+    pub policy: Arc<Policy>,
+    budget: Arc<Budget>,
+    leases: Mutex<HashMap<[u8; 32], Lease>>,
+    slots: Arc<Semaphore>,
+    instance: String,
+    generation: std::sync::atomic::AtomicU64,
+}
+pub struct RunningServer {
+    pub server: Arc<Server>,
+    pub addresses: Vec<SocketAddr>,
+    cancel: CancellationToken,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+impl RunningServer {
+    pub async fn shutdown(mut self) {
+        self.cancel.cancel();
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
+    }
+}
+impl Drop for RunningServer {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+fn device(d: &config::Device) -> Result<Arc<DeviceState>> {
+    let hash = hex::decode(&d.token_sha256)
+        .map_err(|_| Error::Config("invalid token hash"))?
+        .try_into()
+        .map_err(|_| Error::Config("invalid token hash"))?;
+    Ok(Arc::new(DeviceState {
+        hash,
+        identity: Identity {
+            id: d.id.clone(),
+            cancel: CancellationToken::new(),
+        },
+        slots: Arc::new(Semaphore::new(8)),
+    }))
+}
+impl Server {
+    pub async fn start(config: ServerConfig) -> Result<RunningServer> {
+        config.validate()?;
+        let policy = Policy::new(config.egress.clone())?;
+        let mut devices = HashMap::new();
+        for d in &config.devices {
+            devices.insert(d.id.clone(), device(d)?);
+        }
+        let cert = tokio::fs::read(&config.certificate).await?;
+        let key = tokio::fs::read(&config.private_key).await?;
+        let h2tls = passgo_transport::tls::server(&cert, &key, b"h2")?;
+        let h3tls = passgo_transport::tls::server(&cert, &key, b"h3")?;
+        let mut listeners = Vec::new();
+        let mut addresses = Vec::new();
+        for addr in &config.listen {
+            // Ephemeral TCP and UDP ports are allocated independently. Retry an
+            // occupied UDP port only when the user explicitly requested port 0.
+            let mut attempts = 0;
+            let (tcp, quic, actual) = loop {
+                let tcp = passgo_transport::tcp_listener(*addr)?;
+                let actual = tcp.local_addr()?;
+                match passgo_transport::h3_endpoint(actual, h3tls.clone()) {
+                    Ok(quic) => break (tcp, quic, actual),
+                    Err(passgo_transport::Error::Io(e))
+                        if addr.port() == 0
+                            && e.kind() == std::io::ErrorKind::AddrInUse
+                            && attempts < 16 =>
+                    {
+                        attempts += 1;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            };
+            addresses.push(actual);
+            listeners.push((tcp, quic));
+        }
+        let server = Arc::new(Self {
+            budget: Budget::new(config.upload_bytes_per_second),
+            config: RwLock::new(config.clone()),
+            devices: RwLock::new(devices),
+            policy,
+            leases: Mutex::new(HashMap::new()),
+            slots: Arc::new(Semaphore::new(64)),
+            instance: hex::encode(rand::random::<[u8; 16]>()),
+            generation: std::sync::atomic::AtomicU64::new(1),
+        });
+        let (incoming, mut rx) = mpsc::channel(32);
+        let auth = server.clone();
+        let caps = server.clone();
+        let gateway = Gateway {
+            authenticate: Arc::new(move |token| auth.authenticate(token)),
+            capabilities: Arc::new(move |_| {
+                serde_json::to_vec(&caps.capabilities())
+                    .map(Bytes::from)
+                    .unwrap_or_default()
+            }),
+            incoming,
+            path: config.path,
+        };
+        let cancel = CancellationToken::new();
+        let mut tasks = Vec::new();
+        for (tcp, quic) in listeners {
+            let g = gateway.clone();
+            let tls = h2tls.clone();
+            let c = cancel.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = passgo_transport::serve_h2(tcp, tls, g, c).await;
+            }));
+            let g = gateway.clone();
+            let c = cancel.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = passgo_transport::serve_h3(quic, g, c).await;
+            }));
+        }
+        let s = server.clone();
+        let c = cancel.clone();
+        tasks.push(tokio::spawn(async move {
+            let handshakes = Arc::new(Semaphore::new(64));
+            let mut requests = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = c.cancelled() => break,
+                    Some(_) = requests.join_next(), if !requests.is_empty() => {},
+                    request = rx.recv() => {
+                        let Some(request) = request else { break };
+                        let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
+                        let s = s.clone();
+                        let c = c.clone();
+                        requests.spawn(async move {
+                            tokio::select! {
+                                biased;
+                                _ = c.cancelled() => {},
+                                _ = s.handle(request, permit) => {},
+                            }
+                        });
+                    }
+                }
+            }
+            requests.abort_all();
+            while requests.join_next().await.is_some() {}
+        }));
+        Ok(RunningServer {
+            server,
+            addresses,
+            cancel,
+            tasks,
+        })
+    }
+    fn authenticate(&self, token: &str) -> Option<Identity> {
+        let raw = hex::decode(token).ok()?;
+        if raw.len() != 32 {
+            return None;
+        }
+        let hash: [u8; 32] = Sha256::digest(&raw).into();
+        let devices = self.devices.read().ok()?;
+        let mut found = None;
+        for d in devices.values() {
+            if bool::from(d.hash.ct_eq(&hash)) && !d.identity.cancel.is_cancelled() {
+                found = Some(d.identity.clone())
+            }
+        }
+        found
+    }
+    pub fn capabilities(&self) -> Capabilities {
+        let protocols = self
+            .config
+            .read()
+            .map(|c| c.protocols.clone())
+            .unwrap_or_default();
+        Capabilities {
+            instance: self.instance.clone(),
+            generation: self.generation.load(std::sync::atomic::Ordering::Acquire),
+            anchor_attach: protocols.contains(&Protocol::Anchor),
+            folio_repair: protocols.contains(&Protocol::Folio),
+            protocols,
+            tcp: true,
+            udp: true,
+        }
+    }
+    pub fn reload(&self, config: ServerConfig) -> Result<()> {
+        config.validate()?;
+        let old = self.config.read().map_err(|_| Error::Cancelled)?;
+        if config.listen != old.listen
+            || config.certificate != old.certificate
+            || config.private_key != old.private_key
+            || config.path != old.path
+        {
+            return Err(Error::Config("listener/TLS/path changes require restart"));
+        }
+        drop(old);
+        let mut new = HashMap::new();
+        {
+            let old = self.devices.read().map_err(|_| Error::Cancelled)?;
+            for d in &config.devices {
+                let fresh = device(d)?;
+                new.insert(
+                    d.id.clone(),
+                    old.get(&d.id)
+                        .filter(|v| v.hash == fresh.hash)
+                        .cloned()
+                        .unwrap_or(fresh),
+                );
+            }
+        }
+        self.policy.reload(config.egress.clone())?;
+        let mut devices = self.devices.write().map_err(|_| Error::Cancelled)?;
+        for (id, d) in devices.iter() {
+            if new.get(id).is_none_or(|v| v.hash != d.hash) {
+                d.identity.cancel.cancel();
+            }
+        }
+        *devices = new;
+        self.budget.set_rate(config.upload_bytes_per_second);
+        *self.config.write().map_err(|_| Error::Cancelled)? = config;
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+    async fn handle(self: Arc<Self>, request: Incoming, permit: tokio::sync::OwnedSemaphorePermit) {
+        // Cancellation owns the entire request, including dial and detached Anchor leases.
+        // A revoked transport must not keep its target socket alive for the lease timeout.
+        let revoked = request.identity.cancel.clone();
+        tokio::select! {
+            biased;
+            _ = revoked.cancelled() => {},
+            _ = self.handle_authorized(request, permit) => {},
+        }
+    }
+    async fn reject(&self, request: &Incoming, reason: passgo_protocol::Error) {
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            session::send_control(
+                &request.stream,
+                &self.budget,
+                Arc::from(request.identity.id.as_str()),
+                &Frame::failure(request.protocol, reason),
+            )
+            .await?;
+            request.stream.finish().await?;
+            Result::<()>::Ok(())
+        })
+        .await;
+    }
+    async fn handle_authorized(
+        self: Arc<Self>,
+        mut request: Incoming,
+        permit: tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let result = tokio::time::timeout(Duration::from_secs(5), request.stream.recv()).await;
+        let frame = match result {
+            Ok(Ok(event)) if !event.native => event.frame,
+            _ => return,
+        };
+        if frame.protocol != request.protocol {
+            return;
+        }
+        if request.protocol == Protocol::Anchor && (frame.op == "ATTACH" || frame.op == "STATUS") {
+            let lease = frame
+                .data(1)
+                .ok()
+                .and_then(|b| <[u8; 32]>::try_from(b.as_ref()).ok());
+            let tx = lease.and_then(|key| {
+                self.leases.lock().ok().and_then(|m| {
+                    m.get(&key)
+                        .filter(|l| l.device == request.identity.id)
+                        .map(|l| l.tx.clone())
+                })
+            });
+            if frame.uint(0) != Ok(1) || tx.is_none() {
+                self.reject(&request, passgo_protocol::Error::Expired).await;
+                return;
+            }
+            if let Some(tx) = tx {
+                let command = if frame.op == "STATUS" {
+                    LeaseCommand::Status {
+                        stream: request.stream,
+                    }
+                } else {
+                    LeaseCommand::Attach {
+                        stream: request.stream,
+                        frame,
+                    }
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(command)).await;
+            }
+            return;
+        }
+        let enabled = self.capabilities().protocols.contains(&request.protocol);
+        let negotiation = if enabled {
+            session::negotiate(&frame, &request.stream)
+        } else {
+            Err(passgo_protocol::Error::Capability.into())
+        };
+        let (target, mut n) = match negotiation {
+            Ok(n) => n,
+            Err(e) => {
+                self.reject(&request, session::reason(&e)).await;
+                return;
+            }
+        };
+        let device = self
+            .devices
+            .read()
+            .ok()
+            .and_then(|m| m.get(&request.identity.id).cloned());
+        let Some(device) = device else { return };
+        n.budget_owner = Arc::from(request.identity.id.as_str());
+        let permits = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .ok()
+            .zip(device.slots.clone().try_acquire_owned().ok());
+        let Some(_permits) = permits else {
+            self.reject(&request, passgo_protocol::Error::Limit).await;
+            return;
+        };
+        // Business slots take over before DNS/dial. Keep the independent opening
+        // pool available to STATUS/ATTACH even when all 64 business slots are full.
+        drop(permit);
+        let socket = match n.kind {
+            Kind::Tcp => self.policy.tcp(&target).await.map(flows::Socket::Tcp),
+            Kind::Udp => self.policy.udp(&target).await.map(flows::Socket::Udp),
+        };
+        let socket = match socket {
+            Ok(s) => s,
+            Err(e) => {
+                self.reject(&request, session::reason(&e)).await;
+                return;
+            }
+        };
+        let (tx, rx) = mpsc::channel(1);
+        let key = if n.p == Protocol::Anchor {
+            let key = rand::random::<[u8; 32]>();
+            n.lease = Some(key);
+            if let Ok(mut leases) = self.leases.lock() {
+                leases.insert(
+                    key,
+                    Lease {
+                        device: request.identity.id.clone(),
+                        tx,
+                    },
+                );
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let _lease = LeaseGuard {
+            server: self.clone(),
+            key,
+        };
+        let link = Link {
+            stream: request.stream,
+            n,
+            budget: self.budget.clone(),
+        };
+        if link.send(&session::ok_frame(&link.n)).await.is_err() {
+            return;
+        }
+        link.stream.activate_datagrams();
+        let _ = flows::run(socket, link, rx, self.policy.clone()).await;
+    }
+}
+struct LeaseGuard {
+    server: Arc<Server>,
+    key: Option<[u8; 32]>,
+}
+impl Drop for LeaseGuard {
+    fn drop(&mut self) {
+        if let Some(key) = self.key
+            && let Ok(mut leases) = self.server.leases.lock()
+        {
+            leases.remove(&key);
+        }
+    }
+}

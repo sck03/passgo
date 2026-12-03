@@ -1,0 +1,166 @@
+#!/bin/sh
+# procd owns lifecycle; this process owns only its tagged routing state.
+set -eu
+umask 077
+CORE=/usr/bin/passgo
+CONFIG=/etc/passgo/client.toml
+STATE=/var/run/passgo-owned
+TABLE=20391
+PREF=12010
+MARK=0x39000000/0xff000000
+ENDPOINT=/var/run/passgo/control.sock
+. /usr/share/libubox/jshn.sh
+
+digest() { sha256sum "$CONFIG" /etc/config/passgo | sha256sum | cut -d ' ' -f 1; }
+secrets() { [ ! -f /etc/passgo/environment ] || { set -a; . /etc/passgo/environment; set +a; }; }
+owner() {
+    [ -f "$STATE/owner" ] || return 1
+    tag=$(cat "$STATE/owner")
+    [ "${#tag}" = 39 ] && printf '%s' "$tag" | grep -Eq '^passgo-[0-9a-f]{32}$'
+}
+owned_table() { nft list table inet passgo_capture 2>/dev/null | grep -Fq "comment \"$tag\""; }
+clear_network() {
+    owner || return 0
+    if nft list table inet passgo_capture >/dev/null 2>&1; then
+        owned_table || return 1
+        nft delete table inet passgo_capture
+    fi
+    tun=$(cat "$STATE/tun")
+    case "$tun" in ''|*[!A-Za-z0-9-]*) return 1 ;; esac
+    for family in 4 6; do
+        ip -"$family" rule del priority "$PREF" fwmark "$MARK" lookup "$TABLE" protocol 242 2>/dev/null || true
+        ip -"$family" route del table "$TABLE" default dev "$tun" proto 242 2>/dev/null || true
+    done
+    nft -a list chain inet fw4 forward 2>/dev/null | grep -F "comment \"$tag\"" | sed -n 's/.*# handle \([0-9]*\).*/\1/p' | while read -r handle; do
+        nft delete rule inet fw4 forward handle "$handle"
+    done
+}
+stop_child() {
+    [ -f "$STATE/child" ] || return 0
+    read -r pid birth < "$STATE/child"
+    case "$pid:$birth" in *[!0-9:]*|:) return 1 ;; esac
+    if [ -r "/proc/$pid/stat" ] && [ "$(awk '{print $22}' "/proc/$pid/stat")" = "$birth" ] && [ "$(readlink "/proc/$pid/exe")" = "$CORE" ]; then
+        kill "$pid" 2>/dev/null || true
+    fi
+    rm -f "$STATE/child"
+}
+recover() {
+    owner || return 0
+    clear_network || { logger -t passgo 'Recovery conflict; owned state retained'; return 1; }
+    stop_child
+    if [ ! -f "$STATE/stop" ] && [ "$(cat "$STATE/phase" 2>/dev/null || true)" = active ] && [ "$(cat "$STATE/failure")" = block ]; then
+        nft -f "$STATE/blocked.nft"
+        echo blocked > "$STATE/phase"
+    else
+        echo stopped > "$STATE/phase"
+        rm -f "$STATE/owner"
+    fi
+}
+prepare() {
+    . /etc/openwrt_release
+    case "$DISTRIB_RELEASE" in 25.12*|2[6-9].*|[3-9][0-9].*) ;; *) echo 'OpenWrt 25.12 or newer required' >&2; return 1 ;; esac
+    secrets
+    "$CORE" check client --config "$CONFIG" >/dev/null
+    "$CORE" network-plan --config "$CONFIG" > "$1/network.json"
+    ubus call uci get '{"config":"passgo"}' > "$1/settings.json"
+    "$CORE" router-plan --network "$1/network.json" --settings "$1/settings.json" --owner "$2" > "$1/plan.json"
+    jsonfilter -i "$1/plan.json" -e '@.nft' > "$1/active.nft"
+    jsonfilter -i "$1/plan.json" -e '@.blocked_nft' > "$1/blocked.nft"
+    for lan in $(jsonfilter -i "$1/plan.json" -e '@.interfaces[*]'); do ip link show dev "$lan" >/dev/null; done
+}
+restore_confirmed() {
+    if [ -f /etc/passgo/confirmed.uci ] && [ -f /etc/passgo/confirmed.toml ]; then
+        cp /etc/passgo/confirmed.uci /etc/config/passgo
+        cp /etc/passgo/confirmed.toml "$CONFIG"
+    else
+        uci set passgo.main.enabled=0
+        uci commit passgo
+    fi
+}
+case "${1:-}" in
+validate)
+    tmp=$(mktemp -d /var/run/passgo-validate.XXXXXX)
+    trap 'rm -f "$tmp/network.json" "$tmp/settings.json" "$tmp/plan.json" "$tmp/active.nft" "$tmp/blocked.nft"; rmdir "$tmp"' EXIT
+    prepare "$tmp" passgo-00000000000000000000000000000000
+    # nft check runs separately during installation tests and before capture.
+    exit 0 ;;
+confirm)
+    owner && [ "$(cat "$STATE/phase")" = active ] || exit 1
+    [ "$(digest)" = "$(cat "$STATE/digest")" ] || exit 1
+    [ "$(date +%s)" -lt "$(cat "$STATE/deadline")" ] || [ -f "$STATE/confirmed" ] || exit 1
+    cp /etc/config/passgo /etc/passgo/confirmed.uci.new
+    cp "$CONFIG" /etc/passgo/confirmed.toml.new
+    cp "$STATE/digest" /etc/passgo/confirmed.new
+    mv /etc/passgo/confirmed.uci.new /etc/passgo/confirmed.uci
+    mv /etc/passgo/confirmed.toml.new /etc/passgo/confirmed.toml
+    mv /etc/passgo/confirmed.new /etc/passgo/confirmed
+    : > "$STATE/confirmed"
+    exit 0 ;;
+run|watch|recover) ;;
+*) exit 2 ;;
+esac
+[ ! -L "$STATE" ] || exit 1
+mkdir -p "$STATE" /var/run/passgo /etc/passgo
+chmod 700 "$STATE" /var/run/passgo /etc/passgo
+exec 9>/var/run/passgo-supervisor.lock
+if [ "$1" = watch ]; then flock 9; else flock -n 9 || exit 1; fi
+recover
+[ "$1" = run ] || exit 0
+rm -f "$STATE/stop" "$STATE/confirmed"
+tag=passgo-$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+prepare "$STATE" "$tag"
+tun=$(jsonfilter -i "$STATE/plan.json" -e '@.tun')
+for family in 4 6; do
+    [ -z "$(ip -"$family" route show table "$TABLE" 2>/dev/null || true)" ] || exit 1
+    [ -z "$(ip -"$family" rule show priority "$PREF")" ] || exit 1
+done
+! nft list table inet passgo_capture >/dev/null 2>&1 || exit 1
+echo "$tun" > "$STATE/tun"
+jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
+echo starting > "$STATE/phase"
+echo "$tag" > "$STATE/owner.new"
+mv "$STATE/owner.new" "$STATE/owner"
+digest > "$STATE/digest"
+echo "$(( $(date +%s) + 90 ))" > "$STATE/deadline"
+sync "$STATE/owner"
+trap 'recover' EXIT
+trap 'exit 0' INT TERM
+# The watchdog and daemon must not inherit our lock.
+/usr/libexec/passgo-supervisor watch 9>&- &
+"$CORE" client --config "$CONFIG" 9>&- &
+child=$!
+echo "$child $(awk '{print $22}' "/proc/$child/stat")" > "$STATE/child"
+ready=0
+for i in $(seq 1 60); do
+    kill -0 "$child" 2>/dev/null || exit 1
+    if ip link show dev "$tun" >/dev/null 2>&1 && "$CORE" control --endpoint "$ENDPOINT" status >/dev/null 2>&1; then ready=1; break; fi
+    sleep 1
+done
+[ "$ready" = 1 ] || exit 1
+nft -c -f "$STATE/active.nft"
+for family in 4 6; do
+    ip -"$family" route add table "$TABLE" default dev "$tun" proto 242
+    ip -"$family" rule add priority "$PREF" fwmark "$MARK" lookup "$TABLE" protocol 242
+done
+nft insert rule inet fw4 forward meta mark '&' 0xff000000 '==' 0x39000000 oifname "$tun" accept comment "$tag"
+nft insert rule inet fw4 forward iifname "$tun" ct state established,related accept comment "$tag"
+nft -f "$STATE/active.nft"
+echo active > "$STATE/phase"
+if [ "$(cat /etc/passgo/confirmed 2>/dev/null || true)" = "$(cat "$STATE/digest")" ]; then : > "$STATE/confirmed"; fi
+while kill -0 "$child" 2>/dev/null; do
+    if [ ! -f "$STATE/confirmed" ] && [ "$(date +%s)" -ge "$(cat "$STATE/deadline")" ]; then
+        : > "$STATE/stop"
+        clear_network
+        stop_child
+        wait "$child" 2>/dev/null || true
+        restore_confirmed
+        logger -t passgo 'Unconfirmed gateway configuration rolled back'
+        exit 0
+    fi
+    state=$("$CORE" control --endpoint "$ENDPOINT" status) || exit 1
+    [ "$(printf '%s' "$state" | jsonfilter -e '@.running')" = true ] || exit 1
+    # fw4 reload can remove our tagged forwarding exceptions: recover and let procd restart.
+    nft list chain inet fw4 forward | grep -Fq "comment \"$tag\"" || exit 1
+    sleep 2
+done
+wait "$child"

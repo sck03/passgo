@@ -1,0 +1,136 @@
+param([switch]$Apply, [switch]$KeepTools)
+$ErrorActionPreference = 'Stop'
+$project = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
+$rootPrefix = $project.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
+
+function SafeTarget([string]$relative) {
+    $candidate = [IO.Path]::GetFullPath((Join-Path $project $relative))
+    if (!$candidate.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Cleanup path escapes workspace: $relative"
+    }
+    if (!(Test-Path -LiteralPath $candidate)) { return $null }
+    $resolved = (Resolve-Path -LiteralPath $candidate).Path
+    if (!$resolved.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Resolved cleanup path escapes workspace: $relative"
+    }
+    $ancestor = Get-Item -LiteralPath $resolved -Force
+    while ($ancestor.FullName -ne $project) {
+        if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked cleanup path: $relative" }
+        $ancestor = if ($ancestor -is [IO.FileInfo]) { $ancestor.Directory } else { $ancestor.Parent }
+    }
+    if ((Get-Item -LiteralPath $resolved -Force).PSIsContainer -and
+        (Get-ChildItem -LiteralPath $resolved -Recurse -Force -Attributes ReparsePoint -ErrorAction Stop | Select-Object -First 1)) {
+        throw "Refusing a cleanup tree containing links: $relative"
+    }
+    return $resolved
+}
+
+# Fixed allowlist: never remove configurations, credentials, source backups,
+# persistent FakeIP journals, current rules, licenses or the data publisher repo.
+$relativeTargets = @(
+    'target/debug', 'target/tooling', 'target/tmp',
+    'target/release/deps', 'target/release/build', 'target/release/incremental',
+    'target/release/.fingerprint', 'target/release/examples',
+    'target/x86_64-unknown-linux-gnu/release/deps',
+    'target/x86_64-unknown-linux-gnu/release/build',
+    'target/x86_64-unknown-linux-gnu/release/incremental',
+    'target/x86_64-unknown-linux-gnu/release/.fingerprint',
+    '.local/pgr-public/target', '.local/pgr-public/.cache',
+    '.local/cache', '.local/research', '.local/tests', '.local/tmp',
+    '.local/smoke', 'scripts/__pycache__', '.local/logs/passgo-ui.bmp',
+    '.local/reports/completion-ui.bmp', '.local/reports/completion-ui.png',
+    '.local/rules/pinned-verification', '.local/rules/release-verification',
+    '.local/rules/cn-uncompressed.pgr', '.local/rules/cn.toml',
+    # Superseded source downloads: native PGR packs and licenses remain in assets.
+    '.local/rules/catalog', '.local/rules/upstream',
+    'target/x86_64-unknown-linux-gnu/release/examples'
+)
+if (!$KeepTools) { $relativeTargets += '.local/tools' }
+foreach ($directory in @('target/release','target/x86_64-unknown-linux-gnu/release')) {
+    $absolute = Join-Path $project $directory
+    if (Test-Path -LiteralPath $absolute) {
+        $relativeTargets += Get-ChildItem -LiteralPath $absolute -File -Force |
+            Where-Object Extension -in @('.d','.rlib','.rmeta','.pdb','.exp','.lib') |
+            ForEach-Object { [IO.Path]::GetRelativePath($project,$_.FullName) }
+    }
+}
+$guardFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+$guardParents = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+foreach ($buildRoot in @('target', '.local/pgr-public/target')) {
+    $dir = SafeTarget $buildRoot
+    if (!$dir) { continue }
+    foreach ($file in (Get-ChildItem -LiteralPath $dir -Recurse -Force -File -Filter '.cargo*lock' |
+            Where-Object Name -in @('.cargo-lock', '.cargo-build-lock', '.cargo-artifact-lock'))) {
+        [void]$guardFiles.Add($file.FullName)
+        for ($parent = $file.Directory; $parent.FullName -ne $project; $parent = $parent.Parent) {
+            [void]$guardParents.Add($parent.FullName)
+        }
+    }
+}
+function PlanTarget([string]$relative) {
+    $absolute = SafeTarget $relative
+    if (!$absolute -or $guardFiles.Contains($absolute)) { return }
+    if ($guardParents.Contains($absolute)) {
+        foreach ($child in (Get-ChildItem -LiteralPath $absolute -Force)) {
+            PlanTarget ([IO.Path]::GetRelativePath($project, $child.FullName))
+        }
+        return
+    }
+    $files = @(Get-ChildItem -LiteralPath $absolute -Recurse -File -Force)
+    [pscustomobject]@{Relative=$relative; Path=$absolute; Bytes=[long](($files | Measure-Object Length -Sum).Sum); Files=$files.Count}
+}
+$plan = @($relativeTargets | ForEach-Object { PlanTarget $_ })
+$plan | Select-Object Relative,Bytes,Files | Format-Table -AutoSize
+$total = [long](($plan | Measure-Object Bytes -Sum).Sum)
+Write-Output "Eligible bytes: $total"
+if (!$Apply) { return }
+$busy = @(Get-CimInstance Win32_Process | Where-Object {
+    ($_.ExecutablePath -and $_.ExecutablePath.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) -or
+    ($_.Name -match '^(cargo|cargo-zigbuild|rustc|rustdoc)\.exe$' -and $_.CommandLine -and
+        $_.CommandLine.Contains($rootPrefix, [StringComparison]::OrdinalIgnoreCase))
+})
+if ($busy.Count) { throw 'A workspace process is running; finish it before cleanup.' }
+# Exclusive opens on the workspace profile locks also cover relative Cargo invocations.
+$leases = [Collections.Generic.List[IDisposable]]::new()
+try {
+    foreach ($file in $guardFiles) {
+        try { $leases.Add([IO.File]::Open($file, 'Open', 'ReadWrite', 'None')) }
+        catch { throw "Workspace build lock is in use: $file" }
+    }
+$report = Join-Path $project '.local/reports/cleanup.json'
+New-Item -ItemType Directory -Force -Path (Split-Path -Parent $report) | Out-Null
+$beforeBytes = [long]((Get-ChildItem -LiteralPath $project -Recurse -File -Force | Measure-Object Length -Sum).Sum)
+$removed = @()
+$failed = @()
+foreach ($item in $plan) {
+    for ($attempt = 0; $attempt -lt 3; $attempt++) {
+        try {
+            $verified = SafeTarget $item.Relative
+            if ($verified) {
+                # Continue across transient directory-removal errors, then verify
+                # the whole tree is gone before declaring this target removed.
+                Remove-Item -LiteralPath $verified -Recurse -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath $verified) { throw "Cleanup target still exists: $($item.Relative)" }
+            }
+            $removed += [pscustomobject]@{path=$item.Relative;bytes=$item.Bytes;files=$item.Files}
+            break
+        } catch {
+            if ($attempt -lt 2) { Start-Sleep -Milliseconds 250 }
+            else { $failed += [pscustomobject]@{path=$item.Relative;error=$_.Exception.Message} }
+        }
+    }
+}
+$afterBytes = [long]((Get-ChildItem -LiteralPath $project -Recurse -File -Force | Measure-Object Length -Sum).Sum)
+[ordered]@{
+    schema=1; timestamp=[DateTimeOffset]::Now.ToString('o');
+    measurement='logical file bytes, not allocated disk blocks';
+    before_bytes=$beforeBytes; after_bytes=$afterBytes;
+    removed_bytes=[long](($removed | Measure-Object bytes -Sum).Sum); removed=$removed; failed=$failed
+} |
+    ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $report -Encoding utf8
+New-Item -ItemType Directory -Force -Path (Join-Path $project '.local/tmp') | Out-Null
+if ($failed.Count) { throw "Some cleanup paths could not be removed; inspect $report and rerun after they are released." }
+Write-Output "Cleanup complete. Evidence: $report"
+} finally {
+    foreach ($lease in $leases) { $lease.Dispose() }
+}

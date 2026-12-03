@@ -1,0 +1,117 @@
+use crate::{Error, Result};
+use passgo_protocol::{Protocol, Target};
+use serde::{Deserialize, Serialize};
+pub mod catalogs;
+pub mod feed;
+mod profile;
+pub mod release;
+pub mod update;
+pub use passgo_rules as ruleset;
+pub use profile::{OutboundMode, Profile, Routing};
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    #[default]
+    Proxy,
+    Direct,
+    Reject,
+}
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub name: String,
+    #[serde(default)]
+    pub domains: Vec<String>,
+    #[serde(default)]
+    pub cidrs: Vec<ipnet::IpNet>,
+    #[serde(default)]
+    pub ports: Vec<u16>,
+    pub action: Action,
+    pub node: Option<String>,
+    pub protocol: Option<Protocol>,
+    pub rule_set: Option<String>,
+    #[serde(default)]
+    pub requirements: Requirements,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Requirements {
+    pub class: Option<passgo_protocol::quota::Class>,
+    #[serde(default)]
+    pub resumable: bool,
+    #[serde(default)]
+    pub repair: bool,
+    #[serde(default)]
+    pub native_udp: bool,
+    #[serde(default)]
+    pub udp_queue_ms: u64,
+}
+impl Requirements {
+    pub(crate) fn apply(&self, options: &mut crate::client::FlowOptions) -> Result<()> {
+        if let Some(class) = self.class {
+            options.class = class;
+        }
+        options.require_resume |= self.resumable;
+        options.require_repair |= self.repair;
+        if options.kind == passgo_protocol::Kind::Udp {
+            if self.native_udp {
+                options
+                    .modes
+                    .retain(|m| *m == passgo_protocol::Mode::NativeDgram);
+            }
+            if self.udp_queue_ms != 0 {
+                options.queue_ms = if options.queue_ms == 0 {
+                    self.udp_queue_ms
+                } else {
+                    options.queue_ms.min(self.udp_queue_ms)
+                };
+            }
+        }
+        options.validate()
+    }
+}
+impl Rule {
+    pub fn validate(&self) -> Result<()> {
+        if self.requirements.udp_queue_ms > 10_000
+            || self.requirements.resumable
+                && (self.requirements.repair || self.requirements.udp_queue_ms != 0)
+            || self.requirements.repair && self.requirements.udp_queue_ms != 0
+        {
+            return Err(Error::Config("incompatible route requirements"));
+        }
+        if self.name.is_empty()
+            || self.name.len() > 64
+            || self.domains.len() > 1024
+            || self.cidrs.len() > 1024
+            || self.ports.len() > 1024
+            || self
+                .domains
+                .iter()
+                .any(|s| crate::dns::rules::canonical_name(s.trim_start_matches('.')).is_err())
+            || self.ports.contains(&0)
+        {
+            return Err(Error::Config("invalid route rule"));
+        }
+        Ok(())
+    }
+    pub fn matches(&self, t: &Target) -> bool {
+        (self.ports.is_empty() || self.ports.contains(&t.port))
+            && (self.domains.is_empty()
+                || self.domains.iter().any(|d| {
+                    let d = d
+                        .trim_start_matches('.')
+                        .trim_end_matches('.')
+                        .to_ascii_lowercase();
+                    t.host == d || t.host.strip_suffix(&d).is_some_and(|s| s.ends_with('.'))
+                }))
+            && (self.cidrs.is_empty()
+                || t.socket().is_some_and(|a| {
+                    self.cidrs
+                        .iter()
+                        .any(|n| n.contains(&a.ip().to_canonical()))
+                }))
+    }
+}
+pub fn decide<'a>(rules: &'a [Rule], target: &Target) -> Option<&'a Rule> {
+    rules.iter().find(|r| r.matches(target))
+}

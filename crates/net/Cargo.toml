@@ -1,0 +1,21 @@
+[package]
+name = "passgo-net"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[dependencies]
+passgo-core.workspace = true
+passgo-protocol.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+bytes.workspace = true
+futures-util = { workspace = true, features = ["sink"] }
+netstack-smoltcp.workspace = true
+tun-rs.workspace = true
+serde.workspace = true
+[lints]
+workspace = true
+[dev-dependencies]
+etherparse = "0.16"
+toml.workspace = true

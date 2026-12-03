@@ -1,0 +1,72 @@
+"""Failure injection only; never edits the test host's network."""
+import json
+from pathlib import Path
+import shutil
+import unittest
+import uuid
+from network_supervisor import Journal
+
+
+class Backend:
+    def __init__(self):
+        self.values = {}
+        self.fail = False
+
+    def read(self, key):
+        return self.values.get(key)
+
+    def write(self, key, value):
+        if value is None:
+            self.values.pop(key, None)
+        else:
+            self.values[key] = value
+        if self.fail:
+            self.fail = False
+            raise OSError('crash after mutation')
+
+
+class Recovery(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(__file__).resolve().parents[1] / '.local/tests' / ('journal-' + uuid.uuid4().hex)
+        self.directory.mkdir(parents=True)
+        self.backend = Backend()
+        self.path = self.directory / 'journal.json'
+        self.journal = Journal(self.path, self.backend)
+
+    def tearDown(self):
+        shutil.rmtree(self.directory)
+
+    def test_recovers_failure_after_os_write_before_ack(self):
+        self.backend.fail = True
+        with self.assertRaises(OSError):
+            self.journal.apply('route', 'owned', True)
+        Journal(self.path, self.backend).recover()
+        self.assertEqual(self.backend.values, {})
+
+    def test_existing_identical_settings_never_become_owned(self):
+        self.backend.values['route'] = 'existing'
+        self.journal.apply('route', 'existing', True)
+        self.journal.recover()
+        self.assertEqual(self.backend.values['route'], 'existing')
+
+    def test_external_change_is_preserved_and_blocks_next_start(self):
+        self.journal.apply('dns', 'ours')
+        self.backend.values['dns'] = 'someone-else'
+        with self.assertRaises(RuntimeError):
+            Journal(self.path, self.backend).recover()
+        self.assertEqual(self.backend.values['dns'], 'someone-else')
+        self.assertEqual(len(json.loads(self.path.read_text())['entries']), 1)
+
+    def test_restore_preexisting_dns_and_partial_rollback_resume(self):
+        self.backend.values['dns'] = 'DHCP'
+        self.journal.apply('route', 'ours', True)
+        self.journal.apply('dns', 'ours')
+        self.backend.fail = True
+        with self.assertRaises(RuntimeError):
+            self.journal.recover()
+        Journal(self.path, self.backend).recover()
+        self.assertEqual(self.backend.values, {'dns': 'DHCP'})
+
+
+if __name__ == '__main__':
+    unittest.main()

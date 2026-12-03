@@ -1,0 +1,336 @@
+//! Narrow C ABI for an OS-owned VPN lifecycle. No routing or protocol state in frontends.
+//! The caller owns all buffers. Handles are generation IDs, never Rust pointers.
+use passgo_control::{Command, Request, Response, VERSION};
+use passgo_core::{client::Client, config::ClientConfig};
+use std::{
+    collections::HashMap,
+    panic::{AssertUnwindSafe, catch_unwind},
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{runtime::Runtime, sync::mpsc};
+use tokio_util::sync::CancellationToken;
+
+const MAX_MESSAGE: usize = 65536;
+const ERROR: isize = -1;
+const BUSY: isize = -2;
+const TOO_SMALL: isize = -3;
+static NEXT: AtomicU64 = AtomicU64::new(1);
+static ENGINE: Mutex<Option<(u64, Arc<Engine>)>> = Mutex::new(None);
+
+struct Engine {
+    runtime: Runtime,
+    client: Arc<Client>,
+    cancel: CancellationToken,
+    input: mpsc::Sender<Vec<u8>>,
+    output: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    mtu: usize,
+    settings: Vec<u8>,
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.client.cancellation().cancel();
+    }
+}
+fn engine(id: u64) -> Option<Arc<Engine>> {
+    ENGINE
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|(key, _)| *key == id)
+        .map(|(_, e)| e.clone())
+}
+fn guarded(f: impl FnOnce() -> isize) -> isize {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or(ERROR)
+}
+// SAFETY: only called after the ABI entry point validates a caller-owned buffer.
+unsafe fn bytes<'a>(data: *const u8, len: usize, max: usize) -> Option<&'a [u8]> {
+    if data.is_null() || len == 0 || len > max {
+        return None;
+    }
+    Some(unsafe { std::slice::from_raw_parts(data, len) })
+}
+unsafe fn copy(data: &[u8], out: *mut u8, capacity: usize) -> isize {
+    if out.is_null() || capacity > MAX_MESSAGE {
+        return ERROR;
+    }
+    if data.len() > capacity {
+        return TOO_SMALL;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), out, data.len()) };
+    data.len() as isize
+}
+
+/// Start exactly one runtime in this process. Returns a positive handle or -1/-2.
+/// Credentials are a bounded JSON object mapping token_env names to 64 hex digits.
+/// # Safety
+/// Both input pointers must be readable for their respective lengths for this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_start(
+    path: *const u8,
+    path_len: usize,
+    credentials: *const u8,
+    credentials_len: usize,
+) -> i64 {
+    guarded(|| {
+        let Some(path) =
+            (unsafe { bytes(path, path_len, 4096) }).and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            return ERROR;
+        };
+        let Some(secrets) = (unsafe { bytes(credentials, credentials_len, 16384) }) else {
+            return ERROR;
+        };
+        let Ok(tokens) = serde_json::from_slice::<HashMap<String, String>>(secrets) else {
+            return ERROR;
+        };
+        if tokens.len() > 16
+            || tokens.iter().any(|(name, token)| {
+                name.len() > 128
+                    || token.len() != 64
+                    || !token.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        {
+            return ERROR;
+        }
+        let Ok(mut slot) = ENGINE.lock() else {
+            return ERROR;
+        };
+        if slot.is_some() {
+            return BUSY;
+        }
+        let Ok(config) = ClientConfig::load(Path::new(path)) else {
+            return ERROR;
+        };
+        let Some(tun) = &config.tun else {
+            return ERROR;
+        };
+        // Always capture both families. An unconfigured family must never escape the VPN.
+        let Some(ipv6) = tun.ipv6 else {
+            return ERROR;
+        };
+        if !tun.dns_hijack
+            || config.dns.is_none()
+            || tun.ipv4.prefix_len() > 30
+            || ipv6.prefix_len() > 126
+        {
+            return ERROR;
+        }
+        let Some(dns4) = tun.ipv4.hosts().find(|ip| *ip != tun.ipv4.addr()) else {
+            return ERROR;
+        };
+        let Some(dns6) = ipv6.hosts().find(|ip| *ip != ipv6.addr()) else {
+            return ERROR;
+        };
+        let mtu = tun.mtu as usize;
+        let Ok(settings) = serde_json::to_vec(&serde_json::json!({
+            "version": VERSION, "mtu": mtu,
+            "ipv4": tun.ipv4.addr().to_string(), "ipv4_prefix": tun.ipv4.prefix_len(),
+            "ipv6": ipv6.addr().to_string(), "ipv6_prefix": ipv6.prefix_len(),
+            "dns4": dns4.to_string(), "dns6": dns6.to_string()
+        })) else {
+            return ERROR;
+        };
+        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(8)
+            .enable_all()
+            .build()
+        else {
+            return ERROR;
+        };
+        let client = {
+            let _entered = runtime.enter();
+            let Ok(client) = Client::from_file_with_credentials(
+                Path::new(path),
+                Arc::new(move |name| tokens.get(name).cloned()),
+            ) else {
+                return ERROR;
+            };
+            client
+        };
+        let (port, runner) = passgo_net::packet_port();
+        let cancel = CancellationToken::new();
+        let c = client.clone();
+        let stop = cancel.clone();
+        runtime.spawn(async move {
+            let _ = runner.run(c.clone(), mtu, true, stop.clone()).await;
+            stop.cancel();
+            let _ = c
+                .command(Command::Stop {
+                    expected_generation: c.snapshot().generation,
+                })
+                .await;
+        });
+        let c = client.clone();
+        let stop = cancel.clone();
+        runtime.spawn(async move {
+            c.run_rule_updates(stop).await;
+        });
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        if id == 0 || id > isize::MAX as u64 {
+            cancel.cancel();
+            return ERROR;
+        }
+        *slot = Some((
+            id,
+            Arc::new(Engine {
+                runtime,
+                client,
+                cancel,
+                input: port.input,
+                output: tokio::sync::Mutex::new(port.output),
+                mtu,
+                settings,
+            }),
+        ));
+        id as isize
+    }) as i64
+}
+
+/// Stop the OS tunnel before releasing its core. Stale handles have no effect.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_stop(id: u64) -> isize {
+    guarded(|| {
+        let Ok(mut slot) = ENGINE.lock() else {
+            return ERROR;
+        };
+        let Some((key, e)) = slot.as_ref() else {
+            return ERROR;
+        };
+        if *key != id {
+            return ERROR;
+        }
+        e.cancel.cancel();
+        e.client.cancellation().cancel();
+        // In-flight ABI calls observe cancellation and release their runtime reference.
+        let until = std::time::Instant::now() + Duration::from_secs(2);
+        while Arc::strong_count(e) != 1 {
+            if std::time::Instant::now() >= until {
+                return BUSY;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        slot.take();
+        0
+    })
+}
+
+/// # Safety
+/// data must be readable for len bytes. Packet input is nonblocking and bounded.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_input(id: u64, data: *const u8, len: usize) -> isize {
+    guarded(|| {
+        let Some(e) = engine(id) else {
+            return ERROR;
+        };
+        if e.cancel.is_cancelled() {
+            return ERROR;
+        }
+        let Some(packet) = (unsafe { bytes(data, len, e.mtu) }) else {
+            return ERROR;
+        };
+        match e.input.try_send(packet.to_vec()) {
+            Ok(()) => len as isize,
+            Err(mpsc::error::TrySendError::Full(_)) => BUSY,
+            Err(_) => ERROR,
+        }
+    })
+}
+
+/// Returns one packet, 0 after 250 ms of idleness, or a negative error.
+/// # Safety
+/// out must be writable for capacity bytes (at least the configured MTU).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_output(id: u64, out: *mut u8, capacity: usize) -> isize {
+    guarded(|| {
+        let Some(e) = engine(id) else {
+            return ERROR;
+        };
+        if out.is_null() || capacity > MAX_MESSAGE || capacity < e.mtu {
+            return TOO_SMALL;
+        }
+        e.runtime.block_on(async {
+            tokio::select! { biased;
+                _ = e.cancel.cancelled() => ERROR,
+                packet = async { e.output.lock().await.recv().await } => match packet {
+                    Some(packet) => unsafe { copy(&packet, out, capacity) }, None => ERROR,
+                },
+                _ = tokio::time::sleep(Duration::from_millis(250)) => 0,
+            }
+        })
+    })
+}
+
+/// # Safety
+/// out must be writable for capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_settings(id: u64, out: *mut u8, capacity: usize) -> isize {
+    guarded(|| engine(id).map_or(ERROR, |e| unsafe { copy(&e.settings, out, capacity) }))
+}
+
+/// Executes the same versioned request used by CLI and Windows. No secrets returned.
+/// # Safety
+/// Input and output buffers must be valid, nonoverlapping, and live throughout the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_command(
+    id: u64,
+    request: *const u8,
+    len: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> isize {
+    guarded(|| {
+        if out.is_null() || capacity != MAX_MESSAGE {
+            return TOO_SMALL;
+        }
+        let Some(e) = engine(id) else {
+            return ERROR;
+        };
+        let Some(request) = (unsafe { bytes(request, len, MAX_MESSAGE) })
+            .and_then(|b| serde_json::from_slice::<Request>(b).ok())
+        else {
+            return ERROR;
+        };
+        if request.version != VERSION {
+            return ERROR;
+        }
+        let response = match request.command {
+            Command::Start { .. } | Command::Stop { .. } | Command::Apply { .. } | Command::ApplyFile { .. } => Response::error("USE_PLATFORM_LIFECYCLE"),
+            command => e.runtime.block_on(async {
+                tokio::select! { biased;
+                    _ = e.cancel.cancelled() => Response::error("PLATFORM_STOPPED"),
+                    result = tokio::time::timeout(Duration::from_secs(35), e.client.command(command)) => result.unwrap_or_else(|_| Response::error("TIMEOUT")),
+                }
+            }),
+        };
+        match serde_json::to_vec(&response) {
+            Ok(data) => unsafe { copy(&data, out, capacity) },
+            Err(_) => ERROR,
+        }
+    })
+}
+
+/// Notify a real OS path change. Does not advance the configuration generation.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_network_changed(id: u64) -> isize {
+    guarded(|| {
+        let Some(e) = engine(id) else {
+            return ERROR;
+        };
+        e.runtime.block_on(async {
+            tokio::select! { biased;
+                _ = e.cancel.cancelled() => ERROR,
+                result = e.client.network_changed() => if result.is_ok() { 0 } else { ERROR },
+            }
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests;

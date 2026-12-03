@@ -1,0 +1,29 @@
+[package]
+name = "passgo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[dependencies]
+passgo-socket.workspace = true
+passgo-core.workspace = true
+passgo-net.workspace = true
+passgo-network-watch = { path = "../../crates/network-watch" }
+passgo-control.workspace = true
+passgo-protocol.workspace = true
+passgo-transport.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+ipnet.workspace = true
+rand.workspace = true
+hex.workspace = true
+sha2.workspace = true
+rcgen.workspace = true
+reqwest.workspace = true
+toml.workspace = true
+[lints]
+workspace = true
+[dev-dependencies]
+tokio-rustls.workspace = true

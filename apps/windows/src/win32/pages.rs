@@ -1,0 +1,322 @@
+//! Page geometry in logical pixels. Layout, drawing, and navigation share one description.
+use super::*;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[repr(usize)]
+pub(super) enum Page {
+    #[default]
+    Dashboard = 501,
+    Proxies,
+    Profiles,
+    Connections,
+    Tools,
+}
+impl Page {
+    pub const ALL: [Self; 5] = [
+        Self::Dashboard,
+        Self::Proxies,
+        Self::Profiles,
+        Self::Connections,
+        Self::Tools,
+    ];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "仪表盘",
+            Self::Proxies => "代理",
+            Self::Profiles => "配置",
+            Self::Connections => "连接",
+            Self::Tools => "工具",
+        }
+    }
+    pub fn tab(self, connections_tab: bool) -> Self {
+        if self == Self::Connections && !connections_tab {
+            Self::Tools
+        } else {
+            self
+        }
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct Area {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+impl Area {
+    fn new(x: i32, y: i32, w: i32, h: i32) -> Self {
+        Self { x, y, w, h }
+    }
+    fn pixels(self, dpi: i32) -> RECT {
+        RECT {
+            left: self.x * dpi / 96,
+            top: self.y * dpi / 96,
+            right: (self.x + self.w) * dpi / 96,
+            bottom: (self.y + self.h) * dpi / 96,
+        }
+    }
+}
+struct Layout {
+    items: Vec<(usize, Area)>,
+    cards: Vec<Area>,
+    rail: Area,
+    chart: Option<Area>,
+}
+impl Layout {
+    fn put(&mut self, id: usize, x: i32, y: i32, w: i32, h: i32) {
+        self.items.push((id, Area::new(x, y, w, h)));
+    }
+    fn card(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        self.cards.push(Area::new(x, y, w, h));
+    }
+    fn new(page: Page, connections_tab: bool, w: i32, h: i32) -> Self {
+        let rail = if w < 800 { 104 } else { 152 };
+        let pad = if w < 800 { 14 } else { 24 };
+        let x = rail + pad;
+        let width = w - x - pad;
+        let right = x + width;
+        let inset = 16;
+        let inner = width - 2 * inset;
+        let left = x + inset;
+        let mut l = Self {
+            items: Vec::with_capacity(32),
+            cards: Vec::with_capacity(5),
+            rail: Area::new(0, 0, rail, h),
+            chart: None,
+        };
+        l.put(BRAND, 12, 22, rail - 24, 34);
+        for (i, p) in Page::ALL
+            .into_iter()
+            .filter(|p| connections_tab || *p != Page::Connections)
+            .enumerate()
+        {
+            l.put(p as usize, 8, 84 + i as i32 * 48, rail - 16, 40);
+        }
+        l.put(PAGE_TITLE, x, 20, width, 36);
+        // Shared feedback is visible even when an operation is completed on a different page.
+        l.put(DETAIL, x, h - 44, width, 40);
+        match page {
+            Page::Dashboard => {
+                l.card(x, 76, width, 82);
+                l.put(TITLE, left, 87, inner, 32);
+                l.put(STATE_SUMMARY, left, 126, inner, 20);
+                l.card(x, 172, width, 72);
+                l.put(MODE_LABEL, left, 199, 76, 22);
+                let bw = (inner - 90 - 12) / 3;
+                for (i, id) in [MODE_RULE, MODE_GLOBAL, MODE_DIRECT]
+                    .into_iter()
+                    .enumerate()
+                {
+                    l.put(id, left + 90 + i as i32 * (bw + 6), 190, bw, 36);
+                }
+                let half = (width - 12) / 2;
+                for (i, ids) in [
+                    [UP_LABEL, UP_RATE, UP_TOTAL],
+                    [DOWN_LABEL, DOWN_RATE, DOWN_TOTAL],
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let col = x + i as i32 * (half + 12);
+                    l.card(col, 258, half, 102);
+                    l.put(ids[0], col + inset, 270, half - 2 * inset, 20);
+                    l.put(ids[1], col + inset, 292, half - 2 * inset, 34);
+                    l.put(ids[2], col + inset, 334, half - 2 * inset, 20);
+                }
+                if h >= 554 {
+                    l.card(x, 374, width, h - 474);
+                    l.put(TREND_LABEL, left, 385, inner, 22);
+                    l.chart = Some(Area::new(left, 416, inner, h - 530));
+                }
+                l.put(DASH_FLOWS, x, h - 91, 146, 36);
+                l.put(CONNECT, right - 144, h - 93, 144, 40);
+            }
+            Page::Proxies => {
+                l.card(x, 76, width, 130);
+                l.put(NODE_GROUP, left, 88, inner, 25);
+                l.put(NODE_CURRENT, left, 119, inner, 22);
+                l.card(x, 220, width, 130);
+                l.put(PROTOCOL_GROUP, left, 232, inner, 25);
+                l.put(PROTOCOL_CURRENT, left, 263, inner, 22);
+                for (y, member, strategy, apply) in [
+                    (154, NODES, NODE_STRATEGY, NODE),
+                    (298, PROTOCOL, STRATEGY, SELECT),
+                ] {
+                    let sw = 116;
+                    l.put(member, left, y + 3, inner - sw - 114, 180);
+                    l.put(strategy, right - inset - 102 - sw, y + 3, sw, 180);
+                    l.put(apply, right - inset - 92, y, 92, 34);
+                }
+                l.card(x, 364, width, 68);
+                l.put(TEST_NODE, left, 381, 122, 34);
+                l.put(PROBE_RESULT, left + 134, 378, inner - 134, 48);
+            }
+            Page::Profiles => {
+                l.card(x, 76, width, 114);
+                l.put(CONFIG_LABEL, left, 86, inner, 24);
+                l.put(CONFIG_HINT, left, 113, inner, 20);
+                l.put(PATH, left, 150, inner - 250, 184);
+                l.put(BROWSE, right - inset - 240, 146, 66, 34);
+                l.put(EDIT, right - inset - 167, 146, 62, 34);
+                l.put(APPLY, right - inset - 96, 146, 96, 34);
+                l.card(x, 202, width, 102);
+                l.put(SUBSCRIPTION_LABEL, left, 214, inner, 24);
+                l.put(SUBSCRIPTION, left, 254, inner - 210, 28);
+                l.put(SCAN, right - inset - 200, 250, 92, 34);
+                l.put(DOWNLOAD, right - inset - 100, 250, 100, 34);
+                l.card(x, 316, width, 118);
+                l.put(TEMPLATE_LABEL, left, 326, inner, 22);
+                l.put(RULE_NOTE, left, 354, inner, 21);
+                l.put(PROFILES, left, 389, inner - 118, 160);
+                l.put(PROFILE, right - inset - 106, 385, 106, 34);
+            }
+            Page::Connections => {
+                l.put(COUNT, x, 80, 82, 28);
+                l.put(FILTER, x + 84, 77, width - 218, 28);
+                l.put(CLOSE_FLOW, right - 124, 73, 124, 36);
+                let table = Area::new(x, 126, width, h - 186);
+                l.card(table.x, table.y, table.w, table.h);
+                l.put(FLOWS, x + 1, 127, width - 2, table.h - 2);
+                l.put(EMPTY, left, table.y + table.h / 2 - 16, inner, 52);
+            }
+            Page::Tools => {
+                l.card(x, 76, width, 150);
+                l.put(NETWORK_LABEL, left, 89, inner - 164, 34);
+                l.put(ADVANCED, right - inset - 156, 84, 156, 32);
+                l.put(FAMILY_LABEL, left, 133, 90, 22);
+                l.put(FAMILY, left + 100, 127, inner - 218, 180);
+                l.put(APPLY_FAMILY, right - inset - 106, 122, 106, 34);
+                l.put(LIMIT_LABEL, left, 180, 90, 22);
+                l.put(LIMIT, left + 100, 175, inner - 218, 28);
+                l.put(APPLY_LIMIT, right - inset - 106, 171, 106, 34);
+                l.card(x, 240, width, 102);
+                l.put(CORE_LABEL, left, 251, inner, 22);
+                let bw = (inner - 16) / 3;
+                for (i, id) in [ADAPTIVE, UPDATE_RULES, DIAGNOSTICS]
+                    .into_iter()
+                    .enumerate()
+                {
+                    l.put(id, left + i as i32 * (bw + 8), 289, bw, 34);
+                }
+                l.card(x, 356, width, 88);
+                let cell = (inner - 12) / 2;
+                l.put(TOGGLE_NAV, left, 368, cell, 30);
+                l.put(TOGGLE_THEME, left + cell + 12, 368, cell, 30);
+                l.put(TOOLS_FLOWS, left, 404, cell, 30);
+                l.put(EXIT, left + cell + 12, 404, cell, 30);
+            }
+        }
+        l
+    }
+}
+
+impl App {
+    pub(super) unsafe fn navigate(&mut self, h: HWND, page: Page) {
+        unsafe {
+            if self.page == page {
+                return;
+            }
+            let previous = self.page.tab(self.prefs.connections_tab);
+            self.page = page;
+            self.set(PAGE_TITLE, page.label());
+            self.layout(h);
+            if page == Page::Connections {
+                self.filter(true);
+            }
+            let active = page.tab(self.prefs.connections_tab);
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.h(active as usize));
+            // WS_CLIPCHILDREN excludes both buttons from the parent paint.
+            for tab in [previous, active] {
+                InvalidateRect(self.h(tab as usize), null(), 0);
+            }
+        }
+    }
+    pub(super) unsafe fn layout(&mut self, h: HWND) {
+        unsafe {
+            let (w, height, dpi) = Self::size(h);
+            let layout = Layout::new(self.page, self.prefs.connections_tab, w, height);
+            self.chart = layout.chart.map(|area| area.pixels(dpi));
+            for c in &self.controls {
+                if !layout
+                    .items
+                    .iter()
+                    .any(|(id, _)| *id == c.id && (*id != EMPTY || self.rows.is_empty()))
+                    && GetWindowLongPtrW(c.window, GWL_STYLE) as u32 & WS_VISIBLE != 0
+                {
+                    ShowWindow(c.window, SW_HIDE);
+                }
+            }
+            // The dialog manager uses sibling order for Tab and native field labels.
+            let mut previous = HWND_TOP;
+            for (id, area) in &layout.items {
+                if *id == EMPTY && !self.rows.is_empty() {
+                    continue;
+                }
+                let r = area.pixels(dpi);
+                let child = self.h(*id);
+                SetWindowPos(
+                    child,
+                    previous,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                previous = child;
+            }
+            if self.page == Page::Connections {
+                let list = self.h(FLOWS);
+                let mut r: RECT = std::mem::zeroed();
+                GetClientRect(list, &mut r);
+                let fixed = [56, 0, 78, 58, 124, 84, 84];
+                for (i, width) in fixed.iter().enumerate() {
+                    let px = if i == 1 {
+                        (r.right - fixed.iter().sum::<i32>() * dpi / 96 - 4).max(96 * dpi / 96)
+                    } else {
+                        width * dpi / 96
+                    };
+                    SendMessageW(list, LVM_SETCOLUMNWIDTH, i, px as isize);
+                }
+                if self.rows.is_empty() {
+                    SetWindowPos(
+                        self.h(EMPTY),
+                        HWND_TOP,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE,
+                    );
+                }
+            }
+            InvalidateRect(h, null(), 0);
+        }
+    }
+    pub(super) unsafe fn paint(&self, h: HWND) {
+        unsafe {
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let dc = BeginPaint(h, &mut ps);
+            theme::buffered(dc, &ps.rcPaint, |dc| {
+                let (w, height, dpi) = Self::size(h);
+                let chart_only = self.chart.is_some_and(|r| EqualRect(&r, &ps.rcPaint) != 0);
+                if chart_only {
+                    FillRect(dc, &ps.rcPaint, self.theme.brushes[1]);
+                } else {
+                    let l = Layout::new(self.page, self.prefs.connections_tab, w, height);
+                    FillRect(dc, &ps.rcPaint, self.theme.brushes[0]);
+                    FillRect(dc, &l.rail.pixels(dpi), self.theme.brushes[1]);
+                    for area in l.cards {
+                        self.theme.card(dc, area.pixels(dpi), 14 * dpi / 96);
+                    }
+                }
+                if let Some(rect) = self.chart
+                    && self.traffic.has_traffic()
+                {
+                    self.theme.chart(dc, rect, &self.traffic.samples, dpi);
+                }
+            });
+            EndPaint(h, &ps);
+        }
+    }
+}

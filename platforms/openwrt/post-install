@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+mkdir -p /etc/passgo
+chmod 700 /etc/passgo
+chmod 600 /etc/config/passgo
+/etc/init.d/rpcd reload
+rm -f /tmp/luci-indexcache
+exit 0

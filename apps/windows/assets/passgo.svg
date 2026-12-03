@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <title>PassGo — 通路</title>
+  <rect x="8" y="8" width="240" height="240" rx="58" fill="#152844"/>
+  <path d="M76 188V68h60c35 0 56 19 56 48s-21 48-56 48h-29" fill="none" stroke="#ffffff" stroke-width="23" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M111 115h82m-23-23 23 23-23 23" fill="none" stroke="#52dec7" stroke-width="17" stroke-linecap="round" stroke-linejoin="round"/>
+  <circle cx="76" cy="188" r="12" fill="#52dec7"/>
+</svg>

@@ -1,0 +1,29 @@
+name: Rust checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  check:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+      TMPDIR: ${{ github.workspace }}/.local/tmp
+      TEMP: ${{ github.workspace }}/.local/tmp
+      TMP: ${{ github.workspace }}/.local/tmp
+    steps:
+      - uses: actions/checkout@v4
+      - name: Create project-local test directory
+        shell: bash
+        run: mkdir -p .local/tmp .local/tests .local/logs
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: rustfmt, clippy
+      - run: cargo fmt --all -- --check
+      - run: python scripts/protocol_vectors.py --check
+      - run: python -B scripts/test_network_supervisor.py
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace

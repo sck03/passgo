@@ -1,0 +1,183 @@
+#![allow(clippy::unwrap_used)]
+use passgo_control::Command;
+use passgo_core::{
+    client::Client,
+    config::{ClientConfig, Family},
+};
+use std::{path::PathBuf, sync::Arc};
+
+fn file() -> PathBuf {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.local/tests")
+        .join(format!("config-{:032x}", rand::random::<u128>()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("client.toml");
+    std::fs::write(
+        &path,
+        r#"
+listen = ["127.0.0.1:0"]
+[[nodes]]
+name = "fixture"
+host = "127.0.0.1"
+port = 443
+server_name = "localhost"
+token_env = "FIXTURE_TOKEN"
+"#,
+    )
+    .unwrap();
+    path
+}
+fn open(path: &std::path::Path) -> Arc<Client> {
+    Client::from_file_with_credentials(path, Arc::new(|_| Some("11".repeat(32)))).unwrap()
+}
+
+#[tokio::test]
+async fn saved_settings_survive_restart_and_file_is_exclusively_owned() {
+    let path = file();
+    let client = open(&path);
+    assert!(client.snapshot().persistent_configuration);
+    assert!(
+        Client::from_file_with_credentials(&path, Arc::new(|_| Some("11".repeat(32)))).is_err()
+    );
+    assert!(
+        client
+            .command(Command::Family {
+                expected_generation: 1,
+                family: "ipv6-only".into()
+            })
+            .await
+            .error
+            .is_none()
+    );
+    assert!(
+        client
+            .command(Command::UploadLimit {
+                expected_generation: 2,
+                bytes_per_second: 12345
+            })
+            .await
+            .error
+            .is_none()
+    );
+    assert!(!client.configuration_changed().unwrap());
+    let saved = ClientConfig::load(&path).unwrap();
+    assert_eq!(saved.family, Family::Ipv6Only);
+    assert_eq!(saved.upload_bytes_per_second, 12345);
+    drop(client);
+    let restored = open(&path);
+    assert_eq!(restored.snapshot().node_family, "ipv6-only");
+    assert_eq!(restored.snapshot().upload_bytes_per_second, 12345);
+}
+
+#[tokio::test]
+async fn disk_conflict_and_write_failure_preserve_live_state_until_explicit_reload() {
+    let path = file();
+    let client = open(&path);
+    let mut external = ClientConfig::load(&path).unwrap();
+    external.upload_bytes_per_second = 43210;
+    std::fs::write(&path, toml::to_string(&external).unwrap()).unwrap();
+    assert!(client.configuration_changed().unwrap());
+    let before = client.snapshot();
+    let failed = client
+        .command(Command::UploadLimit {
+            expected_generation: 1,
+            bytes_per_second: 8765,
+        })
+        .await;
+    assert_eq!(failed.error.as_deref(), Some("CONFIG_FILE_CONFLICT"));
+    assert_eq!(client.snapshot().generation, before.generation);
+    assert_eq!(
+        client.snapshot().upload_bytes_per_second,
+        before.upload_bytes_per_second
+    );
+    assert_eq!(
+        ClientConfig::load(&path).unwrap().upload_bytes_per_second,
+        43210
+    );
+    let reloaded = client
+        .command(Command::ApplyFile {
+            expected_generation: 1,
+            path: path.to_string_lossy().into_owned(),
+        })
+        .await;
+    assert!(reloaded.error.is_none());
+    assert_eq!(client.snapshot().upload_bytes_per_second, 43210);
+    let moved = path.with_extension("test-backup");
+    std::fs::rename(&path, &moved).unwrap();
+    let failed = client
+        .command(Command::Family {
+            expected_generation: 2,
+            family: "ipv4-only".into(),
+        })
+        .await;
+    assert_eq!(failed.error.as_deref(), Some("CONFIG_SAVE_FAILED"));
+    assert_eq!(client.snapshot().generation, 2);
+    assert_eq!(client.snapshot().node_family, "auto");
+    std::fs::rename(moved, path).unwrap();
+}
+
+#[tokio::test]
+async fn platform_notification_and_saved_edit_keep_independent_revisions() {
+    let path = file();
+    let client = open(&path);
+    let (changed, edited) = tokio::join!(
+        client.network_changed(),
+        client.command(Command::Family {
+            expected_generation: 1,
+            family: "ipv6-only".into()
+        })
+    );
+    changed.unwrap();
+    assert!(edited.error.is_none());
+    let state = client.snapshot();
+    assert_eq!((state.generation, state.network_generation), (2, 2));
+    assert_eq!(state.node_family, "ipv6-only");
+    assert_eq!(ClientConfig::load(&path).unwrap().family, Family::Ipv6Only);
+}
+
+#[tokio::test]
+async fn simultaneous_changes_cannot_overwrite_a_newer_saved_generation() {
+    let path = file();
+    let client = open(&path);
+    let (a, b) = tokio::join!(
+        client.command(Command::UploadLimit {
+            expected_generation: 1,
+            bytes_per_second: 12000
+        }),
+        client.command(Command::UploadLimit {
+            expected_generation: 1,
+            bytes_per_second: 24000
+        }),
+    );
+    assert_ne!(a.error.is_none(), b.error.is_none());
+    assert_eq!(a.error.or(b.error).as_deref(), Some("CONFLICT"));
+    assert_eq!(
+        ClientConfig::load(&path).unwrap().upload_bytes_per_second,
+        client.snapshot().upload_bytes_per_second
+    );
+}
+
+#[tokio::test]
+async fn oversized_configuration_and_relative_import_are_bounded_and_preserved() {
+    let path = file();
+    let client = open(&path);
+    let response = client
+        .command(Command::Apply {
+            expected_generation: 1,
+            configuration: " ".repeat(1024 * 1024 + 1),
+        })
+        .await;
+    assert_eq!(response.error.as_deref(), Some("INVALID_CONFIG"));
+    assert_eq!(client.snapshot().generation, 1);
+    let mut config = ClientConfig::load(&path).unwrap();
+    config.nodes[0].name = "too-long".repeat(16);
+    assert!(config.validate().is_err());
+    assert!(
+        ClientConfig::load(&path)
+            .unwrap()
+            .routing
+            .updates
+            .cache_dir
+            .is_absolute()
+    );
+}

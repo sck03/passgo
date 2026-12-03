@@ -1,0 +1,325 @@
+use crate::{Error, Result};
+pub use passgo_control::Strategy;
+use passgo_protocol::Protocol;
+use passgo_transport::Carrier;
+use serde::{Deserialize, Serialize};
+use std::{
+    io::Read,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+};
+pub(crate) mod store;
+pub(crate) const MAX_CONFIG: usize = 1024 * 1024;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Device {
+    pub id: String,
+    pub token_sha256: String,
+}
+#[derive(Clone, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct EgressConfig {
+    pub geoip_file: Option<PathBuf>,
+    pub geoip_sha256: Option<String>,
+    #[serde(default)]
+    pub allow_private: Vec<ipnet::IpNet>,
+    #[serde(default)]
+    pub deny: Vec<ipnet::IpNet>,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    pub listen: Vec<SocketAddr>,
+    pub certificate: PathBuf,
+    pub private_key: PathBuf,
+    pub devices: Vec<Device>,
+    #[serde(default)]
+    pub egress: EgressConfig,
+    #[serde(default = "protocols")]
+    pub protocols: Vec<Protocol>,
+    #[serde(default = "path")]
+    pub path: String,
+    #[serde(default = "rate")]
+    pub upload_bytes_per_second: u64,
+}
+#[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum Family {
+    #[default]
+    Auto,
+    Ipv4Only,
+    Ipv6Only,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Node {
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub server_name: String,
+    pub ca_file: Option<PathBuf>,
+    pub token_env: String,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientConfig {
+    pub listen: Vec<SocketAddr>,
+    pub nodes: Vec<Node>,
+    #[serde(default = "protocols")]
+    pub protocols: Vec<Protocol>,
+    #[serde(default = "carriers")]
+    pub carriers: Vec<Carrier>,
+    #[serde(default)]
+    pub family: Family,
+    #[serde(default)]
+    pub node_strategy: Strategy,
+    #[serde(default)]
+    pub protocol_strategy: Strategy,
+    pub url_test: Option<UrlTestConfig>,
+    #[serde(default = "path")]
+    pub path: String,
+    #[serde(default = "rate")]
+    pub upload_bytes_per_second: u64,
+    #[serde(default)]
+    pub adaptive_upload: bool,
+    #[serde(default)]
+    pub rules: Vec<crate::route::Rule>,
+    #[serde(default)]
+    pub routing: crate::route::Routing,
+    pub control: Option<String>,
+    pub dns: Option<crate::dns::DnsConfig>,
+    pub tun: Option<TunConfig>,
+}
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TunConfig {
+    pub name: String,
+    pub ipv4: ipnet::Ipv4Net,
+    pub ipv6: Option<ipnet::Ipv6Net>,
+    #[serde(default = "tun_mtu")]
+    pub mtu: u16,
+    #[serde(default)]
+    pub dns_hijack: bool,
+    pub wintun_dll: Option<PathBuf>,
+}
+fn tun_mtu() -> u16 {
+    1500
+}
+impl TunConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.name.is_empty()
+            || self.name.len() > 32
+            || !self
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || !(1280..=9000).contains(&self.mtu)
+        {
+            return Err(Error::Config("invalid TUN name/MTU"));
+        }
+        Ok(())
+    }
+}
+fn protocols() -> Vec<Protocol> {
+    Protocol::ALL.to_vec()
+}
+fn carriers() -> Vec<Carrier> {
+    vec![Carrier::H3, Carrier::H2]
+}
+fn path() -> String {
+    "/passgo".into()
+}
+fn rate() -> u64 {
+    2_500_000
+}
+fn check_common(path: &str, rate: u64, protocols: &[Protocol]) -> Result<()> {
+    if !path.starts_with('/')
+        || path.len() > 128
+        || !(1024..=1_000_000_000).contains(&rate)
+        || protocols.is_empty()
+        || protocols.len() > 3
+    {
+        return Err(Error::Config("invalid path/rate/protocol list"));
+    }
+    for (i, p) in protocols.iter().enumerate() {
+        if protocols[..i].contains(p) {
+            return Err(Error::Config("duplicate protocol"));
+        }
+    }
+    Ok(())
+}
+impl ServerConfig {
+    pub fn validate(&self) -> Result<()> {
+        check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
+        if self.listen.is_empty() || self.listen.len() > 4 || self.devices.len() > 16 {
+            return Err(Error::Config("invalid listener/device count"));
+        }
+        for (i, d) in self.devices.iter().enumerate() {
+            if d.id.is_empty()
+                || d.id.len() > 64
+                || hex::decode(&d.token_sha256).map_or(true, |v| v.len() != 32)
+                || self.devices[..i]
+                    .iter()
+                    .any(|x| x.id == d.id || x.token_sha256 == d.token_sha256)
+            {
+                return Err(Error::Config("invalid/duplicate device identity"));
+            }
+        }
+        Ok(())
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let mut c: Self = read(path)?;
+        c.validate()?;
+        let root = path.parent().unwrap_or(Path::new("."));
+        resolve(root, &mut c.certificate);
+        resolve(root, &mut c.private_key);
+        if let Some(p) = &mut c.egress.geoip_file {
+            resolve(root, p)
+        }
+        Ok(c)
+    }
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct UrlTestConfig {
+    pub url: passgo_transport::ProbeUrl,
+    #[serde(default = "test_interval")]
+    pub interval_secs: u64,
+    #[serde(default = "test_tolerance")]
+    pub tolerance_ms: u64,
+}
+fn test_interval() -> u64 {
+    180
+}
+fn test_tolerance() -> u64 {
+    50
+}
+
+impl ClientConfig {
+    pub(crate) fn uses_url_test(&self) -> bool {
+        self.node_strategy == Strategy::UrlTest || self.protocol_strategy == Strategy::UrlTest
+    }
+    pub fn validate(&self) -> Result<()> {
+        check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
+        if self.uses_url_test() && self.url_test.is_none() {
+            return Err(Error::Config("URLTest requires [url_test].url"));
+        }
+        if self
+            .url_test
+            .as_ref()
+            .is_some_and(|t| !(10..=86400).contains(&t.interval_secs) || t.tolerance_ms > 5000)
+        {
+            return Err(Error::Config("invalid URLTest interval or tolerance"));
+        }
+        if self.listen.is_empty()
+            || self.listen.len() > 4
+            || self.listen.iter().any(|a| !a.ip().is_loopback())
+            || self.nodes.is_empty()
+            || self.nodes.len() > 16
+            || self.carriers.is_empty()
+            || self.carriers.len() > 2
+        {
+            return Err(Error::Config("invalid local listeners/nodes/carriers"));
+        }
+        for (i, n) in self.nodes.iter().enumerate() {
+            if n.name.is_empty()
+                || n.name.len() > 64
+                || n.port == 0
+                || n.token_env.is_empty()
+                || n.token_env.len() > 128
+                || n.server_name.is_empty()
+                || n.server_name.len() > 253
+                || n.server_name.contains('/')
+                || self.nodes[..i].iter().any(|v| v.name == n.name)
+            {
+                return Err(Error::Config("invalid/duplicate node"));
+            }
+            passgo_protocol::Target::new(n.host.clone(), n.port)?;
+        }
+        if self.rules.len() > 1024 {
+            return Err(Error::Config("too many route rules"));
+        }
+        for r in &self.rules {
+            r.validate()?;
+            if r.node
+                .as_ref()
+                .is_some_and(|name| !self.nodes.iter().any(|n| &n.name == name))
+            {
+                return Err(Error::Config("route references an unknown node"));
+            }
+        }
+        self.routing.validate(&self.rules)?;
+        if let Some(dns) = &self.dns {
+            dns.validate()?
+        }
+        if let Some(tun) = &self.tun {
+            tun.validate()?;
+            if tun.dns_hijack && self.dns.is_none() {
+                return Err(Error::Config(
+                    "TUN DNS interception requires DNS configuration",
+                ));
+            }
+        }
+        Ok(())
+    }
+    pub fn load(path: &Path) -> Result<Self> {
+        let path = path.canonicalize()?;
+        Self::parse(&read_bytes(&path)?, path.parent().unwrap_or(Path::new(".")))
+    }
+    pub(crate) fn parse(bytes: &[u8], root: &Path) -> Result<Self> {
+        let mut c: Self = parse(bytes)?;
+        c.resolve(root)?;
+        Ok(c)
+    }
+    fn resolve(&mut self, root: &Path) -> Result<()> {
+        let c = self;
+        c.routing.load(root)?;
+        c.routing.prepare_rules(&c.rules)?;
+        c.validate()?;
+        for n in &mut c.nodes {
+            if let Some(p) = &mut n.ca_file {
+                resolve(root, p)
+            }
+        }
+        if let Some(tun) = &mut c.tun
+            && let Some(dll) = &mut tun.wintun_dll
+        {
+            resolve(root, dll)
+        }
+        if let Some(dns) = &mut c.dns
+            && let Some(store) = &mut dns.fake_ip_store
+        {
+            resolve(root, store)
+        }
+        Ok(())
+    }
+}
+fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    parse(&read_bytes(path)?)
+}
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
+    let file = std::fs::File::open(path)?;
+    if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_CONFIG as u64 {
+        return Err(Error::Config("configuration too large"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CONFIG as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_CONFIG {
+        return Err(Error::Config("configuration too large"));
+    }
+    Ok(bytes)
+}
+fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    if bytes.len() > MAX_CONFIG {
+        return Err(Error::Config("configuration too large"));
+    }
+    let text =
+        std::str::from_utf8(bytes).map_err(|_| Error::Config("invalid configuration encoding"))?;
+    toml::from_str(text).map_err(|_| Error::Config("invalid TOML configuration"))
+}
+fn resolve(root: &Path, path: &mut PathBuf) {
+    if path.is_relative() {
+        *path = root.join(&*path)
+    }
+}

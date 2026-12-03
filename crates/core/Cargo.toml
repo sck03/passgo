@@ -1,0 +1,33 @@
+[package]
+name = "passgo-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[dependencies]
+passgo-socket.workspace = true
+passgo-protocol.workspace = true
+passgo-transport.workspace = true
+passgo-control.workspace = true
+passgo-rules.workspace = true
+reqwest.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+rand.workspace = true
+hex.workspace = true
+toml.workspace = true
+ipnet.workspace = true
+maxminddb.workspace = true
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+rcgen.workspace = true
+rustls.workspace = true
+[lints]
+workspace = true

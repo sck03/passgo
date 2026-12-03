@@ -1,0 +1,20 @@
+[package]
+name = "passgo-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[dependencies]
+passgo-core.workspace = true
+passgo-control.workspace = true
+passgo-net.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde_json.workspace = true
+
+[lints.clippy]
+unwrap_used = "warn"

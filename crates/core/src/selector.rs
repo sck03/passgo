@@ -1,0 +1,359 @@
+//! Candidate ordering uses only bounded observations from application traffic.
+use crate::config::Strategy;
+use std::{
+    collections::HashMap,
+    sync::{Arc, Weak},
+    time::{Duration, Instant},
+};
+
+const LIMIT: usize = 512;
+const MIN_SAMPLES: usize = 5;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Objective {
+    Open,
+    FirstByte,
+    Goodput,
+    DatagramCoverage,
+}
+#[derive(Clone, Copy)]
+pub(crate) enum Sample {
+    FirstByte(Duration),
+    Goodput(f64),
+    DatagramCoverage(f64),
+}
+
+#[derive(Default)]
+struct Samples {
+    values: [f64; 16],
+    count: usize,
+    next: usize,
+}
+impl Samples {
+    fn push(&mut self, value: f64) {
+        self.values[self.next] = value;
+        self.next = (self.next + 1) % self.values.len();
+        self.count = (self.count + 1).min(self.values.len());
+    }
+    fn score(&self, tail: bool) -> Option<f64> {
+        if self.count < MIN_SAMPLES {
+            return None;
+        }
+        let mut data = self.values;
+        let values = &mut data[..self.count];
+        values.sort_unstable_by(f64::total_cmp);
+        Some(if tail {
+            values[(self.count * 95).div_ceil(100) - 1]
+        } else {
+            values[self.count / 2]
+        })
+    }
+}
+#[derive(Default)]
+struct Health {
+    failures: u32,
+    until: Option<Instant>,
+    first_confirmation: Option<Instant>,
+    open: Samples,
+    first_byte: Samples,
+    goodput: Samples,
+    coverage: Samples,
+    touched: Option<Instant>,
+    last_probe: Option<Instant>,
+    checking: Weak<()>,
+}
+/// A cancelled request releases its reservation without holding the selector lock across I/O.
+pub(crate) struct Probe(Option<Arc<()>>);
+impl Probe {
+    pub(crate) fn fresh(&self) -> bool {
+        self.0.is_some()
+    }
+}
+impl Health {
+    // All scores are costs. For throughput and delivery, lower is still better.
+    fn score(&self, objective: Objective) -> Option<f64> {
+        match objective {
+            Objective::Open => self.open.score(true),
+            Objective::FirstByte => self.first_byte.score(true),
+            Objective::Goodput => self.goodput.score(false).map(|rate| 1.0 / rate.max(1.0)),
+            Objective::DatagramCoverage => self.coverage.score(false).map(|ratio| 1.0 - ratio),
+        }
+    }
+}
+#[derive(Default)]
+pub struct Selector {
+    health: HashMap<String, Health>,
+    choices: HashMap<String, (String, Instant)>,
+}
+impl Selector {
+    pub(crate) fn current(&self, scope: &str) -> Option<&str> {
+        self.choices.get(scope).map(|(key, _)| key.as_str())
+    }
+    fn entry(&mut self, key: String, now: Instant) -> &mut Health {
+        if self.health.len() >= LIMIT
+            && !self.health.contains_key(&key)
+            && let Some(oldest) = self
+                .health
+                .iter()
+                .min_by_key(|(_, h)| h.touched)
+                .map(|(k, _)| k.clone())
+        {
+            self.health.remove(&oldest);
+        }
+        let h = self.health.entry(key).or_default();
+        h.touched = Some(now);
+        h
+    }
+    pub fn order(&self, keys: &[String], strategy: Strategy, now: Instant) -> Vec<String> {
+        let mut candidates: Vec<_> = keys.iter().map(|k| (k.clone(), ())).collect();
+        self.rank("", &mut candidates, strategy, Objective::Open, now);
+        candidates.into_iter().map(|(k, _)| k).collect()
+    }
+    pub(crate) fn rank<T>(
+        &self,
+        scope: &str,
+        candidates: &mut Vec<(String, T)>,
+        strategy: Strategy,
+        goal: Objective,
+        now: Instant,
+    ) {
+        if strategy == Strategy::Manual {
+            candidates.truncate(1);
+            return;
+        }
+        candidates.retain(|(k, _)| {
+            self.health
+                .get(k)
+                .is_none_or(|h| h.until.is_none_or(|t| t <= now))
+        });
+        if strategy != Strategy::Auto || candidates.len() < 2 {
+            return;
+        }
+        let score = |key: &String, goal| self.health.get(key).and_then(|h| h.score(goal));
+        let goal = if candidates.iter().all(|(key, _)| score(key, goal).is_some()) {
+            goal
+        } else {
+            Objective::Open
+        };
+        let mut costs = HashMap::with_capacity(candidates.len());
+        for (key, _) in candidates.iter() {
+            let Some(cost) = score(key, goal) else {
+                return;
+            };
+            costs.insert(key.clone(), cost);
+        }
+        candidates.sort_by(|a, b| costs[&a.0].total_cmp(&costs[&b.0]));
+        if let Some((current, since)) = self.choices.get(scope)
+            && let Some(i) = candidates.iter().position(|(k, _)| k == current)
+            && (now.saturating_duration_since(*since) < Duration::from_secs(30)
+                || costs[&candidates[0].0] >= costs[current] * 0.8)
+        {
+            candidates[..=i].rotate_right(1);
+        }
+    }
+    pub fn success(&mut self, key: String, elapsed: Duration, now: Instant) {
+        self.success_in("", key, elapsed, now);
+    }
+    pub(crate) fn success_in(&mut self, scope: &str, key: String, elapsed: Duration, now: Instant) {
+        let h = self.entry(key.clone(), now);
+        // An OPEN already in flight when a cooldown began cannot clear the new failure.
+        if h.until.is_some() {
+            return;
+        }
+        h.failures = 0;
+        h.open.push(elapsed.as_secs_f64());
+        if self
+            .choices
+            .get(scope)
+            .is_none_or(|(chosen, _)| *chosen != key)
+        {
+            if self.choices.len() >= LIMIT
+                && !self.choices.contains_key(scope)
+                && let Some(oldest) = self
+                    .choices
+                    .iter()
+                    .min_by_key(|(_, (_, at))| *at)
+                    .map(|(s, _)| s.clone())
+            {
+                self.choices.remove(&oldest);
+            }
+            self.choices.insert(scope.into(), (key, now));
+        }
+    }
+    pub(crate) fn observe(&mut self, key: &str, sample: Sample) {
+        // A late/detached flow cannot recreate state discarded on a network/config change.
+        let Some(h) = self.health.get_mut(key) else {
+            return;
+        };
+        match sample {
+            Sample::FirstByte(t) => h.first_byte.push(t.as_secs_f64()),
+            Sample::Goodput(rate) => h.goodput.push(rate),
+            Sample::DatagramCoverage(ratio) => h.coverage.push(ratio),
+        }
+    }
+    pub fn failure(&mut self, key: String, now: Instant) {
+        let h = self.entry(key, now);
+        h.failures = h.failures.saturating_add(1);
+        h.first_confirmation = None;
+        h.checking = Weak::new();
+        if h.failures >= 2 {
+            h.until = Some(now + Duration::from_secs(5 << h.failures.min(5)));
+            h.open = Samples::default();
+            h.first_byte = Samples::default();
+            h.goodput = Samples::default();
+            h.coverage = Samples::default();
+        }
+    }
+    /// Reserve at most one fresh capabilities request per cooling member per second.
+    pub(crate) fn probe(&mut self, key: &str, now: Instant) -> Option<Probe> {
+        let Some(h) = self.health.get_mut(key) else {
+            return Some(Probe(None));
+        };
+        let Some(until) = h.until else {
+            return Some(Probe(None));
+        };
+        if until > now
+            || h.checking.strong_count() > 0
+            || h.last_probe
+                .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(1))
+        {
+            return None;
+        }
+        h.last_probe = Some(now);
+        let reservation = Arc::new(());
+        h.checking = Arc::downgrade(&reservation);
+        Some(Probe(Some(reservation)))
+    }
+    /// Two authenticated, uncached capability reads from separate demands, a second apart.
+    pub(crate) fn confirmed(&mut self, key: &str, ticket: &Probe, now: Instant) -> bool {
+        let Some(h) = self.health.get_mut(key) else {
+            return !ticket.fresh();
+        };
+        let Some(until) = h.until else {
+            return true;
+        };
+        if until > now
+            || !ticket
+                .0
+                .as_ref()
+                .is_some_and(|id| h.checking.ptr_eq(&Arc::downgrade(id)))
+        {
+            return false;
+        }
+        h.checking = Weak::new();
+        let first = *h.first_confirmation.get_or_insert(now);
+        if now.saturating_duration_since(first) < Duration::from_secs(1) {
+            return false;
+        }
+        h.until = None;
+        h.failures = 0;
+        h.first_confirmation = None;
+        true
+    }
+    pub fn network_changed(&mut self) {
+        self.health.clear();
+        self.choices.clear();
+    }
+    pub(crate) fn path_reachable(&mut self, key: &str) {
+        self.health.remove(key);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn unknown_candidates_keep_configured_order_and_contexts_do_not_share_failures() {
+        let mut selector = Selector::default();
+        let now = Instant::now();
+        for _ in 0..5 {
+            selector.success("tcp-v4".into(), Duration::from_millis(5), now);
+        }
+        selector.network_changed();
+        for _ in 0..5 {
+            selector.success("udp-v6".into(), Duration::from_millis(1), now);
+        }
+        let keys = vec!["tcp-v4".into(), "udp-v6".into()];
+        assert_eq!(
+            selector.order(&keys, Strategy::Auto, now + Duration::from_secs(31)),
+            keys
+        );
+        selector.failure("udp-v6".into(), now);
+        selector.failure("udp-v6".into(), now);
+        assert_eq!(
+            selector.order(&keys, Strategy::Fallback, now),
+            vec!["tcp-v4"]
+        );
+        assert_eq!(
+            selector.order(&["new-network-udp-v6".into()], Strategy::Fallback, now),
+            vec!["new-network-udp-v6"]
+        );
+    }
+    #[test]
+    fn observations_from_old_configurations_are_bounded() {
+        let mut selector = Selector::default();
+        let now = Instant::now();
+        for i in 0..2048 {
+            selector.failure(i.to_string(), now + Duration::from_millis(i));
+        }
+        assert_eq!(selector.health.len(), 512);
+    }
+
+    #[test]
+    fn auto_uses_passive_objective_and_holds_each_scopes_own_choice() {
+        let now = Instant::now();
+        let mut selector = Selector::default();
+        for _ in 0..MIN_SAMPLES {
+            for (key, latency, rate, coverage) in [("a", 50, 100., 0.95), ("b", 10, 50., 0.7)] {
+                selector.success_in(key, key.into(), Duration::from_millis(20), now);
+                selector.observe(key, Sample::FirstByte(Duration::from_millis(latency)));
+                selector.observe(key, Sample::Goodput(rate));
+                selector.observe(key, Sample::DatagramCoverage(coverage));
+            }
+        }
+        let first = |scope, goal, secs| {
+            let mut members = vec![(String::from("a"), ()), (String::from("b"), ())];
+            selector.rank(
+                scope,
+                &mut members,
+                Strategy::Auto,
+                goal,
+                now + Duration::from_secs(secs),
+            );
+            members.remove(0).0
+        };
+        assert_eq!(first("a", Objective::FirstByte, 1), "a");
+        assert_eq!(first("b", Objective::Goodput, 1), "b");
+        assert_eq!(first("a", Objective::FirstByte, 31), "b");
+        assert_eq!(first("b", Objective::Goodput, 31), "a");
+        assert_eq!(first("b", Objective::DatagramCoverage, 31), "a");
+        assert_eq!(first("b", Objective::Open, 31), "b");
+    }
+
+    #[test]
+    fn recovery_reservations_reject_stale_cached_concurrent_and_cancelled_reads() {
+        let mut selector = Selector::default();
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let stale = selector.probe("a", start).expect("healthy");
+        for _ in 0..2 {
+            selector.failure("a".into(), start);
+        }
+        selector.success("a".into(), Duration::ZERO, start);
+        assert!(selector.probe("a", at(19)).is_none());
+        let cancelled = selector.probe("a", at(20)).expect("due");
+        assert!(selector.probe("a", at(22)).is_none());
+        drop(cancelled);
+        let first = selector.probe("a", at(22)).expect("released");
+        assert!(!selector.confirmed("a", &stale, at(22)));
+        assert!(!selector.confirmed("a", &first, at(22)));
+        assert!(!selector.confirmed("a", &first, at(23)));
+        let second = selector.probe("a", at(24)).expect("second demand");
+        selector.failure("a".into(), at(24));
+        assert!(!selector.confirmed("a", &second, at(70)));
+        let current = selector.probe("a", at(70)).expect("new cooldown");
+        assert!(!selector.confirmed("a", &current, at(70)));
+        let next = selector.probe("a", at(71)).expect("separate demand");
+        assert!(selector.confirmed("a", &next, at(71)));
+        assert!(!selector.probe("a", at(71)).expect("available").fresh());
+    }
+}

@@ -1,0 +1,1 @@
+{"luci-app-passgo":{"description":"PassGo status, own UCI settings and bounded control operations","read":{"ubus":{"passgo":["status","profile"]},"uci":["passgo"]},"write":{"ubus":{"passgo":["start","stop","apply","validate","confirm","save_profile","credentials","set","close_flow","update_rules"]},"uci":["passgo"]}}}

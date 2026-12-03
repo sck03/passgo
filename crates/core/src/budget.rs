@@ -1,0 +1,360 @@
+//! One paced, byte-charged scheduler shared by all protocols and address families.
+mod adaptive;
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{Notify, Semaphore, mpsc, oneshot},
+    time::{Instant, sleep_until},
+};
+
+const QUANTUM: usize = 1024;
+const MAX_WAITERS: usize = 256;
+const WEIGHTS: [usize; 4] = [1, 2, 4, 4];
+
+#[derive(Clone, Copy)]
+pub(crate) enum Traffic {
+    Bulk,
+    Normal,
+    Interactive,
+    Control,
+}
+impl From<passgo_protocol::quota::Class> for Traffic {
+    fn from(class: passgo_protocol::quota::Class) -> Self {
+        match class {
+            passgo_protocol::quota::Class::Bulk => Self::Bulk,
+            passgo_protocol::quota::Class::Normal => Self::Normal,
+            passgo_protocol::quota::Class::Interactive => Self::Interactive,
+        }
+    }
+}
+struct Job {
+    owner: Arc<str>,
+    class: usize,
+    remaining: usize,
+    done: oneshot::Sender<()>,
+}
+struct Device {
+    owner: Arc<str>,
+    queues: [VecDeque<Job>; 4],
+    deficit: [usize; 4],
+    cursor: usize,
+}
+#[derive(Default)]
+struct Schedule(VecDeque<Device>);
+impl Schedule {
+    fn prune(&mut self) {
+        for device in &mut self.0 {
+            for queue in &mut device.queues {
+                queue.retain(|job| !job.done.is_closed());
+            }
+        }
+        self.0.retain(|d| d.queues.iter().any(|q| !q.is_empty()));
+    }
+    fn push(&mut self, job: Job) {
+        self.prune();
+        if let Some(device) = self.0.iter_mut().find(|d| d.owner == job.owner) {
+            device.queues[job.class].push_back(job);
+        } else {
+            let mut device = Device {
+                owner: job.owner.clone(),
+                queues: std::array::from_fn(|_| VecDeque::new()),
+                deficit: [0; 4],
+                cursor: 0,
+            };
+            device.queues[job.class].push_back(job);
+            self.0.push_back(device);
+        }
+    }
+    fn charge(&mut self, bulk_allowed: bool) -> (usize, bool) {
+        self.prune();
+        if !bulk_allowed {
+            let Some(index) = self
+                .0
+                .iter()
+                .position(|d| d.queues[1..].iter().any(|q| !q.is_empty()))
+            else {
+                return (0, false);
+            };
+            self.0.rotate_left(index);
+        }
+        let Some(mut device) = self.0.pop_front() else {
+            return (0, false);
+        };
+        // Rotate devices every byte quantum. Opening more streams or requesting
+        // interactive priority cannot increase a device's share of the exit.
+        loop {
+            let i = device.cursor;
+            let queue = &mut device.queues[i];
+            if queue.is_empty() || i == 0 && !bulk_allowed {
+                device.deficit[i] = 0;
+                device.cursor = (i + 1) % 4;
+                continue;
+            }
+            if device.deficit[i] == 0 {
+                device.deficit[i] = WEIGHTS[i] * QUANTUM;
+            }
+            let mut job = queue.pop_front().expect("nonempty queue");
+            let n = job.remaining.min(QUANTUM).min(device.deficit[i]);
+            device.deficit[i] -= n;
+            job.remaining -= n;
+            if job.remaining == 0 {
+                let _ = job.done.send(());
+            } else {
+                queue.push_back(job);
+            }
+            if device.deficit[i] == 0 || queue.is_empty() {
+                device.deficit[i] = 0;
+                device.cursor = (i + 1) % 4;
+            }
+            if device.queues.iter().any(|q| !q.is_empty()) {
+                self.0.push_back(device);
+            }
+            return (n, i == 0);
+        }
+    }
+}
+
+pub struct Budget {
+    rate: Arc<AtomicU64>,
+    pub charged: Arc<AtomicU64>,
+    changed: Arc<Notify>,
+    slots: Semaphore,
+    sender: OnceLock<mpsc::Sender<Job>>,
+    bulk_rate: Arc<AtomicU64>,
+    adaptive: Mutex<adaptive::Controller>,
+}
+impl Budget {
+    pub fn new(rate: u64) -> Arc<Self> {
+        Arc::new(Self {
+            rate: Arc::new(AtomicU64::new(rate.max(1))),
+            charged: Arc::new(AtomicU64::new(0)),
+            changed: Arc::new(Notify::new()),
+            slots: Semaphore::new(MAX_WAITERS),
+            sender: OnceLock::new(),
+            bulk_rate: Arc::new(AtomicU64::new(rate.max(1))),
+            adaptive: Mutex::new(adaptive::Controller::default()),
+        })
+    }
+    pub fn set_rate(&self, rate: u64) {
+        self.rate.store(rate.max(1), Ordering::Relaxed);
+        self.update_bulk_rate();
+        self.changed.notify_one();
+    }
+    pub fn set_adaptive(&self, enabled: bool) {
+        self.adaptive
+            .lock()
+            .expect("adaptive budget")
+            .enable(enabled);
+        self.update_bulk_rate();
+        self.changed.notify_one();
+    }
+    pub fn bulk_bytes_per_second(&self) -> u64 {
+        self.bulk_rate.load(Ordering::Relaxed)
+    }
+    fn update_bulk_rate(&self) {
+        let factor = self.adaptive.lock().expect("adaptive budget").permille;
+        self.bulk_rate.store(
+            (self.rate.load(Ordering::Relaxed).saturating_mul(factor) / 1000).max(1),
+            Ordering::Relaxed,
+        );
+    }
+    pub(crate) fn observe_transport(&self, elapsed: Duration) {
+        let changed = self
+            .adaptive
+            .lock()
+            .expect("adaptive budget")
+            .observe(elapsed, std::time::Instant::now());
+        if changed {
+            self.update_bulk_rate();
+            self.changed.notify_one();
+        }
+    }
+    fn sender(&self) -> &mpsc::Sender<Job> {
+        self.sender.get_or_init(|| {
+            let (tx, mut rx) = mpsc::channel::<Job>(MAX_WAITERS);
+            let (rate, charged, changed) = (
+                self.rate.clone(),
+                self.charged.clone(),
+                self.changed.clone(),
+            );
+            let bulk_rate = self.bulk_rate.clone();
+            // Created only inside an async acquisition; constructing a Client does
+            // not require a runtime. The task exits when the owning Budget drops.
+            tokio::spawn(async move {
+                let mut schedule = Schedule::default();
+                let mut last = Instant::now();
+                let mut cost = 0;
+                let mut last_bulk = last;
+                let mut bulk_cost = 0;
+                loop {
+                    let next = last
+                        + Duration::from_secs_f64(
+                            cost as f64 / rate.load(Ordering::Relaxed) as f64,
+                        );
+                    let bulk_at = last_bulk + Duration::from_secs_f64(bulk_cost as f64 / bulk_rate.load(Ordering::Relaxed) as f64);
+                    let bulk_limited = bulk_rate.load(Ordering::Relaxed) < rate.load(Ordering::Relaxed);
+                    let other = schedule.0.iter().any(|d| d.queues[1..].iter().any(|q| !q.is_empty()));
+                    let ready = if bulk_limited && !other { next.max(bulk_at) } else { next };
+                    tokio::select! {
+                        job = rx.recv() => match job {
+                            Some(job) => schedule.push(job),
+                            None => break,
+                        },
+                        _ = changed.notified() => {},
+                        _ = async {
+                            // Do not round already-earned microsecond credit up
+                            // to the runtime/OS timer tick for every tiny record.
+                            if ready > Instant::now() {
+                                sleep_until(ready).await;
+                            }
+                        }, if !schedule.0.is_empty() => {
+                            let (n, bulk) = schedule.charge(!bulk_limited || bulk_at <= Instant::now());
+                            if n > 0 {
+                                // Catch up timer granularity, but bound idle/late wake bursts.
+                                let burst = Duration::from_secs_f64(16_384.0 / rate.load(Ordering::Relaxed) as f64);
+                                last = next.max(Instant::now() - burst);
+                                cost = n;
+                                charged.fetch_add(n as u64, Ordering::Relaxed);
+                                if bulk {
+                                    let burst = Duration::from_secs_f64(16_384.0 / bulk_rate.load(Ordering::Relaxed) as f64);
+                                    last_bulk = bulk_at.max(Instant::now() - burst);
+                                    bulk_cost = n;
+                                }
+                            }
+                        },
+                    }
+                }
+            });
+            tx
+        })
+    }
+    pub async fn acquire(&self, n: usize) {
+        self.acquire_for(n, Arc::from("local"), Traffic::Normal)
+            .await;
+    }
+    pub(crate) async fn acquire_for(&self, n: usize, owner: Arc<str>, class: Traffic) {
+        if n == 0 {
+            return;
+        }
+        let _slot = self.slots.acquire().await.expect("budget stays open");
+        let (done, wait) = oneshot::channel();
+        if self
+            .sender()
+            .send(Job {
+                owner,
+                class: class as usize,
+                remaining: n,
+                done,
+            })
+            .await
+            .is_ok()
+        {
+            let _ = wait.await;
+        }
+        // Dropping the receiver cancels the unscheduled remainder. No global
+        // lock is held during pacing, transport backpressure, or socket I/O.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn job(owner: &str, class: Traffic, bytes: usize) -> (Job, oneshot::Receiver<()>) {
+        let (done, wait) = oneshot::channel();
+        (
+            Job {
+                owner: Arc::from(owner),
+                class: class as usize,
+                remaining: bytes,
+                done,
+            },
+            wait,
+        )
+    }
+    #[test]
+    fn device_fairness_priority_and_cancellation() {
+        let mut s = Schedule::default();
+        let (a, _a) = job("a", Traffic::Bulk, 16 * QUANTUM);
+        let (b, _b) = job("a", Traffic::Interactive, 16 * QUANTUM);
+        let (c, _c) = job("b", Traffic::Normal, 32 * QUANTUM);
+        s.push(a);
+        s.push(b);
+        s.push(c);
+        for _ in 0..10 {
+            assert_eq!(s.charge(true).0, QUANTUM);
+        }
+        let a = s.0.iter().find(|d| d.owner.as_ref() == "a").expect("a");
+        assert_eq!(a.queues[0][0].remaining, 15 * QUANTUM);
+        assert_eq!(a.queues[2][0].remaining, 12 * QUANTUM);
+        let b = s.0.iter().find(|d| d.owner.as_ref() == "b").expect("b");
+        assert_eq!(b.queues[1][0].remaining, 27 * QUANTUM);
+        let (cancelled, wait) = job("cancel", Traffic::Control, QUANTUM);
+        s.push(cancelled);
+        drop(wait);
+        s.prune();
+        assert_eq!(s.0.len(), 2);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn earned_credit_does_not_wait_for_another_timer_tick() {
+        let budget = Budget::new(100_000_000);
+        budget.acquire(1).await;
+        tokio::time::advance(Duration::from_micros(10)).await;
+        let now = Instant::now();
+        budget.acquire(1).await;
+        assert_eq!(now.elapsed(), Duration::ZERO);
+        assert_eq!(budget.charged.load(Ordering::Relaxed), 2);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn pacing_rate_update_and_cancel_do_not_leak_budget() {
+        let budget = Budget::new(1024);
+        budget.acquire(1024).await;
+        let start = Instant::now();
+        let pending = budget.acquire(65536);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), pending)
+                .await
+                .is_err()
+        );
+        budget.set_rate(2048);
+        budget.acquire(1024).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(500));
+        assert_eq!(budget.charged.load(Ordering::Relaxed), 2048);
+    }
+    #[tokio::test(start_paused = true)]
+    async fn bulk_backoff_keeps_control_service_and_shared_total_budget() {
+        let budget = Budget::new(1024);
+        budget.set_adaptive(true);
+        {
+            let mut c = budget.adaptive.lock().expect("controller");
+            c.permille = 100;
+        }
+        budget.set_rate(1024);
+        assert_eq!(budget.bulk_bytes_per_second(), 102);
+        budget
+            .acquire_for(1024, Arc::from("a"), Traffic::Bulk)
+            .await;
+        let start = Instant::now();
+        let bulk = tokio::spawn({
+            let budget = budget.clone();
+            async move {
+                budget
+                    .acquire_for(1024, Arc::from("a"), Traffic::Bulk)
+                    .await;
+            }
+        });
+        budget
+            .acquire_for(1024, Arc::from("a"), Traffic::Control)
+            .await;
+        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert!(!bulk.is_finished());
+        bulk.await.expect("bulk");
+        assert!(start.elapsed() >= Duration::from_secs(10));
+        assert_eq!(budget.charged.load(Ordering::Relaxed), 3072);
+    }
+}

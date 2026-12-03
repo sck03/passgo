@@ -1,0 +1,232 @@
+#![allow(clippy::unwrap_used)]
+mod support;
+use passgo_control::Command;
+use passgo_core::{
+    Error,
+    client::{Client, FlowOptions},
+    config::Strategy,
+};
+use passgo_protocol::{Error as Reject, Protocol, Target};
+use passgo_transport::Carrier;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, UdpSocket},
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn simultaneous_full_duplex_preserves_backpressure_and_half_closes() {
+    let fixture = support::Fixture::new(false).await;
+    for carrier in [Carrier::H2, Carrier::H3] {
+        for protocol in Protocol::ALL {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let tunnel = fixture
+                .client(protocol, carrier)
+                .open_tcp(
+                    Target::new(address.ip().to_string(), address.port()).unwrap(),
+                    FlowOptions::tcp(),
+                )
+                .await
+                .unwrap();
+            let (peer, _) = listener.accept().await.unwrap();
+            let (app, io) = tokio::io::duplex(97);
+            let transfer = tokio::spawn(tunnel.forward_io(Box::new(io)));
+            async fn endpoint<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+                socket: T,
+                send: u8,
+                receive: u8,
+            ) {
+                let (mut read, mut write) = tokio::io::split(socket);
+                let outgoing = async {
+                    let bytes = vec![send; 262_193];
+                    write.write_all(&bytes).await.unwrap();
+                    write.shutdown().await.unwrap();
+                };
+                let incoming = async {
+                    let mut bytes = Vec::new();
+                    read.read_to_end(&mut bytes).await.unwrap();
+                    assert_eq!(bytes, vec![receive; 262_193]);
+                };
+                tokio::join!(outgoing, incoming);
+            }
+            tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(endpoint(app, 1, 2), endpoint(peer, 2, 1));
+                transfer.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("full duplex stalled: {protocol:?}/{carrier:?}"));
+        }
+    }
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hard_requirements_filter_protocols_before_any_open() {
+    let fixture = support::Fixture::new(false).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let target = Target::new(address.ip().to_string(), address.port()).unwrap();
+    let mut options = FlowOptions::tcp();
+    options.require_repair = true;
+    let locked = fixture.client(Protocol::Anchor, Carrier::H3);
+    assert!(matches!(
+        locked.open_tcp(target.clone(), options.clone()).await,
+        Err(Error::Protocol(Reject::ModeUnavailable))
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), listener.accept())
+            .await
+            .is_err()
+    );
+
+    let mut config = fixture.config(Protocol::Anchor, Carrier::H3);
+    config.protocols = Protocol::ALL.to_vec();
+    config.protocol_strategy = Strategy::Fallback;
+    let token = fixture.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let tunnel = client.open_tcp(target, options).await.unwrap();
+    assert_eq!(client.snapshot().flows[0].protocol, "Folio");
+    let (mut peer, _) = listener.accept().await.unwrap();
+    let (mut local, io) = tokio::io::duplex(128);
+    let forwarding = tokio::spawn(tunnel.forward_io(Box::new(io)));
+    let echo = tokio::spawn(async move {
+        let mut bytes = Vec::new();
+        peer.read_to_end(&mut bytes).await.unwrap();
+        peer.write_all(&bytes).await.unwrap();
+        peer.shutdown().await.unwrap();
+    });
+    local
+        .write_all(b"small reliable repair flow")
+        .await
+        .unwrap();
+    local.shutdown().await.unwrap();
+    let mut result = Vec::new();
+    local.read_to_end(&mut result).await.unwrap();
+    assert_eq!(result, b"small reliable repair flow");
+    forwarding.await.unwrap().unwrap();
+    echo.await.unwrap();
+
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let mut options = FlowOptions::udp(true);
+    options.queue_ms = 100;
+    let flow = client
+        .open_udp(
+            Target::new(address.ip().to_string(), address.port()).unwrap(),
+            options,
+        )
+        .await
+        .unwrap();
+    assert_eq!(client.snapshot().flows[0].protocol, "Quota");
+    flow.close().await;
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn stop_then_start_cancels_in_progress_connection_and_releases_slot() {
+    let fixture = support::Fixture::new(false).await;
+    let blackhole = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = fixture.config(Protocol::Quota, Carrier::H2);
+    config.nodes[0].port = blackhole.local_addr().unwrap().port();
+    let token = fixture.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let pending = {
+        let client = client.clone();
+        tokio::spawn(async move {
+            client
+                .open_tcp(Target::new("127.0.0.1", 9).unwrap(), FlowOptions::tcp())
+                .await
+        })
+    };
+    let (_socket, _) = tokio::time::timeout(Duration::from_secs(2), blackhole.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        client
+            .command(Command::Stop {
+                expected_generation: 1
+            })
+            .await
+            .error
+            .is_none()
+    );
+    assert!(
+        client
+            .command(Command::Start {
+                expected_generation: 2
+            })
+            .await
+            .error
+            .is_none()
+    );
+    let result = tokio::time::timeout(Duration::from_millis(300), pending)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, Err(Error::Cancelled)));
+    assert!(client.snapshot().running);
+    assert!(client.snapshot().flows.is_empty());
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn h3_connection_churn_keeps_new_streams_alive_without_business_retries() {
+    let fixture = support::Fixture::new(false).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let target = Target::new(address.ip().to_string(), address.port()).unwrap();
+    let peers = tokio::spawn(async move {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..96 {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            tasks.spawn(async move {
+                let (mut r, mut w) = socket.split();
+                tokio::io::copy(&mut r, &mut w).await.unwrap();
+                w.shutdown().await.unwrap();
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+    });
+    let mut workers = tokio::task::JoinSet::new();
+    for worker in 0..4 {
+        let config = fixture.config(Protocol::Quota, Carrier::H3);
+        let token = fixture.token.clone();
+        let target = target.clone();
+        workers.spawn(async move {
+            for round in 0..24 {
+                let mut config = config.clone();
+                config.protocols = vec![Protocol::ALL[round % 3]];
+                let token = token.clone();
+                let client =
+                    Client::with_credentials(config, Arc::new(move |_| Some(token.clone())))
+                        .unwrap();
+                let tunnel = client
+                    .open_tcp(target.clone(), FlowOptions::tcp())
+                    .await
+                    .unwrap_or_else(|e| panic!("open worker={worker} round={round}: {e:?}"));
+                let (mut app, io) = tokio::io::duplex(128);
+                let flow = tokio::spawn(tunnel.forward_io(Box::new(io)));
+                let data = [worker as u8, round as u8];
+                app.write_all(&data).await.unwrap();
+                app.shutdown().await.unwrap();
+                let mut result = Vec::new();
+                app.read_to_end(&mut result).await.unwrap();
+                assert_eq!(result, data);
+                flow.await.unwrap().unwrap();
+            }
+        });
+    }
+    tokio::time::timeout(Duration::from_secs(45), async {
+        while let Some(result) = workers.join_next().await {
+            result.unwrap();
+        }
+        peers.await.unwrap();
+    })
+    .await
+    .unwrap();
+    fixture.server.shutdown().await;
+}

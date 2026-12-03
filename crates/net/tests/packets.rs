@@ -1,0 +1,160 @@
+#![allow(clippy::unwrap_used)]
+use etherparse::PacketBuilder;
+use passgo_core::{client::Client, config::ClientConfig};
+use passgo_net::{PacketPort, packet_port};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    io::AsyncWriteExt,
+    net::{TcpListener, UdpSocket},
+};
+use tokio_util::sync::CancellationToken;
+fn client() -> Arc<Client> {
+    let config: ClientConfig = toml::from_str(
+        r#"
+listen=["127.0.0.1:0"]
+[[nodes]]
+name="unused"
+host="127.0.0.1"
+port=9
+server_name="localhost"
+token_env="INJECTED"
+[[rules]]
+name="isolated-loopback"
+action="direct"
+cidrs=["127.0.0.0/8","::1/128"]
+[dns]
+listen="127.0.0.1:5353"
+direct_resolver="127.0.0.1:9"
+proxy_resolver="127.0.0.1:9"
+fake_ip=true
+"#,
+    )
+    .unwrap();
+    Client::with_credentials(config, Arc::new(|_| Some("01".repeat(32)))).unwrap()
+}
+async fn receive(port: &mut PacketPort) -> Vec<u8> {
+    tokio::time::timeout(Duration::from_secs(3), port.output.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_ipv4_ipv6_dns_and_bad_checksum() {
+    for v6 in [false, true] {
+        let socket = UdpSocket::bind(if v6 { "[::1]:0" } else { "127.0.0.1:0" })
+            .await
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        let echo = tokio::spawn(async move {
+            let mut b = [0; 100];
+            let (n, peer) = socket.recv_from(&mut b).await.unwrap();
+            socket.send_to(&b[..n], peer).await.unwrap();
+        });
+        let (mut port, runner) = packet_port();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(runner.run(client(), 1500, true, cancel.clone()));
+        let mut packet = Vec::new();
+        if v6 {
+            PacketBuilder::ipv6(
+                "fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+                std::net::Ipv6Addr::LOCALHOST.octets(),
+                64,
+            )
+            .udp(41000, addr.port())
+            .write(&mut packet, b"packet-udp")
+            .unwrap();
+        } else {
+            PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+                .udp(41000, addr.port())
+                .write(&mut packet, b"packet-udp")
+                .unwrap();
+        }
+        let mut corrupt = packet.clone();
+        *corrupt.last_mut().unwrap() ^= 1;
+        port.input.send(corrupt).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), port.output.recv())
+                .await
+                .is_err()
+        );
+        port.input.send(packet).await.unwrap();
+        let answer = receive(&mut port).await;
+        let offset = if v6 { 48 } else { 28 };
+        assert_eq!(&answer[offset..], b"packet-udp");
+        echo.await.unwrap();
+        let query = [
+            0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm',
+            b'p', b'l', b'e', 0, 0, 1, 0, 1,
+        ];
+        let mut dns = Vec::new();
+        PacketBuilder::ipv4([10, 0, 0, 2], [192, 0, 2, 53], 64)
+            .udp(41001, 53)
+            .write(&mut dns, &query)
+            .unwrap();
+        port.input.send(dns).await.unwrap();
+        let reply = receive(&mut port).await;
+        assert_eq!(&reply[reply.len() - 4..reply.len() - 2], &[198, 18]);
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tcp_packets_forward_without_duplicate_syn_dials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let connections = count.clone();
+    let server = tokio::spawn(async move {
+        let mut peers = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                accepted=listener.accept()=>{let(mut s,_)=accepted.unwrap();connections.fetch_add(1,Ordering::Relaxed);peers.spawn(async move{let(mut r,mut w)=s.split();let _=tokio::io::copy(&mut r,&mut w).await;let _=w.shutdown().await;});},
+                Some(_)=peers.join_next(),if !peers.is_empty()=>{}
+            }
+        }
+    });
+    let (mut port, runner) = packet_port();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(runner.run(client(), 1500, true, cancel.clone()));
+    let mut syn = Vec::new();
+    PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+        .tcp(42000, addr.port(), 100, 65535)
+        .syn()
+        .write(&mut syn, &[])
+        .unwrap();
+    port.input.send(syn.clone()).await.unwrap();
+    port.input.send(syn).await.unwrap();
+    let synack = loop {
+        let p = receive(&mut port).await;
+        if p[33] & 0x12 == 0x12 {
+            break p;
+        }
+    };
+    let sequence = u32::from_be_bytes(synack[24..28].try_into().unwrap());
+    let mut data = Vec::new();
+    PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+        .tcp(42000, addr.port(), 101, 65535)
+        .ack(sequence.wrapping_add(1))
+        .psh()
+        .write(&mut data, b"packet-tcp")
+        .unwrap();
+    port.input.send(data).await.unwrap();
+    let echoed = loop {
+        let p = receive(&mut port).await;
+        let start = 20 + (p[32] >> 4) as usize * 4;
+        if p.len() > start {
+            break p[start..].to_vec();
+        }
+    };
+    assert_eq!(echoed, b"packet-tcp");
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    server.abort();
+}

@@ -1,0 +1,176 @@
+//! TLS 1.3 HTTP/2 and HTTP/3 extended CONNECT, request-scoped channels.
+mod channel;
+mod h2_transport;
+mod h3_transport;
+mod socket;
+pub mod tls;
+mod url_test;
+use bytes::Bytes;
+pub use channel::{Event, Stream};
+pub use h2_transport::serve as serve_h2;
+pub use h3_transport::{endpoint as h3_endpoint, serve as serve_h3};
+use passgo_protocol::Protocol;
+use serde::{Deserialize, Serialize};
+pub use socket::tcp_listener;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, mpsc};
+use tokio_util::sync::CancellationToken;
+pub use url_test::ProbeUrl;
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("reliable stream ended at a record boundary")]
+    Eof,
+    #[error("transport closed")]
+    Closed,
+    #[error("TLS validation/handshake failed")]
+    Tls,
+    #[error("transport unavailable")]
+    Connect,
+    #[error("HTTP authentication failed")]
+    Auth,
+    #[error("transport capability unavailable")]
+    Capability,
+    #[error("transport timeout")]
+    Timeout,
+    #[error("invalid HTTP response")]
+    Http,
+    #[error("{0}")]
+    Wire(#[from] passgo_protocol::Error),
+    #[error("I/O failure")]
+    Io(#[from] std::io::Error),
+}
+pub type Result<T> = std::result::Result<T, Error>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Carrier {
+    H2,
+    H3,
+}
+#[derive(Clone)]
+pub struct Identity {
+    pub id: String,
+    pub cancel: CancellationToken,
+}
+pub struct Incoming {
+    pub identity: Identity,
+    pub protocol: Protocol,
+    pub stream: Stream,
+}
+#[derive(Clone)]
+pub struct Gateway {
+    pub authenticate: Authenticator,
+    pub capabilities: Arc<dyn Fn(&Identity) -> Bytes + Send + Sync>,
+    pub incoming: mpsc::Sender<Incoming>,
+    pub path: String,
+}
+pub type Authenticator = Arc<dyn Fn(&str) -> Option<Identity> + Send + Sync>;
+impl Gateway {
+    pub(crate) fn authorize(&self, headers: &http::HeaderMap) -> Option<Identity> {
+        let s = headers
+            .get(http::header::AUTHORIZATION)?
+            .to_str()
+            .ok()?
+            .strip_prefix("Bearer ")?;
+        if s.len() != 64 {
+            return None;
+        }
+        (self.authenticate)(s)
+    }
+}
+pub struct ClientConnection {
+    pub(crate) inner: ClientInner,
+    pub(crate) _tasks: channel::Tasks,
+    pub(crate) _endpoint: Option<quinn::Endpoint>,
+    pub peer: SocketAddr,
+    pub carrier: Carrier,
+}
+pub(crate) enum ClientInner {
+    H2(Mutex<h2::client::SendRequest<Bytes>>),
+    H3 {
+        sender: Mutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
+        conn: quinn::Connection,
+        routes: channel::Routes,
+    },
+}
+impl ClientConnection {
+    /// Current payload space for a request datagram, including the conservative
+    /// request-ID allowance used by Stream. Both H3 and QUIC must allow it.
+    pub async fn native_limit(&self) -> usize {
+        use h3::ConnectionState;
+        match &self.inner {
+            ClientInner::H3 { sender, conn, .. }
+                if sender.lock().await.settings().enable_datagram() =>
+            {
+                channel::native_limit(conn)
+            }
+            _ => 0,
+        }
+    }
+    pub async fn connect(
+        addr: SocketAddr,
+        name: &str,
+        ca: Option<&[u8]>,
+        carrier: Carrier,
+    ) -> Result<Arc<Self>> {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            match carrier {
+                Carrier::H2 => h2_transport::connect(addr, name, ca).await,
+                Carrier::H3 => h3_transport::connect(addr, name, ca).await,
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+    pub async fn open(
+        self: &Arc<Self>,
+        authority: &str,
+        path: &str,
+        token: &str,
+        p: Protocol,
+    ) -> Result<Stream> {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            match self.inner {
+                ClientInner::H2(_) => h2_transport::open(self, authority, path, token, p).await,
+                ClientInner::H3 { .. } => h3_transport::open(self, authority, path, token, p).await,
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+    pub async fn capabilities(self: &Arc<Self>, authority: &str, token: &str) -> Result<Bytes> {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            match self.inner {
+                ClientInner::H2(_) => h2_transport::capabilities(self, authority, token).await,
+                ClientInner::H3 { .. } => h3_transport::capabilities(self, authority, token).await,
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+}
+pub(crate) fn request(
+    authority: &str,
+    path: &str,
+    token: &str,
+    p: Option<Protocol>,
+) -> Result<http::Request<()>> {
+    let uri = format!("https://{authority}{path}");
+    let mut auth =
+        http::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Auth)?;
+    auth.set_sensitive(true);
+    http::Request::builder()
+        .method(if p.is_some() { "CONNECT" } else { "GET" })
+        .uri(uri)
+        .header(http::header::AUTHORIZATION, auth)
+        .body(())
+        .map_err(|_| Error::Http)
+}
+pub(crate) fn status(status: http::StatusCode) -> Result<()> {
+    if status.is_success() {
+        Ok(())
+    } else if status == http::StatusCode::UNAUTHORIZED || status == http::StatusCode::FORBIDDEN {
+        Err(Error::Auth)
+    } else {
+        Err(Error::Capability)
+    }
+}

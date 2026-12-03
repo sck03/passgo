@@ -1,0 +1,35 @@
+listen = ["127.0.0.1:1080", "[::1]:1080"]
+control = "/var/run/passgo/control.sock"
+protocols = ["anchor", "quota", "folio"]
+carriers = ["h3", "h2"]
+family = "auto"
+node_strategy = "fallback"
+protocol_strategy = "fallback"
+upload_bytes_per_second = 2500000
+
+[[nodes]]
+name = "Primary"
+host = "node.example"
+port = 443
+server_name = "node.example"
+token_env = "PASSGO_NODE_TOKEN"
+
+[[rules]]
+name = "local-services"
+action = "direct"
+cidrs = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "::1/128", "fc00::/7"]
+
+[dns]
+listen = "127.0.0.1:1053"
+direct_resolver = "192.168.1.1:53"
+proxy_resolver = "1.1.1.1:53"
+fake_ip = true
+cache_capacity = 0
+fake_ip_store = "/etc/passgo/fakeip.db"
+
+[tun]
+name = "passgo-tun"
+ipv4 = "198.19.255.1/30"
+ipv6 = "fd00:7061:7373:1::1/126"
+mtu = 1500
+dns_hijack = true
