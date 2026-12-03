@@ -181,3 +181,61 @@ async fn oversized_configuration_and_relative_import_are_bounded_and_preserved()
             .is_absolute()
     );
 }
+
+#[tokio::test]
+async fn invalid_nested_rules_preserve_disk_generation_and_live_routing() {
+    let path = file();
+    let client = open(&path);
+    let original = std::fs::read_to_string(&path).unwrap();
+    // Validation must finish before publishing configuration or saving over the active file.
+    for expression in [
+        "domain_regex=['(']",
+        "any=[]",
+        "not={missing=['udp']}",
+        "rule_set=['site:no-such-passgo-category']",
+    ] {
+        let configuration = format!(
+            "{original}\n[[rules]]\nname='invalid'\naction='reject'\n[rules.match]\n{expression}\n"
+        );
+        let result = client
+            .command(Command::Apply {
+                expected_generation: 1,
+                configuration,
+            })
+            .await;
+        assert_eq!(result.error.as_deref(), Some("INVALID_CONFIG"));
+        assert_eq!(client.snapshot().generation, 1);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        assert!(client.snapshot().running);
+    }
+    let configuration = format!(
+        "{original}\n[[rules]]\nname='dns-category'\naction='reject'\n[rules.match]\nall=[{{rule_set=['site:github']}},{{network=['udp']}}]\n"
+    );
+    assert!(
+        client
+            .command(Command::Apply {
+                expected_generation: 1,
+                configuration
+            })
+            .await
+            .error
+            .is_none()
+    );
+    assert_eq!(client.snapshot().generation, 2);
+    let restored = ClientConfig::load(&path).unwrap();
+    let target = passgo_protocol::Target::new("github.com", 443).unwrap();
+    assert_eq!(
+        restored
+            .routing
+            .decide_flow(&restored.rules, &target, passgo_protocol::Kind::Udp)
+            .unwrap()
+            .action,
+        passgo_core::route::Action::Reject
+    );
+    assert!(
+        restored
+            .routing
+            .decide_flow(&restored.rules, &target, passgo_protocol::Kind::Tcp)
+            .is_none()
+    );
+}

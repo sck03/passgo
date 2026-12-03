@@ -332,7 +332,7 @@ impl Client {
                 }
                 let mut routing = config.routing.clone();
                 routing.profile = profile;
-                if routing.prepare_rules(&config.rules).is_err() {
+                if routing.prepare(&config.rules, config.dns.as_ref()).is_err() {
                     return Response::error("RULE_CATEGORY_INVALID");
                 }
                 Arc::make_mut(&mut next.config).routing = routing;

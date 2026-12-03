@@ -19,7 +19,7 @@ pub enum ResolverPath {
     Reject,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsRule {
     #[serde(default)]
@@ -29,6 +29,43 @@ pub struct DnsRule {
     pub answer: Option<AnswerMode>,
     #[serde(default)]
     pub resolver: ResolverPath,
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub condition: Option<crate::route::Condition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub query_type: Vec<QueryType>,
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum QueryType {
+    A,
+    Ns,
+    Cname,
+    Soa,
+    Ptr,
+    Mx,
+    Txt,
+    Aaaa,
+    Srv,
+    Svcb,
+    Https,
+}
+impl QueryType {
+    pub fn number(self) -> u16 {
+        match self {
+            Self::A => 1,
+            Self::Ns => 2,
+            Self::Cname => 5,
+            Self::Soa => 6,
+            Self::Ptr => 12,
+            Self::Mx => 15,
+            Self::Txt => 16,
+            Self::Aaaa => 28,
+            Self::Srv => 33,
+            Self::Svcb => 64,
+            Self::Https => 65,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -90,8 +127,18 @@ pub(crate) fn canonical_name(name: &str) -> Result<String> {
 }
 impl DnsRule {
     pub fn validate(&self) -> Result<()> {
-        if self.domains.is_empty() && self.suffixes.is_empty() {
+        if self.domains.is_empty()
+            && self.suffixes.is_empty()
+            && self.condition.is_none()
+            && self.query_type.is_empty()
+        {
             return Err(Error::Config("DNS rule requires a domain or suffix"));
+        }
+        if self.query_type.len() > 16 {
+            return Err(Error::Config("too many DNS query types"));
+        }
+        if let Some(condition) = &self.condition {
+            condition.validate(&mut crate::route::Validation::default(), true)?;
         }
         validate_names(&self.domains)?;
         validate_names(&self.suffixes)
@@ -101,6 +148,24 @@ impl super::DnsConfig {
     /// First explicit rule wins; Real-IP exclusions override its answer mode only.
     /// LAN names default to the configured local resolver. This is not an mDNS implementation.
     pub fn decide(&self, host: &str, route: Action) -> Decision {
+        self.decide_inner(host, None, route, None)
+    }
+    pub fn decide_query(
+        &self,
+        host: &str,
+        query_type: u16,
+        route: Action,
+        routing: &crate::route::Routing,
+    ) -> Decision {
+        self.decide_inner(host, Some(query_type), route, Some(routing))
+    }
+    fn decide_inner(
+        &self,
+        host: &str,
+        query_type: Option<u16>,
+        route: Action,
+        routing: Option<&crate::route::Routing>,
+    ) -> Decision {
         if route == Action::Reject {
             return Decision {
                 answer: AnswerMode::RealIp,
@@ -108,10 +173,24 @@ impl super::DnsConfig {
             };
         }
         let host = host.trim_end_matches('.');
-        let rule = self
-            .rules
-            .iter()
-            .find(|r| matches(host, &r.domains, &r.suffixes));
+        let target = passgo_protocol::Target {
+            host: host.to_owned(),
+            port: 53,
+        };
+        let context = crate::route::Context::new(&target, None, true);
+        let rule = self.rules.iter().find(|r| {
+            (r.domains.is_empty() && r.suffixes.is_empty()
+                || matches(host, &r.domains, &r.suffixes))
+                && (r.query_type.is_empty()
+                    || query_type
+                        .is_some_and(|kind| r.query_type.iter().any(|t| t.number() == kind)))
+                && r.condition.as_ref().is_none_or(|condition| {
+                    routing.map_or_else(
+                        || condition.matches(&context, &|_, _| crate::route::Match::Unknown),
+                        |routing| routing.match_condition(condition, &context),
+                    ) == crate::route::Match::Yes
+                })
+        });
         let lan = !host.contains('.')
             || ["local", "localhost", "lan", "home.arpa"]
                 .iter()

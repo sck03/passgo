@@ -25,9 +25,13 @@ fn query(host: &str, kind: u16) -> Bytes {
     b.extend_from_slice(&[0, 1]);
     b.into()
 }
-fn configured(f: &support::Fixture, resolver: std::net::SocketAddr) -> Arc<Client> {
+fn configuration(
+    f: &support::Fixture,
+    resolver: std::net::SocketAddr,
+) -> passgo_core::config::ClientConfig {
     let mut config = f.config(Protocol::Quota, Carrier::H2);
     config.rules = vec![Rule {
+        condition: None,
         rule_set: None,
         requirements: Default::default(),
         name: "resolver-ip-direct".into(),
@@ -48,14 +52,70 @@ fn configured(f: &support::Fixture, resolver: std::net::SocketAddr) -> Arc<Clien
         real_ip_domains: vec![],
         real_ip_suffixes: vec!["voice.example".into()],
         rules: vec![DnsRule {
+            condition: None,
+            query_type: vec![],
             domains: vec![],
             suffixes: vec!["voice.example".into()],
             answer: Some(AnswerMode::RealIp),
             resolver: ResolverPath::Proxy,
         }],
     });
+    config
+}
+fn configured(f: &support::Fixture, resolver: std::net::SocketAddr) -> Arc<Client> {
     let token = f.token.clone();
-    Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap()
+    Client::with_credentials(
+        configuration(f, resolver),
+        Arc::new(move |_| Some(token.clone())),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn category_and_record_type_conditions_reject_before_any_upstream_query() {
+    let f = support::Fixture::new(false).await;
+    let sensor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = configuration(&f, sensor.local_addr().unwrap());
+    config.dns.as_mut().unwrap().rules.insert(
+        0,
+        toml::from_str(
+            r#"
+query_type = ["AAAA"]
+resolver = "reject"
+[match]
+all = [{ rule_set = ["site:github"] }, { not = { domain_suffix = ["allowed.github.com"] } }]
+"#,
+        )
+        .unwrap(),
+    );
+    let token = f.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let blocked = dns::resolve_query(client.clone(), query("github.com", 28), false)
+        .await
+        .unwrap();
+    assert_eq!(blocked[3] & 15, 5);
+    let allowed_a = dns::resolve_query(client.clone(), query("github.com", 1), false)
+        .await
+        .unwrap();
+    assert_eq!(allowed_a[3] & 15, 0);
+    assert_eq!(
+        &allowed_a[allowed_a.len() - 4..allowed_a.len() - 2],
+        &[198, 18]
+    );
+    let allowed_aaaa = dns::resolve_query(client, query("allowed.github.com", 28), false)
+        .await
+        .unwrap();
+    assert_eq!(allowed_aaaa[3] & 15, 0);
+    assert_eq!(
+        &allowed_aaaa[allowed_aaaa.len() - 16..allowed_aaaa.len() - 14],
+        &[0xfd, 0]
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), sensor.recv(&mut [0; 4096]))
+            .await
+            .is_err()
+    );
+    f.server.shutdown().await;
 }
 #[tokio::test]
 async fn real_ip_is_resolved_through_proxy_and_wrong_question_is_rejected() {

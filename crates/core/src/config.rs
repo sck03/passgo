@@ -240,7 +240,11 @@ impl ClientConfig {
         if self.rules.len() > 1024 {
             return Err(Error::Config("too many route rules"));
         }
+        let mut match_budget = crate::route::Validation::default();
         for r in &self.rules {
+            if let Some(condition) = &r.condition {
+                condition.validate(&mut match_budget, false)?;
+            }
             r.validate()?;
             if r.node
                 .as_ref()
@@ -251,7 +255,13 @@ impl ClientConfig {
         }
         self.routing.validate(&self.rules)?;
         if let Some(dns) = &self.dns {
-            dns.validate()?
+            for rule in &dns.rules {
+                if let Some(condition) = &rule.condition {
+                    condition.validate(&mut match_budget, true)?;
+                    self.routing.validate_condition(condition)?;
+                }
+            }
+            dns.validate()?;
         }
         if let Some(tun) = &self.tun {
             tun.validate()?;
@@ -275,7 +285,7 @@ impl ClientConfig {
     fn resolve(&mut self, root: &Path) -> Result<()> {
         let c = self;
         c.routing.load(root)?;
-        c.routing.prepare_rules(&c.rules)?;
+        c.routing.prepare(&c.rules, c.dns.as_ref())?;
         c.validate()?;
         for n in &mut c.nodes {
             if let Some(p) = &mut n.ca_file {

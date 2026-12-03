@@ -227,7 +227,11 @@ impl Client {
     ) -> Outcome {
         let target = config.url.target();
         let mut options = FlowOptions::tcp();
-        if let Some(rule) = state.config.routing.decide(&state.config.rules, target) {
+        if let Some(rule) = state.config.routing.decide_flow(
+            &state.config.rules,
+            target,
+            passgo_protocol::Kind::Tcp,
+        ) {
             if rule.action != route::Action::Proxy {
                 return Outcome::Terminal(Reject::Denied);
             }

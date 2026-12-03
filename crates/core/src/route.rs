@@ -2,6 +2,9 @@ use crate::{Error, Result};
 use passgo_protocol::{Protocol, Target};
 use serde::{Deserialize, Serialize};
 pub mod catalogs;
+mod condition;
+pub use condition::Condition;
+pub(crate) use condition::{Context, Match, Validation};
 pub mod feed;
 mod profile;
 pub mod release;
@@ -30,6 +33,8 @@ pub struct Rule {
     pub node: Option<String>,
     pub protocol: Option<Protocol>,
     pub rule_set: Option<String>,
+    #[serde(default, rename = "match", skip_serializing_if = "Option::is_none")]
+    pub condition: Option<Condition>,
     #[serde(default)]
     pub requirements: Requirements,
 }
@@ -72,6 +77,9 @@ impl Requirements {
 }
 impl Rule {
     pub fn validate(&self) -> Result<()> {
+        if let Some(condition) = &self.condition {
+            condition.validate(&mut Validation::default(), false)?;
+        }
         if self.requirements.udp_queue_ms > 10_000
             || self.requirements.resumable
                 && (self.requirements.repair || self.requirements.udp_queue_ms != 0)
@@ -95,6 +103,14 @@ impl Rule {
         Ok(())
     }
     pub fn matches(&self, t: &Target) -> bool {
+        self.matches_legacy(t)
+            && self.condition.as_ref().is_none_or(|condition| {
+                condition.matches(&Context::new(t, None, false), &|_, _| Match::Unknown)
+                    == Match::Yes
+            })
+            && self.rule_set.is_none()
+    }
+    pub(crate) fn matches_legacy(&self, t: &Target) -> bool {
         (self.ports.is_empty() || self.ports.contains(&t.port))
             && (self.domains.is_empty()
                 || self.domains.iter().any(|d| {

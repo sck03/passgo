@@ -1,4 +1,5 @@
 mod daemon;
+mod explain;
 mod profile;
 mod router;
 mod rules;
@@ -23,6 +24,20 @@ enum Role {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Explain an offline routing/DNS decision without resolving or connecting.
+    Explain {
+        #[arg(short, long)]
+        config: PathBuf,
+        #[arg(long)]
+        host: String,
+        #[arg(long, default_value_t = 443)]
+        port: u16,
+        #[arg(long, value_parser = ["tcp", "udp"], default_value = "tcp")]
+        network: String,
+        /// Evaluate DNS instead; A, AAAA, CNAME, MX, TXT, SRV, PTR, NS, SOA, SVCB or HTTPS.
+        #[arg(long)]
+        dns_type: Option<String>,
+    },
     /// Sustained mixed TCP/UDP echo validation using one client, runtime and budget.
     Soak {
         #[arg(long)]
@@ -183,6 +198,13 @@ async fn main() -> ExitCode {
 async fn run(args: Args) -> Result<()> {
     passgo_socket::configure_from_env()?;
     match args.command {
+        Command::Explain {
+            config,
+            host,
+            port,
+            network,
+            dns_type,
+        } => explain::run(&config, host, port, &network, dns_type),
         Command::Soak {
             config,
             tcp_target,

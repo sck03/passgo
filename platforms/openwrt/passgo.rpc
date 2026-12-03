@@ -107,14 +107,15 @@ call)
             done
             mv /etc/passgo/environment.new /etc/passgo/environment; reply 1 ;;
         set)
-            load_input; json_get_var kind kind; json_get_var value value; json_get_var strategy strategy
+            load_input; json_get_var kind kind; json_get_var value value
+            json_get_var strategy strategy || strategy=''
             case "$strategy" in ''|selector|fallback|urltest|auto) ;; *) exit 1 ;; esac
             strategy=${strategy:-selector}
             case "$kind" in
             protocol) case "$value" in anchor|quota|folio) control select "$value" --strategy "$strategy" ;; *) exit 1 ;; esac ;;
             node) [ "${#value}" -le 128 ] && [ -n "$value" ] && control select-node --strategy "$strategy" -- "$value" ;;
             family) case "$value" in auto|ipv4-only|ipv6-only) control family "$value" ;; *) exit 1 ;; esac ;;
-            mode) case "$value" in rules|global|direct) control mode "$value" ;; *) exit 1 ;; esac ;;
+            mode) case "$value" in rule|global|direct) control mode "$value" ;; *) exit 1 ;; esac ;;
             limit) case "$value" in ''|*[!0-9]*) exit 1 ;; esac; [ "${#value}" -le 10 ] && control limit "$value" ;;
             adaptive) case "$value" in true|false) control adaptive "$value" ;; *) exit 1 ;; esac ;;
             *) exit 1 ;; esac ;;

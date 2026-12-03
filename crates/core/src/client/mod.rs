@@ -133,7 +133,7 @@ impl Client {
         store: Option<Arc<crate::config::store::Store>>,
     ) -> Result<Arc<Self>> {
         config.routing.load(std::path::Path::new("."))?;
-        config.routing.prepare_rules(&config.rules)?;
+        config.routing.prepare(&config.rules, config.dns.as_ref())?;
         config.validate()?;
         validate_secrets(&config, &credentials)?;
         let fake_ip = match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
@@ -251,7 +251,9 @@ impl Client {
         let rule = if force_proxy {
             None
         } else {
-            config.routing.decide(&config.rules, &target)
+            config
+                .routing
+                .decide_flow(&config.rules, &target, options.kind)
         };
         if let Some(rule) = rule {
             rule.requirements.apply(&mut options)?;
@@ -354,7 +356,9 @@ impl Client {
         let rule = if force_proxy {
             None
         } else {
-            config.routing.decide(&config.rules, &target)
+            config
+                .routing
+                .decide_flow(&config.rules, &target, options.kind)
         };
         if let Some(rule) = rule {
             rule.requirements.apply(&mut options)?;

@@ -23,7 +23,7 @@ clear_network() {
     owner || return 0
     if nft list table inet passgo_capture >/dev/null 2>&1; then
         owned_table || return 1
-        nft delete table inet passgo_capture
+        [ "${1:-}" = keep_capture ] || nft delete table inet passgo_capture
     fi
     tun=$(cat "$STATE/tun")
     case "$tun" in ''|*[!A-Za-z0-9-]*) return 1 ;; esac
@@ -34,6 +34,13 @@ clear_network() {
     nft -a list chain inet fw4 forward 2>/dev/null | grep -F "comment \"$tag\"" | sed -n 's/.*# handle \([0-9]*\).*/\1/p' | while read -r handle; do
         nft delete rule inet fw4 forward handle "$handle"
     done
+}
+capture_batch() {
+    if nft list table inet passgo_capture >/dev/null 2>&1; then
+        owned_table || return 1
+        printf 'delete table inet passgo_capture\n'
+    fi
+    cat "$1"
 }
 stop_child() {
     [ -f "$STATE/child" ] || return 0
@@ -46,12 +53,19 @@ stop_child() {
 }
 recover() {
     owner || return 0
-    clear_network || { logger -t passgo 'Recovery conflict; owned state retained'; return 1; }
-    stop_child
-    if [ ! -f "$STATE/stop" ] && [ "$(cat "$STATE/phase" 2>/dev/null || true)" = active ] && [ "$(cat "$STATE/failure")" = block ]; then
-        nft -f "$STATE/blocked.nft"
+    phase=$(cat "$STATE/phase" 2>/dev/null || true)
+    if [ ! -f "$STATE/stop" ] && { [ "$phase" = active ] || [ "$phase" = blocked ]; } && [ "$(cat "$STATE/failure")" = block ]; then
+        # Replace capture atomically, then remove forwarding state. A crash or
+        # restart must not expose selected clients to a temporary bypass window.
+        if nft list table inet passgo_capture >/dev/null 2>&1; then owned_table || return 1; fi
+        capture_batch "$STATE/blocked.nft" > "$STATE/transition.nft"
+        nft -f "$STATE/transition.nft"
+        clear_network keep_capture || return 1
+        stop_child
         echo blocked > "$STATE/phase"
     else
+        clear_network || { logger -t passgo 'Recovery conflict; owned state retained'; return 1; }
+        stop_child
         echo stopped > "$STATE/phase"
         rm -f "$STATE/owner"
     fi
@@ -106,18 +120,28 @@ exec 9>/var/run/passgo-supervisor.lock
 if [ "$1" = watch ]; then flock 9; else flock -n 9 || exit 1; fi
 recover
 [ "$1" = run ] || exit 0
+# A procd respawn after rollback must respect the restored enable flag.
+[ "$(uci -q get passgo.main.enabled || echo 0)" = 1 ] || exit 0
 rm -f "$STATE/stop" "$STATE/confirmed"
-tag=passgo-$(tr -d '-' < /proc/sys/kernel/random/uuid)
+if [ "$(cat "$STATE/phase" 2>/dev/null || true)" = blocked ]; then
+    owner || exit 1
+else
+    tag=passgo-$(tr -d '-' < /proc/sys/kernel/random/uuid)
+fi
 prepare "$STATE" "$tag"
 tun=$(jsonfilter -i "$STATE/plan.json" -e '@.tun')
 for family in 4 6; do
     [ -z "$(ip -"$family" route show table "$TABLE" 2>/dev/null || true)" ] || exit 1
     [ -z "$(ip -"$family" rule show priority "$PREF")" ] || exit 1
 done
-! nft list table inet passgo_capture >/dev/null 2>&1 || exit 1
+if nft list table inet passgo_capture >/dev/null 2>&1; then
+    [ "$(cat "$STATE/phase")" = blocked ] && owned_table || exit 1
+fi
 echo "$tun" > "$STATE/tun"
-jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
-echo starting > "$STATE/phase"
+if [ "$(cat "$STATE/phase" 2>/dev/null || true)" != blocked ]; then
+    jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
+    echo starting > "$STATE/phase"
+fi
 echo "$tag" > "$STATE/owner.new"
 mv "$STATE/owner.new" "$STATE/owner"
 digest > "$STATE/digest"
@@ -137,14 +161,16 @@ for i in $(seq 1 60); do
     sleep 1
 done
 [ "$ready" = 1 ] || exit 1
-nft -c -f "$STATE/active.nft"
+capture_batch "$STATE/active.nft" > "$STATE/transition.nft"
+nft -c -f "$STATE/transition.nft"
 for family in 4 6; do
     ip -"$family" route add table "$TABLE" default dev "$tun" proto 242
     ip -"$family" rule add priority "$PREF" fwmark "$MARK" lookup "$TABLE" protocol 242
 done
 nft insert rule inet fw4 forward meta mark '&' 0xff000000 '==' 0x39000000 oifname "$tun" accept comment "$tag"
 nft insert rule inet fw4 forward iifname "$tun" ct state established,related accept comment "$tag"
-nft -f "$STATE/active.nft"
+nft -f "$STATE/transition.nft"
+jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
 if [ "$(cat /etc/passgo/confirmed 2>/dev/null || true)" = "$(cat "$STATE/digest")" ]; then : > "$STATE/confirmed"; fi
 while kill -0 "$child" 2>/dev/null; do
@@ -155,6 +181,9 @@ while kill -0 "$child" 2>/dev/null; do
         wait "$child" 2>/dev/null || true
         restore_confirmed
         logger -t passgo 'Unconfirmed gateway configuration rolled back'
+        # Re-read restored UCI in procd; a disabled rollback removes the instance,
+        # and an enabled confirmed configuration starts with its previous policy.
+        (/etc/init.d/passgo reload >/dev/null 2>&1) 9>&- &
         exit 0
     fi
     state=$("$CORE" control --endpoint "$ENDPOINT" status) || exit 1

@@ -45,10 +45,10 @@ impl Client {
                     let (sites,ip) = release::fetch_packs(Some(&proxy)).await?;
                     if expected != client.state().generation { return Err(Error::Config("configuration changed")); }
                     let path = config.routing.updates.cache_dir.clone();
-                    let mut routing=config.routing.clone();let rules=config.rules.clone();
+                    let mut routing=config.routing.clone();let rules=config.rules.clone();let dns=config.dns.clone();
                     let (prepared,routing) = tokio::task::spawn_blocking(move || -> Result<_> {
                         let prepared=catalogs::prepare(&path,&sites,&ip)?;
-                        routing.install(prepared.packs.clone(),&rules)?;
+                        routing.install(prepared.packs.clone(),&rules,dns.as_ref())?;
                         Ok((prepared,routing))
                     })
                         .await.map_err(|_| Error::Cancelled)??;

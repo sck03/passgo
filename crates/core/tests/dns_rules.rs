@@ -50,12 +50,16 @@ fn lan_defaults_and_explicit_rule_precedence() {
     }
     c.rules = vec![
         DnsRule {
+            condition: None,
+            query_type: vec![],
             domains: vec!["private.lan".into()],
             suffixes: vec![],
             answer: Some(AnswerMode::FakeIp),
             resolver: ResolverPath::Proxy,
         },
         DnsRule {
+            condition: None,
+            query_type: vec![],
             domains: vec![],
             suffixes: vec!["lan".into()],
             answer: None,
@@ -68,6 +72,8 @@ fn lan_defaults_and_explicit_rule_precedence() {
     c.rules.insert(
         0,
         DnsRule {
+            condition: None,
+            query_type: vec![],
             domains: vec!["voice.example".into()],
             suffixes: vec![],
             answer: Some(AnswerMode::FakeIp),
@@ -83,6 +89,8 @@ fn lan_defaults_and_explicit_rule_precedence() {
 fn real_ip_can_be_proxied_and_patterns_are_validated() {
     let mut c = config();
     c.rules.push(DnsRule {
+        condition: None,
+        query_type: vec![],
         domains: vec![],
         suffixes: vec!["game.example".into()],
         answer: Some(AnswerMode::RealIp),

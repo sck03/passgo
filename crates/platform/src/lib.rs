@@ -8,7 +8,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -30,6 +30,7 @@ struct Engine {
     output: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
     mtu: usize,
     settings: Vec<u8>,
+    reaping: AtomicBool,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
@@ -42,7 +43,7 @@ fn engine(id: u64) -> Option<Arc<Engine>> {
         .lock()
         .ok()?
         .as_ref()
-        .filter(|(key, _)| *key == id)
+        .filter(|(key, e)| *key == id && !e.cancel.is_cancelled())
         .map(|(_, e)| e.clone())
 }
 fn guarded(f: impl FnOnce() -> isize) -> isize {
@@ -187,6 +188,7 @@ pub unsafe extern "C" fn pg_start(
                 output: tokio::sync::Mutex::new(port.output),
                 mtu,
                 settings,
+                reaping: AtomicBool::new(false),
             }),
         ));
         id as isize
@@ -194,31 +196,63 @@ pub unsafe extern "C" fn pg_start(
 }
 
 /// Stop the OS tunnel before releasing its core. Stale handles have no effect.
+/// BUSY means outstanding calls are draining; cleanup continues without another stop call.
 #[unsafe(no_mangle)]
 pub extern "C" fn pg_stop(id: u64) -> isize {
-    guarded(|| {
-        let Ok(mut slot) = ENGINE.lock() else {
-            return ERROR;
-        };
+    guarded(|| stop(id, Duration::from_secs(2)))
+}
+
+fn stop(id: u64, timeout: Duration) -> isize {
+    let Ok(mut slot) = ENGINE.lock() else {
+        return ERROR;
+    };
+    let Some((key, e)) = slot.as_ref() else {
+        return ERROR;
+    };
+    if *key != id {
+        return ERROR;
+    }
+    e.cancel.cancel();
+    e.client.cancellation().cancel();
+    // In-flight ABI calls observe cancellation and release their runtime reference.
+    let until = std::time::Instant::now() + timeout;
+    while Arc::strong_count(e) != 1 {
+        if std::time::Instant::now() >= until {
+            if !e.reaping.swap(true, Ordering::AcqRel)
+                && std::thread::Builder::new()
+                    .name("passgo-stop".into())
+                    .spawn(move || reap(id))
+                    .is_err()
+            {
+                e.reaping.store(false, Ordering::Release);
+                return ERROR;
+            }
+            return BUSY;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    slot.take();
+    0
+}
+
+fn reap(id: u64) {
+    loop {
+        let Ok(mut slot) = ENGINE.lock() else { return };
         let Some((key, e)) = slot.as_ref() else {
-            return ERROR;
+            return;
         };
         if *key != id {
-            return ERROR;
+            return;
         }
-        e.cancel.cancel();
-        e.client.cancellation().cancel();
-        // In-flight ABI calls observe cancellation and release their runtime reference.
-        let until = std::time::Instant::now() + Duration::from_secs(2);
-        while Arc::strong_count(e) != 1 {
-            if std::time::Instant::now() >= until {
-                return BUSY;
-            }
-            std::thread::sleep(Duration::from_millis(1));
+        if Arc::strong_count(e) == 1 {
+            // Retain the slot lock until the old runtime has shut down. A new
+            // start must not overlap it or reuse its persistent configuration.
+            slot.take();
+            return;
         }
-        slot.take();
-        0
-    })
+        drop(slot);
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// # Safety

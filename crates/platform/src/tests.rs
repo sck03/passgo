@@ -97,6 +97,40 @@ dns_hijack = true
         );
         assert!(next > id as i64);
         assert_eq!(pg_input(id, out.as_ptr(), 40), -1);
-        assert_eq!(pg_stop(next as u64), 0);
+        // Simulate an ABI caller descheduled beyond the bounded stop wait.
+        let held = engine(next as u64).expect("in-flight ABI call");
+        assert_eq!(stop(next as u64, Duration::ZERO), BUSY);
+        assert!(engine(next as u64).is_none());
+        assert_eq!(pg_settings(next as u64, out.as_mut_ptr(), out.len()), ERROR);
+        assert_eq!(
+            pg_start(
+                path.as_ptr(),
+                path.len(),
+                credentials.as_ptr(),
+                credentials.len()
+            ),
+            BUSY as i64
+        );
+        drop(held);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if ENGINE.lock().expect("engine lock").is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stop did not reap the old runtime"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let final_id = pg_start(
+            path.as_ptr(),
+            path.len(),
+            credentials.as_ptr(),
+            credentials.len(),
+        );
+        assert!(final_id > next);
+        assert_eq!(pg_stop(next as u64), ERROR);
+        assert_eq!(pg_stop(final_id as u64), 0);
     }
 }

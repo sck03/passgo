@@ -162,10 +162,10 @@ async fn resolve(
         .ok_or(Error::Config("DNS is disabled"))?;
     let action = current
         .routing
-        .decide(&current.rules, &target)
+        .decide_dns(&current.rules, &target)
         .map(|r| r.action)
         .unwrap_or_default();
-    let decision = config.decide(&q.host, action);
+    let decision = config.decide_query(&q.host, q.kind, action, &current.routing);
     let action = decision.resolver;
     if action == Action::Reject {
         return Ok(response(&query, &q, 5, None).into());

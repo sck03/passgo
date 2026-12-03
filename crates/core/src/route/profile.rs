@@ -1,6 +1,6 @@
 //! Versioned local rule data. Loading is separate from per-flow decisions;
 //! matching never resolves a hostname or opens a network connection.
-use super::{Action, Rule};
+use super::{Action, Context, Match, Rule};
 use crate::{Error, Result};
 use passgo_protocol::Target;
 use passgo_rules::RuleSet;
@@ -125,13 +125,23 @@ impl Routing {
         self.loaded.contains_key(name) || self.packs.as_ref().is_some_and(|p| p.contains(name))
     }
     pub fn prepare_rules(&mut self, rules: &[Rule]) -> Result<()> {
+        self.prepare(rules, None)
+    }
+    pub fn prepare(&mut self, rules: &[Rule], dns: Option<&crate::dns::DnsConfig>) -> Result<()> {
         let mut names: Vec<_> = rules.iter().filter_map(|r| r.rule_set.as_deref()).collect();
+        for condition in rules.iter().filter_map(|r| r.condition.as_ref()).chain(
+            dns.into_iter()
+                .flat_map(|d| d.rules.iter().filter_map(|r| r.condition.as_ref())),
+        ) {
+            condition.sets(&mut names);
+        }
         if self.profile == Profile::BypassCn {
             names.push("cn");
         }
+        names.extend(self.rule_sets.iter().map(|source| source.name.as_str()));
         names.sort_unstable();
         names.dedup();
-        if names.len() + self.rule_sets.len() > 64 {
+        if names.len() > 64 {
             return Err(Error::Config("too many active rule categories"));
         }
         let mut loaded = (*self.loaded).clone();
@@ -158,12 +168,13 @@ impl Routing {
         &mut self,
         packs: Arc<super::catalogs::Packs>,
         rules: &[Rule],
+        dns: Option<&crate::dns::DnsConfig>,
     ) -> Result<()> {
         let mut next = self.clone();
         next.packs = Some(packs);
         Arc::make_mut(&mut next.loaded)
             .retain(|name, _| next.rule_sets.iter().any(|s| &s.name == name));
-        next.prepare_rules(rules)?;
+        next.prepare(rules, dns)?;
         *self = next;
         Ok(())
     }
@@ -171,6 +182,9 @@ impl Routing {
         self.loaded.len()
     }
     pub fn validate(&self, rules: &[Rule]) -> Result<()> {
+        for condition in rules.iter().filter_map(|r| r.condition.as_ref()) {
+            self.validate_condition(condition)?;
+        }
         if rules
             .iter()
             .any(|r| r.rule_set.as_ref().is_some_and(|name| !self.has(name)))
@@ -182,9 +196,52 @@ impl Routing {
         }
         Ok(())
     }
+    pub(crate) fn validate_condition(&self, condition: &super::Condition) -> Result<()> {
+        let mut names = Vec::new();
+        condition.sets(&mut names);
+        if names.iter().any(|n| !self.loaded.contains_key(*n)) {
+            return Err(Error::Config("match references an unloaded rule set"));
+        }
+        Ok(())
+    }
+    pub(crate) fn match_condition(&self, condition: &super::Condition, c: &Context<'_>) -> Match {
+        condition.matches(c, &|name, context| {
+            if (name.starts_with("site:") && context.ip.is_some())
+                || (name.starts_with("ip:") && context.ip.is_none())
+            {
+                return Match::Unknown;
+            }
+            self.loaded.get(name).map_or(Match::Unknown, |set| {
+                if set.matches(&context.target.host) {
+                    Match::Yes
+                } else {
+                    Match::No
+                }
+            })
+        })
+    }
     pub fn decide<'a>(&self, rules: &'a [Rule], target: &Target) -> Option<&'a Rule> {
+        self.decide_context(rules, &Context::new(target, None, false))
+    }
+    pub fn decide_flow<'a>(
+        &self,
+        rules: &'a [Rule],
+        target: &Target,
+        network: passgo_protocol::Kind,
+    ) -> Option<&'a Rule> {
+        self.decide_context(rules, &Context::new(target, Some(network), false))
+    }
+    pub fn decide_dns<'a>(&self, rules: &'a [Rule], target: &Target) -> Option<&'a Rule> {
+        self.decide_context(rules, &Context::new(target, None, true))
+    }
+    fn decide_context<'a>(&self, rules: &'a [Rule], c: &Context<'_>) -> Option<&'a Rule> {
+        let target = c.target;
         if let Some(rule) = rules.iter().find(|r| {
-            r.matches(target)
+            (r.ports.is_empty() || c.port.is_some())
+                && r.matches_legacy(target)
+                && r.condition
+                    .as_ref()
+                    .is_none_or(|condition| self.match_condition(condition, c) == Match::Yes)
                 && r.rule_set.as_ref().is_none_or(|name| {
                     self.loaded
                         .get(name)
@@ -233,6 +290,7 @@ fn basic(name: &str, action: Action) -> Rule {
         node: None,
         protocol: None,
         rule_set: None,
+        condition: None,
         requirements: super::Requirements::default(),
     }
 }
