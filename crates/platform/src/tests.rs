@@ -54,7 +54,11 @@ dns_hijack = true
             -2
         );
         let mut out = vec![0; MAX_MESSAGE];
-        assert!(pg_settings(id, out.as_mut_ptr(), out.len()) > 0);
+        let size = pg_settings(id, out.as_mut_ptr(), out.len());
+        assert!(size > 0);
+        let settings: serde_json::Value =
+            serde_json::from_slice(&out[..size as usize]).expect("settings");
+        assert_eq!(settings["dns6"], "fd00:7061:7373::2");
         assert_eq!(pg_input(id, out.as_ptr(), 9001), -1);
         assert_eq!(pg_input(id, std::ptr::null(), 1), -1);
         assert_eq!(pg_output(id, out.as_mut_ptr(), 2), -3);

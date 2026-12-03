@@ -115,17 +115,10 @@ pub unsafe extern "C" fn pg_start(
         let Some(ipv6) = tun.ipv6 else {
             return ERROR;
         };
-        if !tun.dns_hijack
-            || config.dns.is_none()
-            || tun.ipv4.prefix_len() > 30
-            || ipv6.prefix_len() > 126
-        {
+        if !tun.dns_hijack || config.dns.is_none() {
             return ERROR;
         }
-        let Some(dns4) = tun.ipv4.hosts().find(|ip| *ip != tun.ipv4.addr()) else {
-            return ERROR;
-        };
-        let Some(dns6) = ipv6.hosts().find(|ip| *ip != ipv6.addr()) else {
+        let Ok((dns4, dns6)) = tun.dns_peers() else {
             return ERROR;
         };
         let mtu = tun.mtu as usize;

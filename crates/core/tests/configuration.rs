@@ -31,6 +31,35 @@ fn open(path: &std::path::Path) -> Arc<Client> {
     Client::from_file_with_credentials(path, Arc::new(|_| Some("11".repeat(32)))).unwrap()
 }
 
+#[test]
+fn tunnel_dns_peers_exclude_the_device_and_ipv6_subnet_router_anycast() {
+    let mut config: passgo_core::config::TunConfig = toml::from_str(
+        r#"
+name="test-tun"
+ipv4="198.19.255.1/30"
+ipv6="fd00:7061:7373:1::1/126"
+dns_hijack=true
+"#,
+    )
+    .unwrap();
+    for (address, expected) in [
+        ("fd00:7061:7373:1::1/126", "fd00:7061:7373:1::2"),
+        ("fd00:7061:7373:1::2/126", "fd00:7061:7373:1::1"),
+        ("fd00:7061:7373:1::1/64", "fd00:7061:7373:1::2"),
+    ] {
+        config.ipv6 = Some(address.parse().unwrap());
+        let (v4, v6) = config.dns_peers().unwrap();
+        assert_eq!(v4.to_string(), "198.19.255.2");
+        assert_eq!(v6.to_string(), expected);
+        assert_ne!(v6, config.ipv6.unwrap().network());
+    }
+    config.ipv6 = Some("fd00::1/127".parse().unwrap());
+    assert!(config.dns_peers().is_err());
+    config.ipv6 = Some("fd00::1/126".parse().unwrap());
+    config.ipv4 = "198.19.255.1/31".parse().unwrap();
+    assert!(config.dns_peers().is_err());
+}
+
 #[tokio::test]
 async fn saved_settings_survive_restart_and_file_is_exclusively_owned() {
     let path = file();

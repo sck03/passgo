@@ -224,24 +224,12 @@ async fn run(args: Args) -> Result<()> {
             let ipv6 = tun
                 .ipv6
                 .ok_or("managed capture requires IPv6 configuration")?;
-            if !tun.dns_hijack
-                || config.dns.is_none()
-                || tun.ipv4.prefix_len() > 30
-                || ipv6.prefix_len() > 126
-            {
+            if !tun.dns_hijack || config.dns.is_none() {
                 return Err(
                     "managed capture requires DNS interception and usable dual-stack peers".into(),
                 );
             }
-            let peer4 = tun
-                .ipv4
-                .hosts()
-                .find(|ip| *ip != tun.ipv4.addr())
-                .ok_or("IPv4 peer unavailable")?;
-            let peer6 = ipv6
-                .hosts()
-                .find(|ip| *ip != ipv6.addr())
-                .ok_or("IPv6 peer unavailable")?;
+            let (peer4, peer6) = tun.dns_peers()?;
             println!(
                 "{}",
                 serde_json::json!({"version":1, "name":tun.name, "mtu":tun.mtu,

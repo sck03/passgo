@@ -107,6 +107,27 @@ fn tun_mtu() -> u16 {
     1500
 }
 impl TunConfig {
+    /// Choose DNS peers inside the tunnel without using its own or subnet-router address.
+    pub fn dns_peers(&self) -> Result<(std::net::Ipv4Addr, std::net::Ipv6Addr)> {
+        let ipv6 = self
+            .ipv6
+            .ok_or(Error::Config("IPv6 tunnel configuration required"))?;
+        if self.ipv4.prefix_len() > 30 || ipv6.prefix_len() > 126 {
+            return Err(Error::Config("tunnel requires usable dual-stack DNS peers"));
+        }
+        let v4 = self
+            .ipv4
+            .hosts()
+            .find(|ip| *ip != self.ipv4.addr())
+            .ok_or(Error::Config("IPv4 DNS peer unavailable"))?;
+        // IPv6 hosts() includes the all-zero host address. Linux installs this
+        // subnet-router anycast address in its local table, ahead of TUN policy routing.
+        let v6 = ipv6
+            .hosts()
+            .find(|ip| *ip != ipv6.addr() && *ip != ipv6.network())
+            .ok_or(Error::Config("IPv6 DNS peer unavailable"))?;
+        Ok((v4, v6))
+    }
     pub fn validate(&self) -> Result<()> {
         if self.name.is_empty()
             || self.name.len() > 32
