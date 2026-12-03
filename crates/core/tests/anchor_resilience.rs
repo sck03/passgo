@@ -63,7 +63,7 @@ async fn interruption(
         .await
         .unwrap();
     let ok = recv(&mut stream).await;
-    assert_eq!(ok.op, "OK");
+    assert_eq!(ok.op, "OK", "open rejection: {:?}", ok.text(0));
     let lease = ok.data(1).unwrap();
     let epoch = ok.uint(2).unwrap();
     let (mut socket, _) = listener.accept().await.unwrap();
@@ -182,6 +182,21 @@ async fn interruption(
             _ => panic!("unexpected resumed frame: {}", next.op),
         }
     }
+    // A successful case ends HTTP cleanly. Dropping it here simulates a second
+    // interruption and correctly retains the server lease for 15 seconds; many
+    // such overlapping leases can hit the device's eight-flow admission limit.
+    stream.finish().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.recv().await {
+                Err(passgo_transport::Error::Eof) => break,
+                Ok(event) => assert_eq!(event.frame.op, "COMMIT"),
+                Err(error) => panic!("resumed HTTP did not close cleanly: {error:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
     assert_eq!((&mut peer.0).await.unwrap(), payload.len() as u64);
     assert!(
         tokio::time::timeout(Duration::from_millis(20), listener.accept())
