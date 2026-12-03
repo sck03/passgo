@@ -2,6 +2,7 @@ mod daemon;
 mod profile;
 mod router;
 mod rules;
+mod soak;
 mod tools;
 use clap::{Parser, Subcommand, ValueEnum};
 use passgo_control::{Command as ControlCommand, Request, Strategy, VERSION, ipc};
@@ -22,6 +23,21 @@ enum Role {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Sustained mixed TCP/UDP echo validation using one client, runtime and budget.
+    Soak {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        tcp_target: String,
+        #[arg(long)]
+        udp_target: String,
+        #[arg(long, default_value_t = 86400)]
+        seconds: u64,
+        #[arg(long, default_value_t = 65536)]
+        bytes: usize,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Validate OpenWrt UCI data and render bounded, owned nftables rules. No OS changes.
     RouterPlan {
         #[arg(long)]
@@ -167,6 +183,14 @@ async fn main() -> ExitCode {
 async fn run(args: Args) -> Result<()> {
     passgo_socket::configure_from_env()?;
     match args.command {
+        Command::Soak {
+            config,
+            tcp_target,
+            udp_target,
+            seconds,
+            bytes,
+            output,
+        } => soak::run(config, tcp_target, udp_target, seconds, bytes, output).await,
         Command::RouterPlan {
             network,
             settings,

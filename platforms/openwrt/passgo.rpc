@@ -14,7 +14,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"save_profile":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":""},"close_flow":{"id":""},"update_rules":{}}' ;;
+list) echo '{"status":{},"gateway":{},"save_gateway":{"text":"","apply":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"save_profile":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":""},"close_flow":{"id":""},"update_rules":{}}' ;;
 call)
     case "${2:-}" in
     status)
@@ -29,6 +29,7 @@ call)
         json_add_boolean credentials "$([ -f /etc/passgo/environment ] && echo 1 || echo 0)"
         gateway=$(json_dump)
         printf '{"core":%s,"gateway":%s}\n' "$core" "$gateway" ;;
+    gateway) ubus call uci get '{"config":"passgo"}' ;;
     profile)
         value=$(head -c 65537 /etc/passgo/client.toml 2>/dev/null || true)
         [ "${#value}" -le 65536 ] || exit 1
@@ -37,6 +38,35 @@ call)
         exec 8>/var/run/passgo-rpc.lock
         flock -n 8 || { reply 0 BUSY; exit 0; }
         case "$2" in
+        save_gateway)
+            load_input; json_get_var value text; json_get_var apply apply
+            case "$apply" in true|false) ;; *) exit 1 ;; esac
+            tmp=$(mktemp -d /var/run/passgo-edit.XXXXXX)
+            trap 'rm -f "$tmp/settings.json" "$tmp/network.json" "$tmp/passgo" "$tmp/.uci/passgo"; rmdir "$tmp/.uci" "$tmp" 2>/dev/null || true' EXIT
+            printf '%s' "$value" > "$tmp/settings.json"
+            [ ! -f /etc/passgo/environment ] || { set -a; . /etc/passgo/environment; set +a; }
+            "$CORE" network-plan --config /etc/passgo/client.toml > "$tmp/network.json" 2>/dev/null || { reply 0 IMPORT_CORE_PROFILE_FIRST; exit 0; }
+            "$CORE" router-plan --network "$tmp/network.json" --settings "$tmp/settings.json" --owner passgo-00000000000000000000000000000000 >/dev/null 2>&1 || { reply 0 INVALID_GATEWAY_POLICY; exit 0; }
+            cp /etc/config/passgo "$tmp/passgo"
+            mkdir "$tmp/.uci"
+            json_load "$value"; json_select values; json_select main
+            for option in scope dns ipv6 failure; do
+                json_get_var value "$option"
+                uci -c "$tmp" -t "$tmp/.uci" set "passgo.main.$option=$value"
+            done
+            for option in interfaces include_ip include_mac exclude_ip exclude_mac bypass_destination; do
+                uci -c "$tmp" -t "$tmp/.uci" -q delete "passgo.main.$option" || true
+                if json_select "$option"; then
+                    json_get_keys keys
+                    for key in $keys; do json_get_var value "$key"; uci -c "$tmp" -t "$tmp/.uci" add_list "passgo.main.$option=$value"; done
+                    json_select ..
+                fi
+            done
+            if [ "$apply" = true ]; then uci -c "$tmp" -t "$tmp/.uci" set passgo.main.enabled=1; fi
+            uci -c "$tmp" -t "$tmp/.uci" commit passgo
+            cp "$tmp/passgo" /etc/config/passgo.new; mv /etc/config/passgo.new /etc/config/passgo
+            if [ "$apply" = true ]; then /etc/init.d/passgo restart >/dev/null 2>&1; fi
+            reply 1 ;;
         validate) /usr/libexec/passgo-supervisor validate >/dev/null 2>&1 && reply 1 || reply 0 INVALID_CONFIGURATION ;;
         start|apply)
             /usr/libexec/passgo-supervisor validate >/dev/null 2>&1 || { reply 0 INVALID_CONFIGURATION; exit 0; }

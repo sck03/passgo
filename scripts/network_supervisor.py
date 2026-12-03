@@ -48,6 +48,8 @@ def lock(directory):
         if directory.stat().st_uid != os.geteuid():
             raise RuntimeError('state directory belongs to another user')
         os.chmod(directory, 0o700)
+    else:
+        Windows().ps("$d=Get-Item -LiteralPath $p.path; if($d.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'linked state refused'}; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; $old=Get-Acl -LiteralPath $p.path; if($old.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid){throw 'state owner mismatch'}; $a=[Security.AccessControl.DirectorySecurity]::new(); $a.SetOwner($sid); $a.SetAccessRuleProtection($true,$false); foreach($id in @($sid.Value,'S-1-5-18','S-1-5-32-544')){$r=[Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new($id),'FullControl','ContainerInherit,ObjectInherit','None','Allow');$a.AddAccessRule($r)};Set-Acl -LiteralPath $p.path -AclObject $a", {'path': str(directory)})
     path = directory / 'owner.lock'
     if path.is_symlink():
         raise RuntimeError('linked lock refused')
@@ -108,6 +110,10 @@ class Journal:
         conflicts = []
         for entry in reversed(self.entries):
             try:
+                if getattr(self.backend, 'obsolete', lambda key: False)(entry['key']):
+                    self.entries.remove(entry)
+                    self.save()
+                    continue
                 current = self.backend.read(entry['key'])
                 if current == entry['after']:
                     self.backend.write(entry['key'], entry['before'])
@@ -141,7 +147,7 @@ class Linux:
         self.validate(key)
         kind, family = key['kind'], key['family']
         if kind == 'route':
-            rows = json.loads(self.ip(family, '-j', 'route', 'show', 'table', str(TABLE)))
+            rows = [r for r in json.loads(self.ip(family, '-j', 'route', 'show', 'table', 'all')) if str(r.get('table')) == str(TABLE)]
             if not rows:
                 return None
             if len(rows) != 1 or rows[0].get('dst') != 'default':
@@ -157,9 +163,19 @@ class Linux:
             mark = r.get('fwmark')
             return {'table': str(r.get('table')), 'mark': int(str(mark), 0) if mark is not None else None}
         if kind in ('dns', 'domain', 'default-route'):
+            if self.link_index(key['device']) != key['link_index']:
+                return {'conflict': True}
             text = command(['resolvectl', kind, key['device']])
-            return text.partition(':')[2].strip().split()
+            return text.partition(':')[2].strip().split() or (['no'] if kind == 'default-route' else [])
         raise ValueError('unknown journal operation')
+
+    def link_index(self, name):
+        rows = json.loads(command(['ip', '-j', 'link', 'show']))
+        return next((r['ifindex'] for r in rows if r['ifname'] == name), None)
+
+    def obsolete(self, key):
+        self.validate(key)
+        return key['kind'] in ('dns', 'domain', 'default-route') and self.link_index(key['device']) is None
 
     def write(self, key, value):
         self.validate(key)
@@ -197,8 +213,11 @@ class Linux:
             journal.apply({'kind': 'route', 'family': family, 'table': TABLE}, {'device': plan['name'], 'protocol': '186'}, True)
             journal.apply({'kind': 'rule', 'family': family, 'priority': PRIORITY}, {'table': 'main', 'mark': TABLE}, True)
             journal.apply({'kind': 'rule', 'family': family, 'priority': PRIORITY + 1}, {'table': str(TABLE), 'mark': None}, True)
+        index = self.link_index(plan['name'])
+        if index is None:
+            raise RuntimeError('TUN disappeared before DNS capture')
         for kind, after in [('dns', [plan['dns4'], plan['dns6']]), ('domain', ['~.']), ('default-route', ['yes'])]:
-            journal.apply({'kind': kind, 'family': 4, 'device': plan['name']}, after)
+            journal.apply({'kind': kind, 'family': 4, 'device': plan['name'], 'link_index': index}, after)
 
 
 class Windows:
@@ -212,7 +231,7 @@ class Windows:
             ipaddress.ip_network(key['prefix'])
             result = self.ps("$r=@(Get-NetRoute -DestinationPrefix $p.prefix -ErrorAction SilentlyContinue); if($r.Count -eq 1){[ordered]@{interface=[int]$r[0].InterfaceIndex;hop=$r[0].NextHop;metric=[int]$r[0].RouteMetric}|ConvertTo-Json -Compress}elseif($r.Count){'{\"conflict\":true}'}else{'null'}", key)
         elif key['kind'] == 'dns' and int(key['interface']) > 0:
-            result = self.ps("$a=Get-NetAdapter -InterfaceIndex $p.interface; $r=@(Get-DnsClientServerAddress -InterfaceIndex $p.interface|ForEach-Object {$_.ServerAddresses}); $g=$a.InterfaceGuid.ToString('B'); $manual=$false; foreach($s in @('Tcpip','Tcpip6')){$v=(Get-ItemProperty -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\'+$s+'\\Parameters\\Interfaces\\'+$g) -Name NameServer -ErrorAction SilentlyContinue).NameServer;if($v){$manual=$true}}; [ordered]@{servers=$r;automatic=(!$manual)}|ConvertTo-Json -Compress", key)
+            result = self.ps("$a=Get-NetAdapter -InterfaceIndex $p.interface; $g=$a.InterfaceGuid.ToString('B');$r=@{};foreach($f in @('IPv4','IPv6')){$service=if($f -eq 'IPv4'){'Tcpip'}else{'Tcpip6'};$v=(Get-ItemProperty -LiteralPath ('HKLM:\\SYSTEM\\CurrentControlSet\\Services\\'+$service+'\\Parameters\\Interfaces\\'+$g) -Name NameServer -ErrorAction SilentlyContinue).NameServer;$servers=@();if($v){$servers=@((Get-DnsClientServerAddress -InterfaceIndex $p.interface -AddressFamily $f).ServerAddresses)};$r[$f]=@{automatic=(!$v);servers=$servers}};$r|ConvertTo-Json -Compress -Depth 4", key)
         else:
             raise ValueError('unknown Windows setting')
         return json.loads(result)
@@ -230,9 +249,11 @@ class Windows:
                 ipaddress.ip_address(value['hop'])
                 self.ps('New-NetRoute -DestinationPrefix $p.key.prefix -InterfaceIndex $p.value.interface -NextHop $p.value.hop -RouteMetric $p.value.metric -PolicyStore ActiveStore | Out-Null', {'key': key, 'value': value})
         elif key['kind'] == 'dns' and int(key['interface']) > 0:
-            for server in value['servers']:
-                ipaddress.ip_address(server)
-            self.ps('if($p.value.automatic){Set-DnsClientServerAddress -InterfaceIndex $p.key.interface -ResetServerAddresses}else{Set-DnsClientServerAddress -InterfaceIndex $p.key.interface -ServerAddresses $p.value.servers}', {'key': key, 'value': value})
+            for family in ('IPv4', 'IPv6'):
+                for server in value[family]['servers']:
+                    if ipaddress.ip_address(server).version != int(family[-1]):
+                        raise ValueError('DNS family mismatch')
+            self.ps("foreach($f in @('IPv4','IPv6')){$v=$p.value.$f;$c=Get-DnsClientServerAddress -InterfaceIndex $p.key.interface -AddressFamily $f;if($v.automatic){$c|Set-DnsClientServerAddress -ResetServerAddresses}else{$c|Set-DnsClientServerAddress -ServerAddresses $v.servers}}", {'key': key, 'value': value})
         else:
             raise ValueError('unknown Windows setting')
 
@@ -240,7 +261,7 @@ class Windows:
         index = int(self.ps('(Get-NetAdapter -Name $p.name).InterfaceIndex', {'name': plan['name']}))
         for prefix in ('0.0.0.0/1', '128.0.0.0/1', '::/1', '8000::/1'):
             journal.apply({'kind': 'route', 'prefix': prefix}, {'interface': index, 'hop': '::' if ':' in prefix else '0.0.0.0', 'metric': 5}, True)
-        journal.apply({'kind': 'dns', 'interface': interface}, {'servers': [plan['dns4'], plan['dns6']], 'automatic': False})
+        journal.apply({'kind': 'dns', 'interface': interface}, {f'IPv{family}': {'servers': [plan[f'dns{family}']], 'automatic': False} for family in (4, 6)})
 
 
 def main():

@@ -51,6 +51,7 @@ impl Traffic {
         dirty
     }
 }
+#[cfg(windows)]
 pub fn quantity(mut value: f64) -> String {
     for unit in ["B", "KiB", "MiB", "GiB"] {
         if value < 1024.0 || unit == "GiB" {

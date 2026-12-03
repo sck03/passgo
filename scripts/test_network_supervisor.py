@@ -4,7 +4,8 @@ from pathlib import Path
 import shutil
 import unittest
 import uuid
-from network_supervisor import Journal
+from network_supervisor import Journal, Linux
+from unittest.mock import patch
 
 
 class Backend:
@@ -66,6 +67,22 @@ class Recovery(unittest.TestCase):
             self.journal.recover()
         Journal(self.path, self.backend).recover()
         self.assertEqual(self.backend.values, {'dns': 'DHCP'})
+
+    def test_removed_tun_discards_only_ephemeral_link_dns(self):
+        self.journal.apply('dns', 'ours')
+        self.backend.obsolete = lambda key: key == 'dns'
+        self.backend.values.clear()
+        self.journal.recover()
+        self.assertEqual(self.journal.entries, [])
+
+    def test_empty_linux_route_table_and_reused_device_are_not_owned(self):
+        linux = Linux()
+        linux.ip = lambda *args: '[{"dst":"default","table":"main","dev":"eth0"}]'
+        self.assertIsNone(linux.read({'kind':'route','family':4,'table':20390}))
+        with patch('network_supervisor.command', return_value='[{"ifindex":9,"ifname":"passgo-tun"}]'):
+            key={'kind':'dns','family':4,'device':'passgo-tun','link_index':8}
+            self.assertFalse(linux.obsolete(key))
+            self.assertEqual(linux.read(key), {'conflict':True})
 
 
 if __name__ == '__main__':

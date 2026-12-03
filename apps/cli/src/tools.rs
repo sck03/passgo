@@ -126,7 +126,7 @@ pub async fn bench(b: Bench) -> Result<()> {
     println!("{text}");
     Ok(())
 }
-async fn echo(
+pub(crate) async fn echo(
     client: std::sync::Arc<Client>,
     target: Target,
     bytes: usize,

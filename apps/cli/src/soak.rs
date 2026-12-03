@@ -1,0 +1,134 @@
+use crate::Result;
+use passgo_control::Command;
+use passgo_core::{
+    client::Client,
+    config::{ClientConfig, Strategy},
+};
+use passgo_protocol::{Protocol, Target};
+use passgo_transport::Carrier;
+use serde_json::json;
+use std::{
+    io::Write,
+    path::PathBuf,
+    sync::atomic::Ordering,
+    time::{Duration, Instant},
+};
+
+fn target(value: &str) -> Result<Target> {
+    let (host, port) = value.rsplit_once(':').ok_or("target requires host:port")?;
+    Ok(Target::new(host.trim_matches(['[', ']']), port.parse()?)?)
+}
+fn resource() -> serde_json::Value {
+    let Ok(text) = std::fs::read_to_string("/proc/self/status") else {
+        return serde_json::Value::Null;
+    };
+    let mut data = serde_json::Map::new();
+    for line in text.lines() {
+        if let Some((key, value)) = line.split_once(':')
+            && ["VmRSS", "VmHWM", "Threads"].contains(&key)
+        {
+            data.insert(key.to_owned(), json!(value.trim()));
+        }
+    }
+    json!(data)
+}
+pub async fn run(
+    config: PathBuf,
+    tcp: String,
+    udp: String,
+    seconds: u64,
+    bytes: usize,
+    output: PathBuf,
+) -> Result<()> {
+    if !(1..=604800).contains(&seconds) || !(1..=1048576).contains(&bytes) {
+        return Err("soak bounds: seconds 1..604800, bytes 1..1048576".into());
+    }
+    let (tcp, udp) = (target(&tcp)?, target(&udp)?);
+    let mut cfg = ClientConfig::load(&config)?;
+    let client = Client::new(cfg.clone())?;
+    if let Some(parent) = output.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut log = std::fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(output)?;
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(seconds);
+    let (mut iterations, mut failed) = (0u64, 0u64);
+    let mut cancelled = false;
+    let stop = tokio::signal::ctrl_c();
+    tokio::pin!(stop);
+    writeln!(
+        log,
+        "{}",
+        json!({"schema":1,"kind":"start","requested_seconds":seconds,"shared_budget_bps":cfg.upload_bytes_per_second,"bytes":bytes,"wan_bytes_measured":false})
+    )?;
+    'run: while Instant::now() < deadline {
+        for carrier in [Carrier::H2, Carrier::H3] {
+            for protocol in Protocol::ALL {
+                cfg.protocols = vec![protocol];
+                cfg.carriers = vec![carrier];
+                cfg.protocol_strategy = Strategy::Manual;
+                let response = client
+                    .command(Command::Apply {
+                        expected_generation: client.snapshot().generation,
+                        configuration: toml::to_string(&cfg)?,
+                    })
+                    .await;
+                if let Some(error) = response.error {
+                    return Err(error.into());
+                }
+                let case = async {
+                    tokio::try_join!(
+                        crate::tools::echo(client.clone(), tcp.clone(), bytes, false, carrier),
+                        crate::tools::echo(client.clone(), udp.clone(), 2048, true, carrier)
+                    )
+                };
+                let result = tokio::select! {
+                    _ = &mut stop => {cancelled=true; break 'run;},
+                    r=tokio::time::timeout(Duration::from_secs(130),case)=>r,
+                };
+                let (passed, samples, error) = match result {
+                    Ok(Ok((tcp, udp))) => (true, json!({"tcp":tcp,"udp":udp}), None),
+                    Ok(Err(_)) => (false, json!(null), Some("ECHO_FAILED")),
+                    Err(_) => (false, json!(null), Some("TIMEOUT")),
+                };
+                iterations += 1;
+                if !passed {
+                    failed += 1;
+                }
+                writeln!(
+                    log,
+                    "{}",
+                    json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"samples":samples,"encoded_upload_bytes":client.budget.charged.load(Ordering::Relaxed),"resource":resource()})
+                )?;
+                log.flush()?;
+                if Instant::now() >= deadline {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        tokio::select! { _=&mut stop=>{cancelled=true;break;}, _=tokio::time::sleep(Duration::from_secs(1))=>{} }
+    }
+    // Allow close records to drain, then verify the shared encoded budget remains idle.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let before = client.budget.charged.load(Ordering::Relaxed);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let idle = client.budget.charged.load(Ordering::Relaxed) == before
+        && client.snapshot().flows.is_empty();
+    let completed = !cancelled && Instant::now() >= deadline && failed == 0 && idle;
+    let summary = json!({"kind":"summary","completed":completed,"cancelled":cancelled,"requested_seconds":seconds,"elapsed_seconds":start.elapsed().as_secs_f64(),"iterations":iterations,"failed":failed,"idle_after_drain":idle,"resource":resource()});
+    writeln!(log, "{summary}")?;
+    log.sync_all()?;
+    println!("{summary}");
+    client.cancellation().cancel();
+    if completed {
+        Ok(())
+    } else {
+        Err("soak acceptance failed or incomplete; inspect bounded JSONL report".into())
+    }
+}
