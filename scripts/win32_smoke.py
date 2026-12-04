@@ -72,6 +72,9 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
         def select(i, n):
             msg(child(hwnd, i), 0x014e, n)  # CB_SETCURSEL
             msg(hwnd, 0x0111, i | (1 << 16), child(hwnd, i))  # CBN_SELCHANGE
+        def edit(i, value):
+            buf = C.create_unicode_buffer(value)
+            msg(child(hwnd, i), 0x000c, 0, C.addressof(buf))  # WM_SETTEXT / EN_CHANGE
 
         wait(lambda: text(301) == '代理已启动', 'initial daemon snapshot')
         assert shown(101) and not shown(202) and not shown(208)
@@ -100,6 +103,7 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
         click(122)
         click(122)
         assert '深色' in text(122)
+        edit(210, '12.5')  # Keep an unsaved Tools draft while editing other groups.
         click(502)
         before = control('status')
         for group, member, apply in [(203, 202, 107), (205, 204, 105)]:
@@ -113,12 +117,25 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
                  'daemon refusal must restore the confirmed group and explain why')
             assert msg(child(hwnd, member), 0x0147) == chosen
             assert control('status')['generation'] == before['generation']
+            assert text(210) == '12.5', 'refusing one group must preserve unrelated drafts'
         click(501)
         for button, mode in [(117, 'global'), (118, 'direct'), (116, 'rule')]:
             click(button)
             wait(lambda: control('status')['outbound_mode'] == mode, 'outbound mode confirmation')
             wait(lambda: text(302) == '后台核心已确认', 'mode acknowledgement')
+            assert text(210) == '12.5', 'confirmed mode changes must preserve the upload draft'
         click(505)
+        current = control('status')
+        click(113)  # The draft predates the mode changes: it must not overwrite them silently.
+        wait(lambda: '配置已被其他界面修改' in text(302), 'stale draft must retain its original generation')
+        assert control('status')['generation'] == current['generation']
+        wait(lambda: text(210) == f'{current["upload_bytes_per_second"] / 125000:.6f}',
+             'conflicted group must restore confirmed values')
+        edit(210, '12.5')
+        click(113)
+        wait(lambda: text(302) == '后台核心已确认', 'fresh draft acknowledgement')
+        assert control('status')['upload_bytes_per_second'] == 1562500
+        assert text(210) == '12.500000'
         click(106)
         assert proc.wait(timeout=5) == 0
         return visual

@@ -20,7 +20,8 @@ enum CoreControl {
             let timeout = DispatchWorkItem {
                 reply.finish(.failure(ProfileStore.failure("核心响应超时，请刷新状态")))
             }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5, execute: timeout)
+            // The native control handler can run for 35 seconds before replying.
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 40, execute: timeout)
             do {
                 try session.sendProviderMessage(data) { response in
                     timeout.cancel(); reply.finish(.success(response))

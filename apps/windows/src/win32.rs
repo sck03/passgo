@@ -1,6 +1,7 @@
 //! Native controls own editing, focus, keyboard navigation and accessibility.
 //! The UI only renders confirmed control snapshots; proxy state lives in the daemon.
 mod connections;
+mod forms;
 mod pages;
 mod preferences;
 mod profiles;
@@ -126,7 +127,7 @@ struct App {
     tray: NOTIFYICONDATAW,
     small_icon: HICON,
     pending: bool,
-    draft: bool,
+    forms: forms::Forms,
     visible: bool,
     smoke: bool,
 }
@@ -193,7 +194,7 @@ pub fn run() {
             tray: std::mem::zeroed(),
             small_icon,
             pending: false,
-            draft: false,
+            forms: forms::Forms::default(),
             visible: true,
             smoke,
         });
@@ -806,68 +807,7 @@ impl App {
                 EnableWindow(self.h(id), (ready && modes) as i32);
             }
             EnableWindow(self.h(TEST_NODE), (ready && running) as i32);
-        }
-    }
-    unsafe fn show_strategies(&self, snapshot: &Snapshot) {
-        for (id, value) in [
-            (NODE_STRATEGY, &snapshot.node_strategy),
-            (STRATEGY, &snapshot.protocol_strategy),
-        ] {
-            let index = value
-                .parse::<Strategy>()
-                .ok()
-                .and_then(|value| Strategy::ALL.iter().position(|s| *s == value))
-                .unwrap_or(usize::MAX);
-            unsafe { SendMessageW(self.h(id), CB_SETCURSEL, index, 0) };
-        }
-    }
-    unsafe fn show_form(&self, s: &Snapshot) {
-        unsafe {
-            let rate = format!("{:.6}", s.upload_bytes_per_second as f64 / 125_000.0);
-            if text(self.h(LIMIT)) != rate {
-                SetWindowTextW(self.h(LIMIT), wide(&rate).as_ptr());
-            }
-            SendMessageW(
-                self.h(FAMILY),
-                CB_SETCURSEL,
-                match s.node_family.as_str() {
-                    "ipv4-only" => 1,
-                    "ipv6-only" => 2,
-                    _ => 0,
-                },
-                0,
-            );
-            SendMessageW(self.h(NODES), CB_RESETCONTENT, 0, 0);
-            for name in &s.nodes {
-                SendMessageW(self.h(NODES), CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
-            }
-            SendMessageW(self.h(NODES), CB_SETCURSEL, 0, 0);
-            self.show_strategies(s);
-            let protocol = s
-                .protocol_order
-                .first()
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            SendMessageW(
-                self.h(PROTOCOL),
-                CB_SETCURSEL,
-                match protocol.as_str() {
-                    "quota" => 1,
-                    "folio" => 2,
-                    _ => 0,
-                },
-                0,
-            );
-            SendMessageW(
-                self.h(PROFILES),
-                CB_SETCURSEL,
-                match s.routing_profile.as_str() {
-                    "proxy-all" => 1,
-                    "bypass-cn" => 2,
-                    _ => 0,
-                },
-                0,
-            );
+            self.enable_forms();
         }
     }
     unsafe fn update(&mut self, h: HWND, reply: Reply) {
@@ -877,6 +817,7 @@ impl App {
             let mut chart_dirty = false;
             if reply.operation {
                 self.pending = false;
+                self.forms.complete();
             }
             match reply.result {
                 Ok(response) if response.error.is_none() && response.snapshot.is_some() => {
@@ -975,7 +916,7 @@ impl App {
                             ),
                         );
                         self.set(DETAIL, "测速完成 · 有效期内复用同路径样本");
-                    } else if changed || reply.operation {
+                    } else if self.snapshot.is_none() || reply.operation {
                         self.set(
                             DETAIL,
                             if reply.operation {
@@ -1001,9 +942,15 @@ impl App {
                             "开启大流退让"
                         },
                     );
-                    if changed || (reply.operation && !self.draft) {
+                    if self
+                        .snapshot
+                        .as_ref()
+                        .is_none_or(|old| old.instance != s.instance)
+                    {
+                        self.forms.reset();
+                    }
+                    if changed || reply.operation {
                         self.show_form(&s);
-                        self.draft = false;
                     }
                     self.set(
                         RULE_NOTE,
@@ -1047,10 +994,9 @@ impl App {
                 }
                 Ok(response) => {
                     if reply.operation
-                        && let Some(s) = &self.snapshot
+                        && let Some(s) = self.snapshot.clone()
                     {
-                        self.show_form(s);
-                        self.draft = false;
+                        self.show_form(&s);
                     }
                     let error = match response.error.as_deref().unwrap_or("RESPONSE") {
                         "CONFLICT" => "配置已被其他界面修改，请刷新后重试",
@@ -1075,7 +1021,6 @@ impl App {
                     };
                     self.set(DETAIL, error);
                     if response.error.as_deref() == Some("CONFLICT") {
-                        self.draft = false;
                         let _ = self.tx.try_send(Work::Control(Command::Snapshot));
                     }
                 }
@@ -1165,14 +1110,13 @@ impl App {
                 self.filter(false);
                 return;
             }
-            if id == LIMIT && notification == EN_CHANGE {
-                self.draft = true;
-                return;
-            }
-            if [NODES, NODE_STRATEGY, PROTOCOL, STRATEGY, PROFILES, FAMILY].contains(&id)
-                && notification == CBN_SELCHANGE
+            if let Some(form) = forms::Form::edited(id)
+                && ((id == LIMIT && notification == EN_CHANGE)
+                    || (id != LIMIT && notification == CBN_SELCHANGE))
             {
-                self.draft = true;
+                if let Some(s) = &self.snapshot {
+                    self.forms.edit(form, s.generation);
+                }
                 return;
             }
             if notification != BN_CLICKED {
@@ -1309,7 +1253,7 @@ impl App {
                 Work::Launch(text(self.h(PATH)))
             } else {
                 let Some(s) = &self.snapshot else { return };
-                let expected_generation = s.generation;
+                let expected_generation = self.forms.generation(id, s.generation);
                 let command = match id {
                     MODE_RULE | MODE_GLOBAL | MODE_DIRECT => Command::OutboundMode {
                         expected_generation,
@@ -1428,6 +1372,7 @@ impl App {
             };
             if self.tx.try_send(work).is_ok() {
                 self.pending = true;
+                self.forms.begin(id);
                 self.set(DETAIL, "正在等待后台核心确认…");
                 self.enable();
             } else {

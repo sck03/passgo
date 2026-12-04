@@ -35,7 +35,6 @@ pub fn start(
         let mut visible = true;
         let mut first = true;
         loop {
-            let initial = first;
             let work = if first {
                 first = false;
                 Ok(Work::Control(Command::Snapshot))
@@ -61,7 +60,10 @@ pub fn start(
                     }
                     (Command::Snapshot, false)
                 }
-                Ok(Work::Control(command)) => (command, !initial),
+                Ok(Work::Control(command)) => {
+                    let operation = !matches!(command, Command::Snapshot | Command::Watch { .. });
+                    (command, operation)
+                }
                 Ok(Work::Launch(path)) => {
                     let launched = std::env::current_exe().and_then(|exe| {
                         let parent = exe.parent().ok_or(std::io::ErrorKind::NotFound)?;
@@ -107,30 +109,42 @@ pub fn start(
                 Err(mpsc::RecvTimeoutError::Timeout) => (Command::Snapshot, false),
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             };
-            let timeout = if matches!(command, Command::TestNode { .. }) {
-                18
-            } else {
-                4
-            };
-            let result = rt
-                .block_on(async {
-                    tokio::time::timeout(
-                        Duration::from_secs(timeout),
-                        ipc::request(
-                            &endpoint,
-                            Request {
-                                version: VERSION,
-                                command,
-                            },
-                        ),
-                    )
-                    .await
-                })
-                .map_err(|_| "核心响应超时，请稍后重试".to_string())
-                .and_then(|r| r.map_err(|_| "无法连接后台核心".into()));
+            let result = request(&rt, &endpoint, command);
+            let refresh = operation && result.is_err();
             publish(window, &tx, result, operation);
+            if refresh {
+                // Reconcile even while hidden. Only read state; a mutation may
+                // already have committed despite losing its acknowledgement.
+                let result = request(&rt, &endpoint, Command::Snapshot);
+                publish(window, &tx, result, false);
+            }
         }
     });
+}
+fn request(
+    rt: &tokio::runtime::Runtime,
+    endpoint: &str,
+    command: Command,
+) -> Result<Response, String> {
+    let response = rt
+        .block_on(ipc::request(
+            endpoint,
+            Request {
+                version: VERSION,
+                command,
+            },
+        ))
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::TimedOut {
+                "未收到核心确认，操作结果未知，请刷新状态后核对".to_owned()
+            } else {
+                "无法连接后台核心".to_owned()
+            }
+        })?;
+    if response.error.as_deref() == Some("TIMEOUT") {
+        return Err("未收到核心确认，操作结果未知，请刷新状态后核对".into());
+    }
+    Ok(response)
 }
 fn publish(
     window: usize,

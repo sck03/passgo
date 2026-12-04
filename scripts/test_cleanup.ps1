@@ -1,0 +1,74 @@
+# Disposable fixtures only; no cleanup touches the real workspace artifacts.
+$ErrorActionPreference = 'Stop'
+$project = Split-Path -Parent $PSScriptRoot
+$fixture = Join-Path $project ('.local/tests/cleanup-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path (Join-Path $fixture 'scripts') -Force | Out-Null
+$cleaner = Join-Path $fixture 'scripts/Clean-Workspace.ps1'
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Clean-Workspace.ps1') -Destination $cleaner
+git -C $fixture init -q
+git -C $fixture -c user.name=Fixture -c user.email=fixture@example.invalid -c core.hooksPath=empty-hooks commit --allow-empty --no-gpg-sign -qm fixture
+if ($LASTEXITCODE -ne 0) { throw 'Cannot initialize cleanup fixture.' }
+$head = (git -C $fixture rev-parse --short=12 HEAD).Trim()
+
+function Put([string]$relative, [string]$text) {
+    $path = Join-Path $fixture $relative
+    New-Item -ItemType Directory -Path (Split-Path -Parent $path) -Force | Out-Null
+    [IO.File]::WriteAllText($path, $text)
+}
+function Require([bool]$condition, [string]$message) {
+    if (!$condition) { throw $message }
+}
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+function Archive([string]$path, [string]$name, [string]$text) {
+    $stream = [IO.File]::Open($path, 'Create')
+    $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $entry = $zip.CreateEntry($name).Open()
+        try { $bytes = [Text.Encoding]::UTF8.GetBytes($text); $entry.Write($bytes, 0, $bytes.Length) }
+        finally { $entry.Dispose() }
+    } finally { $zip.Dispose(); $stream.Dispose() }
+}
+
+$package = "dist/ci/$head/windows-x86_64"
+$current = Join-Path $fixture "$package/passgo.exe"
+$archive = Join-Path $fixture "$package/artifact.zip"
+$old = 'dist/ci/000000000000/windows-x86_64'
+$evidence = 'dist/ci/000000000000/linux-release-acceptance/failure.log'
+Put "$package/passgo.exe" 'current'
+$hash = (Get-FileHash -LiteralPath $current -Algorithm SHA256).Hash.ToLowerInvariant()
+Put "$package/SHA256SUMS" "$hash  passgo.exe`n"
+Put "$old/passgo.exe" 'old'
+Put $evidence 'failure evidence'
+Put '.local/state/fakeip.journal' 'persistent'
+Put '.local/private/client.toml' 'private'
+Archive $archive 'passgo.exe' 'current'
+& $cleaner -KeepTools -PruneOldArtifacts -PruneDownloadedArchives | Out-Null
+Require (Test-Path -LiteralPath $archive) 'Preview removed an archive.'
+Require (Test-Path -LiteralPath (Join-Path $fixture $old)) 'Preview removed an old package.'
+& $cleaner -Apply -KeepTools -PruneOldArtifacts -PruneDownloadedArchives | Out-Null
+Require (!(Test-Path -LiteralPath $archive)) 'Identical archive was not removed.'
+Require (!(Test-Path -LiteralPath (Join-Path $fixture $old))) 'Old package was not removed.'
+foreach ($kept in @($current, (Join-Path $fixture $evidence), (Join-Path $fixture '.local/state/fakeip.journal'), (Join-Path $fixture '.local/private/client.toml'))) {
+    Require (Test-Path -LiteralPath $kept) 'Cleanup removed a protected file.'
+}
+
+Archive $archive 'passgo.exe' 'changed'
+& $cleaner -Apply -KeepTools -PruneDownloadedArchives | Out-Null
+Require (Test-Path -LiteralPath $archive) 'Archive with different contents was removed.'
+Archive $archive 'missing.exe' 'current'
+& $cleaner -Apply -KeepTools -PruneDownloadedArchives | Out-Null
+Require (Test-Path -LiteralPath $archive) 'Archive with missing extracted files was removed.'
+Archive $archive '../outside.exe' 'current'
+$rejected = $false
+try { & $cleaner -Apply -KeepTools -PruneDownloadedArchives | Out-Null }
+catch { $rejected = $true }
+Require $rejected 'Archive path traversal was not rejected.'
+
+Put '.local/cache/sentinel' 'preserve on validation failure'
+Put "$package/passgo.exe" 'corrupt'
+$rejected = $false
+try { & $cleaner -Apply -KeepTools -PruneOldArtifacts | Out-Null }
+catch { $rejected = $true }
+Require $rejected 'Invalid current package was accepted.'
+Require (Test-Path -LiteralPath (Join-Path $fixture '.local/cache/sentinel')) 'Cleanup mutated files before verification.'
+Write-Output 'Cleanup: preview, preservation, duplicate comparison, missing files, traversal and checksum failure passed.'

@@ -115,7 +115,7 @@ token_env="PASSGO_TEST_TOKEN"
         assert restored['protocol_order'][0]=='Quota';assert restored['adaptive_upload']
         report={'passed':True,'checks':['SOCKS5/TCP echo','local IPC owner access','GUI process exits while original TCP remains','configuration generation and new-flow-only selection','shared live upload limit without resetting charged bytes','network change preserves established TCP','persistent family/protocol/rate/adaptive settings survive daemon restart','stop/start'],'project_local_fixtures':True}
         report['network_monitor_active']=before['network_monitor_active']
-        report['native_ui']=['five pages','four-item sidebar and nested connections','theme switch','node/protocol URLTest refusal restores all controls','three confirmed outbound modes']
+        report['native_ui']=['five pages','four-item sidebar and nested connections','theme switch','node/protocol URLTest refusal restores only the submitted group','unrelated drafts survive refusal and configuration changes','stale draft generation is rejected before persistence','fresh upload draft is confirmed','three confirmed outbound modes']
         if visual:report['visible_ui']=visual
         (folder/'report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
     finally:

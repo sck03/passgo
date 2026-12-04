@@ -4,6 +4,9 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 pub type Handler =
     Arc<dyn Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>;
 const MAX_MESSAGE: usize = 65536;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+const HANDLER_TIMEOUT: Duration = Duration::from_secs(35);
 #[cfg(unix)]
 mod unix;
 async fn read<S: AsyncRead + Unpin>(io: &mut S) -> io::Result<Vec<u8>> {
@@ -38,31 +41,34 @@ async fn serve_io<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
     handler: Handler,
 ) -> io::Result<()> {
-    let bytes = tokio::time::timeout(Duration::from_secs(5), read(&mut io)).await??;
+    let bytes = tokio::time::timeout(IO_TIMEOUT, read(&mut io)).await??;
     let response = match serde_json::from_slice::<Request>(&bytes) {
-        Ok(req) if req.version == VERSION => {
-            tokio::time::timeout(Duration::from_secs(35), handler(req))
-                .await
-                .unwrap_or_else(|_| Response::error("TIMEOUT"))
-        }
+        Ok(req) if req.version == VERSION => tokio::time::timeout(HANDLER_TIMEOUT, handler(req))
+            .await
+            .unwrap_or_else(|_| Response::error("TIMEOUT")),
         _ => Response::error("VERSION_OR_REQUEST"),
     };
-    tokio::time::timeout(
-        Duration::from_secs(5),
-        write(&mut io, &serde_json::to_vec(&response)?),
-    )
-    .await?
+    tokio::time::timeout(IO_TIMEOUT, write(&mut io, &serde_json::to_vec(&response)?)).await?
 }
 async fn request_io<S: AsyncRead + AsyncWrite + Unpin>(
     mut io: S,
     request: Request,
 ) -> io::Result<Response> {
-    write(&mut io, &serde_json::to_vec(&request)?).await?;
-    let response: Response = serde_json::from_slice(&read(&mut io).await?)?;
+    tokio::time::timeout(IO_TIMEOUT, write(&mut io, &serde_json::to_vec(&request)?)).await??;
+    // Allow the server to finish its handler and send the framed response. A
+    // shorter caller deadline can abandon a configuration that still commits.
+    let bytes = tokio::time::timeout(HANDLER_TIMEOUT + IO_TIMEOUT, read(&mut io)).await??;
+    let response: Response = serde_json::from_slice(&bytes)?;
     if response.version != VERSION {
         return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(response)
+}
+/// One bounded exchange. A timeout leaves a mutation's outcome unknown; callers
+/// must obtain a fresh snapshot, never automatically replay the command.
+pub async fn request(path: &str, request: Request) -> io::Result<Response> {
+    let io = tokio::time::timeout(CONNECT_TIMEOUT, connect(path)).await??;
+    request_io(io, request).await
 }
 #[cfg(unix)]
 pub async fn serve(path: &str, handler: Handler) -> io::Result<()> {
@@ -75,8 +81,8 @@ pub async fn serve(path: &str, handler: Handler) -> io::Result<()> {
     }
 }
 #[cfg(unix)]
-pub async fn request(path: &str, request: Request) -> io::Result<Response> {
-    request_io(tokio::net::UnixStream::connect(path).await?, request).await
+async fn connect(path: &str) -> io::Result<tokio::net::UnixStream> {
+    tokio::net::UnixStream::connect(path).await
 }
 
 #[cfg(windows)]
@@ -133,12 +139,11 @@ fn secure_pipe(
     }
 }
 #[cfg(windows)]
-pub async fn request(path: &str, request: Request) -> io::Result<Response> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+async fn connect(path: &str) -> io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
     loop {
         match tokio::net::windows::named_pipe::ClientOptions::new().open(path) {
-            Ok(pipe) => return request_io(pipe, request).await,
-            Err(e) if e.raw_os_error() == Some(231) && tokio::time::Instant::now() < deadline => {
+            Ok(pipe) => return Ok(pipe),
+            Err(e) if e.raw_os_error() == Some(231) => {
                 tokio::time::sleep(Duration::from_millis(25)).await
             }
             Err(e) => return Err(e),
@@ -149,6 +154,59 @@ pub async fn request(path: &str, request: Request) -> io::Result<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn snapshot_request() -> Request {
+        Request {
+            version: VERSION,
+            command: crate::Command::Snapshot,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_control_reply_finishes_within_server_deadline() {
+        let (client, server) = tokio::io::duplex(4096);
+        let handler: Handler = Arc::new(|_| {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(6)).await;
+                Response::ok(crate::Snapshot::default())
+            })
+        });
+        let (reply, served) = tokio::join!(
+            request_io(client, snapshot_request()),
+            serve_io(server, handler)
+        );
+        served.expect("response written");
+        assert!(reply.expect("late but valid response").snapshot.is_some());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_request_and_response_have_separate_absolute_deadlines() {
+        for (capacity, deadline) in [(1, IO_TIMEOUT), (4096, HANDLER_TIMEOUT + IO_TIMEOUT)] {
+            let (client, _stalled_peer) = tokio::io::duplex(capacity);
+            let started = tokio::time::Instant::now();
+            let error = request_io(client, snapshot_request())
+                .await
+                .err()
+                .expect("timeout");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            assert_eq!(started.elapsed(), deadline);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn handler_timeout_response_arrives_before_client_deadline() {
+        let (client, server) = tokio::io::duplex(4096);
+        let handler: Handler = Arc::new(|_| Box::pin(std::future::pending()));
+        let (reply, served) = tokio::join!(
+            request_io(client, snapshot_request()),
+            serve_io(server, handler)
+        );
+        served.expect("timeout response written");
+        assert_eq!(
+            reply.expect("server response").error.as_deref(),
+            Some("TIMEOUT")
+        );
+    }
+
     #[tokio::test]
     async fn framed_ipc_handles_fragmentation_limits_and_truncation() {
         for (payload, valid) in [

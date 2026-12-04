@@ -1,0 +1,170 @@
+//! Each editable group retains the generation it was based on. Snapshots update
+//! clean groups; completing one command never discards another group's draft.
+use super::*;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Form {
+    Node,
+    Protocol,
+    Family,
+    Limit,
+    Routing,
+}
+impl Form {
+    const ALL: [Self; 5] = [
+        Self::Node,
+        Self::Protocol,
+        Self::Family,
+        Self::Limit,
+        Self::Routing,
+    ];
+
+    pub(super) fn edited(id: usize) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|form| form.controls().contains(&id))
+    }
+    fn controls(self) -> &'static [usize] {
+        match self {
+            Self::Node => &[NODES, NODE_STRATEGY],
+            Self::Protocol => &[PROTOCOL, STRATEGY],
+            Self::Family => &[FAMILY],
+            Self::Limit => &[LIMIT],
+            Self::Routing => &[PROFILES],
+        }
+    }
+    fn submitted(action: usize) -> &'static [Self] {
+        match action {
+            NODE => &[Self::Node],
+            SELECT => &[Self::Protocol],
+            APPLY_FAMILY => &[Self::Family],
+            APPLY_LIMIT => &[Self::Limit],
+            PROFILE => &[Self::Routing],
+            APPLY => &Self::ALL,
+            _ => &[],
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Forms {
+    generations: [Option<u64>; 5],
+    pending: &'static [Form],
+    rendering: bool,
+}
+impl Forms {
+    pub(super) fn edit(&mut self, form: Form, generation: u64) {
+        if !self.rendering {
+            self.generations[form as usize].get_or_insert(generation);
+        }
+    }
+    pub(super) fn generation(&self, action: usize, current: u64) -> u64 {
+        match Form::submitted(action) {
+            [form] => self.generations[*form as usize].unwrap_or(current),
+            _ => current,
+        }
+    }
+    pub(super) fn begin(&mut self, action: usize) {
+        self.pending = Form::submitted(action);
+    }
+    pub(super) fn complete(&mut self) {
+        for form in self.pending {
+            self.generations[*form as usize] = None;
+        }
+        self.pending = &[];
+    }
+    pub(super) fn reset(&mut self) {
+        self.generations = [None; 5];
+    }
+    fn clean(&self, form: Form) -> bool {
+        self.generations[form as usize].is_none()
+    }
+}
+
+impl App {
+    pub(super) unsafe fn enable_forms(&self) {
+        for form in Form::ALL {
+            for id in form.controls() {
+                unsafe {
+                    EnableWindow(
+                        self.h(*id),
+                        (self.snapshot.is_some() && !self.forms.pending.contains(&form)) as i32,
+                    );
+                }
+            }
+        }
+    }
+
+    pub(super) unsafe fn show_form(&mut self, s: &Snapshot) {
+        // Native edits send EN_CHANGE even for programmatic text updates.
+        self.forms.rendering = true;
+        unsafe {
+            if self.forms.clean(Form::Limit) {
+                self.set(
+                    LIMIT,
+                    &format!("{:.6}", s.upload_bytes_per_second as f64 / 125_000.0),
+                );
+            }
+            if self.forms.clean(Form::Family) {
+                SendMessageW(
+                    self.h(FAMILY),
+                    CB_SETCURSEL,
+                    match s.node_family.as_str() {
+                        "ipv4-only" => 1,
+                        "ipv6-only" => 2,
+                        _ => 0,
+                    },
+                    0,
+                );
+            }
+            if self.forms.clean(Form::Node) {
+                SendMessageW(self.h(NODES), CB_RESETCONTENT, 0, 0);
+                for name in &s.nodes {
+                    SendMessageW(self.h(NODES), CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+                }
+                SendMessageW(self.h(NODES), CB_SETCURSEL, 0, 0);
+                self.show_strategy(NODE_STRATEGY, &s.node_strategy);
+            }
+            if self.forms.clean(Form::Protocol) {
+                self.show_strategy(STRATEGY, &s.protocol_strategy);
+                let protocol = s
+                    .protocol_order
+                    .first()
+                    .map(|p| p.to_ascii_lowercase())
+                    .unwrap_or_default();
+                SendMessageW(
+                    self.h(PROTOCOL),
+                    CB_SETCURSEL,
+                    match protocol.as_str() {
+                        "quota" => 1,
+                        "folio" => 2,
+                        _ => 0,
+                    },
+                    0,
+                );
+            }
+            if self.forms.clean(Form::Routing) {
+                SendMessageW(
+                    self.h(PROFILES),
+                    CB_SETCURSEL,
+                    match s.routing_profile.as_str() {
+                        "proxy-all" => 1,
+                        "bypass-cn" => 2,
+                        _ => 0,
+                    },
+                    0,
+                );
+            }
+        }
+        self.forms.rendering = false;
+    }
+
+    unsafe fn show_strategy(&self, id: usize, value: &str) {
+        let index = value
+            .parse::<Strategy>()
+            .ok()
+            .and_then(|value| Strategy::ALL.iter().position(|s| *s == value))
+            .unwrap_or(usize::MAX);
+        unsafe { SendMessageW(self.h(id), CB_SETCURSEL, index, 0) };
+    }
+}

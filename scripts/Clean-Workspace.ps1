@@ -1,4 +1,4 @@
-param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts)
+param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives)
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 $rootPrefix = $project.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
@@ -47,16 +47,66 @@ $relativeTargets = @(
     'apps/android/app/build', 'apps/android/build', 'apps/android/.gradle',
     'apps/android/app/src/main/jniLibs', 'apps/apple/build'
 )
-if ($PruneOldArtifacts) {
+if ($PruneOldArtifacts -or $PruneDownloadedArchives) {
     $head = (git -C $project rev-parse --short=12 HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{12}$') { throw 'Cannot determine the current commit.' }
     $currentArtifacts = SafeTarget "dist/ci/$head"
     if (!$currentArtifacts) { throw 'Download and verify current-commit artifacts before pruning older builds.' }
+    $manifests = @(Get-ChildItem -LiteralPath $currentArtifacts -Recurse -File -Filter SHA256SUMS)
+    if (!$manifests.Count) { throw 'Current artifacts have no checksum manifests.' }
+    foreach ($manifest in $manifests) {
+        $entries = @(Get-Content -LiteralPath $manifest.FullName | Where-Object { $_.Trim() })
+        if (!$entries.Count) { throw 'Empty artifact checksum manifest.' }
+        foreach ($entry in $entries) {
+            if ($entry -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') { throw 'Invalid artifact checksum entry.' }
+            $expected, $name = $Matches[1], $Matches[2]
+            $file = [IO.Path]::GetFullPath((Join-Path $manifest.DirectoryName $name))
+            if (!$file.StartsWith($manifest.DirectoryName + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+                throw 'Artifact checksum path escapes its package.'
+            }
+            $verified = SafeTarget ([IO.Path]::GetRelativePath($project, $file))
+            if (!$verified -or (Get-FileHash -LiteralPath $verified -Algorithm SHA256).Hash -ne $expected) {
+                throw 'Current artifact checksum verification failed.'
+            }
+        }
+    }
+}
+if ($PruneOldArtifacts) {
     $ci = SafeTarget 'dist/ci'
     foreach ($directory in (Get-ChildItem -LiteralPath $ci -Directory -Force)) {
         if ($directory.Name -match '^[0-9a-f]{12}$' -and $directory.Name -ne $head) {
-            $relativeTargets += "dist/ci/$($directory.Name)"
+            # Only obsolete packages, never acceptance logs or failed-run evidence.
+            foreach ($package in (Get-ChildItem -LiteralPath $directory.FullName -Directory -Force)) {
+                if ($package.Name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))$') {
+                    $relativeTargets += [IO.Path]::GetRelativePath($project, $package.FullName)
+                }
+            }
         }
+    }
+}
+if ($PruneDownloadedArchives) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    foreach ($archive in (Get-ChildItem -LiteralPath $currentArtifacts -Recurse -File -Filter artifact.zip)) {
+        $zip = [IO.Compression.ZipFile]::OpenRead($archive.FullName)
+        try {
+            $identical = $false
+            foreach ($entry in $zip.Entries) {
+                if (!$entry.Name) { continue }
+                $destination = [IO.Path]::GetFullPath((Join-Path $archive.DirectoryName $entry.FullName))
+                if (!$destination.StartsWith($archive.DirectoryName + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase) -or $destination -eq $archive.FullName) {
+                    throw 'Archive entry escapes its package or refers to itself.'
+                }
+                $file = SafeTarget ([IO.Path]::GetRelativePath($project, $destination))
+                if (!$file -or (Get-Item -LiteralPath $file).Length -ne $entry.Length) { $identical = $false; break }
+                $stream = $entry.Open()
+                $hasher = [Security.Cryptography.SHA256]::Create()
+                try { $hash = [BitConverter]::ToString($hasher.ComputeHash($stream)).Replace('-', '') }
+                finally { $stream.Dispose(); $hasher.Dispose() }
+                if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $hash) { $identical = $false; break }
+                $identical = $true
+            }
+            if ($identical) { $relativeTargets += [IO.Path]::GetRelativePath($project, $archive.FullName) }
+        } finally { $zip.Dispose() }
     }
 }
 if (!$KeepTools) { $relativeTargets += '.local/tools' }

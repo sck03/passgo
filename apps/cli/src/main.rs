@@ -294,17 +294,14 @@ async fn run(args: Args) -> Result<()> {
     }
 }
 async fn request(endpoint: &str, command: ControlCommand) -> Result<passgo_control::Snapshot> {
-    let response = tokio::time::timeout(
-        std::time::Duration::from_secs(35),
-        ipc::request(
-            endpoint,
-            Request {
-                version: VERSION,
-                command,
-            },
-        ),
+    let response = ipc::request(
+        endpoint,
+        Request {
+            version: VERSION,
+            command,
+        },
     )
-    .await??;
+    .await?;
     response.snapshot.ok_or_else(|| {
         response
             .error
