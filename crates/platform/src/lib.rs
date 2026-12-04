@@ -22,6 +22,36 @@ const TOO_SMALL: isize = -3;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static ENGINE: Mutex<Option<(u64, Arc<Engine>)>> = Mutex::new(None);
 
+/// Offline profile access. Mutations take the same file-owner lock as pg_start.
+/// No runtime or sockets are created. Output is bounded to MAX_MESSAGE.
+/// # Safety
+/// Buffers must be valid, nonoverlapping and live throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_profile(
+    path: *const u8,
+    path_len: usize,
+    request: *const u8,
+    len: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> isize {
+    guarded(|| {
+        if out.is_null() || capacity != MAX_MESSAGE {
+            return TOO_SMALL;
+        }
+        let Some(path) =
+            (unsafe { bytes(path, path_len, 4096) }).and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            return ERROR;
+        };
+        let Some(request) = (unsafe { bytes(request, len, MAX_MESSAGE) }) else {
+            return ERROR;
+        };
+        let response = passgo_core::config::editor::request(Path::new(path), request);
+        unsafe { copy(&response, out, capacity) }
+    })
+}
+
 struct Engine {
     runtime: Runtime,
     client: Arc<Client>,
@@ -148,6 +178,15 @@ pub unsafe extern "C" fn pg_start(
             };
             client
         };
+        // pg_profile may race a start in the same process. The daemon now owns
+        // the file; reject if platform settings were derived from an older read.
+        let owned = client.config();
+        if owned.tun != config.tun
+            || owned.listen != config.listen
+            || owned.dns.as_ref().map(|d| d.listen) != config.dns.as_ref().map(|d| d.listen)
+        {
+            return ERROR;
+        }
         let (port, runner) = passgo_net::packet_port();
         let cancel = CancellationToken::new();
         // Updaters use the same loopback SOCKS path, routing and budget on every OS.

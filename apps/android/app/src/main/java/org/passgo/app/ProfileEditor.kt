@@ -1,0 +1,119 @@
+package org.passgo.app
+
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.*
+import org.json.JSONObject
+import java.security.MessageDigest
+
+/** The UI renders the shared editor schema. No TOML parser or routing logic lives here. */
+@Composable
+internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var visible by remember { mutableStateOf(false) }
+    var profile by remember { mutableStateOf<JSONObject?>(null) }
+    val values = remember { mutableStateMapOf<String, String>() }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var node by remember { mutableStateOf("") }
+    var certificate by remember { mutableStateOf<ByteArray?>(null) }
+    fun request(action: JSONObject) {
+        if (busy || !enabled) return
+        busy = true
+        scope.launch {
+            try {
+                val next = withContext(Dispatchers.IO) {
+                    val bytes = JSONObject().put("version", 1).put("action", action).toString().toByteArray()
+                    val response = JSONObject(Native.profile(store.profile.path.toByteArray(), bytes).toString(Charsets.UTF_8))
+                    check(response.getInt("version") == 1)
+                    if (!response.isNull("error")) error(response.getString("error"))
+                    response.getJSONObject("profile")
+                }
+                profile = next; values.clear()
+                val fields = next.getJSONArray("fields")
+                for (i in 0 until fields.length()) { val f = fields.getJSONObject(i); values[f.getString("key")] = f.getString("value") }
+                status = if (action.getString("type") == "inspect") "读取完成。保存后下次连接生效。" else "配置已保存，下次连接生效。"
+            } catch (e: Exception) {
+                status = "未保存：${e.message ?: "配置操作失败"}。版本冲突时请重新读取。"
+            } finally { busy = false }
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null && enabled && !busy) {
+            busy = true
+            scope.launch {
+                try { certificate = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)!!.use { it.readLimited(16384) } } }
+                catch (_: Exception) { status = "证书读取失败，文件需为不超过 16 KiB 的 PEM 或 DER" }
+                finally { busy = false }
+            }
+        }
+    }
+    Button(onClick = { visible = true; request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) {
+        Text("高级 DNS / TUN 与私有 CA")
+    }
+    if (visible) Dialog(onDismissRequest = { if (!busy) visible = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
+            Column(Modifier.padding(16.dp)) {
+                Text("高级配置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+                Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                if (!enabled) Text("请先断开。活动配置受核心文件锁保护。")
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val fields = profile?.getJSONArray("fields")
+                    items(fields?.length() ?: 0) { index ->
+                        val f = fields!!.getJSONObject(index)
+                        val key = f.getString("key"); val label = f.getString("label")
+                        if (index == 0 || f.getString("group") != fields.getJSONObject(index - 1).getString("group"))
+                            Text(f.getString("group"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                        if (f.getBoolean("boolean")) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                            Text(label, Modifier.weight(1f))
+                            Switch(values[key] == "true", onCheckedChange = { values[key] = it.toString() }, enabled = enabled && !busy,
+                                modifier = Modifier.semantics { contentDescription = label })
+                        } else OutlinedTextField(value = values[key] ?: "", onValueChange = { if (it.length <= 8192) values[key] = it },
+                            label = { Text(label) }, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(),
+                            singleLine = !key.contains("real_ip_"), maxLines = if (key.contains("real_ip_")) 5 else 1)
+                    }
+                    item { Text("节点私有 CA", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
+                    item { Text("证书仅供所选节点验证 TLS；不会安装到系统信任库。请先保存字段草稿，再导入证书。") }
+                    val nodes = profile?.getJSONArray("nodes")
+                    items(nodes?.length() ?: 0) { index ->
+                        val n = nodes!!.getJSONObject(index); val name = n.getString("name")
+                        Text(name + if (n.getBoolean("private_ca")) " · 私有 CA" else " · 公共信任库")
+                        OutlinedButton(onClick = { node = name; picker.launch(arrayOf("*/*")) }, enabled = enabled && !busy &&
+                            (0 until (fields?.length() ?: 0)).all { val f = fields!!.getJSONObject(it); values[f.getString("key")] == f.getString("value") }) {
+                            Text("为 $name 导入证书")
+                        }
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = { request(JSONObject().put("type", "save").put("revision", profile!!.getString("revision"))
+                        .put("values", JSONObject(values.toMap())).put("output", JSONObject.NULL)) }, enabled = enabled && !busy && profile != null) { Text("保存") }
+                    TextButton(onClick = { request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) { Text("重新读取") }
+                    TextButton(onClick = { visible = false }, enabled = !busy) { Text("关闭") }
+                }
+            }
+        }
+    }
+    certificate?.let { bytes ->
+        val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
+        AlertDialog(onDismissRequest = { certificate = null }, title = { Text("为 $node 导入信任证书") },
+            text = { Text("文件 SHA-256：\n$fingerprint\n\n核心会验证 PEM/DER 格式并拒绝私钥。TLS 名称与有效期验证继续生效。") },
+            confirmButton = { TextButton(onClick = {
+                certificate = null
+                request(JSONObject().put("type", "import_ca").put("revision", profile!!.getString("revision")).put("node", node)
+                    .put("certificate", bytes.joinToString("") { "%02x".format(it) }))
+            }, enabled = enabled && !busy) { Text("导入所选节点") } },
+            dismissButton = { TextButton(onClick = { certificate = null }) { Text("取消") } })
+    }
+}

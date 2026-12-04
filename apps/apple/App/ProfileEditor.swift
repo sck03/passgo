@@ -1,0 +1,154 @@
+import SwiftUI
+import UniformTypeIdentifiers
+import CryptoKit
+import PassGoCore
+#if canImport(UIKit)
+import UIKit
+#endif
+
+private struct ProfileField: Decodable, Identifiable {
+    var id: String { key }
+    let key: String
+    let label: String
+    let group: String
+    let value: String
+    let boolean: Bool
+}
+private struct ProfileNode: Decodable, Identifiable {
+    var id: String { name }
+    let name: String
+    let private_ca: Bool
+}
+private struct ProfileView: Decodable {
+    let revision: String
+    let fields: [ProfileField]
+    let nodes: [ProfileNode]
+}
+private struct ProfileResponse: Decodable {
+    let version: Int
+    let profile: ProfileView?
+    let error: String?
+}
+
+private enum EditorCore {
+    static func request(_ action: [String: Any]) throws -> ProfileView {
+        let path = Data(try ProfileStore.directory.appendingPathComponent("client.toml").path.utf8)
+        let request = try JSONSerialization.data(withJSONObject: ["version": 1, "action": action])
+        guard request.count <= 65536 else { throw ProfileStore.failure("配置内容过大") }
+        var output = [UInt8](repeating: 0, count: 65536)
+        let n = path.withUnsafeBytes { p in request.withUnsafeBytes { r in output.withUnsafeMutableBufferPointer { o in
+            pg_profile(p.bindMemory(to: UInt8.self).baseAddress, path.count, r.bindMemory(to: UInt8.self).baseAddress, request.count, o.baseAddress, o.count)
+        } } }
+        guard n > 0 else { throw ProfileStore.failure("配置操作未确认") }
+        let response = try JSONDecoder().decode(ProfileResponse.self, from: Data(output.prefix(n)))
+        guard response.version == 1, response.error == nil, let profile = response.profile
+        else { throw ProfileStore.failure(response.error ?? "配置接口版本不兼容") }
+        return profile
+    }
+    static func readCertificate(_ url: URL) throws -> Data {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        let bytes = try file.read(upToCount: 16385) ?? Data()
+        guard !bytes.isEmpty, bytes.count <= 16384 else { throw ProfileStore.failure("证书需为不超过 16 KiB 的 PEM 或 DER") }
+        return bytes
+    }
+}
+
+struct ProfileEditor: View {
+    let active: Bool
+    @State private var visible = false
+    @State private var busy = false
+    @State private var profile: ProfileView?
+    @State private var values: [String: String] = [:]
+    @State private var status = ""
+    @State private var picking = false
+    @State private var node = ""
+    @State private var certificate: Data?
+    @State private var confirming = false
+    private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
+    var body: some View {
+        Button("高级 DNS / TUN 与私有 CA") { visible = true }
+            .disabled(active)
+            .sheet(isPresented: $visible) { editor }
+    }
+    private var editor: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    Text(status).accessibilityLabel("配置状态：" + status)
+                    Text("保存后下次连接生效。活动配置受核心文件锁保护。")
+                }
+                ForEach(["DNS", "DNS 例外", "TUN"], id: \.self) { group in
+                    Section(group) {
+                        ForEach(profile?.fields.filter { $0.group == group } ?? []) { field in
+                            if field.boolean {
+                                Toggle(field.label, isOn: Binding(get: { values[field.key] == "true" }, set: { values[field.key] = String($0) }))
+                            } else {
+                                VStack(alignment: .leading) {
+                                    Text(field.label)
+                                    TextField(field.label, text: Binding(get: { values[field.key] ?? "" }, set: { if $0.utf8.count <= 8192 { values[field.key] = $0 } }), axis: field.key.contains("real_ip_") ? .vertical : .horizontal)
+                                        .accessibilityLabel(field.label)
+                                        .lineLimit(1...5)
+                                }
+                            }
+                        }
+                    }.disabled(active || busy)
+                }
+                Section("节点私有 CA") {
+                    Text("仅供所选节点验证 TLS，不会安装到系统信任库。先保存字段草稿，再导入证书。")
+                    ForEach(profile?.nodes ?? []) { item in
+                        Text(item.name + (item.private_ca ? " · 私有 CA" : " · 公共信任库"))
+                        Button("为 \(item.name) 导入证书") { node = item.name; picking = true }
+                            .disabled(active || busy || !clean)
+                    }
+                }
+                Button("保存配置") { send(["type": "save", "revision": profile?.revision ?? "", "values": values, "output": NSNull()]) }
+                    .disabled(active || busy || profile == nil)
+                Button("重新读取") { send(["type": "inspect"]) }.disabled(busy || active)
+            }
+            .navigationTitle("高级配置")
+            .toolbar { Button("关闭") { visible = false }.disabled(busy) }
+            .frame(minWidth: 320, minHeight: 440)
+            .task { if profile == nil { send(["type": "inspect"]) } }
+            .interactiveDismissDisabled(busy)
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
+                guard !active, !busy else { return }
+                busy = true
+                Task {
+                    do { let url = try result.get(); certificate = try await Task.detached { try EditorCore.readCertificate(url) }.value; confirming = true }
+                    catch { status = error.localizedDescription }
+                    busy = false
+                }
+            }
+            .alert("为 \(node) 导入信任证书", isPresented: $confirming) {
+                Button("导入所选节点") {
+                    if let data = certificate { send(["type": "import_ca", "revision": profile?.revision ?? "", "node": node, "certificate": data.map { String(format: "%02x", $0) }.joined()]) }
+                    certificate = nil
+                }.disabled(active || busy)
+                Button("取消", role: .cancel) { certificate = nil }
+            } message: {
+                Text("文件 SHA-256：\n" + (certificate.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() } ?? "") + "\nTLS 名称和有效期验证继续生效。")
+            }
+            .onChange(of: status) { text in
+                #if canImport(UIKit)
+                if !text.isEmpty { UIAccessibility.post(notification: .announcement, argument: text) }
+                #endif
+            }
+        }
+    }
+    private func send(_ action: [String: Any]) {
+        guard !busy, !active else { return }
+        busy = true
+        Task {
+            do {
+                let next = try await Task.detached { try EditorCore.request(action) }.value
+                profile = next
+                values = Dictionary(uniqueKeysWithValues: next.fields.map { ($0.key, $0.value) })
+                status = action["type"] as? String == "inspect" ? "读取完成" : "配置已保存，下次连接生效"
+            } catch { status = "未保存：" + error.localizedDescription + "。版本冲突请重新读取。" }
+            busy = false
+        }
+    }
+}

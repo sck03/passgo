@@ -47,6 +47,19 @@ class TunnelLifecycleTest {
             dns_hijack=true
         """.trimIndent()
         store.saveProfile(profile.toByteArray())
+        fun edit(action: JSONObject): JSONObject {
+            val request = JSONObject().put("version", 1).put("action", action)
+            return JSONObject(String(Native.profile(store.profile.path.toByteArray(), request.toString().toByteArray())))
+        }
+        val draft = edit(JSONObject().put("type", "inspect")).getJSONObject("profile")
+        assertFalse(draft.toString().contains("token_env"))
+        val fields = draft.getJSONArray("fields")
+        val values = JSONObject()
+        for (i in 0 until fields.length()) { val f = fields.getJSONObject(i); values.put(f.getString("key"), f.getString("value")) }
+        values.put("dns.cache_capacity", "32")
+        val save = JSONObject().put("type", "save").put("revision", draft.getString("revision")).put("values", values).put("output", JSONObject.NULL)
+        assertTrue(edit(save).isNull("error"))
+        assertEquals("PROFILE_CONFLICT", edit(save).getString("error"))
         store.saveSecrets(JSONObject().put("TOKEN", "ab".repeat(32)).toString())
         assertNull("CI emulator must authorize VPN before the test", VpnService.prepare(context))
         val networks = context.getSystemService(ConnectivityManager::class.java)
@@ -62,6 +75,8 @@ class TunnelLifecycleTest {
                 context.startForegroundService(Intent(context, TunnelService::class.java))
                 until("first start") { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
                 first = TunnelService.handle
+                val current = edit(JSONObject().put("type", "inspect")).getJSONObject("profile")
+                assertFalse(edit(save.put("revision", current.getString("revision"))).isNull("error"))
                 assertTrue(snapshot().getBoolean("running"))
                 until("VPN network exposed") { vpn() != null }
                 val link = networks.getLinkProperties(vpn()!!)!!

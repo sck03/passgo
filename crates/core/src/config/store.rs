@@ -46,6 +46,9 @@ impl Store {
     pub fn path(&self) -> &Path {
         &self.path
     }
+    pub fn revision(&self) -> String {
+        hex::encode(*self.digest.lock().expect("configuration digest"))
+    }
     pub fn changed(&self) -> Result<bool> {
         let digest = self.digest.lock().expect("configuration digest");
         let current: [u8; 32] = Sha256::digest(read_bytes(&self.path)?).into();

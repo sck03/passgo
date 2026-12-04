@@ -38,6 +38,7 @@ private struct ContentView: View {
             Button("刷新订阅节点") { Task { await model.command("update_subscription") } }
                 .disabled(!model.connected || model.snapshot["subscription_configured"] as? Bool != true || model.snapshot["subscription_update_running"] as? Bool == true)
             Button("导入 TOML 配置") { importing = true }.disabled(model.active)
+            ProfileEditor(active: model.active)
             SecureField("凭据 JSON", text: $secrets).disabled(model.active)
             Button("保存凭据") {
                 do { try ProfileStore.saveSecrets(secrets); secrets = ""; model.error = "凭据已保存" }
@@ -100,6 +101,7 @@ private struct ToolsView: View {
             ForEach(flows.indices, id: \.self) { index in
                 Text(description(flows[index]))
                 Button("关闭连接") { Task { await model.command("close_flow", values: ["flow_id": flows[index]["id"] ?? 0]) } }
+                    .accessibilityLabel("关闭连接 \(flows[index]["id"] ?? 0)：" + description(flows[index]))
             }
         }.disabled(!model.connected)
     }

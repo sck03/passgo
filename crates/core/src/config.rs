@@ -8,6 +8,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
+pub mod editor;
 pub(crate) mod store;
 pub(crate) const MAX_CONFIG: usize = 1024 * 1024;
 

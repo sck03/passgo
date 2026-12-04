@@ -16,6 +16,7 @@ intptr_t pg_output(uint64_t handle, uint8_t *packet, size_t capacity);
 intptr_t pg_settings(uint64_t handle, uint8_t *out, size_t capacity);
 intptr_t pg_command(uint64_t handle, const uint8_t *request, size_t len, uint8_t *out, size_t capacity);
 intptr_t pg_network_changed(uint64_t handle);
+intptr_t pg_profile(const uint8_t *path, size_t path_len, const uint8_t *request, size_t len, uint8_t *out, size_t capacity);
 #ifdef __cplusplus
 }
 #endif

@@ -2,6 +2,7 @@
 //! The UI only renders confirmed control snapshots; proxy state lives in the daemon.
 mod connections;
 mod forms;
+mod network_editor;
 mod pages;
 mod preferences;
 mod profiles;
@@ -545,7 +546,7 @@ impl App {
             self.button(h, TOGGLE_THEME, self.prefs.theme_label());
             self.combo(h, FAMILY, &["自动", "仅 IPv4", "仅 IPv6"]);
             self.button(h, APPLY_FAMILY, "应用地址族");
-            self.button(h, ADVANCED, "DNS / TUN / 规则覆写");
+            self.button(h, ADVANCED, "高级 DNS / TUN 编辑");
             self.add(
                 h,
                 PATH,
@@ -1135,10 +1136,15 @@ impl App {
             match id {
                 ADVANCED => {
                     self.navigate(h, Page::Profiles);
-                    self.set(
-                        DETAIL,
-                        "在本地配置中编辑 [dns]、[tun] 或 [[rules]]，完成后应用配置",
-                    );
+                    if let Some(path) = profiles::choose_file(h, "TOML 配置\0*.toml\0\0", false)
+                        && let Some(saved) = network_editor::show(h, path)
+                    {
+                        self.set(PATH, &saved.to_string_lossy());
+                        self.set(
+                            DETAIL,
+                            "新配置已保存。应用时由核心校验；TUN 或监听变化需重启核心。",
+                        );
+                    }
                     return;
                 }
                 SCAN | DOWNLOAD => {

@@ -1,6 +1,8 @@
 #include <jni.h>
 #include "passgo.h"
 
+JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_profile(JNIEnv *, jobject, jbyteArray, jbyteArray);
+
 static jbyteArray result(JNIEnv *env, const uint8_t *data, intptr_t n) {
     if (n < 0) {
         jclass error = (*env)->FindClass(env, "java/lang/IllegalStateException");
@@ -10,6 +12,17 @@ static jbyteArray result(JNIEnv *env, const uint8_t *data, intptr_t n) {
     jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
     if (out && n) (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)data);
     return out;
+}
+JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_profile(JNIEnv *env, jobject self, jbyteArray path, jbyteArray request) {
+    (void)self;
+    if (!path || !request) return result(env, NULL, -1);
+    jsize plen=(*env)->GetArrayLength(env,path), len=(*env)->GetArrayLength(env,request);
+    if (plen<1 || plen>4096 || len<1 || len>65536) return result(env,NULL,-1);
+    uint8_t p[4096], input[65536], output[65536];
+    (*env)->GetByteArrayRegion(env,path,0,plen,(jbyte *)p);
+    (*env)->GetByteArrayRegion(env,request,0,len,(jbyte *)input);
+    intptr_t n=pg_profile(p,(size_t)plen,input,(size_t)len,output,sizeof(output));
+    return result(env,output,n);
 }
 JNIEXPORT jlong JNICALL Java_org_passgo_app_Native_start(JNIEnv *env, jobject self, jstring path, jbyteArray secrets) {
     (void)self;

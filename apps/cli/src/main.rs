@@ -72,6 +72,11 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Read/edit a local profile through the versioned, bounded editor API on stdin.
+    EditProfile {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
     Rules {
         #[command(subcommand)]
         action: rules::Rules,
@@ -243,6 +248,14 @@ async fn run(args: Args) -> Result<()> {
             Ok(())
         }
         Command::FetchProfile { output } => profile::fetch(&output).await,
+        Command::EditProfile { config } => {
+            use std::io::{Read, Write};
+            let mut request = Vec::new();
+            std::io::stdin().take(65537).read_to_end(&mut request)?;
+            let response = passgo_core::config::editor::request(&config, &request);
+            std::io::stdout().write_all(&response)?;
+            Ok(())
+        }
         Command::Rules { action } => rules::run(action).await,
         Command::Client { config, reload } => daemon::client(config, reload).await,
         Command::Server { config, reload } => daemon::server(config, reload).await,

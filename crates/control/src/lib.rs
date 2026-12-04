@@ -1,5 +1,6 @@
 //! Versioned local control contract. Never carries credentials or proxy payloads.
 pub mod ipc;
+pub mod profile;
 mod strategy;
 use serde::{Deserialize, Serialize};
 pub use strategy::Strategy;

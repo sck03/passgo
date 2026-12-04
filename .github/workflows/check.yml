@@ -26,6 +26,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: python scripts/protocol_vectors.py --check
       - run: python -B scripts/test_network_supervisor.py
+      - run: python -B scripts/test_network_acceptance.py
       - name: Validate workspace cleanup guards
         if: runner.os == 'Windows'
         shell: pwsh

@@ -15,6 +15,12 @@ targetTemplates:
   App:
     type: application
     sources: [App, Shared]
+    dependencies:
+      - framework: build/PassGoCore.xcframework
+        embed: false
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
     entitlements:
       path: App/PassGo.entitlements
       properties:

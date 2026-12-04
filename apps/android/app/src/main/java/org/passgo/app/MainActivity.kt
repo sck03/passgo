@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
@@ -86,8 +87,8 @@ class MainActivity : ComponentActivity() {
             } }
         }) { padding ->
             LazyColumn(Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                item { Text(service, style = MaterialTheme.typography.titleLarge) }
-                if (error.isNotEmpty()) item { Text(error, color = MaterialTheme.colorScheme.error) }
+                item { Text(service, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() }) }
+                if (error.isNotEmpty()) item { Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 when (tab) {
                     0 -> {
                         item { Text("上传 "+(state?.optLong("application_upload_bytes") ?: 0)+" B   下载 "+(state?.optLong("application_download_bytes") ?: 0)+" B") }
@@ -112,6 +113,7 @@ class MainActivity : ComponentActivity() {
                         item { Text("订阅更新："+(state?.optString("subscription_update_status") ?: "未连接")) }
                         item { Button(onClick = { send("update_subscription") }, enabled = state?.optBoolean("subscription_configured") == true && state?.optBoolean("subscription_update_running") != true && !pending) { Text("刷新订阅节点") } }
                         item { Button(onClick = { importer.launch(arrayOf("*/*")) }, enabled = TunnelService.handle == 0L) { Text("导入 TOML 配置") } }
+                        item { ProfileEditor(store, enabled = TunnelService.handle == 0L && service != "正在连接") }
                         item { Text("凭据格式：JSON 对象，键与配置中的 token_env 对应。保存在系统密钥库加密文件中。") }
                         item { OutlinedTextField(value = credentials, onValueChange = { if (it.length <= 16384) credentials = it }, label = { Text("凭据 JSON") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth()) }
                         item { Button(onClick = { scope.launch { try { withContext(Dispatchers.IO) { store.saveSecrets(credentials) }; credentials = ""; error = "凭据已保存" } catch (_: Exception) { error = "凭据格式无效" } } }, enabled = TunnelService.handle == 0L) { Text("保存凭据") } }
@@ -126,7 +128,8 @@ class MainActivity : ComponentActivity() {
                         items(flows?.length() ?: 0) { i -> val flow = flows!!.getJSONObject(i)
                             Text(flow.optString("node")+" / "+flow.optString("protocol")+" / "+flow.optString("carrier"))
                             Text(flow.optString("node_family")+" → "+flow.optString("target_family"))
-                            TextButton(onClick = { send("close_flow", mapOf("flow_id" to flow.getLong("id"))) }, enabled = !pending) { Text("关闭连接") }
+                            TextButton(onClick = { send("close_flow", mapOf("flow_id" to flow.getLong("id"))) }, enabled = !pending,
+                                modifier = Modifier.semantics { contentDescription = "关闭 ${flow.optString("node")} 的 ${flow.optString("protocol")} 连接 ${flow.optLong("id")}" }) { Text("关闭连接") }
                         }
                     }
                 }

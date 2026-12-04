@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 passgo-control.workspace = true
 tokio.workspace = true
+serde_json.workspace = true
 [target.'cfg(windows)'.dependencies]
 png = "0.18"
 quircs = "0.10"

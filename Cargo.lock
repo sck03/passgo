@@ -1462,6 +1462,7 @@ dependencies = [
  "passgo-control",
  "png",
  "quircs",
+ "serde_json",
  "tokio",
  "windows-sys 0.61.2",
 ]
@@ -1544,6 +1545,7 @@ dependencies = [
 name = "passgo-transport"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bytes",
  "futures-util",
  "h2",
