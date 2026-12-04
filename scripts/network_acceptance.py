@@ -6,6 +6,7 @@ truth of a manually supplied report. Execute the named tests before attaching it
 import argparse
 import hashlib
 import json
+import math
 import subprocess
 from pathlib import Path
 
@@ -56,7 +57,7 @@ def load(path):
 
 
 def verify(manifest, directory, commit):
-    if manifest.get("version") != 1 or manifest.get("source_commit") != commit:
+    if not isinstance(manifest, dict) or manifest.get("version") != 1 or manifest.get("source_commit") != commit:
         raise ValueError("manifest version/source revision mismatch")
     if manifest.get("platform") not in PLATFORMS:
         raise ValueError("unsupported platform")
@@ -65,6 +66,8 @@ def verify(manifest, directory, commit):
         raise ValueError("invalid record count")
     indexed = {}
     for record in records:
+        if not isinstance(record, dict) or not isinstance(record.get("case_id"), str):
+            raise ValueError("invalid record")
         key = record["case_id"]
         if key in indexed or key not in cases():
             raise ValueError("duplicate/unknown case")
@@ -82,6 +85,8 @@ def verify(manifest, directory, commit):
                 if not path.is_relative_to(directory.resolve()):
                     raise ValueError("evidence escapes run directory")
                 evidence, raw = load(path)
+                if not isinstance(evidence, dict):
+                    raise ValueError("invalid evidence")
                 if hashlib.sha256(raw).hexdigest() != record["sha256"]:
                     raise ValueError("evidence digest mismatch")
                 if any(evidence.get(k) != v for k, v in {
@@ -90,10 +95,12 @@ def verify(manifest, directory, commit):
                 }.items()):
                     raise ValueError("evidence identity/scope/result mismatch")
                 observations = evidence["observations"]
+                if not isinstance(observations, dict):
+                    raise ValueError("invalid observations")
                 for name, value in expected.items():
                     actual = observations.get(name)
                     if name.endswith("_at_least"):
-                        if type(actual) not in (int, float) or actual < value:
+                        if type(actual) not in (int, float) or not math.isfinite(actual) or actual < value:
                             raise ValueError("duration gate unmet")
                     elif type(actual) is not type(value) or actual != value:
                         raise ValueError("required observation missing")
@@ -115,6 +122,8 @@ def main():
         parser.error("keep private acceptance manifests and evidence under .local")
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
     if args.init:
+        if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
+            parser.error("commit source changes before creating revision-specific acceptance evidence")
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("x", encoding="utf-8") as stream:
             json.dump({"version": 1, "source_commit": commit, "platform": args.init,

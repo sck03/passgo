@@ -67,6 +67,7 @@ struct ProfileEditor: View {
     @State private var node = ""
     @State private var certificate: Data?
     @State private var confirming = false
+    @State private var removing = false
     private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
     var body: some View {
         Button("高级 DNS / TUN 与私有 CA") { visible = true }
@@ -102,6 +103,10 @@ struct ProfileEditor: View {
                         Text(item.name + (item.private_ca ? " · 私有 CA" : " · 公共信任库"))
                         Button("为 \(item.name) 导入证书") { node = item.name; picking = true }
                             .disabled(active || busy || !clean)
+                        if item.private_ca {
+                            Button("移除 \(item.name) 的私有 CA") { node = item.name; removing = true }
+                                .disabled(active || busy || !clean)
+                        }
                     }
                 }
                 Button("保存配置") { send(["type": "save", "revision": profile?.revision ?? "", "values": values, "output": NSNull()]) }
@@ -136,6 +141,10 @@ struct ProfileEditor: View {
                 if !text.isEmpty { UIAccessibility.post(notification: .announcement, argument: text) }
                 #endif
             }
+            .confirmationDialog("移除 \(node) 的私有 CA", isPresented: $removing, titleVisibility: .visible) {
+                Button("改用公共根证书", role: .destructive) { send(["type": "clear_ca", "revision": profile?.revision ?? "", "node": node]) }
+                    .disabled(active || busy)
+            } message: { Text("TLS 验证继续生效。其他节点及可能仍被引用的证书文件保留。") }
         }
     }
     private func send(_ action: [String: Any]) {

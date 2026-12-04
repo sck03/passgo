@@ -7,7 +7,12 @@ use passgo_control::{
     profile::{Action, Field, MAX_MESSAGE, Node, Request, Response, View},
 };
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs::OpenOptions, io::Write, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs::OpenOptions,
+    io::{Read, Write},
+    path::Path,
+};
 
 const FIELDS: &[(&str, &str, &str, bool)] = &[
     ("dns.enabled", "启用 DNS", "DNS", true),
@@ -260,10 +265,14 @@ fn execute(path: &Path, action: Action) -> Result<View> {
         let path = store.path().with_file_name(format!("ca-{hash}.pem"));
         if path.exists() {
             let metadata = std::fs::symlink_metadata(&path)?;
-            if !metadata.is_file()
-                || metadata.len() != pem.len() as u64
-                || std::fs::read(&path)? != pem
-            {
+            if !metadata.is_file() || metadata.len() != pem.len() as u64 {
+                return Err(invalid());
+            }
+            let mut existing = Vec::with_capacity(pem.len());
+            std::fs::File::open(&path)?
+                .take(pem.len() as u64 + 1)
+                .read_to_end(&mut existing)?;
+            if existing != pem {
                 return Err(invalid());
             }
         } else {

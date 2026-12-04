@@ -200,7 +200,10 @@ impl Editor {
                         | if field.boolean {
                             BS_AUTOCHECKBOX as u32
                         } else if field.key.contains("real_ip_") {
-                            ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | WS_VSCROLL
+                            ES_MULTILINE as u32
+                                | ES_AUTOVSCROLL as u32
+                                | ES_WANTRETURN as u32
+                                | WS_VSCROLL
                         } else {
                             ES_AUTOHSCROLL as u32
                         },
@@ -295,7 +298,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                     if !app.pending {
                         DestroyWindow(h);
                     }
-                } else if id == SAVE
+                } else if (id == SAVE || id == IDOK as usize)
                     && !app.pending
                     && let Some(view) = &app.view
                     && let Some(output) = profiles::choose_file(h, "TOML 配置\0*.toml\0\0", true)
@@ -319,7 +322,9 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                         .collect();
                     let revision = view.revision.clone();
                     app.output = Some(output.clone());
-                    EnableWindow(GetDlgItem(h, SAVE as i32), 0);
+                    for control in &app.controls {
+                        EnableWindow(*control, 0);
+                    }
                     app.request(Action::Save {
                         revision,
                         values,
@@ -331,7 +336,9 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             WM_TIMER => {
                 if let Ok(result) = app.rx.try_recv() {
                     app.pending = false;
-                    EnableWindow(GetDlgItem(h, SAVE as i32), 1);
+                    for control in &app.controls {
+                        EnableWindow(*control, 1);
+                    }
                     match result {
                         Ok(Response {
                             profile: Some(view),

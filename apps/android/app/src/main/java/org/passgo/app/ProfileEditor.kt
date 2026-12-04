@@ -29,6 +29,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     var status by remember { mutableStateOf("") }
     var node by remember { mutableStateOf("") }
     var certificate by remember { mutableStateOf<ByteArray?>(null) }
+    var removing by remember { mutableStateOf("") }
     fun request(action: JSONObject) {
         if (busy || !enabled) return
         busy = true
@@ -94,6 +95,10 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                             (0 until (fields?.length() ?: 0)).all { val f = fields!!.getJSONObject(it); values[f.getString("key")] == f.getString("value") }) {
                             Text("为 $name 导入证书")
                         }
+                        if (n.getBoolean("private_ca")) TextButton(onClick = { removing = name }, enabled = enabled && !busy &&
+                            (0 until (fields?.length() ?: 0)).all { val f = fields!!.getJSONObject(it); values[f.getString("key")] == f.getString("value") }) {
+                            Text("移除 $name 的私有 CA")
+                        }
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -116,4 +121,11 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
             }, enabled = enabled && !busy) { Text("导入所选节点") } },
             dismissButton = { TextButton(onClick = { certificate = null }) { Text("取消") } })
     }
+    if (removing.isNotEmpty()) AlertDialog(onDismissRequest = { removing = "" }, title = { Text("移除 $removing 的私有 CA") },
+        text = { Text("此节点将改用公共根证书验证 TLS。其他节点与证书文件保留。") },
+        confirmButton = { TextButton(onClick = {
+            val name = removing; removing = ""
+            request(JSONObject().put("type", "clear_ca").put("revision", profile!!.getString("revision")).put("node", name))
+        }, enabled = enabled && !busy) { Text("确认移除关联") } },
+        dismissButton = { TextButton(onClick = { removing = "" }) { Text("取消") } })
 }
