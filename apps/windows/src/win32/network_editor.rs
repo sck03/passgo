@@ -325,6 +325,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                     for control in &app.controls {
                         EnableWindow(*control, 0);
                     }
+                    SetTimer(h, 1, 100, None);
                     app.request(Action::Save {
                         revision,
                         values,
@@ -335,6 +336,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             }
             WM_TIMER => {
                 if let Ok(result) = app.rx.try_recv() {
+                    KillTimer(h, 1);
                     app.pending = false;
                     for control in &app.controls {
                         EnableWindow(*control, 1);
