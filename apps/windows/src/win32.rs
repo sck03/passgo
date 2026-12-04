@@ -817,11 +817,17 @@ impl App {
             let mut chart_dirty = false;
             if reply.operation {
                 self.pending = false;
-                self.forms.complete();
             }
+            let own_change = reply.operation && self.forms.complete();
             match reply.result {
                 Ok(response) if response.error.is_none() && response.snapshot.is_some() => {
                     let s = response.snapshot.expect("checked snapshot");
+                    if own_change
+                        && let Some(old) = &self.snapshot
+                        && old.instance == s.instance
+                    {
+                        self.forms.confirm_change(old.generation, s.generation);
+                    }
                     let changed = self.snapshot.as_ref().is_none_or(|old| {
                         old.instance != s.instance || old.generation != s.generation
                     });

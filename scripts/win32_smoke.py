@@ -125,8 +125,14 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
             wait(lambda: text(302) == '后台核心已确认', 'mode acknowledgement')
             assert text(210) == '12.5', 'confirmed mode changes must preserve the upload draft'
         click(505)
+        click(113)  # Our own confirmed mode edits can advance this unrelated draft.
+        wait(lambda: text(302) == '后台核心已确认', 'draft follows our confirmed changes')
+        assert control('status')['upload_bytes_per_second'] == 1562500
+        assert text(210) == '12.500000'
+        edit(210, '13.5')
+        control('family', 'ipv4-only')  # An external writer must still conflict.
         current = control('status')
-        click(113)  # The draft predates the mode changes: it must not overwrite them silently.
+        click(113)
         wait(lambda: '配置已被其他界面修改' in text(302), 'stale draft must retain its original generation')
         assert control('status')['generation'] == current['generation']
         wait(lambda: text(210) == f'{current["upload_bytes_per_second"] / 125000:.6f}',

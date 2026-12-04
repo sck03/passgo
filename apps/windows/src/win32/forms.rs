@@ -50,6 +50,7 @@ impl Form {
 pub(super) struct Forms {
     generations: [Option<u64>; 5],
     pending: &'static [Form],
+    pending_change: bool,
     rendering: bool,
 }
 impl Forms {
@@ -66,12 +67,37 @@ impl Forms {
     }
     pub(super) fn begin(&mut self, action: usize) {
         self.pending = Form::submitted(action);
+        self.pending_change = matches!(
+            action,
+            NODE | SELECT
+                | APPLY_FAMILY
+                | APPLY_LIMIT
+                | PROFILE
+                | APPLY
+                | MODE_RULE
+                | MODE_GLOBAL
+                | MODE_DIRECT
+                | ADAPTIVE
+                | CONNECT
+        );
     }
-    pub(super) fn complete(&mut self) {
+    pub(super) fn complete(&mut self) -> bool {
         for form in self.pending {
             self.generations[*form as usize] = None;
         }
         self.pending = &[];
+        std::mem::take(&mut self.pending_change)
+    }
+    pub(super) fn confirm_change(&mut self, previous: u64, confirmed: u64) {
+        // Only our own confirmed, single-revision change can advance other
+        // drafts. A poll, probe or external change cannot silently rebase them.
+        if previous.checked_add(1) == Some(confirmed) {
+            for generation in &mut self.generations {
+                if *generation == Some(previous) {
+                    *generation = Some(confirmed);
+                }
+            }
+        }
     }
     pub(super) fn reset(&mut self) {
         self.generations = [None; 5];
