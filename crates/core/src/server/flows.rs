@@ -150,6 +150,7 @@ async fn attach(
         n: n.clone(),
         budget,
     };
+    link.stream.activate_datagrams();
     tokio::time::timeout(
         Duration::from_secs(5),
         link.send(&Frame::new(
@@ -166,7 +167,6 @@ async fn attach(
     )
     .await
     .map_err(|_| passgo_transport::Error::Timeout)??;
-    link.stream.activate_datagrams();
     Ok((link, cursor, fin))
 }
 async fn tcp(

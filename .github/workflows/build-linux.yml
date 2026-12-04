@@ -27,6 +27,7 @@ jobs:
             .local/reports/loopback-*/soak.jsonl
             .local/reports/loopback-*/resources.jsonl
             .local/reports/anchor-recovery-*/results.json
+            target/release/passgo
           retention-days: 7
       - uses: actions/upload-artifact@v4
         with:

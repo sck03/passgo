@@ -139,8 +139,9 @@ impl Client {
         let mut offered = options.clone();
         let packet_limit = offered.bind_path(stream.native_limit())?;
         let open = session::open_frame(p, target, &offered, packet_limit);
+        stream.activate_datagrams();
         session::send_control(&stream, &self.budget, Arc::from("local"), &open).await?;
-        let event = tokio::time::timeout(Duration::from_secs(8), stream.recv())
+        let event = tokio::time::timeout(Duration::from_secs(8), stream.recv_control())
             .await
             .map_err(|_| Reject::Timeout)??;
         if event.native {
@@ -148,7 +149,6 @@ impl Client {
         }
         let n = session::read_ok(&event.frame, p, &offered)?;
         n.validate_path(stream.native_limit(), packet_limit)?;
-        stream.activate_datagrams();
         Ok(Link {
             stream,
             n,
@@ -532,6 +532,7 @@ impl Client {
             .open(&context.authority, &context.path, &token, Protocol::Anchor)
             .await?;
         let attempt = bytes::Bytes::copy_from_slice(&rand::random::<[u8; 16]>());
+        stream.activate_datagrams();
         session::send_control(
             &stream,
             &self.budget,
@@ -551,7 +552,7 @@ impl Client {
             ),
         )
         .await?;
-        let event = tokio::time::timeout(Duration::from_secs(5), stream.recv())
+        let event = tokio::time::timeout(Duration::from_secs(5), stream.recv_control())
             .await
             .map_err(|_| passgo_transport::Error::Timeout)??;
         let f = event.frame;
@@ -582,7 +583,6 @@ impl Client {
                 .max_packet
                 .min(session::native_payload(stream.native_limit()));
         }
-        stream.activate_datagrams();
         Ok((
             Link {
                 stream,
@@ -619,3 +619,5 @@ fn flow_scope(state: &ClientState, o: &FlowOptions) -> String {
 fn candidate_key(node_key: &str, p: Protocol, carrier: Carrier) -> String {
     format!("{node_key}/{p:?}/{carrier:?}")
 }
+#[cfg(test)]
+mod tests;

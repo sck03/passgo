@@ -83,7 +83,8 @@ pub struct Stream {
     pub peer: std::net::SocketAddr,
 }
 impl Stream {
-    /// Core enables incoming native traffic only after its OPEN/ATTACH succeeds.
+    /// Admit bounded native bytes after local authorization. A client waiting
+    /// for OPEN/ATTACH must use recv_control until the peer's reply is validated.
     pub fn activate_datagrams(&self) {
         self.native_active
             .store(self.datagram.is_some(), Ordering::Release);
@@ -161,6 +162,12 @@ impl Stream {
         } else {
             self.rx.recv().await.ok_or(Error::Closed)?
         }
+    }
+    /// Reliable control and datagrams have independent network ordering. Keep
+    /// early native replies quarantined instead of dropping or interpreting
+    /// them as OPEN/ATTACH responses.
+    pub async fn recv_control(&mut self) -> Result<Event> {
+        self.rx.recv().await.ok_or(Error::Closed)?
     }
 }
 pub(crate) fn native_limit(conn: &quinn::Connection) -> usize {

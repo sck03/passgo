@@ -398,10 +398,12 @@ impl Server {
             n,
             budget: self.budget.clone(),
         };
+        // Authorization and target allocation are complete. Arm the inbox
+        // before publishing readiness, so an immediate native reply cannot race it.
+        link.stream.activate_datagrams();
         if link.send(&session::ok_frame(&link.n)).await.is_err() {
             return;
         }
-        link.stream.activate_datagrams();
         let _ = flows::run(socket, link, rx, self.policy.clone()).await;
     }
 }

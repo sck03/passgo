@@ -32,6 +32,34 @@ fn resource() -> serde_json::Value {
     }
     json!(data)
 }
+fn failure_code(error: &(dyn std::error::Error + 'static)) -> String {
+    if let Some(error) = error.downcast_ref::<passgo_core::Error>() {
+        return match error {
+            passgo_core::Error::Protocol(reason) => format!("PROTOCOL_{reason}"),
+            passgo_core::Error::Transport(passgo_transport::Error::Io(io))
+            | passgo_core::Error::Io(io) => format!("IO_{:?}", io.kind()),
+            passgo_core::Error::Transport(reason) => format!("TRANSPORT_{reason}"),
+            passgo_core::Error::Config(_) => "CONFIGURATION".into(),
+            passgo_core::Error::Rules(_) => "RULES".into(),
+            passgo_core::Error::Cancelled => "CANCELLED".into(),
+        };
+    }
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        return format!("IO_{:?}", io.kind());
+    }
+    let text = error.to_string();
+    for (prefix, code) in [
+        ("UDP echo timed out after ", "UDP_ECHO_TIMEOUT"),
+        ("UDP echo payload mismatch", "UDP_ECHO_MISMATCH"),
+        ("TCP echo payload mismatch", "TCP_ECHO_MISMATCH"),
+        ("TCP echo truncated", "TCP_ECHO_TRUNCATED"),
+    ] {
+        if text.starts_with(prefix) {
+            return code.into();
+        }
+    }
+    "ECHO_FAILED".into()
+}
 pub async fn run(
     config: PathBuf,
     tcp: String,
@@ -85,18 +113,31 @@ pub async fn run(
                 }
                 let case = async {
                     tokio::try_join!(
-                        crate::tools::echo(client.clone(), tcp.clone(), bytes, false, carrier),
-                        crate::tools::echo(client.clone(), udp.clone(), 2048, true, carrier)
+                        async {
+                            crate::tools::echo(client.clone(), tcp.clone(), bytes, false, carrier)
+                                .await
+                                .map_err(|e| ("tcp", e))
+                        },
+                        async {
+                            crate::tools::echo(client.clone(), udp.clone(), 2048, true, carrier)
+                                .await
+                                .map_err(|e| ("udp", e))
+                        }
                     )
                 };
                 let result = tokio::select! {
                     _ = &mut stop => {cancelled=true; break 'run;},
                     r=tokio::time::timeout(Duration::from_secs(130),case)=>r,
                 };
-                let (passed, samples, error) = match result {
-                    Ok(Ok((tcp, udp))) => (true, json!({"tcp":tcp,"udp":udp}), None),
-                    Ok(Err(_)) => (false, json!(null), Some("ECHO_FAILED")),
-                    Err(_) => (false, json!(null), Some("TIMEOUT")),
+                let (passed, samples, error, network) = match result {
+                    Ok(Ok((tcp, udp))) => (true, json!({"tcp":tcp,"udp":udp}), None, None),
+                    Ok(Err((network, error))) => (
+                        false,
+                        json!(null),
+                        Some(failure_code(error.as_ref())),
+                        Some(network),
+                    ),
+                    Err(_) => (false, json!(null), Some("TIMEOUT".into()), None),
                 };
                 iterations += 1;
                 case_counts[carrier_index][protocol_index] += 1;
@@ -110,7 +151,7 @@ pub async fn run(
                     writeln!(
                         log,
                         "{}",
-                        json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"samples":samples,"encoded_upload_bytes":client.budget.charged.load(Ordering::Relaxed),"resource":resource()})
+                        json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"network":network,"samples":samples,"encoded_upload_bytes":client.budget.charged.load(Ordering::Relaxed),"resource":resource()})
                     )?;
                     log.flush()?;
                 }
@@ -140,5 +181,26 @@ pub async fn run(
         Ok(())
     } else {
         Err("soak acceptance failed or incomplete; inspect bounded JSONL report".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failure_diagnostics_keep_reasons_without_private_error_text() {
+        let error = passgo_core::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "private target and token",
+        ));
+        assert_eq!(failure_code(&error), "IO_ConnectionReset");
+        assert_eq!(
+            failure_code(&passgo_core::Error::Transport(
+                passgo_transport::Error::Closed
+            )),
+            "TRANSPORT_transport closed"
+        );
+        let unknown: Box<dyn std::error::Error + Send + Sync> = "private target and token".into();
+        assert_eq!(failure_code(unknown.as_ref()), "ECHO_FAILED");
     }
 }
