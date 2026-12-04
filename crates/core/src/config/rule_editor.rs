@@ -1,0 +1,201 @@
+//! Offline rule transactions. No network lookup and no live-runtime ownership.
+use super::{ClientConfig, editor, store::Store};
+use crate::{Error, Result};
+use passgo_control::profile::{
+    Action, Response,
+    rules::{self, Kind, Page, Summary},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::path::Path;
+
+fn invalid() -> Error {
+    Error::Config("RULE_EDIT_INVALID")
+}
+fn documents(config: &ClientConfig, kind: Kind) -> Result<Vec<Value>> {
+    let value = match kind {
+        Kind::Route => serde_json::to_value(&config.rules),
+        Kind::Dns => serde_json::to_value(
+            &config
+                .dns
+                .as_ref()
+                .ok_or(Error::Config("DNS_DISABLED"))?
+                .rules,
+        ),
+    }
+    .map_err(|_| invalid())?;
+    Ok(value.as_array().ok_or_else(invalid)?.clone())
+}
+fn page(config: &ClientConfig, revision: String, kind: Kind, offset: usize) -> Result<Response> {
+    let docs = documents(config, kind)?;
+    if offset > docs.len() {
+        return Err(invalid());
+    }
+    let items = docs
+        .iter()
+        .enumerate()
+        .skip(offset)
+        .take(32)
+        .map(|(index, v)| Summary {
+            index,
+            name: v
+                .get("name")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| {
+                    format!(
+                        "DNS {} · {}",
+                        index + 1,
+                        v.get("resolver").and_then(Value::as_str).unwrap_or("route")
+                    )
+                }),
+        })
+        .collect();
+    Ok(Response {
+        rules: Some(Page {
+            revision,
+            offset,
+            total: docs.len(),
+            items,
+        }),
+        ..Response::empty()
+    })
+}
+fn commit(
+    path: &Path,
+    revision: &str,
+    output: Option<String>,
+    kind: Kind,
+    mutate: impl FnOnce(&mut Vec<Value>) -> Result<()>,
+) -> Result<Response> {
+    let (store, mut config, current) = if output.is_some() {
+        let (c, r) = editor::load(path)?;
+        (None, c, r)
+    } else {
+        let (s, c) = Store::open(path)?;
+        let r = s.revision();
+        (Some(s), c, r)
+    };
+    if current != revision {
+        return Err(Error::Config("PROFILE_CONFLICT"));
+    }
+    let mut docs = documents(&config, kind)?;
+    mutate(&mut docs)?;
+    match kind {
+        Kind::Route => {
+            config.rules = serde_json::from_value(Value::Array(docs)).map_err(|_| invalid())?
+        }
+        Kind::Dns => {
+            config.dns.as_mut().ok_or_else(invalid)?.rules =
+                serde_json::from_value(Value::Array(docs)).map_err(|_| invalid())?
+        }
+    }
+    let path = path.canonicalize()?;
+    config.resolve(path.parent().ok_or_else(invalid)?)?;
+    let revision = if let Some(output) = output {
+        let text = toml::to_string_pretty(&config).map_err(|_| invalid())?;
+        if text.len() > super::MAX_CONFIG {
+            return Err(invalid());
+        }
+        // Recheck the source after validation, before creating the new copy.
+        if editor::load(&path)?.1 != current {
+            return Err(Error::Config("PROFILE_CONFLICT"));
+        }
+        editor::create_file(Path::new(&output), text.as_bytes())?;
+        hex::encode(Sha256::digest(text.as_bytes()))
+    } else {
+        let store = store.ok_or_else(invalid)?;
+        store.save(&config, None)?;
+        store.revision()
+    };
+    page(&config, revision, kind, 0)
+}
+pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
+    match action {
+        Action::Draft {
+            kind,
+            document,
+            selection,
+            edit,
+        } => Ok(Response {
+            rule: Some(rules::present(kind, document, selection, edit).map_err(Error::Config)?),
+            ..Response::empty()
+        }),
+        Action::Rules { kind, offset } => {
+            let (c, r) = editor::load(path)?;
+            page(&c, r, kind, offset)
+        }
+        Action::Rule { kind, index } => {
+            let (c, r) = editor::load(path)?;
+            let document = if let Some(index) = index {
+                documents(&c, kind)?
+                    .get(index)
+                    .cloned()
+                    .ok_or_else(invalid)?
+            } else if kind == Kind::Route {
+                json!({"name":"新规则","action":"proxy","match":{"domain_suffix":["example.invalid"]}})
+            } else {
+                json!({"resolver":"route","match":{"domain_suffix":["example.invalid"]}})
+            };
+            let mut rule = rules::present(kind, document, vec![], None).map_err(Error::Config)?;
+            rule.revision = r;
+            rule.index = index;
+            Ok(Response {
+                rule: Some(rule),
+                ..Response::empty()
+            })
+        }
+        Action::PutRule {
+            revision,
+            kind,
+            index,
+            document,
+            output,
+        } => commit(path, &revision, output, kind, |docs| {
+            if let Some(index) = index {
+                *docs.get_mut(index).ok_or_else(invalid)? = document;
+            } else {
+                docs.push(document);
+            }
+            Ok(())
+        }),
+        Action::RemoveRule {
+            revision,
+            kind,
+            index,
+            output,
+        } => commit(path, &revision, output, kind, |docs| {
+            if index >= docs.len() {
+                return Err(invalid());
+            }
+            docs.remove(index);
+            Ok(())
+        }),
+        Action::MoveRule {
+            revision,
+            kind,
+            from,
+            to,
+            output,
+        } => commit(path, &revision, output, kind, |docs| {
+            if from >= docs.len() || to >= docs.len() {
+                return Err(invalid());
+            }
+            let rule = docs.remove(from);
+            docs.insert(to, rule);
+            Ok(())
+        }),
+        Action::Explain {
+            host,
+            port,
+            network,
+            query_type,
+        } => Ok(Response {
+            explanation: Some(super::explain::evaluate(
+                path, host, port, &network, query_type,
+            )?),
+            ..Response::empty()
+        }),
+        _ => Err(invalid()),
+    }
+}

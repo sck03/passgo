@@ -13,4 +13,7 @@ object Native {
     external fun command(handle: Long, request: ByteArray): ByteArray
     external fun networkChanged(handle: Long): Int
     external fun profile(path: ByteArray, request: ByteArray): ByteArray
+    external fun importProfile(path: ByteArray, data: ByteArray, revision: ByteArray, candidate: ByteArray): ByteArray
+    external fun fetchProfile(url: ByteArray): ByteArray
+    external fun decodeQr(data: ByteArray, width: Int, height: Int): ByteArray
 }

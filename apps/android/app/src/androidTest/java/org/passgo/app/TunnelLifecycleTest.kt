@@ -46,7 +46,10 @@ class TunnelLifecycleTest {
             ipv6="fd00:7061:7373::1/126"
             dns_hijack=true
         """.trimIndent()
-        store.saveProfile(profile.toByteArray())
+        val bytes = profile.toByteArray()
+        val preview = org.json.JSONObject(Native.importProfile(store.profile.path.toByteArray(), bytes, byteArrayOf(), byteArrayOf()).toString(Charsets.UTF_8))
+        val imported = org.json.JSONObject(Native.importProfile(store.profile.path.toByteArray(), bytes, preview.getString("revision").toByteArray(), preview.getString("candidate_sha256").toByteArray()).toString(Charsets.UTF_8))
+        assertTrue(imported.isNull("error"))
         fun edit(action: JSONObject): JSONObject {
             val request = JSONObject().put("version", 1).put("action", action)
             return JSONObject(String(Native.profile(store.profile.path.toByteArray(), request.toString().toByteArray())))

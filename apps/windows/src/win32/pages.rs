@@ -168,7 +168,8 @@ impl Layout {
                 l.put(SUBSCRIPTION_STATUS, left + 144, 304, inner - 144, 24);
                 l.card(x, 360, width, 118);
                 l.put(TEMPLATE_LABEL, left, 370, inner, 22);
-                l.put(RULE_NOTE, left, 398, inner, 21);
+                l.put(RULE_NOTE, left, 398, inner - 118, 21);
+                l.put(RULE_EDITOR, right - inset - 106, 390, 106, 32);
                 l.put(PROFILES, left, 433, inner - 118, 160);
                 l.put(PROFILE, right - inset - 106, 429, 106, 34);
             }

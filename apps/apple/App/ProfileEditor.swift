@@ -32,15 +32,7 @@ private struct ProfileResponse: Decodable {
 
 private enum EditorCore {
     static func request(_ action: [String: Any]) throws -> ProfileView {
-        let path = Data(try ProfileStore.directory.appendingPathComponent("client.toml").path.utf8)
-        let request = try JSONSerialization.data(withJSONObject: ["version": 1, "action": action])
-        guard request.count <= 65536 else { throw ProfileStore.failure("配置内容过大") }
-        var output = [UInt8](repeating: 0, count: 65536)
-        let n = path.withUnsafeBytes { p in request.withUnsafeBytes { r in output.withUnsafeMutableBufferPointer { o in
-            pg_profile(p.bindMemory(to: UInt8.self).baseAddress, path.count, r.bindMemory(to: UInt8.self).baseAddress, request.count, o.baseAddress, o.count)
-        } } }
-        guard n > 0 else { throw ProfileStore.failure("配置操作未确认") }
-        let response = try JSONDecoder().decode(ProfileResponse.self, from: Data(output.prefix(n)))
+        let response = try JSONDecoder().decode(ProfileResponse.self, from: ProfileAPI.data(action))
         guard response.version == 1, response.error == nil, let profile = response.profile
         else { throw ProfileStore.failure(response.error ?? "配置接口版本不兼容") }
         return profile
@@ -68,6 +60,14 @@ struct ProfileEditor: View {
     @State private var certificate: Data?
     @State private var confirming = false
     @State private var removing = false
+    @State private var removingSections = false
+    private var sectionsToRemove: [String] {
+        ["dns", "tun"].filter { section in
+            let key = section + ".enabled"
+            return values[key] == "false" && profile?.fields.contains(where: { $0.key == key && $0.value == "true" }) == true
+        }
+    }
+    private func save() { send(["type": "save", "revision": profile?.revision ?? "", "values": values, "confirm_remove": sectionsToRemove]) }
     private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
     var body: some View {
         Button("高级 DNS / TUN 与私有 CA") { visible = true }
@@ -109,7 +109,7 @@ struct ProfileEditor: View {
                         }
                     }
                 }
-                Button("保存配置") { send(["type": "save", "revision": profile?.revision ?? "", "values": values, "output": NSNull()]) }
+                Button("保存配置") { if sectionsToRemove.isEmpty { save() } else { removingSections = true } }
                     .disabled(active || busy || profile == nil)
                 Button("重新读取") { send(["type": "inspect"]) }.disabled(busy || active)
             }
@@ -118,6 +118,10 @@ struct ProfileEditor: View {
             .frame(minWidth: 320, minHeight: 440)
             .task { if profile == nil { send(["type": "inspect"]) } }
             .interactiveDismissDisabled(busy)
+            .alert("确认移除配置段", isPresented: $removingSections) {
+                Button("确认删除并保存", role: .destructive) { save() }.disabled(active || busy)
+                Button("取消", role: .cancel) {}
+            } message: { Text("关闭 \(sectionsToRemove.joined(separator: ", ")) 会删除对应整段配置及其规则。") }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
                 guard !active, !busy else { return }
                 busy = true

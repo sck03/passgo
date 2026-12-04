@@ -48,6 +48,7 @@ $relativeTargets = @(
     'apps/android/app/src/main/jniLibs', 'apps/apple/build'
 )
 if ($PruneOldArtifacts -or $PruneDownloadedArchives) {
+    $verifiedPackages = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $head = (git -C $project rev-parse --short=12 HEAD).Trim()
     if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{12}$') { throw 'Cannot determine the current commit.' }
     $currentArtifacts = SafeTarget "dist/ci/$head"
@@ -69,6 +70,8 @@ if ($PruneOldArtifacts -or $PruneDownloadedArchives) {
                 throw 'Current artifact checksum verification failed.'
             }
         }
+        $packageName = ([IO.Path]::GetRelativePath($currentArtifacts, $manifest.FullName) -split '[/\\]')[0]
+        [void]$verifiedPackages.Add($packageName)
     }
 }
 if ($PruneOldArtifacts) {
@@ -77,7 +80,7 @@ if ($PruneOldArtifacts) {
         if ($directory.Name -match '^[0-9a-f]{12}$' -and $directory.Name -ne $head) {
             # Only obsolete packages, never acceptance logs or failed-run evidence.
             foreach ($package in (Get-ChildItem -LiteralPath $directory.FullName -Directory -Force)) {
-                if ($package.Name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))$') {
+                if ($package.Name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))$' -and $verifiedPackages.Contains($package.Name)) {
                     $relativeTargets += [IO.Path]::GetRelativePath($project, $package.FullName)
                 }
             }

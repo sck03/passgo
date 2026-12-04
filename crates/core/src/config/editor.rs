@@ -59,7 +59,7 @@ fn invalid() -> Error {
 fn document(config: &ClientConfig) -> Result<serde_json::Value> {
     serde_json::to_value(config).map_err(|_| invalid())
 }
-fn view(config: &ClientConfig, revision: String) -> Result<View> {
+pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
     let json = document(config)?;
     let fields = FIELDS
         .iter()
@@ -90,6 +90,22 @@ fn view(config: &ClientConfig, revision: String) -> Result<View> {
                 group: group.into(),
                 value,
                 boolean,
+                input: if boolean {
+                    "boolean"
+                } else if key.contains("real_ip_") {
+                    "lines"
+                } else if matches!(key, "tun.mtu" | "dns.cache_capacity") {
+                    "number"
+                } else {
+                    "text"
+                }
+                .into(),
+                hint: if name == "enabled" {
+                    "停用会移除此配置节，保存前须确认；DNS 条件及例外也会移除"
+                } else {
+                    "保存仅修改配置；监听或接管变更须重新启动核心"
+                }
+                .into(),
             }
         })
         .collect();
@@ -106,7 +122,7 @@ fn view(config: &ClientConfig, revision: String) -> Result<View> {
             .collect(),
     })
 }
-fn load(path: &Path) -> Result<(ClientConfig, String)> {
+pub(super) fn load(path: &Path) -> Result<(ClientConfig, String)> {
     let path = path.canonicalize()?;
     let bytes = read_bytes(&path)?;
     let revision = hex::encode(Sha256::digest(&bytes));
@@ -119,6 +135,7 @@ fn edit(
     config: &ClientConfig,
     values: BTreeMap<String, String>,
     root: &Path,
+    confirm_remove: &[String],
 ) -> Result<ClientConfig> {
     if values.len() != FIELDS.len() || FIELDS.iter().any(|(key, ..)| !values.contains_key(*key)) {
         return Err(invalid());
@@ -130,6 +147,9 @@ fn edit(
             .ok_or_else(invalid)?;
         match enabled.as_str() {
             "false" => {
+                if !json[section].is_null() && !confirm_remove.iter().any(|s| s == section) {
+                    return Err(Error::Config("PROFILE_REMOVE_CONFIRM_REQUIRED"));
+                }
                 json[section] = serde_json::Value::Null;
                 continue;
             }
@@ -181,7 +201,7 @@ fn edit(
     Ok(next)
 }
 
-fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -206,6 +226,7 @@ fn execute(path: &Path, action: Action) -> Result<View> {
         revision,
         values,
         output: Some(output),
+        confirm_remove,
     } = action
     {
         let (config, current) = load(path)?;
@@ -216,6 +237,7 @@ fn execute(path: &Path, action: Action) -> Result<View> {
             &config,
             values,
             path.canonicalize()?.parent().ok_or_else(invalid)?,
+            &confirm_remove,
         )?;
         let text = toml::to_string_pretty(&next).map_err(|_| invalid())?;
         if text.len() > super::MAX_CONFIG {
@@ -227,12 +249,20 @@ fn execute(path: &Path, action: Action) -> Result<View> {
     let (store, mut config) = Store::open(path)?;
     let (revision, node, certificate) = match action {
         Action::Save {
-            revision, values, ..
+            revision,
+            values,
+            confirm_remove,
+            ..
         } => {
             if revision != store.revision() {
                 return Err(Error::Config("PROFILE_CONFLICT"));
             }
-            config = edit(&config, values, store.path().parent().ok_or_else(invalid)?)?;
+            config = edit(
+                &config,
+                values,
+                store.path().parent().ok_or_else(invalid)?,
+                &confirm_remove,
+            )?;
             store.save(&config, None)?;
             return view(&config, store.revision());
         }
@@ -243,6 +273,7 @@ fn execute(path: &Path, action: Action) -> Result<View> {
         } => (revision, node, Some(certificate)),
         Action::ClearCa { revision, node } => (revision, node, None),
         Action::Inspect {} => unreachable!(),
+        _ => return Err(invalid()),
     };
     if revision != store.revision() {
         return Err(Error::Config("PROFILE_CONFLICT"));
@@ -301,21 +332,28 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
         if request.version != VERSION {
             return Err(Error::Config("VERSION"));
         }
-        execute(path, request.action)
+        match request.action {
+            action @ (Action::Inspect {}
+            | Action::Save { .. }
+            | Action::ImportCa { .. }
+            | Action::ClearCa { .. }) => {
+                let profile = execute(path, action)?;
+                Ok(Response {
+                    profile: Some(profile),
+                    ..Response::empty()
+                })
+            }
+            action => super::rule_editor::execute(path, action),
+        }
     })();
     let response = match result {
-        Ok(profile) => Response {
-            version: VERSION,
-            profile: Some(profile),
-            error: None,
-        },
+        Ok(response) => response,
         Err(error) => Response {
-            version: VERSION,
-            profile: None,
             error: Some(match error {
                 Error::Config(code) => code.to_string(),
                 _ => "PROFILE_IO_OR_CERTIFICATE".into(),
             }),
+            ..Response::empty()
         },
     };
     let bytes = serde_json::to_vec(&response).expect("profile response");

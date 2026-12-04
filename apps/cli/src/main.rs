@@ -77,6 +77,15 @@ enum Command {
         #[arg(short, long)]
         config: PathBuf,
     },
+    /// Preview a complete profile from stdin, or commit its exact digest and revision.
+    ImportProfile {
+        #[arg(short, long)]
+        config: PathBuf,
+        #[arg(long, requires = "candidate")]
+        revision: Option<String>,
+        #[arg(long, requires = "revision")]
+        candidate: Option<String>,
+    },
     Rules {
         #[command(subcommand)]
         action: rules::Rules,
@@ -254,6 +263,29 @@ async fn run(args: Args) -> Result<()> {
             std::io::stdin().take(65537).read_to_end(&mut request)?;
             let response = passgo_core::config::editor::request(&config, &request);
             std::io::stdout().write_all(&response)?;
+            Ok(())
+        }
+        Command::ImportProfile {
+            config,
+            revision,
+            candidate,
+        } => {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            std::io::stdin().take(1048577).read_to_end(&mut bytes)?;
+            let result = match (revision, candidate) {
+                (Some(revision), Some(candidate)) => {
+                    passgo_core::config::import::commit(&config, &bytes, &revision, &candidate)
+                }
+                _ => passgo_core::config::import::preview(&config, &bytes),
+            };
+            let response = match result {
+                Ok(value) => value,
+                Err(error) => {
+                    serde_json::json!({"error": match error {passgo_core::Error::Config(code)=>code,_=>"PROFILE_IMPORT_FAILED"}})
+                }
+            };
+            println!("{}", serde_json::to_string(&response)?);
             Ok(())
         }
         Command::Rules { action } => rules::run(action).await,

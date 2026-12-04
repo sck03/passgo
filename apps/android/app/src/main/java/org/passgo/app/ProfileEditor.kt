@@ -30,18 +30,13 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     var node by remember { mutableStateOf("") }
     var certificate by remember { mutableStateOf<ByteArray?>(null) }
     var removing by remember { mutableStateOf("") }
+    var removeSections by remember { mutableStateOf<List<String>>(emptyList()) }
     fun request(action: JSONObject) {
         if (busy || !enabled) return
         busy = true
         scope.launch {
             try {
-                val next = withContext(Dispatchers.IO) {
-                    val bytes = JSONObject().put("version", 1).put("action", action).toString().toByteArray()
-                    val response = JSONObject(Native.profile(store.profile.path.toByteArray(), bytes).toString(Charsets.UTF_8))
-                    check(response.getInt("version") == 1)
-                    if (!response.isNull("error")) error(response.getString("error"))
-                    response.getJSONObject("profile")
-                }
+                val next = ProfileApi.request(store, action).getJSONObject("profile")
                 profile = next; values.clear()
                 val fields = next.getJSONArray("fields")
                 for (i in 0 until fields.length()) { val f = fields.getJSONObject(i); values[f.getString("key")] = f.getString("value") }
@@ -50,6 +45,10 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                 status = "未保存：${e.message ?: "配置操作失败"}。版本冲突时请重新读取。"
             } finally { busy = false }
         }
+    }
+    fun save(confirmed: List<String> = emptyList()) {
+        request(JSONObject().put("type", "save").put("revision", profile!!.getString("revision"))
+            .put("values", JSONObject(values.toMap())).put("confirm_remove", org.json.JSONArray(confirmed)))
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null && enabled && !busy) {
@@ -102,14 +101,21 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                     }
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { request(JSONObject().put("type", "save").put("revision", profile!!.getString("revision"))
-                        .put("values", JSONObject(values.toMap())).put("output", JSONObject.NULL)) }, enabled = enabled && !busy && profile != null) { Text("保存") }
+                    Button(onClick = {
+                        val original = profile!!.getJSONArray("fields")
+                        val sections = listOf("dns", "tun").filter { section ->
+                            val key = "$section.enabled"
+                            values[key] == "false" && (0 until original.length()).any { val f=original.getJSONObject(it); f.getString("key")==key && f.getString("value")=="true" }
+                        }
+                        if(sections.isEmpty()) save() else removeSections=sections
+                    }, enabled = enabled && !busy && profile != null) { Text("保存") }
                     TextButton(onClick = { request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) { Text("重新读取") }
                     TextButton(onClick = { visible = false }, enabled = !busy) { Text("关闭") }
                 }
             }
         }
     }
+    if(removeSections.isNotEmpty()) AlertDialog(onDismissRequest={removeSections=emptyList()},title={Text("确认移除配置段")},text={Text("关闭 ${removeSections.joinToString()} 会删除对应整段配置及其规则。此操作在保存成功后生效。")},confirmButton={TextButton(onClick={val sections=removeSections;removeSections=emptyList();save(sections)},enabled=enabled && !busy){Text("确认删除并保存")}},dismissButton={TextButton(onClick={removeSections=emptyList()}){Text("取消")}})
     certificate?.let { bytes ->
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         AlertDialog(onDismissRequest = { certificate = null }, title = { Text("为 $node 导入信任证书") },

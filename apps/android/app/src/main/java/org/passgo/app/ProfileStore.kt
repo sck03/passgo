@@ -25,12 +25,6 @@ class ProfileStore(private val context: Context) {
                 .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE).build())
         }.generateKey()
     }
-    fun saveProfile(bytes: ByteArray) {
-        require(bytes.size in 1..1048576)
-        val file = AtomicFile(profile)
-        val out = file.startWrite()
-        try { out.write(bytes); file.finishWrite(out) } catch (e: Exception) { file.failWrite(out); throw e }
-    }
     fun saveSecrets(text: String) {
         require(text.toByteArray().size <= 16384)
         val values = JSONObject(text)

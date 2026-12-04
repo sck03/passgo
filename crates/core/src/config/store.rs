@@ -17,21 +17,7 @@ pub(crate) struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<(Self, ClientConfig)> {
         let path = path.canonicalize()?;
-        let lock = path.with_extension("passgo-lock");
-        if std::fs::symlink_metadata(&lock).is_ok_and(|m| !m.is_file()) {
-            return Err(Error::Config("configuration lock must be a regular file"));
-        }
-        let mut options = OpenOptions::new();
-        options.create(true).read(true).write(true).truncate(false);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let owner = options.open(lock)?;
-        owner
-            .try_lock()
-            .map_err(|_| Error::Config("configuration already owned"))?;
+        let owner = acquire_owner(&path)?;
         let bytes = read_bytes(&path)?;
         let config = ClientConfig::parse(&bytes, path.parent().unwrap_or(Path::new(".")))?;
         Ok((
@@ -57,44 +43,78 @@ impl Store {
     pub fn save(&self, config: &ClientConfig, imported: Option<[u8; 32]>) -> Result<()> {
         let mut digest = self.digest.lock().expect("configuration digest");
         let expected = imported.unwrap_or(*digest);
-        let current: [u8; 32] = Sha256::digest(read_bytes(&self.path)?).into();
-        if current != expected {
-            return Err(Error::Config("configuration changed on disk"));
-        }
         let text = toml::to_string_pretty(config)
             .map_err(|_| Error::Config("cannot encode configuration"))?;
-        if text.len() > super::MAX_CONFIG {
-            return Err(Error::Config("configuration too large"));
-        }
-        let staged = Staged(
-            self.path
-                .with_extension(format!("passgo-{:032x}.tmp", rand::random::<u128>())),
-        );
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&staged.0)?;
-        file.set_permissions(std::fs::metadata(&self.path)?.permissions())?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        let current: [u8; 32] = Sha256::digest(read_bytes(&self.path)?).into();
-        if current != expected {
-            return Err(Error::Config("configuration changed on disk"));
-        }
-        std::fs::rename(&staged.0, &self.path)?;
+        replace(&self.path, text.as_bytes(), Some(expected))?;
         *digest = Sha256::digest(text.as_bytes()).into();
-        #[cfg(unix)]
-        if let Some(parent) = self.path.parent().and_then(|p| File::open(p).ok()) {
-            // Rename committed: keep memory consistent even if directory fsync fails.
-            let _ = parent.sync_all();
-        }
         Ok(())
     }
+}
+pub(super) fn acquire_owner(path: &Path) -> Result<File> {
+    let lock = path.with_extension("passgo-lock");
+    if std::fs::symlink_metadata(&lock).is_ok_and(|m| !m.is_file()) {
+        return Err(Error::Config("configuration lock must be a regular file"));
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let owner = options.open(lock)?;
+    owner
+        .try_lock()
+        .map_err(|_| Error::Config("configuration already owned"))?;
+    Ok(owner)
+}
+pub(super) fn revision(path: &Path) -> Result<Option<[u8; 32]>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => Ok(Some(Sha256::digest(read_bytes(path)?).into())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(Error::Config("configuration must be a regular file")),
+    }
+}
+/// Caller must hold acquire_owner(path). Both checks protect against external editors.
+pub(super) fn replace(path: &Path, data: &[u8], expected: Option<[u8; 32]>) -> Result<()> {
+    if data.len() > super::MAX_CONFIG {
+        return Err(Error::Config("configuration too large"));
+    }
+    check_revision(path, expected)?;
+    let staged = Staged(path.with_extension(format!("passgo-{:032x}.tmp", rand::random::<u128>())));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staged.0)?;
+    if expected.is_some() {
+        file.set_permissions(std::fs::metadata(path)?.permissions())?;
+    }
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    check_revision(path, expected)?;
+    std::fs::rename(&staged.0, path)?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent().and_then(|p| File::open(p).ok()) {
+        let _ = parent.sync_all();
+    }
+    Ok(())
+}
+fn check_revision(path: &Path, expected: Option<[u8; 32]>) -> Result<()> {
+    let current = revision(path)?;
+    if current.is_none() && expected.is_some() {
+        return Err(
+            std::io::Error::new(std::io::ErrorKind::NotFound, "configuration missing").into(),
+        );
+    }
+    if current != expected {
+        return Err(Error::Config("configuration changed on disk"));
+    }
+    Ok(())
 }
 struct Staged(PathBuf);
 impl Drop for Staged {

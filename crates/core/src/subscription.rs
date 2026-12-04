@@ -68,6 +68,19 @@ pub async fn download(http: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u
     Ok(bytes)
 }
 
+/// Explicit user-initiated bootstrap, outside proxy routing; never follows redirects.
+pub async fn bootstrap(input: &str) -> Result<Vec<u8>> {
+    let url = source(input)?;
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(15))
+        .build()
+        .map_err(|_| Error::Config("subscription client unavailable"))?;
+    download(&client, url).await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Feed {

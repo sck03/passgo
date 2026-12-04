@@ -6,6 +6,7 @@ mod network_editor;
 mod pages;
 mod preferences;
 mod profiles;
+mod rule_editor;
 mod theme;
 mod worker;
 use crate::dashboard::{Traffic, quantity};
@@ -103,6 +104,7 @@ const SCAN: usize = 125;
 const SUBSCRIPTION: usize = 211;
 const SUBSCRIPTION_LABEL: usize = 418;
 const ADVANCED: usize = 126;
+const RULE_EDITOR: usize = 129;
 const UPDATE_SUBSCRIPTION: usize = 127;
 const SUBSCRIPTION_STATUS: usize = 419;
 
@@ -562,6 +564,7 @@ impl App {
             );
             self.button(h, BROWSE, "浏览…");
             self.button(h, EDIT, "编辑");
+            self.button(h, RULE_EDITOR, "嵌套规则");
             self.button(h, APPLY, "应用配置");
             self.label(
                 h,
@@ -1134,6 +1137,15 @@ impl App {
                 return;
             }
             match id {
+                RULE_EDITOR => {
+                    if let Some(path) = profiles::choose_file(h, "TOML 配置\0*.toml\0\0", false)
+                        && let Some(saved) = rule_editor::show(h, path)
+                    {
+                        self.set(PATH, &saved.to_string_lossy());
+                        self.set(DETAIL, "规则副本已保存，请应用配置使其生效。");
+                    }
+                    return;
+                }
                 ADVANCED => {
                     self.navigate(h, Page::Profiles);
                     if let Some(path) = profiles::choose_file(h, "TOML 配置\0*.toml\0\0", false)

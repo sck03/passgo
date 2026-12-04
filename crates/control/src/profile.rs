@@ -1,6 +1,7 @@
 //! Bounded, offline profile editor contract; never returns node credentials.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+pub mod rules;
 
 pub const MAX_MESSAGE: usize = 65536;
 
@@ -20,6 +21,8 @@ pub enum Action {
         values: BTreeMap<String, String>,
         /// A new file, or None to replace an inactive profile under its owner lock.
         output: Option<String>,
+        #[serde(default)]
+        confirm_remove: Vec<String>,
     },
     ImportCa {
         revision: String,
@@ -31,6 +34,48 @@ pub enum Action {
         revision: String,
         node: String,
     },
+    Rules {
+        kind: rules::Kind,
+        #[serde(default)]
+        offset: usize,
+    },
+    Rule {
+        kind: rules::Kind,
+        index: Option<usize>,
+    },
+    Draft {
+        kind: rules::Kind,
+        document: serde_json::Value,
+        #[serde(default)]
+        selection: Vec<String>,
+        edit: Option<rules::Edit>,
+    },
+    PutRule {
+        revision: String,
+        kind: rules::Kind,
+        index: Option<usize>,
+        document: serde_json::Value,
+        output: Option<String>,
+    },
+    MoveRule {
+        revision: String,
+        kind: rules::Kind,
+        from: usize,
+        to: usize,
+        output: Option<String>,
+    },
+    RemoveRule {
+        revision: String,
+        kind: rules::Kind,
+        index: usize,
+        output: Option<String>,
+    },
+    Explain {
+        host: String,
+        port: u16,
+        network: String,
+        query_type: Option<String>,
+    },
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -40,6 +85,10 @@ pub struct Field {
     pub group: String,
     pub value: String,
     pub boolean: bool,
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub hint: String,
 }
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Node {
@@ -57,4 +106,23 @@ pub struct Response {
     pub version: u16,
     pub profile: Option<View>,
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<rules::Page>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<rules::Draft>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<serde_json::Value>,
+}
+
+impl Response {
+    pub fn empty() -> Self {
+        Self {
+            version: 1,
+            profile: None,
+            error: None,
+            rules: None,
+            rule: None,
+            explanation: None,
+        }
+    }
 }

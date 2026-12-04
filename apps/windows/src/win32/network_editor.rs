@@ -33,7 +33,7 @@ struct Editor {
     saved: Option<PathBuf>,
 }
 
-fn exchange(path: PathBuf, action: Action) -> Result<Response, String> {
+pub(super) fn exchange(path: PathBuf, action: Action) -> Result<Response, String> {
     let run = || -> Option<Response> {
         let exe = std::env::current_exe().ok()?.with_file_name("passgo.exe");
         let mut child = Process::new(exe)
@@ -321,6 +321,28 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                         })
                         .collect();
                     let revision = view.revision.clone();
+                    let confirm_remove: Vec<String> = ["dns", "tun"]
+                        .into_iter()
+                        .filter(|section| {
+                            let key = format!("{section}.enabled");
+                            view.fields
+                                .iter()
+                                .any(|f| f.key == key && f.value == "true")
+                                && values.get(&key).is_some_and(|v| v == "false")
+                        })
+                        .map(String::from)
+                        .collect();
+                    if !confirm_remove.is_empty()
+                        && MessageBoxW(
+                            h,
+                            wide("关闭会删除对应整段配置及其规则。是否确认保存？原文件仍保留。")
+                                .as_ptr(),
+                            wide("确认移除配置段").as_ptr(),
+                            MB_YESNO | MB_ICONWARNING,
+                        ) != IDYES
+                    {
+                        return 0;
+                    }
                     app.output = Some(output.clone());
                     for control in &app.controls {
                         EnableWindow(*control, 0);
@@ -329,6 +351,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                     app.request(Action::Save {
                         revision,
                         values,
+                        confirm_remove,
                         output: Some(output.to_string_lossy().into_owned()),
                     });
                 }
@@ -346,6 +369,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                             profile: Some(view),
                             error: None,
                             version: 1,
+                            ..
                         }) => {
                             if let Some(path) = app.output.take() {
                                 app.saved = Some(path);

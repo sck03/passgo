@@ -17,17 +17,6 @@ enum ProfileStore {
             return [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "PassGo", kSecAttrAccount as String: "node-tokens", kSecAttrAccessGroup as String: group]
         }
     }
-    static func saveProfile(_ url: URL) throws {
-        let access = url.startAccessingSecurityScopedResource()
-        defer { if access { url.stopAccessingSecurityScopedResource() } }
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        let data = try handle.read(upToCount: 1048577) ?? Data()
-        guard !data.isEmpty, data.count <= 1048576 else { throw failure("配置文件过大或为空") }
-        let destination = try directory.appendingPathComponent("client.toml")
-        try data.write(to: destination, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: destination.path)
-    }
     static func saveSecrets(_ text: String) throws {
         let data = Data(text.utf8)
         guard data.count <= 16384, let map = try JSONSerialization.jsonObject(with: data) as? [String: String],

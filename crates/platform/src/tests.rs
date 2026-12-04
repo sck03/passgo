@@ -1,6 +1,51 @@
 use super::*;
 
 #[test]
+fn profile_qr_bounds_reject_before_reading_oversized_frames() {
+    let image = vec![255u8; 64 * 64];
+    let mut output = vec![0u8; 4096];
+    unsafe {
+        assert_eq!(
+            profile::pg_decode_qr(
+                image.as_ptr(),
+                image.len(),
+                64,
+                64,
+                output.as_mut_ptr(),
+                output.len()
+            ),
+            0
+        );
+        assert_eq!(
+            profile::pg_decode_qr(
+                image.as_ptr(),
+                4194304,
+                2048,
+                2048,
+                output.as_mut_ptr(),
+                output.len()
+            ),
+            ERROR
+        );
+        assert_eq!(
+            profile::pg_decode_qr(
+                image.as_ptr(),
+                image.len(),
+                63,
+                64,
+                output.as_mut_ptr(),
+                output.len()
+            ),
+            ERROR
+        );
+        assert_eq!(
+            profile::pg_decode_qr(image.as_ptr(), image.len(), 64, 64, output.as_mut_ptr(), 1),
+            ERROR
+        );
+    }
+}
+
+#[test]
 fn lifecycle_bounds_credentials_stale_handles_and_cancelled_reads() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests/platform");
     std::fs::create_dir_all(&root).expect("platform test");

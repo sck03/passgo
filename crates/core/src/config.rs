@@ -9,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 pub mod editor;
+pub mod explain;
+pub mod import;
+mod rule_editor;
 pub(crate) mod store;
 pub(crate) const MAX_CONFIG: usize = 1024 * 1024;
 

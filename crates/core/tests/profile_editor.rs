@@ -66,6 +66,215 @@ fn values(view: &View) -> BTreeMap<String, String> {
 }
 
 #[test]
+fn full_import_is_validated_revision_checked_and_digest_bound() {
+    use passgo_core::config::import;
+    let path = fixture();
+    let old = std::fs::read(&path).unwrap();
+    let mut next = old.clone();
+    next.extend_from_slice(b"\n# candidate\n");
+    let preview = import::preview(&path, &next).unwrap();
+    let revision = preview["revision"].as_str().unwrap();
+    let candidate = preview["candidate_sha256"].as_str().unwrap();
+    assert!(import::preview(&path, b"not a profile").is_err());
+    assert!(import::commit(&path, &old, revision, candidate).is_err());
+    assert!(import::commit(&path, &next, "stale", candidate).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    assert_eq!(
+        import::commit(&path, &next, revision, candidate).unwrap()["revision"],
+        candidate
+    );
+    let fresh = path.with_file_name("fresh.toml");
+    let p = import::preview(&fresh, &next).unwrap();
+    assert_eq!(p["revision"], "absent");
+    import::commit(&fresh, &next, "absent", candidate).unwrap();
+    std::fs::write(&fresh, b"corrupted old config").unwrap();
+    let p = import::preview(&fresh, &next).unwrap();
+    import::commit(&fresh, &next, p["revision"].as_str().unwrap(), candidate).unwrap();
+    assert!(ClientConfig::load(&fresh).is_ok());
+}
+
+#[test]
+fn explain_uses_the_same_unknown_semantics_without_dns_or_writes() {
+    use passgo_control::profile::rules::Kind;
+    let path = fixture();
+    let document = serde_json::json!({"name":"unknown-not","action":"reject","match":{"not":{"ip_cidr":["192.0.2.0/24"]}}});
+    assert!(
+        call(
+            &path,
+            Action::PutRule {
+                kind: Kind::Route,
+                revision: inspect(&path).revision,
+                index: None,
+                document,
+                output: None
+            }
+        )
+        .error
+        .is_none()
+    );
+    let old = std::fs::read(&path).unwrap();
+    let response = call(
+        &path,
+        Action::Explain {
+            host: "example.invalid".into(),
+            port: 443,
+            network: "tcp".into(),
+            query_type: None,
+        },
+    )
+    .explanation
+    .unwrap();
+    assert_eq!(response["action"], "proxy");
+    assert_eq!(response["trace"][1]["result"], "unknown");
+    assert_eq!(response["trace"][2]["result"], "unknown");
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+}
+
+#[tokio::test]
+async fn full_import_respects_runtime_ownership() {
+    use passgo_core::config::import;
+    let path = fixture();
+    let data = std::fs::read(&path).unwrap();
+    let preview = import::preview(&path, &data).unwrap();
+    let _client =
+        Client::from_file_with_credentials(&path, Arc::new(|_| Some("11".repeat(32)))).unwrap();
+    assert!(
+        import::commit(
+            &path,
+            &data,
+            preview["revision"].as_str().unwrap(),
+            preview["candidate_sha256"].as_str().unwrap()
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+}
+
+#[test]
+fn rule_transactions_validate_and_reorder_without_replacing_other_settings() {
+    use passgo_control::profile::rules::Kind;
+    let path = fixture();
+    let draft = call(
+        &path,
+        Action::Rule {
+            kind: Kind::Route,
+            index: None,
+        },
+    )
+    .rule
+    .unwrap();
+    let initial = draft.revision.clone();
+    let r = call(
+        &path,
+        Action::PutRule {
+            kind: Kind::Route,
+            revision: initial.clone(),
+            index: None,
+            document: draft.document.clone(),
+            output: None,
+        },
+    );
+    assert!(r.error.is_none());
+    let before = std::fs::read(&path).unwrap();
+    assert!(
+        call(
+            &path,
+            Action::PutRule {
+                kind: Kind::Route,
+                revision: initial,
+                index: None,
+                document: draft.document.clone(),
+                output: None
+            }
+        )
+        .error
+        .is_some()
+    );
+    let revision = inspect(&path).revision;
+    let mut invalid = draft.document.clone();
+    invalid["match"] = serde_json::json!({"not":{}});
+    assert!(
+        call(
+            &path,
+            Action::PutRule {
+                kind: Kind::Route,
+                revision: revision.clone(),
+                index: Some(0),
+                document: invalid,
+                output: None
+            }
+        )
+        .error
+        .is_some()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let mut second = draft.document;
+    second["name"] = "second".into();
+    assert!(
+        call(
+            &path,
+            Action::PutRule {
+                kind: Kind::Route,
+                revision,
+                index: None,
+                document: second,
+                output: None
+            }
+        )
+        .error
+        .is_none()
+    );
+    assert!(
+        call(
+            &path,
+            Action::MoveRule {
+                kind: Kind::Route,
+                revision: inspect(&path).revision,
+                from: 1,
+                to: 0,
+                output: None
+            }
+        )
+        .error
+        .is_none()
+    );
+    let config = ClientConfig::load(&path).unwrap();
+    assert_eq!(config.rules[0].name, "second");
+    assert_eq!(config.nodes.len(), 2);
+    assert!(config.dns.is_some() && config.tun.is_some());
+    let mut fields = values(&inspect(&path));
+    fields.insert("dns.enabled".into(), "false".into());
+    fields.insert("tun.enabled".into(), "false".into());
+    assert!(
+        call(
+            &path,
+            Action::Save {
+                revision: inspect(&path).revision,
+                values: fields.clone(),
+                output: None,
+                confirm_remove: vec![]
+            }
+        )
+        .error
+        .as_ref()
+        .is_some_and(|e| e.contains("CONFIRM"))
+    );
+    assert!(
+        call(
+            &path,
+            Action::Save {
+                revision: inspect(&path).revision,
+                values: fields,
+                output: None,
+                confirm_remove: vec!["dns".into(), "tun".into()]
+            }
+        )
+        .error
+        .is_none()
+    );
+}
+
+#[test]
 fn editor_validates_complete_groups_and_preserves_unedited_configuration() {
     let path = fixture();
     let before = ClientConfig::load(&path).unwrap();
@@ -82,7 +291,8 @@ fn editor_validates_complete_groups_and_preserves_unedited_configuration() {
             Action::Save {
                 revision: view.revision.clone(),
                 values: fields.clone(),
-                output: None
+                output: None,
+                confirm_remove: vec![],
             }
         )
         .error
@@ -98,7 +308,8 @@ fn editor_validates_complete_groups_and_preserves_unedited_configuration() {
             Action::Save {
                 revision: view.revision,
                 values: fields,
-                output: None
+                output: None,
+                confirm_remove: vec![],
             }
         )
         .error
@@ -122,7 +333,8 @@ fn editor_validates_complete_groups_and_preserves_unedited_configuration() {
                 Action::Save {
                     revision: view.revision,
                     values: fields,
-                    output: None
+                    output: None,
+                    confirm_remove: vec![],
                 }
             )
             .error
@@ -146,7 +358,8 @@ async fn owned_profile_rejects_offline_mutations_but_can_stage_a_new_copy() {
             Action::Save {
                 revision: view.revision.clone(),
                 values: fields.clone(),
-                output: None
+                output: None,
+                confirm_remove: vec![],
             }
         )
         .error
@@ -157,6 +370,7 @@ async fn owned_profile_rejects_offline_mutations_but_can_stage_a_new_copy() {
         revision: view.revision.clone(),
         values: fields.clone(),
         output: Some(output.to_string_lossy().into_owned()),
+        confirm_remove: vec![],
     };
     assert!(call(&path, save()).error.is_none());
     assert!(call(&path, save()).error.is_some());
@@ -259,7 +473,8 @@ fn malformed_or_oversized_editor_requests_have_no_side_effects() {
             Action::Save {
                 revision: view.revision,
                 values: fields,
-                output: None
+                output: None,
+                confirm_remove: vec![],
             }
         )
         .error

@@ -21,6 +21,63 @@ const BUSY: isize = -2;
 const TOO_SMALL: isize = -3;
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static ENGINE: Mutex<Option<(u64, Arc<Engine>)>> = Mutex::new(None);
+mod profile;
+
+/// Validate or commit a bounded complete profile. Empty expected revision previews.
+/// # Safety
+/// All buffers must be valid, nonoverlapping and live throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_import_profile(
+    path: *const u8,
+    path_len: usize,
+    data: *const u8,
+    len: usize,
+    expected: *const u8,
+    expected_len: usize,
+    candidate: *const u8,
+    candidate_len: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> isize {
+    guarded(|| {
+        if out.is_null() || capacity != MAX_MESSAGE {
+            return TOO_SMALL;
+        }
+        let Some(path) =
+            (unsafe { bytes(path, path_len, 4096) }).and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            return ERROR;
+        };
+        let Some(data) = (unsafe { bytes(data, len, 1048576) }) else {
+            return ERROR;
+        };
+        let result = if expected_len == 0 {
+            passgo_core::config::import::preview(Path::new(path), data)
+        } else {
+            let Some(expected) = (unsafe { bytes(expected, expected_len, 64) })
+                .and_then(|b| std::str::from_utf8(b).ok())
+            else {
+                return ERROR;
+            };
+            let Some(candidate) = (unsafe { bytes(candidate, candidate_len, 64) })
+                .and_then(|b| std::str::from_utf8(b).ok())
+            else {
+                return ERROR;
+            };
+            passgo_core::config::import::commit(Path::new(path), data, expected, candidate)
+        };
+        let value = match result {
+            Ok(value) => value,
+            Err(error) => serde_json::json!({"error":match error {
+                passgo_core::Error::Config(code) => code, _ => "PROFILE_IMPORT_FAILED"
+            }}),
+        };
+        let Ok(response) = serde_json::to_vec(&value) else {
+            return ERROR;
+        };
+        unsafe { copy(&response, out, capacity) }
+    })
+}
 
 /// Offline profile access. Mutations take the same file-owner lock as pg_start.
 /// No runtime or sockets are created. Output is bounded to MAX_MESSAGE.
@@ -132,7 +189,7 @@ pub unsafe extern "C" fn pg_start(
         let Ok(mut slot) = ENGINE.lock() else {
             return ERROR;
         };
-        if slot.is_some() {
+        if slot.is_some() || profile::fetching() {
             return BUSY;
         }
         let Ok(config) = ClientConfig::load(Path::new(path)) else {

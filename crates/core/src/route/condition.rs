@@ -69,6 +69,13 @@ pub(crate) enum Match {
     Unknown,
 }
 impl Match {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Yes => "yes",
+            Self::No => "no",
+            Self::Unknown => "unknown",
+        }
+    }
     fn and(self, rhs: Self) -> Self {
         match (self, rhs) {
             (Self::No, _) | (_, Self::No) => Self::No,
@@ -289,5 +296,26 @@ impl Condition {
             result = result.and(child.matches(c, set).invert());
         }
         result
+    }
+    /// Offline-only bounded trace; uses the same matcher as forwarding.
+    pub(crate) fn trace(
+        &self,
+        context: &Context<'_>,
+        routing: &super::Routing,
+        path: &str,
+        rows: &mut Vec<serde_json::Value>,
+    ) {
+        if rows.len() >= 128 {
+            return;
+        }
+        rows.push(serde_json::json!({"path":path,"result":routing.match_condition(self, context).label()}));
+        for (branch, children) in [("all", &self.all), ("any", &self.any)] {
+            for (index, child) in children.iter().enumerate() {
+                child.trace(context, routing, &format!("{path}/{branch}/{index}"), rows);
+            }
+        }
+        if let Some(child) = &self.not {
+            child.trace(context, routing, &format!("{path}/not"), rows);
+        }
     }
 }

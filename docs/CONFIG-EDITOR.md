@@ -1,0 +1,47 @@
+# 配置编辑与导入契约
+
+修订日期：2026-12-04。本文描述实现行为，测试结果和设备验收见 IMPLEMENTATION.md。
+
+## 模块与所有权
+
+- control/profile：v1 消息、字段与规则树草稿，纯数据操作，无运行时、磁盘和匹配器。
+- core/config：完整 TOML 解释、规则准备、事务、离线解释；store 统一 daemon/离线编辑/整份导入的文件锁、修订检查、同目录临时文件、同步和原子替换。
+- platform：C ABI 的有界调用、离线二维码识别及用户触发的 HTTPS 下载。已有核心时复用其 runtime；未启动核心时引导下载使用短生命周期单线程执行器，不创建代理后端或监听器。
+- 各端：原生控件、短期草稿、用户确认和生命周期。Windows 通过 edit-profile 子进程；移动端通过 pg_profile/pg_import_profile；LuCI 通过固定路径、受 ACL 限制的 ubus 转发。UI 不读取凭据来构造规则，也不实现 TOML 匹配。
+
+## 资源与交互边界
+
+| 项目 | 上限与处理 |
+|---|---|
+| 整份配置 | 1 MiB；在解析前拒绝超限 |
+| 编辑 JSON 请求/响应 | 各 64 KiB；LuCI 的 JSON 包装也计入 ubus 上限 |
+| 规则列表 | 每页 32 项；页内索引是原配置的绝对索引 |
+| 单条条件树 | 8 层、128 个条件节点；超过限制不提交 |
+| 单字段文本 | 8192 UTF-8 字节；列表每行一项 |
+| 撤销/重做 | 每个编辑窗口最多 16 个有界快照，不持久化 |
+| 离线追踪 | 路由/DNS 各最多前 32 条，合计最多 128 条追踪；标记截断，最终决策仍使用完整配置 |
+| HTTPS 引导下载 | 4096 字节 URL、15 秒、1 MiB 响应；校验证书，不使用系统代理，不跟随跳转 |
+| 二维码图片 | 移动端压缩文件最多 8 MiB；解码至约 1024 像素边长以内 |
+| Rust 灰度扫码 ABI | 最大 1,048,576 像素、每边最大 2048；拒绝尺寸不一致、多重不同 URL 和非 HTTPS 内容 |
+
+最大规模的合法配置不保证能放入单条 64 KiB 编辑消息；这时明确拒绝，保留草稿，并可使用完整配置导入。不得静默截断节点、字段或规则。引导下载只获取原生 PassGo 配置，凭据及外部信任/规则文件单独配置；导入成功不代表 VPN 已建立。
+
+## 规则树与字段
+
+`rules` 列表携带内容 revision；`rule` 读取/新建单条草稿；`draft` 接收 document、selection 和 edit，返回树行与当前字段。selection 只能指向核心生成的路径，例如 `["match","any","0"]`。`fields/add/wrap/remove/copy/move` 修改草稿，`put_rule/remove_rule/move_rule` 校验并事务保存；不把草稿中允许的中间空条件视为合法生效配置。
+
+路由支持 domain、domain_suffix、domain_keyword、domain_regex、rule_set、ip_cidr、ip_version、port、port_range、network，以及 all/any/not 的嵌套和组合。动作、节点/协议固定、业务 class 和硬能力要求位于规则根；兼容原 domains/cidrs/ports/rule_set 字段。DNS 只支持域名类条件/分类引用、all/any/not，query_type 位于 DNS 规则根，同时配置 answer/resolver。空可选字段移除其值；同字段 OR，不同字段 AND；缺失的 IP/端口/网络元数据是 unknown，NOT 不把它变成命中。
+
+`explain` 与 CLI explain 调用同一个核心函数。返回真实匹配器的最终动作、规则、固定成员、DNS 回答/解析路径，以及条件路径的 yes/no/unknown 追踪；不解析 DNS、不拨号，也不推断实际选择或最终出口。前端目前预览已保存配置；保存前的输入只在草稿中。
+
+## 保存与确认
+
+整份导入：preview 返回目标 revision（不存在时为 absent）和候选 SHA-256；commit 同时核对二者，在同一所有权锁下重新验证并替换。拒绝 symlink/非普通目标及锁文件，临时文件失败即回收。原配置损坏但大小有界时可通过该流程恢复。正文、URL、凭据不进入默认状态快照或跟踪文件。
+
+字段保存、规则保存必须使用最初读取的 revision。活动配置由 daemon/Network Extension 独占；离线保存不能绕过。Windows 首次修改另存新文件，后续修改仍校验副本 revision，回到主界面显式应用。移动端和路由器停止服务后原位保存。关闭 DNS/TUN 需要 confirm_remove，明确告知会删除整段及规则；凭据、证书文件、规则包、持久 FakeIP 数据不随之清除。监听/TUN 变更仍遵守核心的重启要求。
+
+## 参考与取舍
+
+参考 sing-box 的逻辑规则和独立 DNS 配置、Mihomo 的 AND/OR/NOT 与两层策略选择，以及现有客户端的分组编辑、预览确认；复用本项目的三值语义和单一核心，不引入第三方匹配器或另一份代理后端。OpenWrt 继续使用已实现的 UCI/ubus/procd、设备范围、IPv6 策略、90 秒确认/回滚和管理入口，不新增冲突的系统路由管理器。
+
+一手资料：sing-box `https://sing-box.sagernet.org/configuration/route/rule/`、Mihomo `https://wiki.metacubex.one/config/rules/`、CameraX `https://developer.android.com/media/camera/camerax/analyze`、AVFoundation `https://developer.apple.com/documentation/avfoundation/avcapturemetadataoutput`。这些是设计参考，不表示支持其全部协议/字段，也不是性能领先证明。

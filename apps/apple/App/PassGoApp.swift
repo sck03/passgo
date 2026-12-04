@@ -10,7 +10,6 @@ import UniformTypeIdentifiers
 private struct ContentView: View {
     @StateObject private var model = Model()
     @Environment(\.scenePhase) private var scene
-    @State private var importing = false
     @State private var secrets = ""
     var body: some View {
         TabView {
@@ -20,10 +19,6 @@ private struct ContentView: View {
             ToolsView(model: model).tabItem { Label("工具", systemImage: "wrench") }
         }
         .frame(minWidth: 320, minHeight: 440)
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
-            do { try ProfileStore.saveProfile(result.get()); model.error = "配置已导入" }
-            catch { model.error = "配置导入失败" }
-        }
         .task { await model.load() }
         .task(id: scene) {
             while !Task.isCancelled && scene == .active {
@@ -37,8 +32,9 @@ private struct ContentView: View {
             Text("订阅更新：" + (model.snapshot["subscription_update_status"] as? String ?? "未连接"))
             Button("刷新订阅节点") { Task { await model.command("update_subscription") } }
                 .disabled(!model.connected || model.snapshot["subscription_configured"] as? Bool != true || model.snapshot["subscription_update_running"] as? Bool == true)
-            Button("导入 TOML 配置") { importing = true }.disabled(model.active)
+            ProfileImport(active: model.active)
             ProfileEditor(active: model.active)
+            RuleEditor(active: model.active)
             SecureField("凭据 JSON", text: $secrets).disabled(model.active)
             Button("保存凭据") {
                 do { try ProfileStore.saveSecrets(secrets); secrets = ""; model.error = "凭据已保存" }
@@ -71,11 +67,17 @@ private struct ProxiesView: View {
             ForEach(["anchor", "quota", "folio"], id: \.self) { name in
                 Button(name) { Task { await model.command("select", values: ["protocol": name, "strategy": "selector"]) } }
             }
-            Button("自动选择协议") { Task { await model.command("select", values: ["protocol": "anchor", "strategy": "auto"]) } }
+            ForEach(["selector", "fallback", "urltest", "auto"], id: \.self) { strategy in
+                Button("协议组 · " + strategy) { Task { await model.command("select", values: ["protocol": (model.snapshot["protocol_order"] as? [String])?.first ?? "anchor", "strategy": strategy]) } }
+            }
+            Text("节点策略：" + (model.snapshot["node_strategy"] as? String ?? "未连接"))
+            ForEach(["selector", "fallback", "urltest", "auto"], id: \.self) { strategy in
+                Button("节点组 · " + strategy) { if let name = nodes.first { Task { await model.command("select_node", values: ["name": name, "strategy": strategy]) } } }.disabled(nodes.isEmpty)
+            }
             ForEach(nodes, id: \.self) { name in
                 Button(name) { Task { await model.command("select_node", values: ["name": name, "strategy": "selector"]) } }
             }
-        }.disabled(!model.connected)
+        }.disabled(!model.connected || model.busy)
     }
 }
 

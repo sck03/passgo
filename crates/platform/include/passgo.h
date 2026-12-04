@@ -5,6 +5,11 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+intptr_t pg_fetch_profile(const uint8_t *url, size_t len, uint8_t *out, size_t capacity);
+intptr_t pg_decode_qr(const uint8_t *data, size_t len, size_t width, size_t height, uint8_t *out, size_t capacity);
+intptr_t pg_import_profile(const uint8_t *path, size_t path_len, const uint8_t *data, size_t len,
+    const uint8_t *expected, size_t expected_len, const uint8_t *candidate, size_t candidate_len,
+    uint8_t *out, size_t capacity);
 /* All buffers belong to the caller. No allocation crosses this ABI.
  * Negative result: -1 invalid/stopped, -2 bounded queue busy, -3 small output.
  * Call on worker threads. Only one positive session handle per process.

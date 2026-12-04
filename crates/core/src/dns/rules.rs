@@ -178,19 +178,10 @@ impl super::DnsConfig {
             port: 53,
         };
         let context = crate::route::Context::new(&target, None, true);
-        let rule = self.rules.iter().find(|r| {
-            (r.domains.is_empty() && r.suffixes.is_empty()
-                || matches(host, &r.domains, &r.suffixes))
-                && (r.query_type.is_empty()
-                    || query_type
-                        .is_some_and(|kind| r.query_type.iter().any(|t| t.number() == kind)))
-                && r.condition.as_ref().is_none_or(|condition| {
-                    routing.map_or_else(
-                        || condition.matches(&context, &|_, _| crate::route::Match::Unknown),
-                        |routing| routing.match_condition(condition, &context),
-                    ) == crate::route::Match::Yes
-                })
-        });
+        let rule = self
+            .rules
+            .iter()
+            .find(|r| r.matches(&context, query_type, routing));
         let lan = !host.contains('.')
             || ["local", "localhost", "lan", "home.arpa"]
                 .iter()
@@ -214,5 +205,25 @@ impl super::DnsConfig {
                 })
         };
         Decision { answer, resolver }
+    }
+}
+impl DnsRule {
+    pub(crate) fn matches(
+        &self,
+        context: &crate::route::Context<'_>,
+        query_type: Option<u16>,
+        routing: Option<&crate::route::Routing>,
+    ) -> bool {
+        (self.domains.is_empty() && self.suffixes.is_empty()
+            || matches(&context.target.host, &self.domains, &self.suffixes))
+            && (self.query_type.is_empty()
+                || query_type
+                    .is_some_and(|kind| self.query_type.iter().any(|t| t.number() == kind)))
+            && self.condition.as_ref().is_none_or(|condition| {
+                routing.map_or_else(
+                    || condition.matches(context, &|_, _| crate::route::Match::Unknown),
+                    |routing| routing.match_condition(condition, context),
+                ) == crate::route::Match::Yes
+            })
     }
 }

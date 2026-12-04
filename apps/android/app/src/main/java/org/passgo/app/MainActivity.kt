@@ -72,15 +72,6 @@ class MainActivity : ComponentActivity() {
             if (it.resultCode == RESULT_OK) startForegroundService(Intent(this, TunnelService::class.java))
             else error = "VPN 授权未通过"
         }
-        val importer = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
-            if (uri != null) scope.launch {
-                try {
-                    check(TunnelService.handle == 0L) { "请先断开再导入" }
-                    withContext(Dispatchers.IO) { contentResolver.openInputStream(uri)!!.use { store.saveProfile(it.readLimited(1048576)) } }
-                    error = "配置已导入；凭据单独保存"
-                } catch (_: Exception) { error = "导入失败，请检查文件大小与权限" }
-            }
-        }
         Scaffold(topBar = { TopAppBar(title = { Text("PassGo") }) }, bottomBar = {
             NavigationBar { listOf("仪表盘", "代理", "配置", "工具").forEachIndexed { index, title ->
                 NavigationBarItem(selected = tab == index, onClick = { tab = index }, icon = { Text((index + 1).toString()) }, label = { Text(title) })
@@ -100,10 +91,16 @@ class MainActivity : ComponentActivity() {
                     }
                     1 -> {
                         item { Text("协议策略："+(state?.optString("protocol_strategy") ?: "未连接")) }
+                        items(listOf("selector", "fallback", "urltest", "auto")) { strategy ->
+                            OutlinedButton(onClick = { send("select", mapOf("protocol" to (state?.optJSONArray("protocol_order")?.optString(0) ?: "anchor"), "strategy" to strategy)) }, enabled = state != null && !pending) { Text("协议组 · $strategy") }
+                        }
                         items(listOf("anchor", "quota", "folio")) { protocol ->
                             OutlinedButton(onClick = { send("select", mapOf("protocol" to protocol, "strategy" to "selector")) }, enabled = state != null && !pending) { Text(protocol) }
                         }
-                        item { OutlinedButton(onClick = { send("select", mapOf("protocol" to "anchor", "strategy" to "auto")) }, enabled = state != null && !pending) { Text("自动选择协议") } }
+                        item { Text("节点策略："+(state?.optString("node_strategy") ?: "未连接")) }
+                        items(listOf("selector", "fallback", "urltest", "auto")) { strategy ->
+                            OutlinedButton(onClick = { send("select_node", mapOf("name" to state!!.getJSONArray("nodes").getString(0), "strategy" to strategy)) }, enabled = (state?.optJSONArray("nodes")?.length() ?: 0)>0 && !pending) { Text("节点组 · $strategy") }
+                        }
                         val nodes = state?.optJSONArray("nodes")
                         items(nodes?.length() ?: 0) { i -> val name = nodes!!.getString(i)
                             OutlinedButton(onClick = { send("select_node", mapOf("name" to name, "strategy" to "selector")) }, enabled = !pending) { Text(name) }
@@ -112,8 +109,9 @@ class MainActivity : ComponentActivity() {
                     2 -> {
                         item { Text("订阅更新："+(state?.optString("subscription_update_status") ?: "未连接")) }
                         item { Button(onClick = { send("update_subscription") }, enabled = state?.optBoolean("subscription_configured") == true && state?.optBoolean("subscription_update_running") != true && !pending) { Text("刷新订阅节点") } }
-                        item { Button(onClick = { importer.launch(arrayOf("*/*")) }, enabled = TunnelService.handle == 0L) { Text("导入 TOML 配置") } }
+                        item { ProfileImport(store, enabled = TunnelService.handle == 0L && service != "正在连接") }
                         item { ProfileEditor(store, enabled = TunnelService.handle == 0L && service != "正在连接") }
+                        item { RuleEditor(store, enabled = TunnelService.handle == 0L && service != "正在连接") }
                         item { Text("凭据格式：JSON 对象，键与配置中的 token_env 对应。保存在系统密钥库加密文件中。") }
                         item { OutlinedTextField(value = credentials, onValueChange = { if (it.length <= 16384) credentials = it }, label = { Text("凭据 JSON") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth()) }
                         item { Button(onClick = { scope.launch { try { withContext(Dispatchers.IO) { store.saveSecrets(credentials) }; credentials = ""; error = "凭据已保存" } catch (_: Exception) { error = "凭据格式无效" } } }, enabled = TunnelService.handle == 0L) { Text("保存凭据") } }

@@ -1,0 +1,5 @@
+AndroidX CameraX 1.4.1
+Modules: camera-camera2, camera-lifecycle, camera-view and their AndroidX dependencies.
+Source: https://android.googlesource.com/platform/frameworks/support/+/androidx-main/camera/
+Distributed under the Apache License, Version 2.0; see the packaged LICENSE-APACHE.
+CameraX is used only for user-authorized QR capture in the Android frontend.

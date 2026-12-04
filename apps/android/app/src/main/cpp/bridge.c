@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <stdlib.h>
 #include "passgo.h"
 
 JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_profile(JNIEnv *, jobject, jbyteArray, jbyteArray);
@@ -12,6 +13,44 @@ static jbyteArray result(JNIEnv *env, const uint8_t *data, intptr_t n) {
     jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
     if (out && n) (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)data);
     return out;
+}
+JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_importProfile(JNIEnv *env, jobject self, jbyteArray path, jbyteArray data, jbyteArray revision, jbyteArray candidate) {
+    (void)self;
+    if (!path || !data || !revision || !candidate) return result(env,NULL,-1);
+    jsize p=(*env)->GetArrayLength(env,path), n=(*env)->GetArrayLength(env,data), r=(*env)->GetArrayLength(env,revision), c=(*env)->GetArrayLength(env,candidate);
+    if (p<1 || p>4096 || n<1 || n>1048576 || r>64 || c>64) return result(env,NULL,-1);
+    uint8_t pbuf[4096], rbuf[64], cbuf[64], out[65536];
+    (*env)->GetByteArrayRegion(env,path,0,p,(jbyte*)pbuf);
+    (*env)->GetByteArrayRegion(env,revision,0,r,(jbyte*)rbuf);
+    (*env)->GetByteArrayRegion(env,candidate,0,c,(jbyte*)cbuf);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    jbyte *bytes=(*env)->GetByteArrayElements(env,data,NULL);
+    if (!bytes) return NULL;
+    intptr_t size=pg_import_profile(pbuf,(size_t)p,(uint8_t*)bytes,(size_t)n,rbuf,(size_t)r,cbuf,(size_t)c,out,sizeof(out));
+    (*env)->ReleaseByteArrayElements(env,data,bytes,JNI_ABORT);
+    return result(env,out,size);
+}
+JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_fetchProfile(JNIEnv *env, jobject self, jbyteArray url) {
+    (void)self;
+    if (!url) return result(env,NULL,-1);
+    jsize n=(*env)->GetArrayLength(env,url);
+    if (n<1 || n>4096) return result(env,NULL,-1);
+    uint8_t input[4096]; (*env)->GetByteArrayRegion(env,url,0,n,(jbyte*)input);
+    if ((*env)->ExceptionCheck(env)) return NULL;
+    uint8_t *output=malloc(1048576);
+    if (!output) return result(env,NULL,-1);
+    intptr_t size=pg_fetch_profile(input,(size_t)n,output,1048576);
+    jbyteArray response=result(env,output,size); free(output); return response;
+}
+JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_decodeQr(JNIEnv *env, jobject self, jbyteArray data, jint width, jint height) {
+    (void)self;
+    if (!data || width<1 || height<1 || width>2048 || height>2048) return result(env,NULL,-1);
+    jsize n=(*env)->GetArrayLength(env,data);
+    if (n>1048576 || n!=width*height) return result(env,NULL,-1);
+    jbyte *bytes=(*env)->GetByteArrayElements(env,data,NULL); if (!bytes) return NULL;
+    uint8_t output[4096]; intptr_t size=pg_decode_qr((uint8_t*)bytes,(size_t)n,(size_t)width,(size_t)height,output,sizeof(output));
+    (*env)->ReleaseByteArrayElements(env,data,bytes,JNI_ABORT);
+    return result(env,output,size);
 }
 JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_profile(JNIEnv *env, jobject self, jbyteArray path, jbyteArray request) {
     (void)self;

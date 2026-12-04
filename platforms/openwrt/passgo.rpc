@@ -14,7 +14,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"gateway":{},"save_gateway":{"text":"","apply":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"save_profile":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":""},"close_flow":{"id":""},"update_rules":{},"update_subscription":{}}' ;;
+list) echo '{"status":{},"gateway":{},"save_gateway":{"text":"","apply":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":""},"close_flow":{"id":""},"update_rules":{},"update_subscription":{}}' ;;
 call)
     case "${2:-}" in
     status)
@@ -79,16 +79,23 @@ call)
             /usr/libexec/passgo-supervisor recover >/dev/null 2>&1 || true
             reply 1 STOP_REQUESTED ;;
         confirm) /usr/libexec/passgo-supervisor confirm >/dev/null 2>&1 && reply 1 || reply 0 CONFIRM_REJECTED ;;
-        save_profile)
+        profile_editor)
+            load_input; json_get_var value text
+            json_load "$value"; json_select action; json_get_var output output || output=''
+            [ -z "$output" ] || { reply 0 IN_PLACE_ONLY; exit 0; }
+            printf '%s' "$value" | "$CORE" edit-profile --config /etc/passgo/client.toml 2>/dev/null ;;
+        preview_profile|save_profile)
             load_input; json_get_var value text
             [ "${#value}" -gt 0 ] && [ "${#value}" -le 65536 ] || exit 1
             if control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
             mkdir -p /etc/passgo; chmod 700 /etc/passgo
-            printf '%s\n' "$value" > /etc/passgo/client.pending.toml
-            [ ! -f /etc/passgo/environment ] || { set -a; . /etc/passgo/environment; set +a; }
-            if "$CORE" check client --config /etc/passgo/client.pending.toml >/dev/null 2>&1; then
-                mv /etc/passgo/client.pending.toml /etc/passgo/client.toml; reply 1
-            else rm -f /etc/passgo/client.pending.toml; reply 0 INVALID_PROFILE_OR_CREDENTIALS; fi ;;
+            if [ "$2" = preview_profile ]; then
+                printf '%s' "$value" | "$CORE" import-profile --config /etc/passgo/client.toml 2>/dev/null
+            else
+                json_get_var revision revision; json_get_var candidate candidate
+                [ -n "$revision" ] && [ "${#revision}" -le 64 ] && [ "${#candidate}" = 64 ] || { reply 0 PREVIEW_REQUIRED; exit 0; }
+                printf '%s' "$value" | "$CORE" import-profile --config /etc/passgo/client.toml --revision "$revision" --candidate "$candidate" 2>/dev/null
+            fi ;;
         credentials)
             load_input; json_get_var value text
             [ "${#value}" -le 16384 ] || exit 1

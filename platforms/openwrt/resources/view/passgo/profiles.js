@@ -12,7 +12,14 @@ return view.extend({
             pg.button('刷新订阅节点',function(){return pg.call('update_subscription').then(function(){ui.addNotification(null,E('p',{},'更新已提交，请在状态页查看结果。'));});}),
             E('h3',{},'节点凭据'),secrets,pg.button('保存凭据',function(){return pg.call('credentials',[secrets.value],['text']).then(function(){secrets.value='';pg.confirmed();});}),
             E('h3',{},'TOML 配置'),upload,profile,E('div',{'class':'cbi-page-actions'},[
-                pg.button('校验并保存配置',function(){return pg.call('save_profile',[profile.value],['text']).then(pg.confirmed);}), ' ',
+                pg.button('预览并保存配置',function(){
+                    var candidate=profile.value;
+                    if(new TextEncoder().encode(JSON.stringify({text:candidate})).length>65000) throw new Error('配置超过 ubus 消息上限；请使用 CLI 导入较大文件');
+                    return pg.call('preview_profile',[candidate],['text']).then(function(p){
+                        if(!window.confirm('将替换完整配置：节点 '+p.nodes.length+'，路由规则 '+p.rules+'，DNS 规则 '+p.dns_rules+'。\nSHA-256：'+p.candidate_sha256+'\n凭据和证书须单独准备。确认保存？')) return;
+                        return pg.call('save_profile',[candidate,p.revision,p.candidate_sha256],['text','revision','candidate']).then(pg.confirmed);
+                    });
+                }), ' ',
                 pg.button('校验网关与核心配置',function(){return pg.call('validate').then(pg.confirmed);})]),
             E('p',{},'控制端点固定为 /var/run/passgo/control.sock；TUN 同时配置 IPv4、IPv6 和 DNS 接管。配置及证书路径均由核心验证。')]);
     },handleSaveApply:null,handleSave:null,handleReset:null

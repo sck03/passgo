@@ -19,6 +19,8 @@ targetTemplates:
       - framework: build/PassGoCore.xcframework
         embed: false
       - sdk: Security.framework
+      - sdk: AVFoundation.framework
+      - sdk: Vision.framework
       - sdk: SystemConfiguration.framework
       - sdk: libresolv.tbd
     entitlements:
@@ -34,6 +36,7 @@ targetTemplates:
       path: build/App-${target_name}.plist
       properties:
         CFBundleDisplayName: PassGo
+        NSCameraUsageDescription: 扫描配置二维码；识别后由您确认下载和导入。
         PassGoAppGroup: group.org.passgo.shared
         PassGoKeychainGroup: $(AppIdentifierPrefix)org.passgo.shared
         UILaunchScreen: {}
@@ -86,6 +89,9 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.passgo.PassGo-iOS.Tunnel
   PassGo-macOS:
+    entitlements:
+      properties:
+        com.apple.security.device.camera: true
     templates: [App]
     platform: macOS
     info:

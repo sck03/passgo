@@ -236,18 +236,7 @@ impl Routing {
     }
     fn decide_context<'a>(&self, rules: &'a [Rule], c: &Context<'_>) -> Option<&'a Rule> {
         let target = c.target;
-        if let Some(rule) = rules.iter().find(|r| {
-            (r.ports.is_empty() || c.port.is_some())
-                && r.matches_legacy(target)
-                && r.condition
-                    .as_ref()
-                    .is_none_or(|condition| self.match_condition(condition, c) == Match::Yes)
-                && r.rule_set.as_ref().is_none_or(|name| {
-                    self.loaded
-                        .get(name)
-                        .is_some_and(|s| s.matches(&target.host))
-                })
-        }) {
+        if let Some(rule) = rules.iter().find(|r| self.rule_matches(r, c)) {
             return Some(rule);
         }
         if self.mode != OutboundMode::Rule {
@@ -278,6 +267,18 @@ impl Routing {
             return Some(cn());
         }
         None
+    }
+    pub(crate) fn rule_matches(&self, r: &Rule, c: &Context<'_>) -> bool {
+        (r.ports.is_empty() || c.port.is_some())
+            && r.matches_legacy(c.target)
+            && r.condition
+                .as_ref()
+                .is_none_or(|condition| self.match_condition(condition, c) == Match::Yes)
+            && r.rule_set.as_ref().is_none_or(|name| {
+                self.loaded
+                    .get(name)
+                    .is_some_and(|s| s.matches(&c.target.host))
+            })
     }
 }
 fn basic(name: &str, action: Action) -> Rule {

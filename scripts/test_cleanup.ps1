@@ -38,6 +38,7 @@ Put "$package/passgo.exe" 'current'
 $hash = (Get-FileHash -LiteralPath $current -Algorithm SHA256).Hash.ToLowerInvariant()
 Put "$package/SHA256SUMS" "$hash  passgo.exe`n"
 Put "$old/passgo.exe" 'old'
+Put 'dist/ci/000000000000/linux-x86_64/passgo' 'last working Linux build'
 Put $evidence 'failure evidence'
 Put '.local/state/fakeip.journal' 'persistent'
 Put '.local/private/client.toml' 'private'
@@ -48,6 +49,7 @@ Require (Test-Path -LiteralPath (Join-Path $fixture $old)) 'Preview removed an o
 & $cleaner -Apply -KeepTools -PruneOldArtifacts -PruneDownloadedArchives | Out-Null
 Require (!(Test-Path -LiteralPath $archive)) 'Identical archive was not removed.'
 Require (!(Test-Path -LiteralPath (Join-Path $fixture $old))) 'Old package was not removed.'
+Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/linux-x86_64/passgo')) 'A platform without a verified replacement was removed.'
 foreach ($kept in @($current, (Join-Path $fixture $evidence), (Join-Path $fixture '.local/state/fakeip.journal'), (Join-Path $fixture '.local/private/client.toml'))) {
     Require (Test-Path -LiteralPath $kept) 'Cleanup removed a protected file.'
 }
