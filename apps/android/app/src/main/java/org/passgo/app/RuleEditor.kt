@@ -90,8 +90,8 @@ internal fun RuleEditor(store: ProfileStore, enabled: Boolean) {
                         else OutlinedTextField(values[key] ?: "",{if(it.toByteArray().size<=8192)values[key]=it},label={Text(f.getString("label"))},enabled=!busy && enabled,modifier=Modifier.fillMaxWidth(),singleLine=f.optString("input") !in listOf("lines","numbers"),maxLines=5)
                     }
                     item {TextButton(onClick={mutate()},enabled=!busy && enabled){Text("写入字段草稿")}}
-                    item {Row {listOf("all" to "AND","any" to "OR","not" to "NOT").forEach{(branch,label)->TextButton(onClick={mutate(JSONObject().put("type","add").put("branch",branch))},enabled=!busy && enabled){Text("添加 $label")}}}
-                    item {Row {listOf("all" to "AND","any" to "OR","not" to "NOT").forEach{(branch,label)->TextButton(onClick={mutate(JSONObject().put("type","wrap").put("branch",branch))},enabled=!busy && enabled){Text("包裹 $label")}}}
+                    item {Row {listOf("all" to "AND","any" to "OR","not" to "NOT").forEach{(branch,label)->TextButton(onClick={mutate(JSONObject().put("type","add").put("branch",branch))},enabled=!busy && enabled){Text("添加 $label")}}}}
+                    item {Row {listOf("all" to "AND","any" to "OR","not" to "NOT").forEach{(branch,label)->TextButton(onClick={mutate(JSONObject().put("type","wrap").put("branch",branch))},enabled=!busy && enabled){Text("包裹 $label")}}}}
                     item {Row {listOf("copy" to "复制条件","remove" to "删除条件").forEach{(type,label)->TextButton(onClick={mutate(JSONObject().put("type",type))},enabled=!busy && enabled){Text(label)}}}}
                     item {Row {listOf(-1 to "条件上移",1 to "条件下移").forEach{(direction,label)->TextButton(onClick={mutate(JSONObject().put("type","move").put("direction",direction))},enabled=!busy && enabled){Text(label)}}}}
                     item {Row {

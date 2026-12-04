@@ -28,6 +28,16 @@ const HOST: usize = 4019;
 const EXPLAIN: usize = 4020;
 const HINT: usize = 4021;
 const PROTOCOL_KIND: usize = 4022;
+const TOGGLE: usize = 4023;
+
+unsafe fn work_area(h: HWND) -> RECT {
+    unsafe {
+        let mut monitor: MONITORINFO = std::mem::zeroed();
+        monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut monitor);
+        monitor.rcWork
+    }
+}
 
 struct Editor {
     path: PathBuf,
@@ -104,7 +114,7 @@ impl Editor {
                 DEFAULT_PITCH as u32,
                 wide("Segoe UI").as_ptr(),
             );
-            for id in KIND..=PROTOCOL_KIND {
+            for id in KIND..=TOGGLE {
                 SendMessageW(GetDlgItem(h, id as i32), WM_SETFONT, next as usize, 1);
             }
             if !self.font.is_null() {
@@ -119,7 +129,7 @@ impl Editor {
         }
         self.pending = true;
         unsafe {
-            for id in KIND..=PROTOCOL_KIND {
+            for id in KIND..=TOGGLE {
                 if id != STATUS {
                     EnableWindow(GetDlgItem(h, id as i32), 0);
                 }
@@ -164,12 +174,40 @@ impl Editor {
                 SendMessageW(GetDlgItem(h, FIELD as i32), CB_SETCURSEL, self.field, 0);
                 if let Some(f) = d.fields.get(self.field) {
                     set(h, VALUE, &f.value.replace('\n', "\r\n"));
-                    set(h, HINT, &format!("{}；{}", f.input, f.hint));
+                    ShowWindow(
+                        GetDlgItem(h, VALUE as i32),
+                        if f.boolean { SW_HIDE } else { SW_SHOW },
+                    );
+                    ShowWindow(
+                        GetDlgItem(h, TOGGLE as i32),
+                        if f.boolean { SW_SHOW } else { SW_HIDE },
+                    );
+                    set(h, TOGGLE, &f.label);
+                    SendMessageW(
+                        GetDlgItem(h, TOGGLE as i32),
+                        BM_SETCHECK,
+                        if f.value == "true" {
+                            BST_CHECKED as usize
+                        } else {
+                            BST_UNCHECKED as usize
+                        },
+                        0,
+                    );
+                    let input = match f.input.as_str() {
+                        "lines" => "每行一项",
+                        "numbers" => "每行一个整数",
+                        "number" => "非负整数",
+                        "boolean" => "勾选启用",
+                        _ => "文本",
+                    };
+                    set(h, HINT, &format!("{input}；{}", f.hint));
                 }
             } else {
                 add_strings(h, TREE, Vec::new(), true);
                 add_strings(h, FIELD, Vec::new(), false);
                 set(h, VALUE, "");
+                ShowWindow(GetDlgItem(h, TOGGLE as i32), SW_HIDE);
+                ShowWindow(GetDlgItem(h, VALUE as i32), SW_SHOW);
             }
             EnableWindow(GetDlgItem(h, UNDO as i32), i32::from(!self.undo.is_empty()));
             EnableWindow(GetDlgItem(h, REDO as i32), i32::from(!self.redo.is_empty()));
@@ -200,7 +238,15 @@ impl Editor {
     }
     unsafe fn flush(&mut self, h: HWND) -> Result<(), String> {
         if let Some(field) = self.draft.as_ref().and_then(|d| d.fields.get(self.field)) {
-            let value = unsafe { text(h, VALUE) }.replace("\r\n", "\n");
+            let value = if field.boolean {
+                unsafe {
+                    SendMessageW(GetDlgItem(h, TOGGLE as i32), BM_GETCHECK, 0, 0)
+                        == BST_CHECKED as isize
+                }
+                .to_string()
+            } else {
+                unsafe { text(h, VALUE) }.replace("\r\n", "\n")
+            };
             if field.value != value {
                 self.update(
                     None,
@@ -277,6 +323,17 @@ impl Editor {
             }
             if (id == LIST && notification == LBN_SELCHANGE as usize) || id == NEW {
                 if !self.discard(h) {
+                    let index = self.draft.as_ref().and_then(|d| d.index);
+                    let selected = self
+                        .page
+                        .as_ref()
+                        .and_then(|p| p.items.iter().position(|item| Some(item.index) == index));
+                    SendMessageW(
+                        GetDlgItem(h, LIST as i32),
+                        LB_SETCURSEL,
+                        selected.unwrap_or(usize::MAX),
+                        0,
+                    );
                     return Ok(());
                 }
                 let index = if id == NEW {
@@ -357,7 +414,18 @@ impl Editor {
                 return Ok(());
             }
             if id == TREE && notification == LBN_SELCHANGE as usize {
-                self.flush(h)?;
+                if let Err(e) = self.flush(h) {
+                    if let Some(d) = &self.draft {
+                        let index = d.rows.iter().position(|row| row.path == d.selection);
+                        SendMessageW(
+                            GetDlgItem(h, TREE as i32),
+                            LB_SETCURSEL,
+                            index.unwrap_or(usize::MAX),
+                            0,
+                        );
+                    }
+                    return Err(e);
+                }
                 let i = selected(h, TREE, LB_GETCURSEL).ok_or("请选择条件")?;
                 let path = self
                     .draft
@@ -489,11 +557,21 @@ impl Editor {
                     28,
                 );
             }
-            place(TREE as i32, 252, 16, (w - 268).max(240), 150);
-            place(FIELD as i32, 252, 178, (w - 388).max(160), 320);
-            place(APPLY_FIELD as i32, w - 128, 176, 112, 30);
-            place(HINT as i32, 252, 214, w - 268, 44);
-            place(VALUE as i32, 252, 260, w - 268, (height - 458).max(60));
+            let tree_height = (height - 440).clamp(64, 150);
+            let field_y = tree_height + 28;
+            let value_y = field_y + 82;
+            place(TREE as i32, 252, 16, (w - 268).max(240), tree_height);
+            place(FIELD as i32, 252, field_y, (w - 388).max(160), 320);
+            place(APPLY_FIELD as i32, w - 128, field_y - 2, 112, 30);
+            place(HINT as i32, 252, field_y + 36, w - 268, 44);
+            place(
+                VALUE as i32,
+                252,
+                value_y,
+                w - 268,
+                (height - value_y - 198).max(32),
+            );
+            place(TOGGLE as i32, 252, value_y, w - 268, 32);
             place(OP as i32, 252, height - 186, 220, 300);
             place(RUN as i32, 482, height - 188, 88, 30);
             place(UNDO as i32, 580, height - 188, 70, 30);
@@ -524,6 +602,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         match msg {
             WM_CREATE => {
                 let controls = [
+                    (TOGGLE, "BUTTON", "启用", BS_AUTOCHECKBOX as u32),
                     (KIND, "COMBOBOX", "规则类型", CBS_DROPDOWNLIST as u32),
                     (LIST, "LISTBOX", "规则顺序", LBS_NOTIFY as u32 | WS_VSCROLL),
                     (
@@ -620,6 +699,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                     false,
                 );
                 app.fonts(h);
+                app.render(h);
                 app.layout(h);
                 app.request(
                     h,
@@ -636,23 +716,27 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             }
             WM_GETMINMAXINFO => {
                 let dpi = GetDpiForWindow(h) as i32;
+                let area = work_area(h);
                 let p = &mut *(l as *mut MINMAXINFO);
                 p.ptMinTrackSize = POINT {
-                    x: 850 * dpi / 96,
-                    y: 650 * dpi / 96,
+                    x: (850 * dpi / 96).min(area.right - area.left),
+                    y: (650 * dpi / 96).min(area.bottom - area.top),
                 };
                 0
             }
             WM_DPICHANGED => {
                 app.fonts(h);
                 let r = &*(l as *const RECT);
+                let area = work_area(h);
+                let width = (r.right - r.left).min(area.right - area.left);
+                let height = (r.bottom - r.top).min(area.bottom - area.top);
                 SetWindowPos(
                     h,
                     null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+                    r.left.clamp(area.left, area.right - width),
+                    r.top.clamp(area.top, area.bottom - height),
+                    width,
+                    height,
                     SWP_NOZORDER,
                 );
                 app.layout(h);
@@ -668,7 +752,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 if let Ok(result) = app.rx.try_recv() {
                     KillTimer(h, 1);
                     app.pending = false;
-                    for id in KIND..=PROTOCOL_KIND {
+                    for id in KIND..=TOGGLE {
                         EnableWindow(GetDlgItem(h, id as i32), 1);
                     }
                     match result {
@@ -779,15 +863,18 @@ pub(super) unsafe fn show(owner: HWND, path: PathBuf) -> Option<PathBuf> {
             rx,
         });
         let dpi = GetDpiForWindow(owner) as i32;
+        let area = work_area(owner);
+        let width = (920 * dpi / 96).min(area.right - area.left);
+        let height = (680 * dpi / 96).min(area.bottom - area.top);
         let h = CreateWindowExW(
             WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
             name.as_ptr(),
             wide("路由 / DNS 嵌套规则编辑").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            920 * dpi / 96,
-            680 * dpi / 96,
+            area.left + (area.right - area.left - width) / 2,
+            area.top + (area.bottom - area.top - height) / 2,
+            width,
+            height,
             owner,
             null_mut(),
             instance,

@@ -3,8 +3,14 @@ import UniformTypeIdentifiers
 
 struct ProfileImport: View {
     let active: Bool
-    @State private var picking = false, image = false, camera = false, urlDialog = false, confirming = false, busy = false
-    @State private var url = "", status = ""
+    @State private var picking = false
+    @State private var image = false
+    @State private var camera = false
+    @State private var urlDialog = false
+    @State private var confirming = false
+    @State private var busy = false
+    @State private var url = ""
+    @State private var status = ""
     @State private var bytes: Data?
     @State private var preview: [String: Any] = [:]
     var body: some View {

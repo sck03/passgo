@@ -1,7 +1,15 @@
 name: Build Linux
 on:
   workflow_dispatch:
+    inputs:
+      verify:
+        type: boolean
+        default: true
   workflow_call:
+    inputs:
+      verify:
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
@@ -13,12 +21,14 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.98.1
       - run: bash scripts/build-linux.sh
       - name: Verify release dual-stack matrix and sustained business
+        if: inputs.verify
         run: python3 -B scripts/soak-loopback.py --core target/release/passgo --seconds 180
       - name: Verify 100 Anchor transport interruptions and carrier changes
+        if: inputs.verify
         timeout-minutes: 12
         run: cargo test --locked --release -p passgo-core --test anchor_resilience -- --ignored --nocapture
       - name: Preserve release acceptance evidence
-        if: always()
+        if: always() && inputs.verify
         uses: actions/upload-artifact@v4
         with:
           name: linux-release-acceptance

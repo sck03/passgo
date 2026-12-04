@@ -78,6 +78,10 @@ if ($PruneOldArtifacts) {
     $ci = SafeTarget 'dist/ci'
     foreach ($directory in (Get-ChildItem -LiteralPath $ci -Directory -Force)) {
         if ($directory.Name -match '^[0-9a-f]{12}$' -and $directory.Name -ne $head) {
+            if ($verifiedPackages.Contains('linux-x86_64')) {
+                # Keep measured results and failure logs; the old duplicate executable is rebuildable.
+                $relativeTargets += [IO.Path]::GetRelativePath($project, (Join-Path $directory.FullName 'linux-release-acceptance/target/release/passgo'))
+            }
             # Only obsolete packages, never acceptance logs or failed-run evidence.
             foreach ($package in (Get-ChildItem -LiteralPath $directory.FullName -Directory -Force)) {
                 if ($package.Name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))$' -and $verifiedPackages.Contains($package.Name)) {

@@ -39,6 +39,7 @@ $hash = (Get-FileHash -LiteralPath $current -Algorithm SHA256).Hash.ToLowerInvar
 Put "$package/SHA256SUMS" "$hash  passgo.exe`n"
 Put "$old/passgo.exe" 'old'
 Put 'dist/ci/000000000000/linux-x86_64/passgo' 'last working Linux build'
+Put 'dist/ci/000000000000/linux-release-acceptance/target/release/passgo' 'historical binary'
 Put $evidence 'failure evidence'
 Put '.local/state/fakeip.journal' 'persistent'
 Put '.local/private/client.toml' 'private'
@@ -50,9 +51,18 @@ Require (Test-Path -LiteralPath (Join-Path $fixture $old)) 'Preview removed an o
 Require (!(Test-Path -LiteralPath $archive)) 'Identical archive was not removed.'
 Require (!(Test-Path -LiteralPath (Join-Path $fixture $old))) 'Old package was not removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/linux-x86_64/passgo')) 'A platform without a verified replacement was removed.'
+Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/linux-release-acceptance/target/release/passgo')) 'An unreplaced historical executable was removed.'
 foreach ($kept in @($current, (Join-Path $fixture $evidence), (Join-Path $fixture '.local/state/fakeip.journal'), (Join-Path $fixture '.local/private/client.toml'))) {
     Require (Test-Path -LiteralPath $kept) 'Cleanup removed a protected file.'
 }
+
+$linuxPackage = "dist/ci/$head/linux-x86_64"
+Put "$linuxPackage/passgo" 'current Linux build'
+$linuxHash = (Get-FileHash -LiteralPath (Join-Path $fixture "$linuxPackage/passgo") -Algorithm SHA256).Hash.ToLowerInvariant()
+Put "$linuxPackage/SHA256SUMS" "$linuxHash  passgo`n"
+& $cleaner -Apply -KeepTools -PruneOldArtifacts | Out-Null
+Require (!(Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/linux-release-acceptance/target/release/passgo'))) 'Replaced historical executable was not removed.'
+Require (Test-Path -LiteralPath (Join-Path $fixture $evidence)) 'Pruning a historical executable removed its evidence.'
 
 Archive $archive 'passgo.exe' 'changed'
 & $cleaner -Apply -KeepTools -PruneDownloadedArchives | Out-Null

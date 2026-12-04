@@ -7,12 +7,18 @@ on:
         type: choice
         default: all
         options: [all, android, apple, openwrt, windows, linux]
+      verify:
+        description: Run device/network acceptance in addition to building
+        type: boolean
+        default: true
 permissions:
   contents: read
 jobs:
   android:
     if: inputs.platform == 'all' || inputs.platform == 'android'
     uses: ./.github/workflows/build-android.yml
+    with:
+      verify: ${{ inputs.verify }}
   apple:
     if: inputs.platform == 'all' || inputs.platform == 'apple'
     uses: ./.github/workflows/build-apple.yml
@@ -25,3 +31,5 @@ jobs:
   linux:
     if: inputs.platform == 'all' || inputs.platform == 'linux'
     uses: ./.github/workflows/build-linux.yml
+    with:
+      verify: ${{ inputs.verify }}

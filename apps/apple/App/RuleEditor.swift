@@ -13,11 +13,16 @@ private struct RuleEntry: Identifiable {
     var id: Int { index }
 }
 @MainActor private final class RuleModel: ObservableObject {
-    @Published var kind = "route", status = "", host = "example.invalid", previewType = "tcp"
+    @Published var kind = "route"
+    @Published var status = ""
+    @Published var host = "example.invalid"
+    @Published var previewType = "tcp"
     @Published var busy = false
-    @Published var page: [String: Any] = [:], draft: [String: Any]?
+    @Published var page: [String: Any] = [:]
+    @Published var draft: [String: Any]?
     @Published var values: [String: String] = [:]
-    @Published var undo: [Data] = [], redo: [Data] = []
+    @Published var undo: [Data] = []
+    @Published var redo: [Data] = []
     var entries: [RuleEntry] { (page["items"] as? [[String: Any]] ?? []).compactMap { i in guard let index = i["index"] as? Int, let name = i["name"] as? String else { return nil }; return RuleEntry(index: index, name: name) } }
     var rows: [RuleRow] { (draft?["rows"] as? [[String: Any]] ?? []).map { RuleRow(path: $0["path"] as? [String] ?? [], label: $0["label"] as? String ?? "", depth: $0["depth"] as? Int ?? 0) } }
     var fields: [RuleField] { (draft?["fields"] as? [[String: Any]] ?? []).map { RuleField(key: $0["key"] as? String ?? "", label: $0["label"] as? String ?? "", input: $0["input"] as? String ?? "", boolean: $0["boolean"] as? Bool ?? false) } }
@@ -81,7 +86,8 @@ private struct RuleEntry: Identifiable {
 struct RuleEditor: View {
     let active: Bool
     @StateObject private var model = RuleModel()
-    @State private var visible = false, discard = false
+    @State private var visible = false
+    @State private var discard = false
     @State private var deleting: Int?
     var body: some View {
         Button("路由 / DNS 嵌套规则") { visible = true; model.work { try await model.load() } }.disabled(active)
