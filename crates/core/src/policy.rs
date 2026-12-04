@@ -1,37 +1,28 @@
 use crate::{Error, Result, config::EgressConfig};
 use passgo_protocol::{Error as Reject, Target, normalize_ip};
-use sha2::{Digest, Sha256};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::Duration,
 };
 use tokio::sync::{Semaphore, watch};
 mod io;
+mod pgr;
 pub use io::{EgressTcp, EgressUdp};
+pub use passgo_rules::country::Country;
 
 pub trait Countries: Send + Sync {
-    fn country(&self, ip: IpAddr) -> Option<String>;
+    fn country(&self, ip: IpAddr) -> Country;
     fn version(&self) -> String;
-}
-struct Mmdb(maxminddb::Reader<Vec<u8>>);
-impl Countries for Mmdb {
-    fn country(&self, ip: IpAddr) -> Option<String> {
-        self.0
-            .lookup::<maxminddb::geoip2::Country>(ip)
-            .ok()??
-            .country?
-            .iso_code
-            .map(str::to_owned)
-    }
-    fn version(&self) -> String {
-        self.0.metadata.build_epoch.to_string()
-    }
 }
 struct Snapshot {
     config: EgressConfig,
     countries: Option<Arc<dyn Countries>>,
     generation: u64,
+}
+pub(crate) struct PreparedPolicy {
+    config: EgressConfig,
+    countries: Option<Arc<dyn Countries>>,
 }
 pub struct Policy {
     snapshot: RwLock<Snapshot>,
@@ -40,7 +31,7 @@ pub struct Policy {
 }
 impl Policy {
     pub fn new(config: EgressConfig) -> Result<Arc<Self>> {
-        let countries = load(&config)?;
+        let countries = pgr::load(&config, None)?;
         Ok(Self::with_countries(config, countries))
     }
     pub fn with_countries(
@@ -59,12 +50,25 @@ impl Policy {
         })
     }
     pub fn reload(&self, config: EgressConfig) -> Result<()> {
-        let countries = load(&config)?;
+        self.install(Self::prepare(config)?)
+    }
+    pub(crate) fn prepare(config: EgressConfig) -> Result<PreparedPolicy> {
+        let countries = pgr::load(&config, None)?;
+        Ok(PreparedPolicy { config, countries })
+    }
+    pub(crate) fn prepare_packs(
+        config: EgressConfig,
+        packs: &crate::route::catalogs::Packs,
+    ) -> Result<PreparedPolicy> {
+        let countries = pgr::from_packs(packs, None)?;
+        Ok(PreparedPolicy { config, countries })
+    }
+    pub(crate) fn install(&self, prepared: PreparedPolicy) -> Result<()> {
         let mut state = self.snapshot.write().map_err(|_| Error::Cancelled)?;
         let generation = state.generation.checked_add(1).ok_or(Error::Cancelled)?;
         *state = Snapshot {
-            config,
-            countries,
+            config: prepared.config,
+            countries: prepared.countries,
             generation,
         };
         self.changes.send_replace(generation);
@@ -72,6 +76,29 @@ impl Policy {
     }
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
+    }
+    /// Prepare immutable data outside the policy lock; a concurrent config
+    /// replacement wins over a refresh of its previous cache.
+    pub fn refresh_rules(&self) -> Result<bool> {
+        let (config, generation, version) = {
+            let state = self.snapshot.read().map_err(|_| Error::Cancelled)?;
+            (
+                state.config.clone(),
+                state.generation,
+                state.countries.as_ref().map(|c| c.version()),
+            )
+        };
+        let Some(countries) = pgr::load(&config, version.as_deref())? else {
+            return Ok(false);
+        };
+        let mut state = self.snapshot.write().map_err(|_| Error::Cancelled)?;
+        if state.generation != generation {
+            return Err(Error::Config("policy changed during rule refresh"));
+        }
+        state.generation = generation.checked_add(1).ok_or(Error::Cancelled)?;
+        state.countries = Some(countries);
+        self.changes.send_replace(state.generation);
+        Ok(true)
     }
     pub fn version(&self) -> String {
         self.snapshot
@@ -93,8 +120,8 @@ impl Policy {
                 Err(Reject::Denied.into())
             };
         }
-        match state.countries.as_ref().and_then(|c| c.country(ip)) {
-            Some(country) if country.len() == 2 && country != "CN" => Ok(()),
+        match state.countries.as_ref().map(|c| c.country(ip)) {
+            Some(Country::Foreign) => Ok(()),
             _ => Err(Reject::Denied.into()),
         }
     }
@@ -172,35 +199,6 @@ impl Policy {
         }
         Err(Reject::Dial.into())
     }
-}
-fn load(config: &EgressConfig) -> Result<Option<Arc<dyn Countries>>> {
-    let Some(path) = &config.geoip_file else {
-        return Ok(None);
-    };
-    if std::fs::metadata(path)?.len() > 128 * 1024 * 1024 {
-        return Err(Error::Config("GeoIP database too large"));
-    }
-    let bytes = std::fs::read(path)?;
-    let expected = config
-        .geoip_sha256
-        .as_ref()
-        .ok_or(Error::Config("GeoIP SHA256 required"))?;
-    if hex::encode(Sha256::digest(&bytes)) != expected.to_ascii_lowercase() {
-        return Err(Error::Config("GeoIP checksum mismatch"));
-    }
-    let db = maxminddb::Reader::from_source(bytes)
-        .map_err(|_| Error::Config("invalid GeoIP database"))?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Error::Config("system clock"))?
-        .as_secs();
-    if db.metadata.ip_version != 6
-        || db.metadata.build_epoch > now + 86400
-        || now.saturating_sub(db.metadata.build_epoch) > 183 * 86400
-    {
-        return Err(Error::Config("GeoIP must cover IPv4/IPv6 and be current"));
-    }
-    Ok(Some(Arc::new(Mmdb(db))))
 }
 pub fn public(ip: IpAddr) -> bool {
     match normalize_ip(ip) {

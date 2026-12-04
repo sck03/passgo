@@ -1,6 +1,7 @@
 //! Offline, deterministic rule compilation and indexed matching. No runtime or network.
 pub mod catalog;
 mod codec;
+pub mod country;
 mod import;
 pub mod upstream;
 pub use import::{Format, import};
@@ -275,10 +276,7 @@ impl RuleSet {
     /// The caller supplies an already canonical ASCII name; this hot path allocates nothing.
     pub fn matches(&self, host: &str) -> bool {
         if let Ok(ip) = host.parse::<IpAddr>() {
-            return match ip.to_canonical() {
-                IpAddr::V4(ip) => contains(&self.v4, u32::from(ip)),
-                IpAddr::V6(ip) => contains(&self.v6, u128::from(ip)),
-            };
+            return self.matches_ip(ip);
         }
         if host.len() > 253 {
             return false;
@@ -297,6 +295,12 @@ impl RuleSet {
             }
         }
         self.keywords.iter().any(|s| host.contains(s)) || self.regex.is_match(host)
+    }
+    pub fn matches_ip(&self, ip: IpAddr) -> bool {
+        match ip.to_canonical() {
+            IpAddr::V4(ip) => contains(&self.v4, u32::from(ip)),
+            IpAddr::V6(ip) => contains(&self.v6, u128::from(ip)),
+        }
     }
     /// Exact indexed array payload, excluding allocator overhead and metadata.
     pub fn index_bytes(&self) -> usize {

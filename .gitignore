@@ -15,6 +15,7 @@ coverage/
 !/licenses/**/*.md
 !/assets/rules/THIRD-PARTY-NOTICES.md
 /dist/
+/examples/
 **/build/
 **/.gradle/
 **/local.properties

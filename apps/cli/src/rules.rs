@@ -107,12 +107,15 @@ pub async fn run(action: Rules) -> Result<()> {
             upstream,
             proxy,
         } => {
-            let (sites, ip) = if pinned || upstream {
-                feed::fetch_packs(pinned, proxy.as_deref()).await?
+            let prepared = if pinned || upstream {
+                let (sites, ip) = feed::fetch_packs(pinned, proxy.as_deref()).await?;
+                catalogs::prepare(&cache_dir, &sites, &ip)?
             } else {
-                release::fetch_packs(proxy.as_deref()).await?
+                let published = release::fetch_packs(proxy.as_deref()).await?;
+                catalogs::prepare(&cache_dir, &published.sites, &published.ip)?
+                    .with_publication(published.publication)?
             };
-            let packs = catalogs::prepare(&cache_dir, &sites, &ip)?.commit()?;
+            let packs = prepared.commit()?;
             let (sites, ip) = packs.source_counts();
             println!("updated sites.pgr ({sites} categories) and ip.pgr ({ip} categories)");
         }

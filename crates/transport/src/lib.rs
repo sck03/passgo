@@ -1,6 +1,9 @@
 //! TLS 1.3 HTTP/2 and HTTP/3 extended CONNECT, request-scoped channels.
 mod admission;
 mod channel;
+mod datagram;
+#[cfg(test)]
+mod datagram_tests;
 mod h2_transport;
 mod h3_transport;
 #[cfg(test)]

@@ -1,4 +1,5 @@
 mod flows;
+mod rules;
 use crate::{
     budget::Budget,
     config::ServerConfig,
@@ -44,6 +45,8 @@ struct Lease {
     tx: mpsc::Sender<LeaseCommand>,
 }
 pub struct Server {
+    // Serializes final management commits, never data-plane DNS/socket I/O.
+    updates: Mutex<()>,
     config: RwLock<ServerConfig>,
     devices: RwLock<HashMap<String, Arc<DeviceState>>>,
     pub policy: Arc<Policy>,
@@ -106,6 +109,7 @@ impl Server {
             listeners.push((tcp, quic));
         }
         let server = Arc::new(Self {
+            updates: Mutex::new(()),
             budget: Budget::new(config.upload_bytes_per_second),
             config: RwLock::new(config.clone()),
             devices: RwLock::new(devices),
@@ -129,7 +133,9 @@ impl Server {
             path: config.path,
         };
         let cancel = CancellationToken::new();
-        let mut tasks = Vec::new();
+        let mut tasks = vec![tokio::spawn(
+            server.clone().run_rule_updates(cancel.clone()),
+        )];
         for (tcp, quic) in listeners {
             let g = gateway.clone();
             let tls = h2tls.clone();
@@ -212,6 +218,7 @@ impl Server {
     pub fn reload(&self, config: ServerConfig) -> Result<()> {
         config.validate()?;
         let old = self.config.read().map_err(|_| Error::Cancelled)?;
+        let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         if config.listen != old.listen
             || config.certificate != old.certificate
             || config.private_key != old.private_key
@@ -234,7 +241,12 @@ impl Server {
                 );
             }
         }
-        self.policy.reload(config.egress.clone())?;
+        let policy = Policy::prepare(config.egress.clone())?;
+        let _commit = self.updates.lock().map_err(|_| Error::Cancelled)?;
+        if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
+            return Err(Error::Config("configuration changed during reload"));
+        }
+        self.policy.install(policy)?;
         let mut devices = self.devices.write().map_err(|_| Error::Cancelled)?;
         for (id, d) in devices.iter() {
             if new.get(id).is_none_or(|v| v.hash != d.hash) {

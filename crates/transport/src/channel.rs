@@ -21,12 +21,7 @@ pub struct Event {
     pub frame: Frame,
     pub native: bool,
 }
-#[derive(Clone)]
-pub(crate) struct DatagramRoute {
-    pub tx: mpsc::Sender<Result<Event>>,
-    pub active: Arc<AtomicBool>,
-}
-pub(crate) type Routes = Arc<Mutex<HashMap<u64, DatagramRoute>>>;
+pub(crate) type Routes = Arc<Mutex<HashMap<u64, crate::datagram::Inbox>>>;
 pub(crate) fn routes() -> Routes {
     Arc::new(Mutex::new(HashMap::new()))
 }
@@ -79,7 +74,7 @@ pub struct Stream {
     pub carrier: crate::Carrier,
     pub(crate) tx: mpsc::Sender<Outgoing>,
     pub(crate) rx: mpsc::Receiver<Result<Event>>,
-    pub(crate) native_rx: Option<mpsc::Receiver<Result<Event>>>,
+    pub(crate) native_rx: Option<mpsc::Receiver<crate::datagram::Datagram>>,
     pub(crate) native_active: Arc<AtomicBool>,
     pub(crate) datagram: Option<(quinn::Connection, h3::quic::StreamId)>,
     pub(crate) _route: Option<Route>,
@@ -161,7 +156,7 @@ impl Stream {
             tokio::select! {
                 biased;
                 event = self.rx.recv() => event.ok_or(Error::Closed)?,
-                event = native.recv() => event.ok_or(Error::Closed)?,
+                event = native.recv() => event.ok_or(Error::Closed)?.decode(),
             }
         } else {
             self.rx.recv().await.ok_or(Error::Closed)?
@@ -196,14 +191,8 @@ pub(crate) fn datagram_router(conn: quinn::Connection, routes: Routes) -> AbortH
             };
             let id = d.stream_id().into_inner();
             let route = routes.lock().ok().and_then(|m| m.get(&id).cloned());
-            if let Some(route) = route.filter(|route| route.active.load(Ordering::Acquire)) {
-                let result = Frame::decode(d.payload())
-                    .map(|frame| Event {
-                        frame,
-                        native: true,
-                    })
-                    .map_err(Error::Wire);
-                let _ = route.tx.try_send(result);
+            if let Some(route) = route {
+                route.deliver(d.payload().clone());
             }
         }
     })

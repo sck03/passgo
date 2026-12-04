@@ -115,17 +115,14 @@ macro_rules! bridge {
         let (send, mut recv) = stream.split();
         let (tx, mut outgoing) = mpsc::channel::<channel::Outgoing>(1);
         let (incoming, rx) = mpsc::channel(1);
-        let (native_tx, native_rx) = mpsc::channel(8);
-        let native_active = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (native, native_rx) = crate::datagram::channel();
+        let native_active = native.active.clone();
         let errors = incoming.clone();
         let routes: Routes = $routes;
-        routes.lock().map_err(|_| Error::Closed)?.insert(
-            id.into_inner(),
-            channel::DatagramRoute {
-                tx: native_tx,
-                active: native_active.clone(),
-            },
-        );
+        routes
+            .lock()
+            .map_err(|_| Error::Closed)?
+            .insert(id.into_inner(), native);
         let mut send = channel::ResetOnDrop::new(send, |send| {
             send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
         });

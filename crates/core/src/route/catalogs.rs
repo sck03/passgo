@@ -11,18 +11,23 @@ use std::{
     sync::{Arc, Mutex, OnceLock, Weak},
 };
 pub struct Packs {
+    pub id: String,
+    pub publication: Option<super::release::Publication>,
     pub sites: Catalog,
     pub ip: Catalog,
     loaded: Mutex<HashMap<String, Weak<RuleSet>>>,
 }
 impl Packs {
     pub fn decode(sites: Vec<u8>, ip: Vec<u8>) -> Result<Arc<Self>> {
+        let id = pair_id(&sites, &ip);
         let sites = Catalog::decode(sites)?;
         let ip = Catalog::decode(ip)?;
         if sites.kind != Kind::Sites || ip.kind != Kind::Ip {
             return Err(Error::Config("rule pack kind mismatch"));
         }
         Ok(Arc::new(Self {
+            id,
+            publication: None,
             sites,
             ip,
             loaded: Mutex::new(HashMap::new()),
@@ -79,6 +84,10 @@ impl Packs {
     pub fn load(cache: &Path) -> Result<Arc<Self>> {
         load_pointer(cache, "current").or_else(|_| load_pointer(cache, "previous"))
     }
+    /// Authorization never silently rolls back to a previous, less restrictive policy.
+    pub fn load_current(cache: &Path) -> Result<Arc<Self>> {
+        load_pointer(cache, "current")
+    }
     pub fn source_counts(&self) -> (usize, usize) {
         (self.sites.names().count(), self.ip.names().count())
     }
@@ -99,10 +108,59 @@ pub struct Prepared {
     current: PathBuf,
     _lock: std::fs::File,
     created: Option<PathBuf>,
+    publication: Option<PathBuf>,
     pub packs: Arc<Packs>,
 }
 impl Prepared {
+    pub fn with_publication(mut self, publication: super::release::Publication) -> Result<Self> {
+        publication.validate()?;
+        if self.publication.is_some() || Arc::get_mut(&mut self.packs).is_none() {
+            return Err(Error::Config("rule publication already prepared/shared"));
+        }
+        let root = self.cache.join("versions").join(&self.packs.id);
+        let mut receipts = vec![root.join("publication.json")];
+        if let Ok(current) = read_id(&self.current) {
+            receipts.push(
+                self.cache
+                    .join("versions")
+                    .join(current)
+                    .join("publication.json"),
+            );
+        }
+        for path in receipts {
+            if read_publication(&path)?
+                .is_some_and(|old| old.published_at > publication.published_at)
+            {
+                return Err(Error::Config("rule publication rollback"));
+            }
+        }
+        let temporary = root.join(format!(
+            ".publication-{}",
+            hex::encode(rand::random::<[u8; 8]>())
+        ));
+        self.publication = Some(temporary.clone());
+        write_new(
+            &temporary,
+            &serde_json::to_vec(&publication).map_err(|_| Error::Config("rule publication"))?,
+        )?;
+        Arc::get_mut(&mut self.packs)
+            .ok_or(Error::Config("rule publication already shared"))?
+            .publication = Some(publication);
+        Ok(self)
+    }
     pub fn commit(mut self) -> Result<Arc<Packs>> {
+        // Staging never renews the active receipt. For a new generation the
+        // receipt becomes visible only when its current pointer is published.
+        if let Some(temporary) = &self.publication {
+            std::fs::rename(
+                temporary,
+                self.cache
+                    .join("versions")
+                    .join(&self.packs.id)
+                    .join("publication.json"),
+            )?;
+            self.publication = None;
+        }
         if let Ok(id) = read_id(&self.current)
             && read_id(&self.pointer).is_ok_and(|next| next == id)
         {
@@ -144,6 +202,9 @@ impl Prepared {
 }
 impl Drop for Prepared {
     fn drop(&mut self) {
+        if let Some(temporary) = &self.publication {
+            let _ = std::fs::remove_file(temporary);
+        }
         let _ = std::fs::remove_file(&self.pointer);
         if let Some(root) = &self.created {
             remove_pair(root);
@@ -216,6 +277,7 @@ pub fn prepare(cache: &Path, sites: &[u8], ip: &[u8]) -> Result<Prepared> {
         current: cache.join("current"),
         _lock: lock,
         created,
+        publication: None,
         packs,
     })
 }
@@ -269,12 +331,34 @@ fn load_pointer(cache: &Path, pointer: &str) -> Result<Arc<Packs>> {
     if pair_id(&sites, &ip) != id {
         return Err(Error::Config("rule pair checksum mismatch"));
     }
-    Packs::decode(sites, ip)
+    let mut packs = Packs::decode(sites, ip)?;
+    Arc::get_mut(&mut packs)
+        .ok_or(Error::Cancelled)?
+        .publication = read_publication(&root.join("publication.json"))?;
+    Ok(packs)
+}
+fn read_publication(path: &Path) -> Result<Option<super::release::Publication>> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let mut bytes = Vec::new();
+    file.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err(Error::Config("rule publication too large"));
+    }
+    let publication: super::release::Publication =
+        serde_json::from_slice(&bytes).map_err(|_| Error::Config("invalid rule publication"))?;
+    // Clients may keep using a previously verified routing pack while offline.
+    // The server enforces freshness independently on every egress authorization.
+    publication.validate_metadata()?;
+    Ok(Some(publication))
 }
 fn remove_pair(root: &Path) {
     // Never recursively remove a configured directory or follow a symlink.
     if std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
-        for name in ["sites.pgr", "ip.pgr"] {
+        for name in ["sites.pgr", "ip.pgr", "publication.json"] {
             let _ = std::fs::remove_file(root.join(name));
         }
         let _ = std::fs::remove_dir(root);

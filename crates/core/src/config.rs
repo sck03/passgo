@@ -17,11 +17,12 @@ pub struct Device {
     pub id: String,
     pub token_sha256: String,
 }
-#[derive(Clone, Deserialize, Serialize, Default)]
+#[derive(Clone, Deserialize, Serialize, Default, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct EgressConfig {
-    pub geoip_file: Option<PathBuf>,
-    pub geoip_sha256: Option<String>,
+    pub rule_cache: Option<PathBuf>,
+    #[serde(default)]
+    pub update_interval_hours: u16,
     #[serde(default)]
     pub allow_private: Vec<ipnet::IpNet>,
     #[serde(default)]
@@ -173,6 +174,14 @@ fn check_common(path: &str, rate: u64, protocols: &[Protocol]) -> Result<()> {
 }
 impl ServerConfig {
     pub fn validate(&self) -> Result<()> {
+        if self.egress.update_interval_hours != 0
+            && (!(6..=8760).contains(&self.egress.update_interval_hours)
+                || self.egress.rule_cache.is_none())
+        {
+            return Err(Error::Config(
+                "PGR updates require a rule cache and interval of 6..8760 hours",
+            ));
+        }
         check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
         if self.listen.is_empty() || self.listen.len() > 4 || self.devices.len() > 16 {
             return Err(Error::Config("invalid listener/device count"));
@@ -196,7 +205,7 @@ impl ServerConfig {
         let root = path.parent().unwrap_or(Path::new("."));
         resolve(root, &mut c.certificate);
         resolve(root, &mut c.private_key);
-        if let Some(p) = &mut c.egress.geoip_file {
+        if let Some(p) = &mut c.egress.rule_cache {
             resolve(root, p)
         }
         Ok(c)

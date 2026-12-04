@@ -3,7 +3,7 @@ mod support;
 use passgo_core::{
     client::FlowOptions,
     config::EgressConfig,
-    policy::{Countries, Policy},
+    policy::{Countries, Country, Policy},
 };
 use passgo_protocol::{Error, Protocol, Target};
 use passgo_transport::{Carrier, ClientConnection};
@@ -62,11 +62,11 @@ async fn established_egress_sockets_recheck_policy_before_every_write() {
     }
 }
 impl Countries for Map {
-    fn country(&self, ip: IpAddr) -> Option<String> {
+    fn country(&self, ip: IpAddr) -> Country {
         match ip.to_string().as_str() {
-            "8.8.8.8" => Some("US".into()),
-            "1.1.1.1" | "2606:4700:4700::1111" => Some("CN".into()),
-            _ => None,
+            "8.8.8.8" => Country::Foreign,
+            "1.1.1.1" | "2606:4700:4700::1111" => Country::China,
+            _ => Country::Unknown,
         }
     }
     fn version(&self) -> String {

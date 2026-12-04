@@ -42,12 +42,12 @@ impl Client {
                 _ = stop.cancelled() => Err(Error::Cancelled),
                 result = async {
                     let proxy = format!("socks5h://{address}");
-                    let (sites,ip) = release::fetch_packs(Some(&proxy)).await?;
+                    let published = release::fetch_packs(Some(&proxy)).await?;
                     if expected != client.state().generation { return Err(Error::Config("configuration changed")); }
                     let path = config.routing.updates.cache_dir.clone();
                     let mut routing=config.routing.clone();let rules=config.rules.clone();let dns=config.dns.clone();
                     let (prepared,routing) = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let prepared=catalogs::prepare(&path,&sites,&ip)?;
+                        let prepared=catalogs::prepare(&path,&published.sites,&published.ip)?.with_publication(published.publication)?;
                         routing.install(prepared.packs.clone(),&rules,dns.as_ref())?;
                         Ok((prepared,routing))
                     })

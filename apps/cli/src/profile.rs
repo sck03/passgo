@@ -64,6 +64,7 @@ async fn download(http: &reqwest::Client, url: reqwest::Url, output: &Path) -> R
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    const PROFILE: &[u8] = b"listen=['127.0.0.1:1080']\n[[nodes]]\nname='test'\nhost='node.invalid'\nport=443\nserver_name='node.invalid'\ntoken_env='TEST_TOKEN'\n";
     #[tokio::test]
     async fn trusted_loopback_subscription_stages_only_the_successful_response() {
         use tokio::{
@@ -91,7 +92,7 @@ mod tests {
             listener.local_addr().unwrap()
         ))
         .unwrap();
-        let data = include_bytes!("../../../examples/client.toml");
+        let data = PROFILE;
         let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(tls));
         let server = tokio::spawn(async move {
             for status in [0, 302, 206, 200] {
@@ -150,7 +151,7 @@ mod tests {
         let path = dir.join(format!("subscription-{}.toml", rand::random::<u64>()));
         assert!(stage(&path, b"invalid").is_err());
         assert!(!path.exists());
-        let data = include_bytes!("../../../examples/client.toml");
+        let data = PROFILE;
         stage(&path, data).unwrap();
         assert!(stage(&path, data).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), data);

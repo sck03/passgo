@@ -4,14 +4,54 @@ use super::{
     update::{download, release_http},
 };
 use crate::{Error, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, time::Duration};
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
+    published_at: String,
     draft: bool,
     prerelease: bool,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Publication {
+    pub tag: String,
+    pub published_at: u64,
+}
+impl Publication {
+    pub fn validate(&self) -> Result<()> {
+        self.validate_metadata()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Error::Config("system clock"))?
+            .as_secs();
+        if self.published_at > now.saturating_add(86400)
+            || now.saturating_sub(self.published_at) > 183 * 86400
+        {
+            return Err(Error::Config("rule publication expired or from the future"));
+        }
+        Ok(())
+    }
+    pub(super) fn validate_metadata(&self) -> Result<()> {
+        if self.tag.is_empty()
+            || self.tag.len() > 96
+            || self.published_at == 0
+            || !self
+                .tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        {
+            return Err(Error::Config("invalid rule publication"));
+        }
+        Ok(())
+    }
+}
+pub struct PublishedPacks {
+    pub sites: Vec<u8>,
+    pub ip: Vec<u8>,
+    pub publication: Publication,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -39,12 +79,12 @@ fn verify(manifest: &Manifest, name: &str, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-pub async fn fetch_packs(proxy: Option<&str>) -> Result<(Vec<u8>, Vec<u8>)> {
+pub async fn fetch_packs(proxy: Option<&str>) -> Result<PublishedPacks> {
     tokio::time::timeout(Duration::from_secs(90), fetch(proxy))
         .await
         .map_err(|_| Error::Config("rule release timed out"))?
 }
-async fn fetch(proxy: Option<&str>) -> Result<(Vec<u8>, Vec<u8>)> {
+async fn fetch(proxy: Option<&str>) -> Result<PublishedPacks> {
     let http = release_http(proxy)?;
     let latest = download(
         &http,
@@ -88,7 +128,23 @@ async fn fetch(proxy: Option<&str>) -> Result<(Vec<u8>, Vec<u8>)> {
     verify(&manifest, "sites.pgr", &sites)?;
     verify(&manifest, "ip.pgr", &ip)?;
     Packs::decode(sites.clone(), ip.clone())?;
-    Ok((sites, ip))
+    let published_at = time::OffsetDateTime::parse(
+        &release.published_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()
+    .and_then(|date| u64::try_from(date.unix_timestamp()).ok())
+    .ok_or(Error::Config("invalid release publication time"))?;
+    let publication = Publication {
+        tag: release.tag_name,
+        published_at,
+    };
+    publication.validate()?;
+    Ok(PublishedPacks {
+        sites,
+        ip,
+        publication,
+    })
 }
 #[cfg(test)]
 mod tests {
