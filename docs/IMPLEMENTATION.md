@@ -1,6 +1,6 @@
 # 实现状态与验收证据
 
-修订：2026-12-05。本轮从 `642f91c` 继续完善，仍为开发预览。设计要求、实现行为和验收分别描述；此前完整记录及失败证据归档至 [DESIGN-HISTORY](DESIGN-HISTORY.md)。真实主机、凭据及原始远端日志仅保存在忽略的 `.local`。
+修订：2026-12-05。本轮从 `642f91c` 继续完善，实现与平台产物对应 `de3cece7b85f7b85a2cecc907f01480952c73928`；后续收尾提交只更新本文验收记录。仍为开发预览。设计要求、实现行为和验收分别描述；此前完整记录及失败证据归档至 [DESIGN-HISTORY](DESIGN-HISTORY.md)。真实主机、凭据及原始远端日志仅保存在忽略的 `.local`。
 
 ## 当前交付
 
@@ -14,15 +14,21 @@
 | 原生前端/配置 | Win32 动作与渲染分离、失败保草稿、独立容量 1 下载队列；Apple 控制最多 2 个、输出复用；四端共享字段预览 | forms、profile_editor、LuCI 取消预览零写入；移动编译与设备证据看本提交 Actions |
 | OpenWrt | 补齐 firewall4 包依赖/启动检查，升级前恢复、升级后按 enabled 校验，巡检两条 fw4 规则及捕获归属；LuCI 增量状态/退让/测速 | 本地脚本/DOM 回归；apk 安装升级及实机 fw4/LAN/双栈另行验收 |
 
-当前工作区 fmt、严格 workspace/all-targets Clippy、完整 Rust 测试 **186 通过、0 失败、1 个长测未默认运行**，control 无默认特性构建通过。线路向量、网络 supervisor、验收脚本、LuCI 和清理守卫通过。HTTP 无效端口回归首次发现解析器将超范围端口表示为空值，导致入口采用默认 80；已增加原始 authority 的显式端口检查，保留失败日志并确认修复通过。
+当前工作区 fmt、严格 workspace/all-targets Clippy、完整 Rust 测试 **186 通过、0 失败、1 个长测默认忽略**，control 无默认特性构建通过。另显式运行该 Anchor 长测，100 次承载中断/切换通过，用时 307.40 秒。线路向量、网络 supervisor、验收脚本、LuCI 和清理守卫通过。HTTP 无效端口回归首次发现解析器将超范围端口表示为空值，导致入口采用默认 80；已增加原始 authority 的显式端口检查，保留失败日志并确认修复通过。
 
-新日志使用 `.local/logs/improve-*`，摘要使用 `.local/reports/improve-*`。对应提交的跨平台 `Rust checks` 和 `Build packages(platform=all, verify=true)`、release 原生界面/daemon 回归以及包校验结果由交付报告记录；本地通过不能代替这些门槛。清理报告 `.local/reports/cleanup.json` 记录逻辑字节数，先验证当前源码新包 SHA256SUMS 才替换旧平台包。保留活动配置/凭据/持久 FakeIP、必要失败证据、许可证和规则发布源历史。
+实现提交的 [Rust checks #47525121888](https://github.com/sck03/passgo/actions/runs/47525121888) 在 Windows、Ubuntu 均通过；[Build packages #47525122447](https://github.com/sck03/passgo/actions/runs/47525122447) 使用 `platform=all, verify=true`，Windows、Linux、Android、Apple 及 OpenWrt armv7/aarch64/x86_64 七个作业全部通过。Android 模拟器 2 项测试通过、0 失败/跳过；Linux 100 次 Anchor 中断全部通过，180 秒回环验收完成且未超过其资源限制。它们不覆盖物理换网、公网或 24 小时业务稳定性。
+
+9 份 Actions 产物已下载至 `dist/ci/de3cece7b85f/`，其中 7 组平台包的 **1,176 项 SHA256SUMS 全部一致**，另两份为 Android/Linux 验收证据。Apple 产物未签名，Android 为 debug；不能视为正式签名设备验收。新日志使用 `.local/logs/improve-*`，摘要使用 `.local/reports/improve-*`，分别保留 CI 状态、下载校验、原生预览、回归及清理证据。
+
+新包校验后完成清理：工作区逻辑文件字节数从 **8,086,297,395 降至 696,135,498**，删除 **7,390,161,897 字节（91.39%）**，失败项为 0。清理前数值包含本次下载的新包及其重复压缩包；这些数值是文件长度总和，不是磁盘分配块或运行内存。删除对象为构建中间产物、旧平台包、重复下载压缩包和临时测试数据；活动配置/凭据/持久 FakeIP、现用 Windows 程序、规则资源、必要失败证据、许可证和规则发布源历史保留。私密配置、assets 和两份现用 Windows 程序的清理前后指纹一致。额外删除旧本地 Linux 可执行文件及宿主 FFI DLL 的操作未获工具策略许可，合计 34,527,176 字节仍保留，不计入已释放空间。详见 `.local/reports/cleanup.json`、`improve-disk-after.json`；本地与远端均仅有 `main`，`origin/HEAD` 是其符号引用。
 
 参考取舍：沿用 sing-box/mihomo 的容差与按需语义，增加选择解释；借鉴 Clash Verge Rev 的配置来源/覆盖预览而不执行脚本；借鉴 FlClash 的分组/原生交互与 Nikki/Momo 的平台恢复。2026-12-05 已读取其官方 URLTest 文档及项目 README，核验记录在 `improve-references.json`。没有导入外部代理内核或以 UI/缓存修改宣称公网性能提升。
 
-## 前序交付范围
-
 本次 release 本地回归另通过独立 daemon 重启/回退以及隔离 Windows 桌面的真实 SOCKS/IPC/原生控件测试：失败草稿保留、显式重置仅影响当前页、界面退出后原 TCP 保持、停止/启动及设置持久化。单条回环的 2 秒空闲观测 RSS 为 18,333,696 字节，期间 CPU 累计量未增加；32 个 8192 字节回环样本 p50/p95 为 5.126/6.335 ms，仅为本机样本，不证明公网吞吐或弱网改进。摘要见 `improve-native-smoke.json`；此前测试说明如下。
+
+原生配置预览另验证来源/生效范围/端口 `443 → 8443` 差异可见，取消不写入且保留草稿，确认后只生成新配置、原文件仍为 443。1280×720、200% 缩放时工具页新增操作可滚动访问。关闭窗口驻留托盘，通过“退出界面”结束 UI；清理守卫曾拒绝仍驻留的测试实例，显式退出后才执行。此流程未启动测试配置或修改系统代理。摘要见 `improve-native-preview.json`、`improve-validation.json`。
+
+## 前序交付范围
 
 | 轮次 | 实现 | 验证入口 |
 |---|---|---|
@@ -82,4 +88,4 @@ Windows local_smoke.py 在隔离桌面执行真实 SOCKS 回环、半关闭、IP
 3. 历史 H3 churn 的一次可复现分支定位为 Windows 已连接 TCP 设置 TCP_NODELAY 返回 WSAEINVAL（10022），随后关闭出口并上报 DIAL；已将该选项前置到 connect 前，20 轮完整 lifecycle 回归共 1,920 次 H3 连接通过，不重试业务 OPEN。保留原始失败和诊断日志；这一证据不覆盖全部平台、物理弱网或历史中其他关闭原因。
 4. Folio plain/repair 的 80 样本对照仍未达到预注册门槛；Quota 公平性和 bulk 退让需要受控长测。UI/进程开销降低不能证明线路吞吐领先或 WAN/抗检测收益，不改阈值、不提升默认 repair 优先级。
 
-这些是独立的环境和发布验收要求，不是本轮三轮实现任务中被省略的功能。
+这些仍是独立的环境和发布验收要求；本轮实现和回归通过不等于这些门槛全部通过。
