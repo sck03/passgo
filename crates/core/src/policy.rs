@@ -164,11 +164,17 @@ impl Policy {
     pub async fn tcp(self: &Arc<Self>, target: &Target) -> Result<EgressTcp> {
         for addr in self.resolve(target).await? {
             self.check(addr.ip())?;
+            let socket = if addr.is_ipv6() {
+                tokio::net::TcpSocket::new_v6()?
+            } else {
+                tokio::net::TcpSocket::new_v4()?
+            };
+            // Configure before connect: Windows can reject a post-connect
+            // TCP_NODELAY update with WSAEINVAL during rapid socket churn.
+            socket.set_nodelay(true)?;
             if let Ok(Ok(stream)) =
-                tokio::time::timeout(Duration::from_secs(3), tokio::net::TcpStream::connect(addr))
-                    .await
+                tokio::time::timeout(Duration::from_secs(3), socket.connect(addr)).await
             {
-                stream.set_nodelay(true)?;
                 self.check(addr.ip())?;
                 return Ok(EgressTcp {
                     socket: stream,

@@ -485,6 +485,27 @@ fn malformed_or_oversized_editor_requests_have_no_side_effects() {
 }
 
 #[test]
+fn daemon_replacement_preserves_one_fakeip_journal_and_cached_mappings() {
+    let path = fixture();
+    let text = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("[dns]", "[dns]\nfake_ip_store=\"restart-fakeip.db\"");
+    std::fs::write(&path, &text).unwrap();
+    let candidate = path.with_file_name("replacement.toml");
+    std::fs::write(&candidate, text).unwrap();
+    let credentials: passgo_core::client::TokenProvider = Arc::new(|_| Some("11".repeat(32)));
+    let original = Client::from_file_with_credentials(&path, credentials.clone()).unwrap();
+    let ip = original.fake_ip.allocate("cached.invalid", true).unwrap();
+    assert!(Client::from_file_with_credentials(&candidate, credentials).is_err());
+    let replacement = original.replacement_from_file(&candidate).unwrap();
+    assert!(Arc::ptr_eq(&original.fake_ip, &replacement.fake_ip));
+    drop(original);
+    assert_eq!(
+        replacement.fake_ip.reverse(ip).as_deref(),
+        Some("cached.invalid")
+    );
+}
+#[test]
 fn structured_nodes_urltest_first_profile_and_history_restore_are_transactional() {
     let path = fixture();
     let fresh = path.with_file_name("new.toml");

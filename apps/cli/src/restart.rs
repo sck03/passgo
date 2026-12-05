@@ -84,11 +84,14 @@ async fn execute(
     snapshot.reason = "RESTART_REQUESTED".into();
     Response::ok(snapshot)
 }
-async fn prepare(client: &Client, path: PathBuf) -> Result<Replacement, &'static str> {
+async fn prepare(client: &Arc<Client>, path: PathBuf) -> Result<Replacement, &'static str> {
     let old = client.config();
+    let previous = client.clone();
     tokio::task::spawn_blocking(move || {
         let path = path.canonicalize().map_err(|_| "INVALID_CONFIG_FILE")?;
-        let next = Client::from_file(&path).map_err(|_| "INVALID_OR_OWNED_CONFIG")?;
+        let next = previous
+            .replacement_from_file(&path)
+            .map_err(|_| "INVALID_OR_OWNED_CONFIG")?;
         let config = next.config();
         if config.tun.is_some() {
             return Err("RESTART_VIA_NETWORK_OWNER");

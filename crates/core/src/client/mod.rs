@@ -126,24 +126,44 @@ impl Client {
         credentials: TokenProvider,
     ) -> Result<Arc<Self>> {
         let (store, config) = crate::config::store::Store::open(path)?;
-        Self::build(config, credentials, Some(Arc::new(store)))
+        Self::build(config, credentials, Some(Arc::new(store)), None)
     }
     pub fn with_credentials(config: ClientConfig, credentials: TokenProvider) -> Result<Arc<Self>> {
-        Self::build(config, credentials, None)
+        Self::build(config, credentials, None, None)
+    }
+    /// Prepare a daemon replacement without opening the same persistent FakeIP journal twice.
+    /// The caller owns listener shutdown/startup; neither instance gains a second journal writer.
+    pub fn replacement_from_file(&self, path: &std::path::Path) -> Result<Arc<Self>> {
+        let (store, config) = crate::config::store::Store::open(path)?;
+        let old = self.config();
+        let same_store = old.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())
+            == config.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref());
+        Self::build(
+            config,
+            self.credentials.clone(),
+            Some(Arc::new(store)),
+            same_store.then(|| self.fake_ip.clone()),
+        )
     }
     fn build(
         mut config: ClientConfig,
         credentials: TokenProvider,
         store: Option<Arc<crate::config::store::Store>>,
+        shared_fake_ip: Option<Arc<crate::dns::FakeIp>>,
     ) -> Result<Arc<Self>> {
         config.routing.load(std::path::Path::new("."))?;
         config.routing.prepare(&config.rules, config.dns.as_ref())?;
         config.validate()?;
         config.validate_runtime(passgo_socket::managed())?;
         validate_secrets(&config, &credentials)?;
-        let fake_ip = match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
-            Some(path) => crate::dns::FakeIp::persistent(32768, path)?,
-            None => crate::dns::FakeIp::new(32768),
+        let fake_ip = match shared_fake_ip {
+            Some(shared) => shared,
+            None => Arc::new(
+                match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
+                    Some(path) => crate::dns::FakeIp::persistent(32768, path)?,
+                    None => crate::dns::FakeIp::new(32768),
+                },
+            ),
         };
         let (sequence, _) = watch::channel(1);
         let budget = Budget::new(config.upload_bytes_per_second);
@@ -179,7 +199,7 @@ impl Client {
             dns_cache: std::sync::Mutex::new(crate::dns::cache::Cache::default()),
             slots: Arc::new(Semaphore::new(32)),
             probe_slots: Semaphore::new(4),
-            fake_ip: Arc::new(fake_ip),
+            fake_ip,
             rule_updates: rules::UpdateState::default(),
             subscription_updates: rules::UpdateState::default(),
         }))

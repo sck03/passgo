@@ -10,7 +10,7 @@ def main():
     endpoint=(r'\\.\pipe\pg-restart-'+root.name) if os.name=='nt' else str(root/'control.sock')
     env=os.environ.copy();env['PASSGO_FIXTURE_TOKEN']='11'*32
     def config(name,listen):
-        path=root/(name+'.toml');path.write_text(f"listen=['127.0.0.1:{listen}']\ncontrol='{endpoint}'\n[[nodes]]\nname='fixture'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='PASSGO_FIXTURE_TOKEN'\n",encoding='utf-8');return path
+        path=root/(name+'.toml');path.write_text(f"listen=['127.0.0.1:{listen}']\ncontrol='{endpoint}'\n[dns]\nlisten='127.0.0.1:0'\ndirect_resolver='127.0.0.1:9'\nproxy_resolver='127.0.0.1:9'\nfake_ip_store='restart-fakeip.db'\n[[nodes]]\nname='fixture'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='PASSGO_FIXTURE_TOKEN'\n",encoding='utf-8');return path
     original=config('original',port());replacement=config('replacement',port())
     def call(*args,expected=None,check=True):
         command=[EXE,'control','--endpoint',endpoint]
@@ -21,6 +21,8 @@ def main():
     def wait(predicate):
         deadline=time.monotonic()+12
         while time.monotonic()<deadline:
+            if process.poll() is not None:
+                raise RuntimeError("daemon exited: "+(root/"daemon.log").read_text(encoding="utf-8"))
             try:
                 value=call('status')
                 if predicate(value):return value
@@ -41,7 +43,8 @@ def main():
             call('restart',bad,expected=after)
             restored=wait(lambda s:s['instance']==after['instance'] and s['running'])
             assert restored['generation']>after['generation']
-        report={'restart':True,'stale_instance_rejected':True,'listener_failure_rollback':True,'host_network_changed':False}
+        assert (root/'restart-fakeip.db').is_file()
+        report={'shared_fakeip_store':True,'restart':True,'stale_instance_rejected':True,'listener_failure_rollback':True,'host_network_changed':False}
         (ROOT/'.local/reports/refactor-restart.json').write_text(json.dumps(report,indent=2),encoding='utf-8');print(json.dumps(report))
     finally:
         process.terminate();process.wait(timeout=10);log.close()

@@ -48,14 +48,15 @@ class TunnelLifecycleTest {
         """.trimIndent()
         val bytes = profile.toByteArray()
         val preview = org.json.JSONObject(Native.importProfile(store.profile.path.toByteArray(), bytes, byteArrayOf(), byteArrayOf()).toString(Charsets.UTF_8))
-        val imported = org.json.JSONObject(Native.importProfile(store.profile.path.toByteArray(), bytes, preview.getString("revision").toByteArray(), preview.getString("candidate_sha256").toByteArray()).toString(Charsets.UTF_8))
-        assertTrue(imported.isNull("error"))
+        val importedProfile = org.json.JSONObject(Native.importProfile(store.profile.path.toByteArray(), bytes, preview.getString("revision").toByteArray(), preview.getString("candidate_sha256").toByteArray()).toString(Charsets.UTF_8))
+        assertTrue(importedProfile.isNull("error"))
         fun edit(action: JSONObject): JSONObject {
             val request = JSONObject().put("version", 1).put("action", action)
             return JSONObject(String(Native.profile(store.profile.path.toByteArray(), request.toString().toByteArray())))
         }
         val draft = edit(JSONObject().put("type", "inspect")).getJSONObject("profile")
-        assertFalse(draft.toString().contains("token_env"))
+        assertTrue(draft.toString().contains("token_env"))
+        assertFalse(draft.toString().contains("ab".repeat(32)))
         val fields = draft.getJSONArray("fields")
         val values = JSONObject()
         for (i in 0 until fields.length()) { val f = fields.getJSONObject(i); values.put(f.getString("key"), f.getString("value")) }

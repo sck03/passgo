@@ -121,6 +121,7 @@ struct Control {
 }
 struct App {
     page: Page,
+    scroll: i32,
     prefs: Preferences,
     traffic: Traffic,
     tx: mpsc::SyncSender<Work>,
@@ -189,6 +190,7 @@ pub fn run() {
         let prefs = Preferences::load(ephemeral || smoke);
         let mut app = Box::new(App {
             page: Page::Dashboard,
+            scroll: 0,
             traffic: Traffic::default(),
             theme: Theme::new(96, prefs.dark()),
             prefs,
@@ -215,7 +217,7 @@ pub fn run() {
             0,
             class.as_ptr(),
             wide("PassGo · 代理控制台").as_ptr(),
-            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
             work.left + (work.right - work.left - width) / 2,
             work.top + (work.bottom - work.top - height) / 2,
             width,
@@ -253,6 +255,8 @@ pub fn run() {
             if IsDialogMessageW(hwnd, &msg) == 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
+            } else if msg.message == WM_KEYDOWN {
+                app.reveal_focus(hwnd);
             }
         }
         if buffered {
@@ -325,6 +329,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                 app.command(hwnd, w & 0xffff, (w >> 16) as u32);
                 0
             }
+            WM_VSCROLL if l == 0 => {
+                app.scroll_command(hwnd, w as u32 & 0xffff);
+                0
+            }
+            WM_MOUSEWHEEL => {
+                app.scroll = app
+                    .scroll
+                    .saturating_sub(((w >> 16) as i16 as i32) / 120 * 40);
+                app.layout(hwnd);
+                0
+            }
             WM_SIZE => {
                 app.visibility(
                     hwnd,
@@ -340,20 +355,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             WM_GETMINMAXINFO => {
                 let info = &mut *(l as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(hwnd) as i32;
-                info.ptMinTrackSize.x = 640 * dpi / 96;
-                info.ptMinTrackSize.y = 544 * dpi / 96;
+                let work = layout::work_area(hwnd);
+                info.ptMinTrackSize.x = (640 * dpi / 96).min(work.right - work.left);
+                info.ptMinTrackSize.y = (544 * dpi / 96).min(work.bottom - work.top);
                 0
             }
             WM_DPICHANGED => {
                 let r = &*(l as *const RECT);
                 app.fonts(hwnd, (w & 0xffff) as u32);
+                let work = layout::work_area(hwnd);
+                let width = (r.right - r.left).min(work.right - work.left);
+                let height = (r.bottom - r.top).min(work.bottom - work.top);
                 SetWindowPos(
                     hwnd,
                     null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+                    r.left.clamp(work.left, work.right - width),
+                    r.top.clamp(work.top, work.bottom - height),
+                    width,
+                    height,
                     SWP_NOZORDER,
                 );
                 app.layout(hwnd);

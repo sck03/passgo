@@ -63,6 +63,21 @@ struct Layout {
     chart: Option<Area>,
 }
 impl Layout {
+    fn viewport(page: Page, tabs: bool, width: i32, height: i32, offset: i32) -> Self {
+        let mut layout = Self::new(page, tabs, width, height.max(540));
+        for (_, area) in &mut layout.items {
+            area.y -= offset;
+        }
+        for area in &mut layout.cards {
+            area.y -= offset;
+        }
+        if let Some(area) = &mut layout.chart {
+            area.y -= offset;
+        }
+        layout.rail.h = height;
+        layout
+    }
+
     fn put(&mut self, id: usize, x: i32, y: i32, w: i32, h: i32) {
         self.items.push((id, Area::new(x, y, w, h)));
     }
@@ -241,6 +256,7 @@ impl App {
             }
             let previous = self.page.tab(self.prefs.connections_tab);
             self.page = page;
+            self.scroll = 0;
             self.set(PAGE_TITLE, page.label());
             self.layout(h);
             if page == Page::Connections {
@@ -254,10 +270,73 @@ impl App {
             }
         }
     }
+    pub(super) unsafe fn scroll_command(&mut self, h: HWND, command: u32) {
+        unsafe {
+            let (_, height, _) = Self::size(h);
+            let mut info: SCROLLINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<SCROLLINFO>() as u32;
+            info.fMask = SIF_TRACKPOS;
+            GetScrollInfo(h, SB_VERT, &mut info);
+            self.scroll = match command as i32 {
+                SB_LINEUP => self.scroll - 40,
+                SB_LINEDOWN => self.scroll + 40,
+                SB_PAGEUP => self.scroll - (height - 80).max(40),
+                SB_PAGEDOWN => self.scroll + (height - 80).max(40),
+                SB_TOP => 0,
+                SB_BOTTOM => 540,
+                SB_THUMBTRACK | SB_THUMBPOSITION => info.nTrackPos,
+                _ => self.scroll,
+            };
+            self.layout(h);
+        }
+    }
+    pub(super) unsafe fn reveal_focus(&mut self, h: HWND) {
+        unsafe {
+            let focus = windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus();
+            if !self.controls.iter().any(|c| c.window == focus) {
+                return;
+            }
+            let mut rect: RECT = std::mem::zeroed();
+            GetWindowRect(focus, &mut rect);
+            let mut point = POINT { x: 0, y: rect.top };
+            ScreenToClient(h, &mut point);
+            let (_, height, dpi) = Self::size(h);
+            let top = point.y * 96 / dpi;
+            let bottom = top + (rect.bottom - rect.top) * 96 / dpi;
+            let delta = if top < 0 {
+                top - 4
+            } else if bottom > height {
+                bottom - height + 4
+            } else {
+                0
+            };
+            if delta != 0 {
+                self.scroll += delta;
+                self.layout(h);
+            }
+        }
+    }
     pub(super) unsafe fn layout(&mut self, h: HWND) {
         unsafe {
             let (w, height, dpi) = Self::size(h);
-            let layout = Layout::new(self.page, self.prefs.connections_tab, w, height);
+            self.scroll = self.scroll.clamp(0, (540 - height).max(0));
+            let info = SCROLLINFO {
+                cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
+                nMin: 0,
+                nMax: height.max(540) - 1,
+                nPage: height.max(1) as u32,
+                nPos: self.scroll,
+                ..std::mem::zeroed()
+            };
+            SetScrollInfo(h, SB_VERT, &info, 1);
+            let layout = Layout::viewport(
+                self.page,
+                self.prefs.connections_tab,
+                w,
+                height,
+                self.scroll,
+            );
             self.chart = layout.chart.map(|area| area.pixels(dpi));
             for c in &self.controls {
                 if !layout
@@ -313,7 +392,7 @@ impl App {
                     );
                 }
             }
-            InvalidateRect(h, null(), 0);
+            RedrawWindow(h, null(), null_mut(), RDW_INVALIDATE | RDW_ALLCHILDREN);
         }
     }
     pub(super) unsafe fn paint(&self, h: HWND) {
@@ -326,7 +405,13 @@ impl App {
                 if chart_only {
                     FillRect(dc, &ps.rcPaint, self.theme.brushes[1]);
                 } else {
-                    let l = Layout::new(self.page, self.prefs.connections_tab, w, height);
+                    let l = Layout::viewport(
+                        self.page,
+                        self.prefs.connections_tab,
+                        w,
+                        height,
+                        self.scroll,
+                    );
                     FillRect(dc, &ps.rcPaint, self.theme.brushes[0]);
                     FillRect(dc, &l.rail.pixels(dpi), self.theme.brushes[1]);
                     for area in l.cards {
