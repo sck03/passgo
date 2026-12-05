@@ -104,6 +104,7 @@ pub async fn run(
                 cfg.protocol_strategy = Strategy::Manual;
                 let response = client
                     .command(Command::Apply {
+                        expected_instance: client.snapshot().instance,
                         expected_generation: client.snapshot().generation,
                         configuration: toml::to_string(&cfg)?,
                     })

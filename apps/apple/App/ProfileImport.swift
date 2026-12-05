@@ -3,6 +3,9 @@ import UniformTypeIdentifiers
 
 struct ProfileImport: View {
     let active: Bool
+    @State private var history: [[String: Any]] = []
+    @State private var historyPreview: [String: Any] = [:]
+    @State private var restoring = false
     @State private var picking = false
     @State private var image = false
     @State private var camera = false
@@ -15,12 +18,26 @@ struct ProfileImport: View {
     @State private var preview: [String: Any] = [:]
     var body: some View {
         Group {
+            Button("配置历史与恢复（最多 8 份）") { historyAction(["type":"history"]) }.disabled(active || busy)
+            ForEach(history.indices, id: \.self) { index in
+                let id = history[index]["revision"] as? String ?? ""
+                Button("预览历史 " + String(id.prefix(12))) { historyAction(["type":"restore","revision":id]) }.disabled(active || busy)
+            }
             Button("导入 TOML 配置") { image = false; picking = true }.disabled(active || busy)
             Button("从 HTTPS URL 导入") { urlDialog = true }.disabled(active || busy)
             Button("摄像头扫码") { camera = true }.disabled(active || busy)
             Button("二维码图片") { image = true; picking = true }.disabled(active || busy)
             if busy { ProgressView() }
             if !status.isEmpty { Text(status).accessibilityLabel("导入状态：" + status) }
+        }
+        .sheet(isPresented: $restoring) {
+            Form {
+                Text("确认恢复历史配置").font(.headline)
+                Text((historyPreview["impact"] as? [String:Any])?["note"] as? String ?? "恢复后下次连接生效")
+                Text("凭据不随历史恢复。文件版本冲突或被核心使用时拒绝。")
+                Button("恢复") { historyAction(["type":"restore","revision":historyPreview["candidate_sha256"] ?? "","expected_revision":historyPreview["revision"] ?? ""]) }.disabled(active || busy)
+                Button("取消") { restoring=false }.disabled(busy)
+            }.padding().frame(minWidth:320,minHeight:300).interactiveDismissDisabled(busy)
         }
         .fileImporter(isPresented: $picking, allowedContentTypes: image ? [.image] : [.data]) { result in
             guard !active, !busy else { return }
@@ -48,11 +65,25 @@ struct ProfileImport: View {
                 Text("节点 \((preview["nodes"] as? [String])?.count ?? 0) · 路由规则 \(preview["rules"] as? Int ?? 0) · DNS 规则 \(preview["dns_rules"] as? Int ?? 0)")
                 Text("DNS \(preview["dns"] as? Bool ?? false) · TUN \(preview["tun"] as? Bool ?? false)")
                 Text("SHA-256：" + (preview["candidate_sha256"] as? String ?? "" )).textSelection(.enabled)
-                Text("确认后替换旧配置。凭据和 CA 文件需单独准备；保存成功不表示已连接。")
+                Text((preview["impact"] as? [String:Any])?["note"] as? String ?? "确认后替换旧配置")
+                Text("凭据和 CA 文件需单独准备；保存成功不表示已连接。")
                 Text(status)
                 Button("确认替换", role: .destructive) { commit() }.disabled(active || busy)
                 Button("取消") { confirming = false }.disabled(busy)
             }.padding().frame(minWidth: 320, minHeight: 400).interactiveDismissDisabled(busy)
+        }
+    }
+    private func historyAction(_ action: [String:Any]) {
+        guard !active, !busy else { return }; busy=true
+        Task {
+            do {
+                let result = try await Task.detached { try JSONSerialization.jsonObject(with: ProfileAPI.data(action)) as? [String:Any] ?? [:] }.value
+                if let error=result["error"] as? String { throw ProfileStore.failure(error) }
+                if action["type"] as? String == "history" { history=result["explanation"] as? [[String:Any]] ?? [] }
+                else if action["expected_revision"] == nil { historyPreview=result["explanation"] as? [String:Any] ?? [:];restoring=true }
+                else { restoring=false;history=[];status="历史配置已恢复，下次连接生效" }
+            } catch { status=error.localizedDescription }
+            busy=false
         }
     }
     private func prepare(_ read: @escaping () throws -> Data) {

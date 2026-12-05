@@ -1,5 +1,6 @@
 //! One paced, byte-charged scheduler shared by all protocols and address families.
 mod adaptive;
+mod metrics;
 use std::{
     collections::VecDeque,
     sync::{
@@ -121,6 +122,7 @@ impl Schedule {
 }
 
 pub struct Budget {
+    metrics: metrics::Metrics,
     rate: Arc<AtomicU64>,
     pub charged: Arc<AtomicU64>,
     changed: Arc<Notify>,
@@ -132,6 +134,7 @@ pub struct Budget {
 impl Budget {
     pub fn new(rate: u64) -> Arc<Self> {
         Arc::new(Self {
+            metrics: metrics::Metrics::default(),
             rate: Arc::new(AtomicU64::new(rate.max(1))),
             charged: Arc::new(AtomicU64::new(0)),
             changed: Arc::new(Notify::new()),

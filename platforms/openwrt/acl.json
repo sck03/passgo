@@ -1,1 +1,38 @@
-{"luci-app-passgo":{"description":"PassGo status and validated bounded control operations","read":{"ubus":{"passgo":["status","gateway","profile"]},"uci":["passgo"]},"write":{"ubus":{"passgo":["start","stop","apply","validate","confirm","save_gateway","preview_profile","save_profile","profile_editor","credentials","set","close_flow","update_rules","update_subscription"]}}}}
+{
+  "luci-app-passgo": {
+    "description": "PassGo status and validated bounded control operations",
+    "read": {
+      "ubus": {
+        "passgo": [
+          "status",
+          "gateway",
+          "profile",
+          "diagnostics"
+        ]
+      },
+      "uci": [
+        "passgo"
+      ]
+    },
+    "write": {
+      "ubus": {
+        "passgo": [
+          "start",
+          "stop",
+          "apply",
+          "validate",
+          "confirm",
+          "save_gateway",
+          "preview_profile",
+          "save_profile",
+          "profile_editor",
+          "credentials",
+          "set",
+          "close_flow",
+          "update_rules",
+          "update_subscription"
+        ]
+      }
+    }
+  }
+}

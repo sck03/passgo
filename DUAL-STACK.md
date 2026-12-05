@@ -1,6 +1,6 @@
 # PassGo：IPv4 / IPv6 双栈设计、界面文案与验收
 
-规范修订：2026-12-04。实现及测试证据见 [IMPLEMENTATION](docs/IMPLEMENTATION.md)，配置编辑契约见 [CONFIG-EDITOR](docs/CONFIG-EDITOR.md)，旧进度移至 [DESIGN-HISTORY](docs/DESIGN-HISTORY.md)。规范要求不代表已通过发布验收。
+规范修订：2026-12-05。实现及测试证据见 [IMPLEMENTATION](docs/IMPLEMENTATION.md)，配置编辑契约见 [CONFIG-EDITOR](docs/CONFIG-EDITOR.md)，旧进度移至 [DESIGN-HISTORY](docs/DESIGN-HISTORY.md)。规范要求不代表已通过发布验收。
 
 当前 Windows 回环测试覆盖三协议 × H2/H3 × 入站 IPv4/IPv6 × 出站 IPv4/IPv6 × TCP/UDP，共 48 个子场景。另测 H3 请求 ID 隔离、Folio 修复和 UDP 黑洞下的 TCP/H2 回退。监听显式设置 IPv6-only，避免不同系统的双栈默认值导致 IPv4/IPv6 通配地址争用同一端口。上述结果不是公网 IPv6、宿主 TUN 或移动平台通过证明；详细证据见[实现状态](docs/IMPLEMENTATION.md)。
 
@@ -99,3 +99,11 @@ v0.12 保持分族监听、严格地址族偏好和最终数值 IP 授权不变�
 ## 6. 编辑器与扫码的双栈边界
 
 规则编辑的 ip_version、IPv4/IPv6 CIDR、端口和 network 条件仅用于核心已获得的连接元数据；域名输入不会触发解释器自行解析。NOT 对未知地址族仍返回 unknown。DNS 条件禁止连接专用字段，A/AAAA 等查询类型在 DNS 规则级编辑。配置导入和离线预览不能充当公网 IPv6、泄漏、PMTU 或系统接管验收。所有失败关闭、最终数值地址授权以及两段地址族的展示要求继续生效。
+
+## 7. 运行约束、观测与接管状态（2026-12-05）
+
+托管网络下节点引导地址必须为数值 IPv4/IPv6；核心启动、热应用、订阅替换和网络计划生成都检查，配置域名不会绕回系统 DNS。普通本地入口允许域名节点。显式 direct_resolver 在托管与非托管模式一致生效，单个 UDP 业务使用准入时捕获的 DNS 配置，避免跨代解析。
+
+默认快照只记录节点名称、实际协商的承载/地址族和 native UDP/Folio repair/Anchor attach 能力，不输出完整目标或节点地址。观测超过五秒显示过期，配置/网络代数改变后显示未测量；H3 成功不能证明另一地址族、目标出口、PMTU 或宿主接管正常。
+
+`egress_managed` 只说明套接字隔离机制已设置。OpenWrt 依赖/恢复诊断分别报告工具可用性和管理器的拥有/回滚阶段；Windows/移动端同样不能用核心 running 推断实际路由、DNS 或防火墙已恢复。控制失败清除过时状态，通过只读快照核对，禁止以状态不明为由直连回退。

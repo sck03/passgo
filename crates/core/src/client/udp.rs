@@ -142,12 +142,13 @@ impl UdpTunnel {
     pub(super) async fn direct(
         target: Target,
         client: Arc<Client>,
+        state: super::ClientState,
         guard: FlowGuard,
         class: passgo_protocol::quota::Class,
     ) -> Result<Self> {
         let addr = tokio::time::timeout(
             Duration::from_secs(5),
-            crate::dns::direct::resolve(&target, client.config().dns.as_ref()),
+            crate::dns::direct::resolve(&target, state.config.dns.as_ref()),
         )
         .await
         .map_err(|_| Reject::Dns)??

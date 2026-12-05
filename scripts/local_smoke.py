@@ -4,6 +4,7 @@ All fixtures are under the project. No system proxy, routing or DNS changes.
 import argparse, hashlib, json, os, socket, struct, subprocess, threading, time, uuid
 from pathlib import Path
 from win32_smoke import verify as verify_native_ui
+from process_metrics import sample
 
 ROOT=Path(__file__).resolve().parents[1]
 EXE=ROOT/'target/release/passgo.exe'
@@ -67,6 +68,10 @@ token_env="PASSGO_TEST_TOKEN"
             if before.get('network_monitor_active'):break
             time.sleep(.1);before=control('status')
         assert before['network_monitor_active']
+        idle_before=sample(processes[1].pid);idle_started=time.monotonic()
+        time.sleep(2)
+        idle_after=sample(processes[1].pid)
+        metrics={'idle_seconds':time.monotonic()-idle_started,'idle_before':idle_before,'idle_after':idle_after}
         listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
         target=listener.getsockname()
         accepted=[]
@@ -86,10 +91,16 @@ token_env="PASSGO_TEST_TOKEN"
                 stream.sendall(payload)
                 assert exact(stream, len(payload)) == payload
             visual=verify_native_ui(GUI, ROOT, env, endpoint, control, traffic_burst if visible_ui else None)
-            for _ in range(32):stream.sendall(payload);assert exact(stream,len(payload))==payload
+            metrics['load_before']=sample(processes[1].pid);load_started=time.monotonic()
+            round_trips=[]
+            for _ in range(32):
+                started=time.perf_counter_ns();stream.sendall(payload);assert exact(stream,len(payload))==payload
+                round_trips.append(time.perf_counter_ns()-started)
+            metrics['load_seconds']=time.monotonic()-load_started;metrics['load_after']=sample(processes[1].pid)
+            round_trips.sort();metrics.update({'round_trip_samples':32,'payload_bytes_each':len(payload),'round_trip_p50_ns':round_trips[16],'round_trip_p95_ns':round_trips[30]})
             snapshot=control('status');assert snapshot['instance']==before['instance'];assert len(snapshot['flows'])==1
             control('select','quota','--strategy','manual')
-            current=control('status');assert current['protocol_order'][0]=='Quota';assert current['flows'][0]['protocol']=='Anchor'
+            current=control('status');assert current['protocol_order'][0]=='quota';assert current['flows'][0]['protocol']=='Anchor'
             limited=control('limit','2500000');assert limited['upload_bytes_per_second']==2500000
             assert limited['upload_bytes']>=current['upload_bytes'];assert limited['instance']==before['instance']
             assert control('family','ipv4-only')['node_family']=='ipv4-only'
@@ -112,8 +123,9 @@ token_env="PASSGO_TEST_TOKEN"
             time.sleep(.1)
         else:raise RuntimeError('restarted core did not become ready')
         assert restored['node_family']=='ipv4-only';assert restored['upload_bytes_per_second']==2500000
-        assert restored['protocol_order'][0]=='Quota';assert restored['adaptive_upload']
+        assert restored['protocol_order'][0]=='quota';assert restored['adaptive_upload']
         report={'passed':True,'checks':['SOCKS5/TCP echo','local IPC owner access','GUI process exits while original TCP remains','configuration generation and new-flow-only selection','shared live upload limit without resetting charged bytes','network change preserves established TCP','persistent family/protocol/rate/adaptive settings survive daemon restart','stop/start'],'project_local_fixtures':True}
+        report['resources']=metrics
         report['network_monitor_active']=before['network_monitor_active']
         report['native_ui']=['five pages','four-item sidebar and nested connections','theme switch','node/protocol URLTest refusal restores only the submitted group','unrelated drafts survive refusal and configuration changes','stale draft generation is rejected before persistence','fresh upload draft is confirmed','three confirmed outbound modes']
         if visual:report['visible_ui']=visual

@@ -201,6 +201,7 @@ async fn explicit_node_test_uses_one_path_and_keeps_group_selection() {
     let client = client(f.config(Protocol::Quota, Carrier::H2), &f.token, &probe);
     let initial = client.snapshot();
     let request = |generation, name: String, protocol: &str| Command::TestNode {
+        expected_instance: client.snapshot().instance,
         expected_generation: generation,
         name,
         protocol: protocol.into(),
@@ -414,11 +415,13 @@ async fn both_groups_reject_missing_url_atomically() {
     let old = client.snapshot();
     for command in [
         Command::SelectNode {
+            expected_instance: client.snapshot().instance,
             expected_generation: old.generation,
             name: old.nodes[0].clone(),
             strategy: "URLTest".into(),
         },
         Command::Select {
+            expected_instance: client.snapshot().instance,
             expected_generation: old.generation,
             protocol: "quota".into(),
             strategy: "url-test".into(),

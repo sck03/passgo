@@ -210,7 +210,7 @@ pub unsafe extern "C" fn pg_start(
         };
         let mtu = tun.mtu as usize;
         let Ok(settings) = serde_json::to_vec(&serde_json::json!({
-            "version": VERSION, "mtu": mtu,
+            "version": 1, "mtu": mtu,
             "ipv4": tun.ipv4.addr().to_string(), "ipv4_prefix": tun.ipv4.prefix_len(),
             "ipv6": ipv6.addr().to_string(), "ipv6_prefix": ipv6.prefix_len(),
             "dns4": dns4.to_string(), "dns6": dns6.to_string()
@@ -274,6 +274,7 @@ pub unsafe extern "C" fn pg_start(
             stop.cancel();
             let _ = c
                 .command(Command::Stop {
+                    expected_instance: c.snapshot().instance,
                     expected_generation: c.snapshot().generation,
                 })
                 .await;

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub mod rules;
 
+pub const VERSION: u16 = 1;
 pub const MAX_MESSAGE: usize = 65536;
 
 #[derive(Deserialize, Serialize)]
@@ -16,6 +17,11 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Inspect {},
+    History {},
+    Restore {
+        revision: String,
+        expected_revision: Option<String>,
+    },
     Save {
         revision: String,
         values: BTreeMap<String, String>,

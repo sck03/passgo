@@ -71,6 +71,7 @@ async fn saved_settings_survive_restart_and_file_is_exclusively_owned() {
     assert!(
         client
             .command(Command::Family {
+                expected_instance: client.snapshot().instance,
                 expected_generation: 1,
                 family: "ipv6-only".into()
             })
@@ -81,6 +82,7 @@ async fn saved_settings_survive_restart_and_file_is_exclusively_owned() {
     assert!(
         client
             .command(Command::UploadLimit {
+                expected_instance: client.snapshot().instance,
                 expected_generation: 2,
                 bytes_per_second: 12345
             })
@@ -109,6 +111,7 @@ async fn disk_conflict_and_write_failure_preserve_live_state_until_explicit_relo
     let before = client.snapshot();
     let failed = client
         .command(Command::UploadLimit {
+            expected_instance: client.snapshot().instance,
             expected_generation: 1,
             bytes_per_second: 8765,
         })
@@ -125,6 +128,7 @@ async fn disk_conflict_and_write_failure_preserve_live_state_until_explicit_relo
     );
     let reloaded = client
         .command(Command::ApplyFile {
+            expected_instance: client.snapshot().instance,
             expected_generation: 1,
             path: path.to_string_lossy().into_owned(),
         })
@@ -135,6 +139,7 @@ async fn disk_conflict_and_write_failure_preserve_live_state_until_explicit_relo
     std::fs::rename(&path, &moved).unwrap();
     let failed = client
         .command(Command::Family {
+            expected_instance: client.snapshot().instance,
             expected_generation: 2,
             family: "ipv4-only".into(),
         })
@@ -152,6 +157,7 @@ async fn platform_notification_and_saved_edit_keep_independent_revisions() {
     let (changed, edited) = tokio::join!(
         client.network_changed(),
         client.command(Command::Family {
+            expected_instance: client.snapshot().instance,
             expected_generation: 1,
             family: "ipv6-only".into()
         })
@@ -170,10 +176,12 @@ async fn simultaneous_changes_cannot_overwrite_a_newer_saved_generation() {
     let client = open(&path);
     let (a, b) = tokio::join!(
         client.command(Command::UploadLimit {
+            expected_instance: client.snapshot().instance,
             expected_generation: 1,
             bytes_per_second: 12000
         }),
         client.command(Command::UploadLimit {
+            expected_instance: client.snapshot().instance,
             expected_generation: 1,
             bytes_per_second: 24000
         }),
@@ -192,6 +200,7 @@ async fn oversized_configuration_and_relative_import_are_bounded_and_preserved()
     let client = open(&path);
     let response = client
         .command(Command::Apply {
+            expected_instance: client.snapshot().instance,
             expected_generation: 1,
             configuration: " ".repeat(1024 * 1024 + 1),
         })
@@ -228,6 +237,7 @@ async fn invalid_nested_rules_preserve_disk_generation_and_live_routing() {
         );
         let result = client
             .command(Command::Apply {
+                expected_instance: client.snapshot().instance,
                 expected_generation: 1,
                 configuration,
             })
@@ -243,6 +253,7 @@ async fn invalid_nested_rules_preserve_disk_generation_and_live_routing() {
     assert!(
         client
             .command(Command::Apply {
+                expected_instance: client.snapshot().instance,
                 expected_generation: 1,
                 configuration
             })

@@ -1,9 +1,73 @@
 {
-  "admin/services/passgo": {"title":"PassGo","order":60,"action":{"type":"firstchild"},"depends":{"acl":["luci-app-passgo"],"uci":{"passgo":true}}},
-  "admin/services/passgo/overview": {"title":"运行概览","order":10,"action":{"type":"view","path":"passgo/overview"}},
-  "admin/services/passgo/gateway": {"title":"网关与设备","order":20,"action":{"type":"view","path":"passgo/gateway"}},
-  "admin/services/passgo/proxies": {"title":"代理策略","order":30,"action":{"type":"view","path":"passgo/proxies"}},
-  "admin/services/passgo/profiles": {"title":"核心配置","order":40,"action":{"type":"view","path":"passgo/profiles"}},
-  "admin/services/passgo/rules": {"title":"规则与 DNS / TUN","order":45,"action":{"type":"view","path":"passgo/rules"}},
-  "admin/services/passgo/connections": {"title":"连接与诊断","order":50,"action":{"type":"view","path":"passgo/connections"}}
+  "admin/services/passgo": {
+    "title": "PassGo",
+    "order": 60,
+    "action": {
+      "type": "firstchild"
+    },
+    "depends": {
+      "acl": [
+        "luci-app-passgo"
+      ],
+      "uci": {
+        "passgo": true
+      }
+    }
+  },
+  "admin/services/passgo/overview": {
+    "title": "运行概览",
+    "order": 10,
+    "action": {
+      "type": "view",
+      "path": "passgo/overview"
+    }
+  },
+  "admin/services/passgo/gateway": {
+    "title": "网关与设备",
+    "order": 20,
+    "action": {
+      "type": "view",
+      "path": "passgo/gateway"
+    }
+  },
+  "admin/services/passgo/proxies": {
+    "title": "代理策略",
+    "order": 30,
+    "action": {
+      "type": "view",
+      "path": "passgo/proxies"
+    }
+  },
+  "admin/services/passgo/profiles": {
+    "title": "核心配置",
+    "order": 40,
+    "action": {
+      "type": "view",
+      "path": "passgo/profiles"
+    }
+  },
+  "admin/services/passgo/rules": {
+    "title": "规则与 DNS / TUN",
+    "order": 45,
+    "action": {
+      "type": "view",
+      "path": "passgo/rules"
+    }
+  },
+  "admin/services/passgo/connections": {
+    "title": "连接与诊断",
+    "order": 50,
+    "action": {
+      "type": "view",
+      "path": "passgo/connections"
+    }
+  },
+  "admin/services/passgo/editor": {
+    "title": "节点与网络配置",
+    "order": 45,
+    "action": {
+      "type": "view",
+      "path": "passgo/editor"
+    }
+  }
 }

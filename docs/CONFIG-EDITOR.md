@@ -1,13 +1,13 @@
 # 配置编辑与导入契约
 
-修订日期：2026-12-04。本文描述实现行为，测试结果和设备验收见 IMPLEMENTATION.md。
+修订日期：2026-12-05。本文描述实现行为，测试结果和设备验收见 IMPLEMENTATION.md。
 
 ## 模块与所有权
 
 - control/profile：v1 消息、字段与规则树草稿，纯数据操作，无运行时、磁盘和匹配器。
 - core/config：完整 TOML 解释、规则准备、事务、离线解释；store 统一 daemon/离线编辑/整份导入的文件锁、修订检查、同目录临时文件、同步和原子替换。
 - platform：C ABI 的有界调用、离线二维码识别及用户触发的 HTTPS 下载。已有核心时复用其 runtime；未启动核心时引导下载使用短生命周期单线程执行器，不创建代理后端或监听器。
-- 各端：原生控件、短期草稿、用户确认和生命周期。Windows 通过 edit-profile 子进程；移动端通过 pg_profile/pg_import_profile；LuCI 通过固定路径、受 ACL 限制的 ubus 转发。UI 不读取凭据来构造规则，也不实现 TOML 匹配。
+- 各端：原生控件、短期草稿、用户确认和生命周期。Windows 的纯 draft 操作直接调用共享 control/profile 逻辑，文件读取、完整校验及保存通过 edit-profile 子进程；移动端通过 pg_profile/pg_import_profile；LuCI 通过固定路径、受 ACL 限制的 ubus 转发。UI 不读取凭据来构造规则，也不实现 TOML 匹配。
 
 ## 资源与交互边界
 
@@ -40,10 +40,20 @@ Windows 的布尔字段使用原生复选框。条件列表、字段和结构操
 
 整份导入：preview 返回目标 revision（不存在时为 absent）和候选 SHA-256；commit 同时核对二者，在同一所有权锁下重新验证并替换。拒绝 symlink/非普通目标及锁文件，临时文件失败即回收。原配置损坏但大小有界时可通过该流程恢复。正文、URL、凭据不进入默认状态快照或跟踪文件。
 
-字段保存、规则保存必须使用最初读取的 revision。活动配置由 daemon/Network Extension 独占；离线保存不能绕过。Windows 首次修改另存新文件，后续修改仍校验副本 revision，回到主界面显式应用。移动端和路由器停止服务后原位保存。关闭 DNS/TUN 需要 confirm_remove，明确告知会删除整段及规则；凭据、证书文件、规则包、持久 FakeIP 数据不随之清除。监听/TUN 变更仍遵守核心的重启要求。
+字段保存、规则保存必须使用最初读取的 revision。活动配置由 daemon/Network Extension 独占；离线保存不能绕过。Windows 首次修改另存新文件，后续修改仍校验副本 revision，回到主界面显式应用。移动端和路由器停止服务后原位保存。关闭 DNS/TUN/URLTest 需要 confirm_remove，明确告知会删除整段及规则；凭据、证书文件、规则包、持久 FakeIP 数据不随之清除。监听/TUN 变更仍遵守核心的重启要求。
 
 ## 参考与取舍
 
 参考 sing-box 的逻辑规则和独立 DNS 配置、Mihomo 的 AND/OR/NOT 与两层策略选择，以及现有客户端的分组编辑、预览确认；复用本项目的三值语义和单一核心，不引入第三方匹配器或另一份代理后端。OpenWrt 继续使用已实现的 UCI/ubus/procd、设备范围、IPv6 策略、90 秒确认/回滚和管理入口，不新增冲突的系统路由管理器。
 
 一手资料：sing-box `https://sing-box.sagernet.org/configuration/route/rule/`、Mihomo `https://wiki.metacubex.one/config/rules/`、CameraX `https://developer.android.com/media/camera/camerax/analyze`、AVFoundation `https://developer.apple.com/documentation/avfoundation/avcapturemetadataoutput`。这些是设计参考，不表示支持其全部协议/字段，也不是性能领先证明。
+
+## 结构化节点、影响预览与历史（2026-12-05）
+
+schema 增加 URLTest 的开关/URL/间隔/容差，以及最多 16 个节点的 name/host/port/server_name/token_env/ca_file。已有节点和一个可选新节点共用字段契约，保存重新验证名称引用、端口、域名、CA 与完整配置。打开不存在的路径只生成内存模板（revision=absent），保存成功前不写盘、不创建监听、不启动核心。离线界面可看到所选文件中的地址及凭据引用名；真实令牌只保存在环境变量/平台密钥存储，不出现在 schema、历史列表或默认快照。
+
+导入预览返回影响说明：即时/新连接生效、监听重启、TUN/控制端点/持久 FakeIP 变化及接管复核。说明不代表系统操作已完成。历史目录 `<profile>.passgo-history` 最多 8 份既有 TOML 修订；列表仅摘要及大小。历史内容保留为私有本地文件（Unix 目录 0700/文件 0600；Windows 继承同目录权限），可能包含配置中的私有地址/URL，应按配置保护，不能上传诊断日志。
+
+写入在同一配置所有权锁下使用固定临时槽、同步后改名；下次保存可回收验证过的中断临时文件，拒绝符号链接/reparse point、越界名称、超限文件和摘要不匹配。恢复先预览，确认时核对当前 revision 并再次完整校验；活动文件仍拒绝离线恢复。历史不复制凭据库、CA 文件、规则数据或 FakeIP 库，因此不保证仅凭 TOML 能恢复外部依赖。Windows 另存新副本时原文件本身仍是回退来源。
+
+在线命令使用 control v2 的 instance+generation，离线编辑保持 profile v1 的内容 revision；两类版本不能互换。LuCI 的 UCI 保存也校验页面文件摘要，但对不遵守同一锁的外部写入者不声称完整事务隔离。

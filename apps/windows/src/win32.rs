@@ -1,7 +1,10 @@
 //! Native controls own editing, focus, keyboard navigation and accessibility.
 //! The UI only renders confirmed control snapshots; proxy state lives in the daemon.
 mod connections;
+mod diagnostics;
 mod forms;
+mod history;
+mod layout;
 mod network_editor;
 mod pages;
 mod preferences;
@@ -132,6 +135,7 @@ struct App {
     pending: bool,
     forms: forms::Forms,
     visible: bool,
+    visibility: std::sync::Arc<std::sync::atomic::AtomicBool>,
     smoke: bool,
 }
 fn wide(s: &str) -> Vec<u16> {
@@ -199,6 +203,7 @@ pub fn run() {
             pending: false,
             forms: forms::Forms::default(),
             visible: true,
+            visibility: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
             smoke,
         });
         let dpi = GetDpiForSystem() as i32;
@@ -227,7 +232,13 @@ pub fn run() {
             app.remember_profile(&config);
         }
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, small_icon as isize);
-        worker::start(endpoint, hwnd as usize, commands, results);
+        worker::start(
+            endpoint,
+            hwnd as usize,
+            commands,
+            results,
+            app.visibility.clone(),
+        );
         let buffered = BufferedPaintInit() >= 0;
         ShowWindow(
             hwnd,
@@ -515,7 +526,12 @@ impl App {
                 (PROTOCOL_CURRENT, "等待配置", 0, true),
                 (PROBE_RESULT, "选择节点和协议后可测试响应延迟", 1, true),
                 (CONFIG_LABEL, "本地配置", 2, false),
-                (CONFIG_HINT, "选择 TOML 文件并应用到后台核心", 0, true),
+                (
+                    CONFIG_HINT,
+                    "选择配置并应用；节点/路由影响新连接，限额即时生效，监听变化需重启",
+                    0,
+                    true,
+                ),
                 (TEMPLATE_LABEL, "规则模板", 2, false),
                 (RULE_NOTE, "等待规则状态", 1, true),
                 (NETWORK_LABEL, "网络与带宽", 2, false),
@@ -548,7 +564,7 @@ impl App {
             self.button(h, TOGGLE_THEME, self.prefs.theme_label());
             self.combo(h, FAMILY, &["自动", "仅 IPv4", "仅 IPv6"]);
             self.button(h, APPLY_FAMILY, "应用地址族");
-            self.button(h, ADVANCED, "高级 DNS / TUN 编辑");
+            self.button(h, ADVANCED, "节点与网络配置");
             self.add(
                 h,
                 PATH,
@@ -709,7 +725,9 @@ impl App {
                 unsafe { InvalidateRect(h, rect, 0) };
             }
             self.visible = visible;
-            let _ = self.tx.try_send(Work::Visible(visible));
+            self.visibility
+                .store(visible, std::sync::atomic::Ordering::Release);
+            let _ = self.tx.try_send(Work::Wake);
         }
     }
     unsafe fn fonts(&mut self, h: HWND, dpi: u32) {
@@ -1003,12 +1021,23 @@ impl App {
                     }
                 }
                 Ok(response) => {
+                    if response.error.as_deref() == Some("LISTENER_RESTART_REQUIRED")
+                        && self.snapshot.as_ref().is_some_and(|s| !s.egress_managed && !s.tun_configured)
+                        && MessageBoxW(h,wide("监听配置需要重启后台核心。现有连接会断开，配置校验或启动失败时恢复旧配置。是否继续？").as_ptr(),wide("确认重启核心").as_ptr(),MB_YESNO|MB_ICONWARNING)==IDYES {
+                        let s=self.snapshot.as_ref().expect("snapshot");
+                        if self.tx.try_send(Work::Control(Command::RestartFile{expected_instance:s.instance.clone(),expected_generation:s.generation,path:text(self.h(PATH))})).is_ok(){self.pending=true;self.enable();}
+                        return;
+                    }
                     if reply.operation
                         && let Some(s) = self.snapshot.clone()
                     {
                         self.show_form(&s);
                     }
                     let error = match response.error.as_deref().unwrap_or("RESPONSE") {
+                        "INSTANCE_CONFLICT" => "后台核心已重启，请刷新后核对操作",
+                        "RESTART_VIA_NETWORK_OWNER" => {
+                            "此配置需要网络管理器恢复并重启接管，请使用网关或宿主接管工具"
+                        }
                         "CONFLICT" => "配置已被其他界面修改，请刷新后重试",
                         "CONFIG_FILE_CONFLICT" => "配置文件已被外部编辑，请重新导入后再修改",
                         "CONFIG_SAVE_FAILED" => {
@@ -1148,7 +1177,17 @@ impl App {
                 }
                 ADVANCED => {
                     self.navigate(h, Page::Profiles);
-                    if let Some(path) = profiles::choose_file(h, "TOML 配置\0*.toml\0\0", false)
+                    let choice = MessageBoxW(
+                        h,
+                        wide("编辑现有配置请选择“是”；从表单新建配置请选择“否”。").as_ptr(),
+                        wide("节点与网络配置").as_ptr(),
+                        MB_YESNOCANCEL,
+                    );
+                    if choice == IDCANCEL {
+                        return;
+                    }
+                    if let Some(path) =
+                        profiles::choose_file(h, "TOML 配置\0*.toml\0\0", choice == IDNO)
                         && let Some(saved) = network_editor::show(h, path)
                     {
                         self.set(PATH, &saved.to_string_lossy());
@@ -1246,17 +1285,11 @@ impl App {
                     return;
                 }
                 DIAGNOSTICS => {
-                    let content = self.snapshot.as_ref().map(|s| {
-                        let events = s.events.iter().rev().take(8)
-                            .map(|e| format!("#{} {:?} {}", e.id, e.flow_id, e.reason))
-                            .collect::<Vec<_>>().join("\n");
-                        format!("核心状态：{}\n配置版本：{} · 网络代数：{}\n系统换网通知：{}\n配置持久保存：{}\n活动连接：{}\n应用读入上传：{:.2} MiB\n已交付下载：{:.2} MiB\n预算记账：{:.2} MiB\n上行上限：{:.3} Mbit/s · 大流上限：{:.3} Mbit/s\n自适应退让：{}\n\n{}\n\n最近事件（原因码）：\n{}\n\n上传读入/预算不代表目标已收到或 WAN 实际字节。系统接管：当前界面不自动修改系统代理、路由或 DNS。",
-                            s.status,s.generation,s.network_generation,if s.network_monitor_active { "监听中" } else { "未启用" },
-                            if s.persistent_configuration { "是" } else { "否" },s.flows.len(),
-                            s.application_upload_bytes as f64/1048576.0,s.application_download_bytes as f64/1048576.0,
-                            s.upload_bytes as f64/1048576.0,s.upload_bytes_per_second as f64/125000.0,
-                            s.bulk_bytes_per_second as f64/125000.0,if s.adaptive_upload { "已开启" } else { "关闭" },s.reason,events)
-                    }).unwrap_or_else(|| "状态未知：未取得后台核心快照。\n\n请选择有效配置，并确认 passgo.exe 与本界面位于同一目录。".into());
+                    let content = self
+                        .snapshot
+                        .as_ref()
+                        .map(diagnostics::describe)
+                        .unwrap_or_else(|| "核心状态未知，请刷新。".into());
                     MessageBoxW(
                         h,
                         wide(&content).as_ptr(),
@@ -1278,8 +1311,10 @@ impl App {
             } else {
                 let Some(s) = &self.snapshot else { return };
                 let expected_generation = self.forms.generation(id, s.generation);
+                let expected_instance = s.instance.clone();
                 let command = match id {
                     MODE_RULE | MODE_GLOBAL | MODE_DIRECT => Command::OutboundMode {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                         mode: match id {
                             MODE_GLOBAL => "global",
@@ -1289,12 +1324,14 @@ impl App {
                         .into(),
                     },
                     TEST_NODE => Command::TestNode {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                         name: text(self.h(NODES)),
                         protocol: ["anchor", "quota", "folio"][selection(self.h(PROTOCOL)).min(2)]
                             .into(),
                     },
                     ADAPTIVE => Command::AdaptiveUpload {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                         enabled: !s.adaptive_upload,
                     },
@@ -1313,6 +1350,7 @@ impl App {
                             return;
                         };
                         Command::CloseFlow {
+                            expected_instance: expected_instance.clone(),
                             expected_generation,
                             flow_id: flow.id,
                         }
@@ -1330,34 +1368,41 @@ impl App {
                             return;
                         };
                         Command::UploadLimit {
+                            expected_instance: expected_instance.clone(),
                             expected_generation,
                             bytes_per_second: (rate * 125_000.0).round() as u64,
                         }
                     }
                     APPLY_FAMILY => Command::Family {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                         family: ["auto", "ipv4-only", "ipv6-only"]
                             [selection(self.h(FAMILY)).min(2)]
                         .into(),
                     },
                     UPDATE_RULES => Command::UpdateRules {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                     },
                     UPDATE_SUBSCRIPTION => Command::UpdateSubscription {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                     },
                     CONNECT => {
                         if s.running {
                             Command::Stop {
+                                expected_instance: expected_instance.clone(),
                                 expected_generation,
                             }
                         } else {
                             Command::Start {
+                                expected_instance: expected_instance.clone(),
                                 expected_generation,
                             }
                         }
                     }
                     APPLY => Command::ApplyFile {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                         path: text(self.h(PATH)),
                     },
@@ -1370,12 +1415,14 @@ impl App {
                         };
                         if id == NODE {
                             Command::SelectNode {
+                                expected_instance: expected_instance.clone(),
                                 expected_generation,
                                 name: text(self.h(NODES)),
                                 strategy: strategy.key().into(),
                             }
                         } else {
                             Command::Select {
+                                expected_instance: expected_instance.clone(),
                                 expected_generation,
                                 protocol: ["anchor", "quota", "folio"]
                                     [selection(self.h(PROTOCOL)).min(2)]
@@ -1385,6 +1432,7 @@ impl App {
                         }
                     }
                     PROFILE => Command::Routing {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                         profile: ["balanced", "proxy-all", "bypass-cn"]
                             [selection(self.h(PROFILES)).min(2)]

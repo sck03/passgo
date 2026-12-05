@@ -8,13 +8,22 @@ ENDPOINT=/var/run/passgo/control.sock
 STATE=/var/run/passgo-owned
 reply() { json_init; json_add_boolean ok "$1"; json_add_string code "${2:-}"; json_dump; }
 control() { "$CORE" control --endpoint "$ENDPOINT" "$@" 2>/dev/null; }
+precondition() {
+    json_get_var expected_instance instance; json_get_var expected_generation generation
+    [ "${#expected_instance}" = 32 ] && printf '%s' "$expected_instance" | grep -Eq '^[a-f0-9]{32}$' || exit 1
+    case "$expected_generation" in ''|*[!0-9]*) exit 1 ;; esac
+    [ "${#expected_generation}" -le 20 ] || exit 1
+}
+mutate() {
+    "$CORE" control --endpoint "$ENDPOINT" --expected-instance "$expected_instance" --expected-generation "$expected_generation" "$@" 2>/dev/null || reply 0 CONTROL_CONFLICT_OR_FAILED
+}
 load_input() {
     input=$(head -c 65537)
     [ "${#input}" -le 65536 ] || exit 1
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"gateway":{},"save_gateway":{"text":"","apply":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":""},"close_flow":{"id":""},"update_rules":{},"update_subscription":{}}' ;;
+list) echo '{"status":{},"diagnostics":{},"gateway":{},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status)
@@ -29,7 +38,20 @@ call)
         json_add_boolean credentials "$([ -f /etc/passgo/environment ] && echo 1 || echo 0)"
         gateway=$(json_dump)
         printf '{"core":%s,"gateway":%s}\n' "$core" "$gateway" ;;
-    gateway) ubus call uci get '{"config":"passgo"}' ;;
+    diagnostics)
+        json_init; json_add_boolean ok 1; json_add_object dependencies
+        for tool in ip nft flock ubus uci python3 sha256sum; do json_add_boolean "$tool" "$(command -v "$tool" >/dev/null 2>&1 && echo 1 || echo 0)"; done
+        json_close_object
+        json_add_string phase "$(cat "$STATE/phase" 2>/dev/null || echo stopped)"
+        json_add_boolean rollback_pending "$([ -f "$STATE/deadline" ] && [ ! -f "$STATE/confirmed" ] && echo 1 || echo 0)"
+        json_add_boolean journal_present "$([ -d "$STATE" ] && echo 1 || echo 0)"
+        json_add_string capture_scope '仅接管选定接口及设备；不替换现有 SQM，不据配置推断双栈接管成功'
+        json_dump ;;
+    gateway)
+        revision=$(sha256sum /etc/config/passgo | cut -d ' ' -f1)
+        value=$(ubus call uci get '{"config":"passgo"}')
+        [ "$revision" = "$(sha256sum /etc/config/passgo | cut -d ' ' -f1)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
+        json_load "$value"; json_add_string revision "$revision"; json_dump ;;
     profile)
         value=$(head -c 65537 /etc/passgo/client.toml 2>/dev/null || true)
         [ "${#value}" -le 65536 ] || exit 1
@@ -39,7 +61,8 @@ call)
         flock -n 8 || { reply 0 BUSY; exit 0; }
         case "$2" in
         save_gateway)
-            load_input; json_get_var value text; json_get_var apply apply
+            load_input; json_get_var value text; json_get_var apply apply; json_get_var revision revision
+            [ "$revision" = "$(sha256sum /etc/config/passgo | cut -d ' ' -f1)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
             case "$apply" in true|false) ;; *) exit 1 ;; esac
             tmp=$(mktemp -d /var/run/passgo-edit.XXXXXX)
             trap 'rm -f "$tmp/settings.json" "$tmp/network.json" "$tmp/passgo" "$tmp/.uci/passgo"; rmdir "$tmp/.uci" "$tmp" 2>/dev/null || true' EXIT
@@ -64,6 +87,7 @@ call)
             done
             if [ "$apply" = true ]; then uci -c "$tmp" -t "$tmp/.uci" set passgo.main.enabled=1; fi
             uci -c "$tmp" -t "$tmp/.uci" commit passgo
+            [ "$revision" = "$(sha256sum /etc/config/passgo | cut -d ' ' -f1)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
             cp "$tmp/passgo" /etc/config/passgo.new; mv /etc/config/passgo.new /etc/config/passgo
             if [ "$apply" = true ]; then /etc/init.d/passgo restart >/dev/null 2>&1; fi
             reply 1 ;;
@@ -114,24 +138,24 @@ call)
             done
             mv /etc/passgo/environment.new /etc/passgo/environment; reply 1 ;;
         set)
-            load_input; json_get_var kind kind; json_get_var value value
+            load_input; precondition; json_get_var kind kind; json_get_var value value
             json_get_var strategy strategy || strategy=''
-            case "$strategy" in ''|selector|fallback|urltest|auto) ;; *) exit 1 ;; esac
+            case "$strategy" in ''|manual|selector|fallback|urltest|auto) ;; *) exit 1 ;; esac
             strategy=${strategy:-selector}
             case "$kind" in
-            protocol) case "$value" in anchor|quota|folio) control select "$value" --strategy "$strategy" ;; *) exit 1 ;; esac ;;
-            node) [ "${#value}" -le 128 ] && [ -n "$value" ] && control select-node --strategy "$strategy" -- "$value" ;;
-            family) case "$value" in auto|ipv4-only|ipv6-only) control family "$value" ;; *) exit 1 ;; esac ;;
-            mode) case "$value" in rule|global|direct) control mode "$value" ;; *) exit 1 ;; esac ;;
-            limit) case "$value" in ''|*[!0-9]*) exit 1 ;; esac; [ "${#value}" -le 10 ] && control limit "$value" ;;
-            adaptive) case "$value" in true|false) control adaptive "$value" ;; *) exit 1 ;; esac ;;
+            protocol) case "$value" in anchor|quota|folio) mutate select "$value" --strategy "$strategy" ;; *) exit 1 ;; esac ;;
+            node) [ "${#value}" -le 128 ] && [ -n "$value" ] && mutate select-node --strategy "$strategy" -- "$value" ;;
+            family) case "$value" in auto|ipv4-only|ipv6-only) mutate family "$value" ;; *) exit 1 ;; esac ;;
+            mode) case "$value" in rule|global|direct) mutate mode "$value" ;; *) exit 1 ;; esac ;;
+            limit) case "$value" in ''|*[!0-9]*) exit 1 ;; esac; [ "${#value}" -le 10 ] && mutate limit "$value" ;;
+            adaptive) case "$value" in true|false) mutate adaptive "$value" ;; *) exit 1 ;; esac ;;
             *) exit 1 ;; esac ;;
         close_flow)
-            load_input; json_get_var id id
+            load_input; precondition; json_get_var id id
             case "$id" in ''|*[!0-9]*) exit 1 ;; esac
-            [ "${#id}" -le 20 ] && control close-flow "$id" ;;
-        update_rules) control update-rules ;;
-        update_subscription) control update-subscription ;;
+            [ "${#id}" -le 20 ] && mutate close-flow "$id" ;;
+        update_rules) load_input; precondition; mutate update-rules ;;
+        update_subscription) load_input; precondition; mutate update-subscription ;;
         *) exit 1 ;;
         esac ;;
     esac ;;

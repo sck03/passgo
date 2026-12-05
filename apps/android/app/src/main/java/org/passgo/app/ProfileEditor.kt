@@ -7,6 +7,9 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
@@ -20,17 +23,17 @@ import java.security.MessageDigest
 /** The UI renders the shared editor schema. No TOML parser or routing logic lives here. */
 @Composable
 internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    var visible by remember { mutableStateOf(false) }
-    var profile by remember { mutableStateOf<JSONObject?>(null) }
-    val values = remember { mutableStateMapOf<String, String>() }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("") }
-    var node by remember { mutableStateOf("") }
-    var certificate by remember { mutableStateOf<ByteArray?>(null) }
-    var removing by remember { mutableStateOf("") }
-    var removeSections by remember { mutableStateOf<List<String>>(emptyList()) }
+    val context = LocalContext.current.applicationContext
+    val session = viewModel<NetworkEditorState>(); val scope = session.viewModelScope
+    var visible by session.visible
+    var profile by session.profile
+    val values = session.values
+    var busy by session.busy
+    var status by session.status
+    var node by session.node
+    var certificate by session.certificate
+    var removing by session.removing
+    var removeSections by session.removeSections
     fun request(action: JSONObject) {
         if (busy || !enabled) return
         busy = true
@@ -61,7 +64,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         }
     }
     Button(onClick = { visible = true; request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) {
-        Text("高级 DNS / TUN 与私有 CA")
+        Text("节点、网络配置与私有 CA")
     }
     if (visible) Dialog(onDismissRequest = { if (!busy) visible = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -103,7 +106,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
                         val original = profile!!.getJSONArray("fields")
-                        val sections = listOf("dns", "tun").filter { section ->
+                        val sections = listOf("dns", "tun", "url_test").filter { section ->
                             val key = "$section.enabled"
                             values[key] == "false" && (0 until original.length()).any { val f=original.getJSONObject(it); f.getString("key")==key && f.getString("value")=="true" }
                         }
@@ -134,4 +137,17 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
             request(JSONObject().put("type", "clear_ca").put("revision", profile!!.getString("revision")).put("node", name))
         }, enabled = enabled && !busy) { Text("确认移除关联") } },
         dismissButton = { TextButton(onClick = { removing = "" }) { Text("取消") } })
+}
+
+/** Bounded in-memory drafts survive Activity recreation; nothing is written to SavedState or disk. */
+internal class NetworkEditorState : ViewModel() {
+    val visible = mutableStateOf(false)
+    val profile = mutableStateOf<JSONObject?>(null)
+    val busy = mutableStateOf(false)
+    val status = mutableStateOf("")
+    val node = mutableStateOf("")
+    val certificate = mutableStateOf<ByteArray?>(null)
+    val removing = mutableStateOf("")
+    val removeSections = mutableStateOf<List<String>>(emptyList())
+    val values = mutableStateMapOf<String, String>()
 }

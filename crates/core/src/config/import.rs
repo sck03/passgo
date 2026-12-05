@@ -24,11 +24,13 @@ pub fn preview(path: &Path, data: &[u8]) -> Result<serde_json::Value> {
     let revision = store::revision(&path)?
         .map(hex::encode)
         .unwrap_or_else(|| "absent".into());
+    let old = ClientConfig::load(&path).ok();
+    let impact = super::impact::compare(old.as_ref(), &config);
     Ok(
         json!({"version":1,"revision":revision,"candidate_sha256":hex::encode(Sha256::digest(data)),
         "nodes":config.nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),"rules":config.rules.len(),
         "dns_rules":config.dns.as_ref().map_or(0, |d| d.rules.len()),"dns":config.dns.is_some(),"tun":config.tun.is_some(),
-        "note":"确认后替换配置；凭据和信任文件须单独准备，导入不代表已连接"}),
+        "impact":impact,"note":"确认后替换配置；最多保留八份历史配置，凭据和信任文件须单独准备，导入不代表已连接"}),
     )
 }
 pub fn commit(

@@ -27,6 +27,8 @@ Windows、Android、Apple、LuCI 提供路由/DNS 嵌套规则编辑、规则排
 
 完整 TOML 导入先预览，再以 revision 和候选 SHA-256 确认替换；活动文件受核心锁保护。凭据与节点私有 CA 单独配置。关闭 DNS/TUN 会删除对应整段，需明确确认。运行中的“刷新订阅节点”只更新 nodes，保留本地规则、DNS、预算与信任。详见 [配置编辑契约](docs/CONFIG-EDITOR.md)。不转换外部 sing-box JSON/Mihomo YAML 出站协议。
 
+本机控制 API 为 v2，所有修改同时校验核心实例与配置代数；旧 daemon/客户端需一起升级。线路与离线编辑 API 仍为 v1。结构化编辑覆盖节点、URLTest、DNS/TUN，提供影响预览及最多 8 份本地配置历史；凭据不随历史恢复。Windows 的普通监听变更可显式交给 daemon 重启和回退，系统接管仍由对应网络管理器负责。
+
 ## 构建与验证
 
 使用锁定的 Cargo.lock 和 Rust 工具链。所有构建、测试及临时产物位于项目的 target/.local；前端平台脚本见 scripts/build-android.sh、build-apple.sh、build-openwrt.sh。Apple 未签名 archive 不能直接替代签名发行包。

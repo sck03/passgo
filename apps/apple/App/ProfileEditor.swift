@@ -62,12 +62,13 @@ struct ProfileEditor: View {
     @State private var removing = false
     @State private var removingSections = false
     private var sectionsToRemove: [String] {
-        ["dns", "tun"].filter { section in
+        ["dns", "tun", "url_test"].filter { section in
             let key = section + ".enabled"
             return values[key] == "false" && profile?.fields.contains(where: { $0.key == key && $0.value == "true" }) == true
         }
     }
     private func save() { send(["type": "save", "revision": profile?.revision ?? "", "values": values, "confirm_remove": sectionsToRemove]) }
+    private var groups: [String] { (profile?.fields ?? []).reduce(into: [String]()) { result, field in if !result.contains(field.group) { result.append(field.group) } } }
     private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
     var body: some View {
         Button("高级 DNS / TUN 与私有 CA") { visible = true }
@@ -81,7 +82,7 @@ struct ProfileEditor: View {
                     Text(status).accessibilityLabel("配置状态：" + status)
                     Text("保存后下次连接生效。活动配置受核心文件锁保护。")
                 }
-                ForEach(["DNS", "DNS 例外", "TUN"], id: \.self) { group in
+                ForEach(groups, id: \.self) { group in
                     Section(group) {
                         ForEach(profile?.fields.filter { $0.group == group } ?? []) { field in
                             if field.boolean {

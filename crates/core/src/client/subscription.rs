@@ -66,6 +66,7 @@ impl Client {
         let credentials = self.credentials.clone();
         let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
             let next = crate::subscription::merge(&config, &bytes)?;
+            next.validate_runtime(passgo_socket::managed())?;
             validate_secrets(&next, &credentials)?;
             Ok(next)
         })

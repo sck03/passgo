@@ -276,6 +276,7 @@ impl Client {
                         continue;
                     }
                 };
+                self.observe_capabilities(state, node, &conn, &caps).await;
                 authenticated = true;
                 if !caps.supports(p, options)
                     || (options.needs_datagrams() && conn.native_limit().await <= 256)

@@ -82,6 +82,7 @@ private struct ProxiesView: View {
 }
 
 private struct ToolsView: View {
+    @State private var uploadLimit = ""
     @ObservedObject var model: Model
     private var flows: [[String: Any]] { model.snapshot["flows"] as? [[String: Any]] ?? [] }
     private func description(_ flow: [String: Any]) -> String {
@@ -100,11 +101,30 @@ private struct ToolsView: View {
             ForEach(["rule", "global", "direct"], id: \.self) { mode in
                 Button(mode) { Task { await model.command("outbound_mode", values: ["mode": mode]) } }
             }
+            Text("共享上限：\(model.snapshot["upload_bytes_per_second"] ?? 0) B/s；预算：\(model.snapshot["upload_bytes"] ?? 0) B。WAN 未测量。")
+            TextField("共享上限 B/s", text: $uploadLimit)
+            Button("应用共享上限") { if let value = UInt64(uploadLimit) { Task { await model.command("upload_limit", values: ["bytes_per_second":value]) } } }.disabled(!(1024...1000000000).contains(UInt64(uploadLimit) ?? 0))
+            Button(model.snapshot["adaptive_upload"] as? Bool == true ? "关闭大流退让" : "开启大流退让") { Task { await model.command("adaptive_upload", values:["enabled": !(model.snapshot["adaptive_upload"] as? Bool ?? false)]) } }
+            Button("更新规则") { Task { await model.command("update_rules") } }
+            Text("规则更新：" + (model.snapshot["rule_update_status"] as? String ?? "未知"))
+            Button("测试当前节点与协议") { Task { await model.command("test_node", values:["name":(model.snapshot["nodes"] as? [String])?.first ?? "", "protocol":(model.snapshot["protocol_order"] as? [String])?.first ?? "anchor"]) } }
+            Text(model.probe)
+            ForEach((model.snapshot["paths"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
+                let path = (model.snapshot["paths"] as? [[String: Any]] ?? [])[index]
+                Text("\(path["node"] ?? "") / \(path["carrier"] ?? "")：\(path["reason"] ?? "未知")")
+            }
+            ForEach((model.snapshot["cooldowns"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
+                let item = (model.snapshot["cooldowns"] as? [[String: Any]] ?? [])[index]
+                Text("\(item["layer"] ?? "")：冷却 \(item["cooling_scopes"] ?? 0) 个业务作用域，等待确认 \(item["awaiting_confirmation_scopes"] ?? 0)；不代表节点整体不可用")
+            }
+            ForEach((model.snapshot["events"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
+                Text(((model.snapshot["events"] as? [[String: Any]] ?? [])[index]["reason"] as? String) ?? "未知")
+            }
             ForEach(flows.indices, id: \.self) { index in
                 Text(description(flows[index]))
                 Button("关闭连接") { Task { await model.command("close_flow", values: ["flow_id": flows[index]["id"] ?? 0]) } }
                     .accessibilityLabel("关闭连接 \(flows[index]["id"] ?? 0)：" + description(flows[index]))
             }
-        }.disabled(!model.connected)
+        }.disabled(!model.connected || model.snapshot.isEmpty || model.busy)
     }
 }

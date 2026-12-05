@@ -2,10 +2,7 @@
 //! Saving a new copy is permitted while the source profile is active.
 use super::{ClientConfig, read_bytes, store::Store};
 use crate::{Error, Result};
-use passgo_control::{
-    VERSION,
-    profile::{Action, Field, MAX_MESSAGE, Node, Request, Response, View},
-};
+use passgo_control::profile::{Action, Field, MAX_MESSAGE, Node, Request, Response, VERSION, View};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -39,6 +36,20 @@ const FIELDS: &[(&str, &str, &str, bool)] = &[
         "DNS 例外",
         false,
     ),
+    ("url_test.enabled", "启用 URLTest 配置", "URLTest", true),
+    ("url_test.url", "测试 HTTP(S) URL", "URLTest", false),
+    (
+        "url_test.interval_secs",
+        "按需样本有效期（秒）",
+        "URLTest",
+        false,
+    ),
+    (
+        "url_test.tolerance_ms",
+        "切换容差（毫秒）",
+        "URLTest",
+        false,
+    ),
     ("tun.enabled", "启用 TUN", "TUN", true),
     ("tun.name", "接口名称", "TUN", false),
     ("tun.ipv4", "IPv4 地址/前缀", "TUN", false),
@@ -61,7 +72,7 @@ fn document(config: &ClientConfig) -> Result<serde_json::Value> {
 }
 pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
     let json = document(config)?;
-    let fields = FIELDS
+    let mut fields: Vec<Field> = FIELDS
         .iter()
         .map(|&(key, label, group, boolean)| {
             let (section, name) = key.split_once('.').expect("field key");
@@ -70,6 +81,8 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
             } else {
                 match &json[section][name] {
                     serde_json::Value::Null => match key {
+                        "url_test.interval_secs" => "180".into(),
+                        "url_test.tolerance_ms" => "50".into(),
                         "tun.mtu" => "1500".into(),
                         "dns.cache_capacity" => "0".into(),
                         _ if boolean => "false".into(),
@@ -109,6 +122,50 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
             }
         })
         .collect();
+    for index in 0..config.nodes.len().saturating_add(1).min(16) {
+        let node = config.nodes.get(index);
+        let group = format!("节点 {}", index + 1);
+        for (name, label, value) in [
+            (
+                "name",
+                "节点名称（新节点留空则忽略）",
+                node.map(|n| n.name.clone()).unwrap_or_default(),
+            ),
+            (
+                "host",
+                "节点 IP 或域名",
+                node.map(|n| n.host.clone()).unwrap_or_default(),
+            ),
+            ("port", "端口", node.map_or(443, |n| n.port).to_string()),
+            (
+                "server_name",
+                "TLS 服务器名称",
+                node.map(|n| n.server_name.clone()).unwrap_or_default(),
+            ),
+            (
+                "token_env",
+                "凭据引用（环境变量名，非令牌）",
+                node.map(|n| n.token_env.clone()).unwrap_or_default(),
+            ),
+            (
+                "ca_file",
+                "私有 CA 路径（空为公共根）",
+                node.and_then(|n| n.ca_file.as_ref())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+        ] {
+            fields.push(Field {
+                key: format!("nodes.{index}.{name}"),
+                label: label.into(),
+                group: group.clone(),
+                value,
+                boolean: false,
+                input: if name == "port" { "number" } else { "text" }.into(),
+                hint: "由核心校验；修改影响新连接，凭据仍须单独保存".into(),
+            });
+        }
+    }
     Ok(View {
         revision,
         fields,
@@ -123,6 +180,21 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
     })
 }
 pub(super) fn load(path: &Path) -> Result<(ClientConfig, String)> {
+    if !path.try_exists()? {
+        // A draft only. No file, credential, listener or route is created by Inspect.
+        let config = toml::from_str(
+            r#"listen=["127.0.0.1:1080"]
+[[nodes]]
+name="Primary"
+host="example.invalid"
+port=443
+server_name="example.invalid"
+token_env="PASSGO_NODE_TOKEN"
+"#,
+        )
+        .map_err(|_| invalid())?;
+        return Ok((config, "absent".into()));
+    }
     let path = path.canonicalize()?;
     let bytes = read_bytes(&path)?;
     let revision = hex::encode(Sha256::digest(&bytes));
@@ -137,11 +209,18 @@ fn edit(
     root: &Path,
     confirm_remove: &[String],
 ) -> Result<ClientConfig> {
-    if values.len() != FIELDS.len() || FIELDS.iter().any(|(key, ..)| !values.contains_key(*key)) {
+    let schema = view(config, String::new())?;
+    if values.len() != schema.fields.len()
+        || schema
+            .fields
+            .iter()
+            .any(|field| !values.contains_key(&field.key))
+        || values.values().any(|text| text.len() > 8192)
+    {
         return Err(invalid());
     }
     let mut json = document(config)?;
-    for section in ["dns", "tun"] {
+    for section in ["dns", "tun", "url_test"] {
         let enabled = values
             .get(&format!("{section}.enabled"))
             .ok_or_else(invalid)?;
@@ -174,7 +253,10 @@ fn edit(
             }
             let value = if boolean {
                 serde_json::Value::Bool(text.parse().map_err(|_| invalid())?)
-            } else if matches!(name, "mtu" | "cache_capacity") {
+            } else if matches!(
+                name,
+                "mtu" | "cache_capacity" | "interval_secs" | "tolerance_ms"
+            ) {
                 serde_json::Value::from(text.parse::<u64>().map_err(|_| invalid())?)
             } else if matches!(name, "real_ip_domains" | "real_ip_suffixes") {
                 serde_json::json!(
@@ -191,6 +273,34 @@ fn edit(
             json[section][name] = value;
         }
     }
+    let mut nodes = Vec::new();
+    for index in 0..config.nodes.len().saturating_add(1).min(16) {
+        let field = |name| {
+            values
+                .get(&format!("nodes.{index}.{name}"))
+                .map(|s| s.trim())
+                .ok_or_else(invalid)
+        };
+        if field("name")?.is_empty() {
+            if index < config.nodes.len() {
+                return Err(Error::Config("NODE_NAME_REQUIRED"));
+            }
+            continue;
+        }
+        nodes.push(super::Node {
+            name: field("name")?.into(),
+            host: field("host")?.into(),
+            port: field("port")?.parse().map_err(|_| invalid())?,
+            server_name: field("server_name")?.into(),
+            token_env: field("token_env")?.into(),
+            ca_file: if field("ca_file")?.is_empty() {
+                None
+            } else {
+                Some(field("ca_file")?.into())
+            },
+        });
+    }
+    json["nodes"] = serde_json::to_value(nodes).map_err(|_| invalid())?;
     let mut next: ClientConfig = serde_json::from_value(json).map_err(|_| invalid())?;
     next.resolve(root)?;
     if let Some(tun) = &next.tun
@@ -236,15 +346,47 @@ fn execute(path: &Path, action: Action) -> Result<View> {
         let next = edit(
             &config,
             values,
-            path.canonicalize()?.parent().ok_or_else(invalid)?,
+            &path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .canonicalize()?,
             &confirm_remove,
         )?;
         let text = toml::to_string_pretty(&next).map_err(|_| invalid())?;
         if text.len() > super::MAX_CONFIG {
             return Err(invalid());
         }
+        if load(path)?.1 != current {
+            return Err(Error::Config("PROFILE_CONFLICT"));
+        }
         create_file(Path::new(&output), text.as_bytes())?;
         return view(&next, hex::encode(Sha256::digest(text.as_bytes())));
+    }
+    if !path.try_exists()? {
+        if let Action::Save {
+            revision,
+            values,
+            confirm_remove,
+            output: None,
+        } = action
+        {
+            let _owner = super::store::acquire_owner(path)?;
+            let (config, current) = load(path)?;
+            if revision != "absent" || current != "absent" {
+                return Err(Error::Config("PROFILE_CONFLICT"));
+            }
+            let root = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."))
+                .canonicalize()?;
+            let next = edit(&config, values, &root, &confirm_remove)?;
+            let text = toml::to_string_pretty(&next).map_err(|_| invalid())?;
+            super::store::replace(path, text.as_bytes(), None)?;
+            return view(&next, hex::encode(Sha256::digest(text.as_bytes())));
+        }
+        return Err(invalid());
     }
     let (store, mut config) = Store::open(path)?;
     let (revision, node, certificate) = match action {
@@ -333,6 +475,21 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
             return Err(Error::Config("VERSION"));
         }
         match request.action {
+            Action::History {} => Ok(Response {
+                explanation: Some(super::history::list(path)?),
+                ..Response::empty()
+            }),
+            Action::Restore {
+                revision,
+                expected_revision,
+            } => Ok(Response {
+                explanation: Some(super::history::restore(
+                    path,
+                    &revision,
+                    expected_revision.as_deref(),
+                )?),
+                ..Response::empty()
+            }),
             action @ (Action::Inspect {}
             | Action::Save { .. }
             | Action::ImportCa { .. }

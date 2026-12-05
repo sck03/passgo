@@ -19,12 +19,12 @@ return view.extend({
         select('dns','客户端 DNS',[['hijack','接管选中设备的 TCP／UDP 53'],['preserve','保留客户端解析器']],'hijack','接管后由核心决定直连或代理解析。加密 DNS 不属于 53 端口劫持范围。');
         select('ipv6','IPv6 转发',[['capture','与 IPv4 一并接管'],['block','阻止选中设备的公网 IPv6'],['bypass','明确绕过 IPv6']],'capture');
         group('故障恢复');select('failure','核心故障后',[['bypass','恢复原网络路径'],['block','阻止选中设备公网访问，保留 LAN 管理']],'bypass','主动停止始终恢复网络。未确认的接管变更在 90 秒后恢复上次已确认配置。');
-        this.fields=fields;return E('div',{},[E('h2',{},'网关与设备'),E('div',{},rows)]);
+        this.fields=fields;this.revision=data.revision;return E('div',{},[E('h2',{},'网关与设备'),E('div',{},rows)]);
     },
     save:function(apply){
-        var main={}, fields=this.fields;
+        var self=this, main={}, fields=this.fields;
         Object.keys(fields).forEach(function(key){var c=fields[key];main[key]=c.tagName==='TEXTAREA'?c.value.split(/\s+/).filter(Boolean):c.value;});
-        return pg.call('save_gateway',[JSON.stringify({values:{main:main}}),String(apply)],['text','apply']).then(function(){ui.addNotification(null,E('p',{},apply?'配置校验通过并已提交启动请求。请在运行概览检查实际状态，并在 90 秒内确认。':'网关配置已保存；运行中的接管设置保持到下次应用。'));});
+        return pg.call('save_gateway',[JSON.stringify({values:{main:main}}),String(apply),this.revision],['text','apply','revision']).then(function(){ui.addNotification(null,E('p',{},apply?'配置校验通过并已提交启动请求。请在运行概览检查实际状态，并在 90 秒内确认。':'网关配置已保存；运行中的接管设置保持到下次应用。'));return pg.call('gateway').then(function(next){self.revision=next.revision;});});
     },
     handleSave:function(){return this.save(false);},handleSaveApply:function(){return this.save(true);},handleReset:null
 });

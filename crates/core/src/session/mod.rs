@@ -156,6 +156,7 @@ pub(crate) async fn send_control(
     budget
         .acquire_for(record.len(), owner, Traffic::Control)
         .await;
+    budget.submitted(&frame.op, record.len());
     Ok(stream.send_encoded(record).await?)
 }
 impl Link {
@@ -178,6 +179,7 @@ impl Link {
             .acquire_for(record.len(), self.n.budget_owner.clone(), self.traffic(f))
             .await;
         let started = std::time::Instant::now();
+        self.budget.submitted(&f.op, record.len());
         let result = self.stream.send_encoded(record).await;
         if result.is_ok() && !matches!(self.traffic(f), Traffic::Control) {
             self.budget.observe_transport(started.elapsed());
@@ -193,12 +195,18 @@ impl Link {
                 self.traffic(f),
             )
             .await;
+        self.budget.submitted(&f.op, bytes.len() + 8);
         Ok(self.stream.send_datagram(bytes).await?)
     }
     pub async fn parity(&self, f: &Frame) {
         // Redundancy is optional. Under contention, keep budget and transport
         // capacity for original data and reliable TCP repairs.
-        let _ = tokio::time::timeout(std::time::Duration::from_millis(2), self.native(f)).await;
+        if !matches!(
+            tokio::time::timeout(std::time::Duration::from_millis(2), self.native(f)).await,
+            Ok(Ok(()))
+        ) {
+            self.budget.optional_unconfirmed();
+        }
     }
     pub async fn packet(&self, f: &Frame, at: std::time::Instant) -> Result<()> {
         let deadline = if self.n.queue_ms == 0 {
@@ -221,9 +229,11 @@ impl Link {
             if tokio::time::Instant::now() >= deadline
                 || tokio::time::timeout_at(deadline, charge).await.is_err()
             {
+                self.budget.expired_udp();
                 return Ok(());
             }
             if native {
+                self.budget.submitted(&f.op, bytes.len() + 8);
                 return match tokio::time::timeout_at(deadline, self.stream.send_datagram(bytes))
                     .await
                 {
@@ -235,8 +245,10 @@ impl Link {
             charge.await;
         }
         if native {
+            self.budget.submitted(&f.op, bytes.len() + 8);
             Ok(self.stream.send_datagram(bytes).await?)
         } else {
+            self.budget.submitted(&f.op, bytes.len());
             Ok(self.stream.send_expiring(bytes, deadline).await?)
         }
     }

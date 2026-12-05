@@ -280,8 +280,9 @@ fn editor_validates_complete_groups_and_preserves_unedited_configuration() {
     let before = ClientConfig::load(&path).unwrap();
     let view = inspect(&path);
     let json = serde_json::to_string(&view).unwrap();
-    assert!(!json.contains("PRIVATE_NAME"));
-    assert!(!json.contains("token_env"));
+    // Explicit offline editing exposes credential references, never vault contents.
+    assert!(json.contains("PRIVATE_NAME"));
+    assert!(json.contains("nodes.0.token_env"));
     let mut fields = values(&view);
     fields.insert("dns.cache_capacity".into(), "42".into());
     fields.insert("tun.mtu".into(), "1400".into());
@@ -481,4 +482,71 @@ fn malformed_or_oversized_editor_requests_have_no_side_effects() {
         .is_some()
     );
     assert_eq!(before, std::fs::read(&path).unwrap());
+}
+
+#[test]
+fn structured_nodes_urltest_first_profile_and_history_restore_are_transactional() {
+    let path = fixture();
+    let fresh = path.with_file_name("new.toml");
+    let v = inspect(&fresh);
+    assert_eq!(v.revision, "absent");
+    let mut fields = values(&v);
+    fields.insert("nodes.0.host".into(), "192.0.2.7".into());
+    fields.insert("url_test.enabled".into(), "true".into());
+    fields.insert(
+        "url_test.url".into(),
+        "https://example.invalid/health".into(),
+    );
+    let response = call(
+        &fresh,
+        Action::Save {
+            revision: v.revision,
+            values: fields,
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert!(response.error.is_none(), "{:?}", response.error);
+    assert_eq!(
+        ClientConfig::load(&fresh).unwrap().nodes[0].host,
+        "192.0.2.7"
+    );
+    let first = std::fs::read(&fresh).unwrap();
+    let history_dir = fresh.with_file_name("new.toml.passgo-history");
+    std::fs::create_dir(&history_dir).unwrap();
+    std::fs::write(history_dir.join(".pending"), b"interrupted write").unwrap();
+    for index in 0..12 {
+        let v = inspect(&fresh);
+        let mut fields = values(&v);
+        fields.insert("nodes.0.port".into(), (5000 + index).to_string());
+        assert!(
+            call(
+                &fresh,
+                Action::Save {
+                    revision: v.revision,
+                    values: fields,
+                    output: None,
+                    confirm_remove: vec![]
+                }
+            )
+            .error
+            .is_none()
+        );
+    }
+    assert!(!history_dir.join(".pending").exists());
+    let history = passgo_core::config::history::list(&fresh).unwrap();
+    assert_eq!(history.as_array().unwrap().len(), 8);
+    let id = history[0]["revision"].as_str().unwrap();
+    let preview = passgo_core::config::history::restore(&fresh, id, None).unwrap();
+    let before = std::fs::read(&fresh).unwrap();
+    assert!(passgo_core::config::history::restore(&fresh, id, Some("stale")).is_err());
+    assert_eq!(std::fs::read(&fresh).unwrap(), before);
+    assert!(passgo_core::config::history::restore(&fresh, "../escape", None).is_err());
+    passgo_core::config::history::restore(&fresh, id, preview["revision"].as_str()).unwrap();
+    assert_ne!(std::fs::read(&fresh).unwrap(), before);
+    assert_ne!(std::fs::read(&fresh).unwrap(), first);
+    let client =
+        Client::from_file_with_credentials(&fresh, Arc::new(|_| Some("11".repeat(32)))).unwrap();
+    assert!(passgo_core::config::history::restore(&fresh, id, None).is_err());
+    drop(client);
 }

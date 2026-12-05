@@ -24,7 +24,7 @@ pub(crate) async fn resolve(
     if let Ok(ip) = target.host.parse::<IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, target.port)]);
     }
-    if !passgo_socket::managed() {
+    if config.is_none() && !passgo_socket::managed() {
         return Ok(tokio::net::lookup_host((target.host.as_str(), target.port))
             .await?
             .take(16)

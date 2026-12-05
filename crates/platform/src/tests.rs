@@ -131,7 +131,7 @@ dns_hijack = true
         assert_eq!(pg_input(id, out.as_ptr(), 9001), -1);
         assert_eq!(pg_input(id, std::ptr::null(), 1), -1);
         assert_eq!(pg_output(id, out.as_mut_ptr(), 2), -3);
-        let snapshot = br#"{"version":1,"command":{"type":"snapshot"}}"#;
+        let snapshot = br#"{"version":2,"command":{"type":"snapshot"}}"#;
         let n = pg_command(
             id,
             snapshot.as_ptr(),

@@ -10,6 +10,8 @@ use std::{
 };
 pub mod editor;
 pub mod explain;
+pub mod history;
+pub mod impact;
 pub mod import;
 mod rule_editor;
 pub(crate) mod store;
@@ -232,6 +234,19 @@ fn test_tolerance() -> u64 {
 }
 
 impl ClientConfig {
+    /// Runtime constraints are shared by startup, hot apply and subscription commits.
+    /// A managed socket policy cannot protect libc's bootstrap DNS lookups.
+    pub fn validate_runtime(&self, managed: bool) -> Result<()> {
+        if managed
+            && self
+                .nodes
+                .iter()
+                .any(|node| node.host.parse::<std::net::IpAddr>().is_err())
+        {
+            return Err(Error::Config("MANAGED_NUMERIC_NODES_REQUIRED"));
+        }
+        Ok(())
+    }
     pub(crate) fn uses_url_test(&self) -> bool {
         self.node_strategy == Strategy::UrlTest || self.protocol_strategy == Strategy::UrlTest
     }

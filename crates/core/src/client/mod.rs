@@ -1,3 +1,4 @@
+mod capabilities;
 mod connections;
 mod control;
 mod flows;
@@ -70,6 +71,7 @@ pub struct Client {
     flows: RwLock<BTreeMap<u64, telemetry::FlowRecord>>,
     traffic: Arc<telemetry::Counters>,
     diagnostics: RwLock<telemetry::Diagnostics>,
+    capabilities: RwLock<BTreeMap<(String, String), capabilities::Observation>>,
     pub(crate) dns_cache: std::sync::Mutex<crate::dns::cache::Cache>,
     slots: Arc<Semaphore>,
     probe_slots: Semaphore,
@@ -137,6 +139,7 @@ impl Client {
         config.routing.load(std::path::Path::new("."))?;
         config.routing.prepare(&config.rules, config.dns.as_ref())?;
         config.validate()?;
+        config.validate_runtime(passgo_socket::managed())?;
         validate_secrets(&config, &credentials)?;
         let fake_ip = match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
             Some(path) => crate::dns::FakeIp::persistent(32768, path)?,
@@ -172,6 +175,7 @@ impl Client {
             flows: RwLock::new(BTreeMap::new()),
             traffic: Arc::new(telemetry::Counters::default()),
             diagnostics: RwLock::new(telemetry::Diagnostics::default()),
+            capabilities: RwLock::new(BTreeMap::new()),
             dns_cache: std::sync::Mutex::new(crate::dns::cache::Cache::default()),
             slots: Arc::new(Semaphore::new(32)),
             probe_slots: Semaphore::new(4),
@@ -381,7 +385,7 @@ impl Client {
                     .try_acquire_owned()
                     .map_err(|_| Reject::Limit)?;
                 let guard = self.track_direct(permit, "udp", &state);
-                return UdpTunnel::direct(target, self.clone(), guard, options.class).await;
+                return UdpTunnel::direct(target, self.clone(), state, guard, options.class).await;
             }
             route::Action::Proxy => {}
         }

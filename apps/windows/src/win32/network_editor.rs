@@ -11,20 +11,27 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
 
 const GROUP: usize = 3000;
 const SAVE: usize = 3001;
 const CANCEL: usize = 3002;
 const STATUS: usize = 3003;
 const FIELD: usize = 3100;
-const LABEL: usize = 3200;
-const GROUPS: [&str; 3] = ["DNS", "DNS 例外", "TUN"];
+const LABEL: usize = 6000;
+const PREV: usize = 3004;
+const NEXT: usize = 3005;
+const PAGE: usize = 3006;
+const HISTORY: usize = 3007;
+pub(super) const HISTORY_DONE: u32 = WM_APP + 37;
 
 struct Editor {
     path: PathBuf,
     view: Option<View>,
     controls: Vec<HWND>,
     group: usize,
+    groups: Vec<String>,
+    page: usize,
     font: HFONT,
     rx: mpsc::Receiver<Result<Response, String>>,
     tx: mpsc::Sender<Result<Response, String>>,
@@ -34,6 +41,20 @@ struct Editor {
 }
 
 pub(super) fn exchange(path: PathBuf, action: Action) -> Result<Response, String> {
+    if let Action::Draft {
+        kind,
+        document,
+        selection,
+        edit,
+    } = action
+    {
+        return passgo_control::profile::rules::present(kind, document, selection, edit)
+            .map(|rule| Response {
+                rule: Some(rule),
+                ..Response::empty()
+            })
+            .map_err(str::to_owned);
+    }
     let run = || -> Option<Response> {
         let exe = std::env::current_exe().ok()?.with_file_name("passgo.exe");
         let mut child = Process::new(exe)
@@ -136,7 +157,7 @@ impl Editor {
             c
         }
     }
-    unsafe fn layout(&self, h: HWND) {
+    unsafe fn layout(&mut self, h: HWND) {
         unsafe {
             let dpi = GetDpiForWindow(h) as i32;
             let s = |v: i32| v * dpi / 96;
@@ -147,12 +168,33 @@ impl Editor {
             let place = |id: usize, x, y, w, hh| {
                 MoveWindow(GetDlgItem(h, id as i32), s(x), s(y), s(w), s(hh), 1);
             };
-            place(GROUP, 20, 12, width - 40, 150);
+            place(GROUP, 20, 12, width - 160, 150);
+            place(HISTORY, width - 130, 12, 110, 28);
             place(STATUS, 20, 50, width - 40, 54);
+            let multiline = self.view.as_ref().is_some_and(|v| {
+                v.fields.iter().any(|f| {
+                    self.groups.get(self.group) == Some(&f.group) && f.key.contains("real_ip_")
+                })
+            });
+            let row_height = if multiline { 92 } else { 46 };
+            let capacity = ((height - 202) / row_height).max(1) as usize;
+            let count = self.view.as_ref().map_or(0, |v| {
+                v.fields
+                    .iter()
+                    .filter(|f| f.group == self.groups[self.group])
+                    .count()
+            });
+            let pages = count.div_ceil(capacity).max(1);
+            self.page = self.page.min(pages - 1);
+            let mut index = 0;
             let mut row = 0;
             if let Some(view) = &self.view {
                 for (i, field) in view.fields.iter().enumerate() {
-                    let shown = field.group == GROUPS[self.group];
+                    let in_group = field.group == self.groups[self.group];
+                    let shown = in_group && index / capacity == self.page;
+                    if in_group {
+                        index += 1;
+                    }
                     ShowWindow(
                         GetDlgItem(h, (FIELD + i) as i32),
                         if shown { SW_SHOW } else { SW_HIDE },
@@ -173,18 +215,43 @@ impl Editor {
                             20,
                             if field.boolean { y + 8 } else { y + 20 },
                             width - 40,
-                            if self.group == 1 { 42 } else { 25 },
+                            if multiline { 42 } else { 25 },
                         );
-                        row += if self.group == 1 { 2 } else { 1 };
+                        row += if multiline { 2 } else { 1 };
                     }
                 }
             }
+            place(PREV, 20, height - 82, 90, 28);
+            place(PAGE, 120, height - 78, width - 240, 22);
+            place(NEXT, width - 110, height - 82, 90, 28);
+            SetWindowTextW(
+                GetDlgItem(h, PAGE as i32),
+                wide(&format!("第 {} / {} 页", self.page + 1, pages)).as_ptr(),
+            );
+            EnableWindow(GetDlgItem(h, PREV as i32), i32::from(self.page > 0));
+            EnableWindow(GetDlgItem(h, NEXT as i32), i32::from(self.page + 1 < pages));
             place(SAVE, 20, height - 44, 190, 30);
             place(CANCEL, width - 110, height - 44, 90, 30);
         }
     }
     unsafe fn populate(&mut self, h: HWND, view: View) {
         unsafe {
+            self.groups.clear();
+            SendMessageW(GetDlgItem(h, GROUP as i32), CB_RESETCONTENT, 0, 0);
+            for field in &view.fields {
+                if !self.groups.contains(&field.group) {
+                    self.groups.push(field.group.clone());
+                    SendMessageW(
+                        GetDlgItem(h, GROUP as i32),
+                        CB_ADDSTRING,
+                        0,
+                        wide(&field.group).as_ptr() as isize,
+                    );
+                }
+            }
+            SendMessageW(GetDlgItem(h, GROUP as i32), CB_SETCURSEL, 0, 0);
+            self.group = 0;
+            self.page = 0;
             for (i, field) in view.fields.iter().enumerate() {
                 self.add(h, LABEL + i, "STATIC", &field.label, 0);
                 let c = self.add(
@@ -247,8 +314,9 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             WM_GETMINMAXINFO => {
                 let info = &mut *(l as *mut MINMAXINFO);
                 let dpi = GetDpiForWindow(h) as i32;
-                info.ptMinTrackSize.x = 600 * dpi / 96;
-                info.ptMinTrackSize.y = 540 * dpi / 96;
+                let area = super::layout::work_area(h);
+                info.ptMinTrackSize.x = (480 * dpi / 96).min(area.right - area.left);
+                info.ptMinTrackSize.y = (360 * dpi / 96).min(area.bottom - area.top);
                 0
             }
             WM_CREATE => {
@@ -260,15 +328,6 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                     "",
                     WS_TABSTOP | CBS_DROPDOWNLIST as u32 | WS_VSCROLL,
                 );
-                for name in GROUPS {
-                    SendMessageW(
-                        GetDlgItem(h, GROUP as i32),
-                        CB_ADDSTRING,
-                        0,
-                        wide(name).as_ptr() as isize,
-                    );
-                }
-                SendMessageW(GetDlgItem(h, GROUP as i32), CB_SETCURSEL, 0, 0);
                 app.add(h, STATUS, "STATIC", "正在读取配置…", 0);
                 app.add(
                     h,
@@ -278,6 +337,10 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                     WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
                 );
                 app.add(h, CANCEL, "BUTTON", "取消", WS_TABSTOP);
+                app.add(h, PREV, "BUTTON", "上一页", WS_TABSTOP);
+                app.add(h, NEXT, "BUTTON", "下一页", WS_TABSTOP);
+                app.add(h, PAGE, "STATIC", "", 0);
+                app.add(h, HISTORY, "BUTTON", "历史恢复…", WS_TABSTOP);
                 EnableWindow(GetDlgItem(h, SAVE as i32), 0);
                 SetTimer(h, 1, 100, None);
                 app.request(Action::Inspect {});
@@ -290,10 +353,28 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             }
             WM_COMMAND => {
                 let id = w & 0xffff;
-                if id == GROUP && w >> 16 == CBN_SELCHANGE as usize {
-                    app.group =
-                        SendMessageW(GetDlgItem(h, GROUP as i32), CB_GETCURSEL, 0, 0) as usize;
+                if id == HISTORY && !app.pending {
+                    app.pending = true;
+                    EnableWindow(h, 0);
+                    super::history::show(h, app.path.clone());
+                    return 0;
+                }
+                if id == PREV || id == NEXT {
+                    app.page = if id == PREV {
+                        app.page.saturating_sub(1)
+                    } else {
+                        app.page + 1
+                    };
                     app.layout(h);
+                    return 0;
+                }
+                if id == GROUP && w >> 16 == CBN_SELCHANGE as usize {
+                    let group = SendMessageW(GetDlgItem(h, GROUP as i32), CB_GETCURSEL, 0, 0);
+                    if group >= 0 && (group as usize) < app.groups.len() {
+                        app.group = group as usize;
+                        app.page = 0;
+                        app.layout(h);
+                    }
                 } else if id == CANCEL || id == IDCANCEL as usize {
                     if !app.pending {
                         DestroyWindow(h);
@@ -321,7 +402,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                         })
                         .collect();
                     let revision = view.revision.clone();
-                    let confirm_remove: Vec<String> = ["dns", "tun"]
+                    let confirm_remove: Vec<String> = ["dns", "tun", "url_test"]
                         .into_iter()
                         .filter(|section| {
                             let key = format!("{section}.enabled");
@@ -355,6 +436,13 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                         output: Some(output.to_string_lossy().into_owned()),
                     });
                 }
+                0
+            }
+            HISTORY_DONE => {
+                app.pending = false;
+                EnableWindow(h, 1);
+                SetActiveWindow(h);
+                SetFocus(GetDlgItem(h, HISTORY as i32));
                 0
             }
             WM_TIMER => {
@@ -399,13 +487,16 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             WM_DPICHANGED => {
                 app.fonts(h);
                 let r = &*(l as *const RECT);
+                let area = super::layout::work_area(h);
+                let width = (r.right - r.left).min(area.right - area.left);
+                let height = (r.bottom - r.top).min(area.bottom - area.top);
                 SetWindowPos(
                     h,
                     std::ptr::null_mut(),
-                    r.left,
-                    r.top,
-                    r.right - r.left,
-                    r.bottom - r.top,
+                    r.left.clamp(area.left, area.right - width),
+                    r.top.clamp(area.top, area.bottom - height),
+                    width,
+                    height,
                     SWP_NOZORDER,
                 );
                 app.layout(h);
@@ -441,6 +532,8 @@ pub(super) unsafe fn show(owner: HWND, path: PathBuf) -> Option<PathBuf> {
             view: None,
             controls: Vec::new(),
             group: 0,
+            groups: Vec::new(),
+            page: 0,
             font: std::ptr::null_mut(),
             tx,
             rx,
@@ -449,15 +542,18 @@ pub(super) unsafe fn show(owner: HWND, path: PathBuf) -> Option<PathBuf> {
             saved: None,
         });
         let dpi = GetDpiForWindow(owner) as i32;
+        let area = super::layout::work_area(owner);
+        let width = (680 * dpi / 96).min(area.right - area.left);
+        let height = (620 * dpi / 96).min(area.bottom - area.top);
         let h = CreateWindowExW(
             WS_EX_CONTROLPARENT | WS_EX_DLGMODALFRAME,
             name.as_ptr(),
-            wide("高级 DNS / TUN 配置").as_ptr(),
+            wide("节点与网络配置").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            680 * dpi / 96,
-            540 * dpi / 96,
+            area.left + (area.right - area.left - width) / 2,
+            area.top + (area.bottom - area.top - height) / 2,
+            width,
+            height,
             owner,
             std::ptr::null_mut(),
             instance,

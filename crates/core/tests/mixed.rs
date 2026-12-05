@@ -28,6 +28,7 @@ async fn one_client_six_live_flows_share_budget_and_survive_protocol_reload() {
         for protocol in Protocol::ALL {
             let response = client
                 .command(Command::Select {
+                    expected_instance: client.snapshot().instance,
                     expected_generation: client.snapshot().generation,
                     protocol: format!("{protocol:?}"),
                     strategy: "manual".into(),
@@ -58,6 +59,7 @@ async fn one_client_six_live_flows_share_budget_and_survive_protocol_reload() {
         let charged = client.snapshot().upload_bytes;
         let limit = client
             .command(Command::UploadLimit {
+                expected_instance: client.snapshot().instance,
                 expected_generation: client.snapshot().generation,
                 bytes_per_second: 1_000_000,
             })
@@ -70,6 +72,7 @@ async fn one_client_six_live_flows_share_budget_and_survive_protocol_reload() {
             assert_eq!(
                 client
                     .command(Command::UploadLimit {
+                        expected_instance: client.snapshot().instance,
                         expected_generation: generation,
                         bytes_per_second: invalid
                     })
@@ -106,6 +109,7 @@ async fn one_client_six_live_flows_share_budget_and_survive_protocol_reload() {
         .unwrap();
         client
             .command(Command::Select {
+                expected_instance: client.snapshot().instance,
                 expected_generation: client.snapshot().generation,
                 protocol: "quota".into(),
                 strategy: "manual".into(),

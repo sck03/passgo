@@ -146,6 +146,7 @@ async fn stop_then_start_cancels_in_progress_connection_and_releases_slot() {
     assert!(
         client
             .command(Command::Stop {
+                expected_instance: client.snapshot().instance,
                 expected_generation: 1
             })
             .await
@@ -155,6 +156,7 @@ async fn stop_then_start_cancels_in_progress_connection_and_releases_slot() {
     assert!(
         client
             .command(Command::Start {
+                expected_instance: client.snapshot().instance,
                 expected_generation: 2
             })
             .await

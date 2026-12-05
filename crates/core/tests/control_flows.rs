@@ -42,6 +42,7 @@ async fn all_protocols_keep_live_tcp_across_network_change_and_account_only_appl
             assert!(
                 client
                     .command(Command::NetworkChanged {
+                        expected_instance: client.snapshot().instance,
                         expected_generation: 1
                     })
                     .await
@@ -67,6 +68,7 @@ async fn all_protocols_keep_live_tcp_across_network_change_and_account_only_appl
             assert!(
                 client
                     .command(Command::CloseFlow {
+                        expected_instance: client.snapshot().instance,
                         expected_generation: 2,
                         flow_id: id
                     })
@@ -119,6 +121,7 @@ async fn udp_control_cancellation_releases_every_protocols_task_and_queue() {
         assert!(
             client
                 .command(Command::CloseFlow {
+                    expected_instance: client.snapshot().instance,
                     expected_generation: s.generation,
                     flow_id: s.flows[0].id
                 })

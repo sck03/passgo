@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -14,14 +17,14 @@ import org.json.JSONObject
 
 @Composable
 internal fun RuleEditor(store: ProfileStore, enabled: Boolean) {
-    val scope=rememberCoroutineScope()
-    var visible by remember { mutableStateOf(false) }; var busy by remember { mutableStateOf(false) }
-    var kind by remember { mutableStateOf("route") }; var status by remember { mutableStateOf("") }
-    var page by remember { mutableStateOf<JSONObject?>(null) }; var draft by remember { mutableStateOf<JSONObject?>(null) }
-    var discard by remember { mutableStateOf(false) }; var deletion by remember { mutableStateOf<Int?>(null) }
-    var host by remember { mutableStateOf("example.invalid") }; var previewType by remember { mutableStateOf("tcp") }
-    val values=remember { mutableStateMapOf<String,String>() }
-    val undo=remember { mutableStateListOf<String>() }; val redo=remember { mutableStateListOf<String>() }
+    val session = viewModel<RuleEditorState>(); val scope=session.viewModelScope
+    var visible by session.visible; var busy by session.busy
+    var kind by session.kind; var status by session.status
+    var page by session.page; var draft by session.draft
+    var discard by session.discard; var deletion by session.deletion
+    var host by session.host; var previewType by session.previewType
+    val values = session.values
+    val undo = session.undo; val redo = session.redo
     fun adopt(d: JSONObject) {
         draft=d; values.clear(); val fields=d.getJSONArray("fields")
         for(i in 0 until fields.length()) {val f=fields.getJSONObject(i);values[f.getString("key")]=f.getString("value")}
@@ -117,4 +120,21 @@ internal fun RuleEditor(store: ProfileStore, enabled: Boolean) {
     }
     if(discard) AlertDialog(onDismissRequest={discard=false},title={Text("放弃未保存的草稿？")},confirmButton={TextButton(onClick={discard=false;work{load()}}){Text("放弃并返回")}},dismissButton={TextButton(onClick={discard=false}){Text("继续编辑")}})
     deletion?.let { index->AlertDialog(onDismissRequest={deletion=null},title={Text("删除第 ${index+1} 条规则？")},confirmButton={TextButton(onClick={deletion=null;work{ProfileApi.request(store,JSONObject().put("type","remove_rule").put("kind",kind).put("revision",page!!.getString("revision")).put("index",index));load()}}){Text("确认删除")}},dismissButton={TextButton(onClick={deletion=null}){Text("取消")}}) }
+}
+
+/** Bounded in-memory drafts survive Activity recreation; nothing is written to SavedState or disk. */
+internal class RuleEditorState : ViewModel() {
+    val visible = mutableStateOf(false)
+    val busy = mutableStateOf(false)
+    val kind = mutableStateOf("route")
+    val status = mutableStateOf("")
+    val page = mutableStateOf<JSONObject?>(null)
+    val draft = mutableStateOf<JSONObject?>(null)
+    val discard = mutableStateOf(false)
+    val deletion = mutableStateOf<Int?>(null)
+    val host = mutableStateOf("example.invalid")
+    val previewType = mutableStateOf("tcp")
+    val values = mutableStateMapOf<String,String>()
+    val undo = mutableStateListOf<String>()
+    val redo = mutableStateListOf<String>()
 }

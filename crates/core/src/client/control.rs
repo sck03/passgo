@@ -8,6 +8,10 @@ impl Client {
         let config = &state.config;
         Snapshot {
             instance: self.instance.clone(),
+            paths: self.capability_snapshot(&state),
+            cooldowns: self.cooldown_snapshot(),
+            budget: self.budget.metrics(),
+            egress_managed: passgo_socket::managed(),
             generation: state.generation,
             sequence: *self.sequence.borrow(),
             running: state.running,
@@ -18,9 +22,13 @@ impl Client {
             }
             .into(),
             nodes: config.nodes.iter().map(|n| n.name.clone()).collect(),
-            protocol_order: config.protocols.iter().map(|p| format!("{p:?}")).collect(),
-            node_strategy: config.node_strategy.snapshot_name().into(),
-            protocol_strategy: config.protocol_strategy.snapshot_name().into(),
+            protocol_order: config
+                .protocols
+                .iter()
+                .map(|p| format!("{p:?}").to_ascii_lowercase())
+                .collect(),
+            node_strategy: config.node_strategy.key().into(),
+            protocol_strategy: config.protocol_strategy.key().into(),
             node_family: match config.family {
                 Family::Auto => "auto",
                 Family::Ipv4Only => "ipv4-only",
@@ -114,8 +122,15 @@ impl Client {
         self.address_selector.lock().await.network_changed();
     }
     pub async fn command(self: &Arc<Self>, command: Command) -> Response {
+        if command
+            .expected_instance()
+            .is_some_and(|value| value != self.instance)
+        {
+            return Response::error("INSTANCE_CONFLICT");
+        }
         if let Command::UpdateSubscription {
             expected_generation,
+            ..
         } = command
         {
             return self.start_subscription_update(expected_generation).await;
@@ -124,12 +139,14 @@ impl Client {
             expected_generation,
             name,
             protocol,
+            ..
         } = command
         {
             return self.test_node(expected_generation, &name, &protocol).await;
         }
         if let Command::UpdateRules {
             expected_generation,
+            ..
         } = command
         {
             return self.start_rule_update(expected_generation).await;
@@ -137,9 +154,13 @@ impl Client {
         if matches!(command, Command::Snapshot) {
             return Response::ok(self.snapshot());
         }
-        if let Command::Watch { after_sequence } = command {
+        if let Command::Watch {
+            after_instance,
+            after_sequence,
+        } = command
+        {
             let mut receiver = self.sequence.subscribe();
-            if *receiver.borrow() <= after_sequence {
+            if after_instance == self.instance && *receiver.borrow() <= after_sequence {
                 let _ = tokio::time::timeout(Duration::from_secs(30), receiver.changed()).await;
             }
             return Response::ok(self.snapshot());
@@ -162,6 +183,7 @@ impl Client {
         if let Command::CloseFlow {
             expected_generation,
             flow_id,
+            ..
         } = command
         {
             if self.state().generation != expected_generation {
@@ -183,9 +205,11 @@ impl Client {
         let expected = match &command {
             Command::Start {
                 expected_generation,
+                ..
             }
             | Command::Stop {
                 expected_generation,
+                ..
             }
             | Command::Select {
                 expected_generation,
@@ -225,6 +249,7 @@ impl Client {
             }
             | Command::NetworkChanged {
                 expected_generation,
+                ..
             } => *expected_generation,
             _ => 0,
         };
@@ -240,6 +265,7 @@ impl Client {
         }
         let mut imported = None;
         let command = if let Command::ApplyFile {
+            expected_instance,
             expected_generation,
             path,
         } = command
@@ -264,6 +290,7 @@ impl Client {
                         imported = Some(digest);
                     }
                     Command::Apply {
+                        expected_instance,
                         expected_generation,
                         configuration,
                     }
@@ -370,6 +397,7 @@ impl Client {
                     .to_path_buf();
                 let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
                     let config = ClientConfig::parse(configuration.as_bytes(), &root)?;
+                    config.validate_runtime(passgo_socket::managed())?;
                     validate_secrets(&config, &credentials)?;
                     Ok(config)
                 })
@@ -440,6 +468,80 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn direct_udp_uses_accepted_dns_snapshot_after_configuration_change() {
+        let resolver = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("resolver");
+        let address = resolver.local_addr().expect("address");
+        let echo = tokio::net::UdpSocket::bind("127.0.0.1:0")
+            .await
+            .expect("echo");
+        let port = echo.local_addr().expect("port").port();
+        let config: ClientConfig = toml::from_str(&format!(
+            r#"listen=["127.0.0.1:0"]
+[[nodes]]
+name="fixture"
+host="127.0.0.1"
+port=443
+server_name="localhost"
+token_env="TOKEN"
+[routing]
+mode="direct"
+[dns]
+listen="127.0.0.1:5353"
+direct_resolver="{address}"
+proxy_resolver="{address}"
+"#
+        ))
+        .expect("config");
+        let client = Client::with_credentials(config.clone(), Arc::new(|_| Some("11".repeat(32))))
+            .expect("client");
+        let accepted = client.state();
+        let mut next = config;
+        next.dns.as_mut().expect("dns").direct_resolver = "192.0.2.1:53".parse().expect("IP");
+        let snapshot = client.snapshot();
+        let response = client
+            .command(Command::Apply {
+                expected_instance: snapshot.instance,
+                expected_generation: snapshot.generation,
+                configuration: toml::to_string(&next).expect("TOML"),
+            })
+            .await;
+        assert!(response.error.is_none());
+        let server = tokio::spawn(async move {
+            let mut bytes = [0; 4096];
+            for _ in 0..2 {
+                let (n, peer) = resolver.recv_from(&mut bytes).await.expect("query");
+                let mut reply = bytes[..n].to_vec();
+                reply[2] = 0x81;
+                if bytes[n - 3] == 1 {
+                    reply[7] = 1;
+                    reply
+                        .extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 127, 0, 0, 1]);
+                }
+                resolver.send_to(&reply, peer).await.expect("answer");
+            }
+        });
+        let options = FlowOptions::udp(true);
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.open_udp_routed(
+                Target::new("snapshot.invalid", port).expect("target"),
+                options,
+                false,
+                accepted,
+            ),
+        )
+        .await;
+        assert!(
+            result
+                .expect("old resolver responds without waiting for new DNS")
+                .is_ok()
+        );
+        server.await.expect("resolver finished");
+    }
+
+    #[tokio::test]
     async fn staged_configuration_is_not_visible_before_its_generation_commits() {
         let config: ClientConfig = toml::from_str(
             r#"
@@ -458,6 +560,7 @@ mod tests {
         let admitted = client.state();
         let pool = client.pool.lock().await;
         let command = client.command(Command::Family {
+            expected_instance: client.snapshot().instance,
             expected_generation: 1,
             family: "ipv6-only".into(),
         });
@@ -477,6 +580,7 @@ mod tests {
         assert_eq!(
             client
                 .command(Command::Family {
+                    expected_instance: client.snapshot().instance,
                     expected_generation: 1,
                     family: "ipv4-only".into()
                 })
@@ -507,6 +611,7 @@ mod tests {
             let c = client.clone();
             async move {
                 c.command(Command::Family {
+                    expected_instance: c.snapshot().instance,
                     expected_generation: 1,
                     family: "ipv6-only".into(),
                 })

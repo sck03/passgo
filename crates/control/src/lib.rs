@@ -1,10 +1,11 @@
 //! Versioned local control contract. Never carries credentials or proxy payloads.
+#[cfg(feature = "ipc")]
 pub mod ipc;
 pub mod profile;
 mod strategy;
 use serde::{Deserialize, Serialize};
 pub use strategy::Strategy;
-pub const VERSION: u16 = 1;
+pub const VERSION: u16 = 2;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FlowView {
     pub id: u64,
@@ -30,8 +31,48 @@ pub struct EventView {
     pub reason: String,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
+pub struct PathView {
+    pub node: String,
+    pub carrier: String,
+    pub node_family: String,
+    pub native_udp: Option<bool>,
+    pub folio_repair: Option<bool>,
+    pub anchor_resume: Option<bool>,
+    pub protocols: Vec<String>,
+    pub verified_seconds_ago: Option<u64>,
+    pub reason: String,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct BudgetView {
+    pub encoded_data_bytes: u64,
+    pub control_bytes: u64,
+    pub repair_bytes: u64,
+    pub redundancy_bytes: u64,
+    pub recovery_control_bytes: u64,
+    pub udp_expired_before_send: u64,
+    pub optional_send_unconfirmed: u64,
+    pub pending_jobs: usize,
+    pub wan_bytes: Option<u64>,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct CooldownView {
+    pub layer: String,
+    pub reason: String,
+    pub cooling_scopes: usize,
+    pub awaiting_confirmation_scopes: usize,
+    pub max_retry_after_ms: u64,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub cooldowns: Vec<CooldownView>,
     pub instance: String,
+    #[serde(default)]
+    pub paths: Vec<PathView>,
+    #[serde(default)]
+    pub budget: BudgetView,
+    #[serde(default)]
+    pub egress_managed: bool,
     pub generation: u64,
     pub sequence: u64,
     pub running: bool,
@@ -91,70 +132,151 @@ pub struct Snapshot {
 pub enum Command {
     Snapshot,
     Watch {
+        after_instance: String,
         after_sequence: u64,
     },
     Start {
+        expected_instance: String,
         expected_generation: u64,
     },
     Stop {
+        expected_instance: String,
         expected_generation: u64,
     },
     Select {
+        expected_instance: String,
         expected_generation: u64,
         protocol: String,
         strategy: String,
     },
     SelectNode {
+        expected_instance: String,
         expected_generation: u64,
         name: String,
         strategy: String,
     },
     Family {
+        expected_instance: String,
         expected_generation: u64,
         family: String,
     },
     UploadLimit {
+        expected_instance: String,
         expected_generation: u64,
         bytes_per_second: u64,
     },
     NetworkChanged {
+        expected_instance: String,
         expected_generation: u64,
     },
     AdaptiveUpload {
+        expected_instance: String,
         expected_generation: u64,
         enabled: bool,
     },
     CloseFlow {
+        expected_instance: String,
         expected_generation: u64,
         flow_id: u64,
     },
     Routing {
+        expected_instance: String,
         expected_generation: u64,
         profile: String,
     },
     OutboundMode {
+        expected_instance: String,
         expected_generation: u64,
         mode: String,
     },
     TestNode {
+        expected_instance: String,
         expected_generation: u64,
         name: String,
         protocol: String,
     },
     UpdateRules {
+        expected_instance: String,
         expected_generation: u64,
     },
     UpdateSubscription {
+        expected_instance: String,
         expected_generation: u64,
     },
+    RestartFile {
+        expected_instance: String,
+        expected_generation: u64,
+        path: String,
+    },
     ApplyFile {
+        expected_instance: String,
         expected_generation: u64,
         path: String,
     },
     Apply {
+        expected_instance: String,
         expected_generation: u64,
         configuration: String,
     },
+}
+impl Command {
+    /// Required mutation precondition. A restart must invalidate every old command.
+    pub fn expected_instance(&self) -> Option<&str> {
+        match self {
+            Self::Snapshot | Self::Watch { .. } => None,
+            Self::Start {
+                expected_instance, ..
+            }
+            | Self::Stop {
+                expected_instance, ..
+            }
+            | Self::Select {
+                expected_instance, ..
+            }
+            | Self::SelectNode {
+                expected_instance, ..
+            }
+            | Self::Family {
+                expected_instance, ..
+            }
+            | Self::UploadLimit {
+                expected_instance, ..
+            }
+            | Self::NetworkChanged {
+                expected_instance, ..
+            }
+            | Self::AdaptiveUpload {
+                expected_instance, ..
+            }
+            | Self::CloseFlow {
+                expected_instance, ..
+            }
+            | Self::Routing {
+                expected_instance, ..
+            }
+            | Self::OutboundMode {
+                expected_instance, ..
+            }
+            | Self::TestNode {
+                expected_instance, ..
+            }
+            | Self::UpdateRules {
+                expected_instance, ..
+            }
+            | Self::UpdateSubscription {
+                expected_instance, ..
+            }
+            | Self::RestartFile {
+                expected_instance, ..
+            }
+            | Self::ApplyFile {
+                expected_instance, ..
+            }
+            | Self::Apply {
+                expected_instance, ..
+            } => Some(expected_instance),
+        }
+    }
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

@@ -1,0 +1,35 @@
+'use strict';
+'require view';
+'require ui';
+'require passgo as pg';
+function request(action){return pg.call('profile_editor',[JSON.stringify({version:1,action:action})],['text']);}
+return view.extend({
+    load:function(){return request({type:'inspect'});},
+    render:function(data){
+        var profile=data.profile, inputs={}, output=E('div'), message=E('p'), history=E('div');
+        function draw(next){
+            profile=next;inputs={};while(output.firstChild)output.removeChild(output.firstChild);
+            var groups={};(profile.fields || []).forEach(function(f){
+                if(!groups[f.group]){groups[f.group]=E('details',{},[E('summary',{},f.group)]);output.appendChild(groups[f.group]);}
+                var control=f.boolean?E('input',{type:'checkbox',checked:f.value==='true'?'':null}):E('input',{type:'text',value:f.value,maxlength:8192,'class':'cbi-input-text'});
+                if(f.input==='lines')control=E('textarea',{rows:4,maxlength:8192},f.value);
+                control.id='pg-field-'+f.key;inputs[f.key]=control;
+                groups[f.group].appendChild(E('div',{'class':'cbi-value'},[E('label',{for:control.id,'class':'cbi-value-title'},f.label),E('div',{'class':'cbi-value-field'},[control,E('small',{},f.hint || '')])]));
+            });
+        }
+        function showHistory(){return request({type:'history'}).then(function(r){
+            while(history.firstChild)history.removeChild(history.firstChild);
+            (r.explanation || []).forEach(function(item){history.appendChild(pg.button('预览历史 '+item.revision.slice(0,12),function(){return request({type:'restore',revision:item.revision}).then(function(p){
+                var info=p.explanation;if(!window.confirm(info.impact.note+'\n凭据不随历史恢复。确认恢复？'))return;
+                return request({type:'restore',revision:item.revision,expected_revision:info.revision}).then(function(){return request({type:'inspect'});}).then(function(r){draw(r.profile);message.textContent='历史配置已恢复，下次启动生效。';});
+            });}));});
+        });}
+        draw(profile);
+        return E('div',{},[E('h2',{},'节点与网络配置'),E('p',{},'停止后台核心后保存；节点、凭据引用、TLS 信任与测试 URL 由核心校验。最多保留八份私有历史，恢复不包含凭据。'),message,output,
+            pg.button('保存配置',function(){
+                var values={},removed=[];profile.fields.forEach(function(f){values[f.key]=f.boolean?String(inputs[f.key].checked):inputs[f.key].value;if(f.key.endsWith('.enabled') && f.value==='true' && values[f.key]==='false')removed.push(f.key.split('.')[0]);});
+                if(removed.length && !window.confirm('停用将删除配置段 '+removed.join(', ')+'。确认？'))return;
+                return request({type:'save',revision:profile.revision,values:values,confirm_remove:removed}).then(function(r){draw(r.profile);message.textContent='保存已确认，下次启动生效。';});
+            }),pg.button('重新读取',function(){if(window.confirm('放弃当前草稿并读取已保存配置？'))return request({type:'inspect'}).then(function(r){draw(r.profile);});}),pg.button('配置历史',showHistory),history]);
+    },handleSaveApply:null,handleSave:null,handleReset:null
+});

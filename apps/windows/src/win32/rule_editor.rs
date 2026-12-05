@@ -30,14 +30,7 @@ const HINT: usize = 4021;
 const PROTOCOL_KIND: usize = 4022;
 const TOGGLE: usize = 4023;
 
-unsafe fn work_area(h: HWND) -> RECT {
-    unsafe {
-        let mut monitor: MONITORINFO = std::mem::zeroed();
-        monitor.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut monitor);
-        monitor.rcWork
-    }
-}
+use super::layout::work_area;
 
 struct Editor {
     path: PathBuf,
@@ -139,10 +132,22 @@ impl Editor {
         }
         let path = self.path.clone();
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
+        if matches!(action, Action::Draft { .. }) {
             let _ = tx.send(network_editor::exchange(path, action));
-        });
+            unsafe {
+                PostMessageW(h, WM_TIMER, 1, 0);
+            }
+        } else {
+            let window = h as usize;
+            std::thread::spawn(move || {
+                let _ = tx.send(network_editor::exchange(path, action));
+                unsafe {
+                    PostMessageW(window as HWND, WM_TIMER, 1, 0);
+                }
+            });
+        }
     }
+
     unsafe fn error(&self, h: HWND, error: &str) {
         unsafe {
             set(

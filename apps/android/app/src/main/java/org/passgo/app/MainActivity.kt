@@ -12,6 +12,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -30,18 +31,21 @@ class MainActivity : ComponentActivity() {
     }
     @OptIn(ExperimentalMaterial3Api::class)
     @Composable private fun App() {
-        var tab by remember { mutableIntStateOf(0) }
+        var tab by rememberSaveable { mutableIntStateOf(0) }
         var state by remember { mutableStateOf<JSONObject?>(null) }
         var error by remember { mutableStateOf("") }
         var credentials by remember { mutableStateOf("") }
+        var uploadLimit by rememberSaveable { mutableStateOf("") }
         var pending by remember { mutableStateOf(false) }
         val service by TunnelService.state.collectAsStateWithLifecycle()
         val scope = rememberCoroutineScope()
         val owner = LocalLifecycleOwner.current
-        val store = remember { ProfileStore(this) }
+        val store = remember { ProfileStore(applicationContext) }
         val control = remember { CoreControl() }
         fun publish(next: JSONObject) {
             val previous = state
+            if (previous != null && previous.optString("instance") == next.optString("instance") && !next.has("last_probe") && previous.has("last_probe"))
+                next.put("last_probe", previous.getJSONObject("last_probe"))
             if (previous == null || previous.optString("instance") != next.optString("instance") ||
                 next.optLong("sequence") >= previous.optLong("sequence")) state = next
         }
@@ -50,10 +54,14 @@ class MainActivity : ComponentActivity() {
             pending = true
             scope.launch {
                 try {
-                    val command = JSONObject().put("type", type).put("expected_generation", state?.getLong("generation") ?: 0)
+                    val command = JSONObject().put("type", type).put("expected_instance", state?.getString("instance") ?: "").put("expected_generation", state?.getLong("generation") ?: 0)
                     values.forEach { (key, value) -> command.put(key, value) }
                     publish(control.request(command)); error = ""
-                } catch (e: Exception) { error = e.message ?: "操作失败" }
+                } catch (e: Exception) {
+                    error = e.message ?: "操作未确认，请核对当前状态"
+                    state = null
+                    try { publish(control.request(JSONObject().put("type", "snapshot"))) } catch (_: Exception) { }
+                }
                 finally { pending = false }
             }
         }
@@ -121,6 +129,17 @@ class MainActivity : ComponentActivity() {
                         items(listOf("auto", "ipv4-only", "ipv6-only")) { family -> OutlinedButton(onClick = { send("family", mapOf("family" to family)) }, enabled = state != null && !pending) { Text(family) } }
                         item { Text("出口模式："+(state?.optString("outbound_mode") ?: "未连接")) }
                         items(listOf("rule", "global", "direct")) { mode -> OutlinedButton(onClick = { send("outbound_mode", mapOf("mode" to mode)) }, enabled = state != null && !pending) { Text(mode) } }
+                        item { Text("共享上限：${state?.optLong("upload_bytes_per_second") ?: 0} B/s；已计预算 ${state?.optLong("upload_bytes") ?: 0} B。WAN 未测量。") }
+                        item { OutlinedTextField(uploadLimit, { if(it.length <= 10 && it.all(Char::isDigit)) uploadLimit=it }, label={Text("新共享上限 B/s（1024–1000000000）")}) }
+                        item { Button(onClick={uploadLimit.toLongOrNull()?.let { send("upload_limit",mapOf("bytes_per_second" to it)) }},enabled=state!=null && !pending && (uploadLimit.toLongOrNull() ?: 0) in 1024L..1000000000L){Text("应用共享上限")}}
+                        item { OutlinedButton(onClick={send("adaptive_upload",mapOf("enabled" to !(state?.optBoolean("adaptive_upload") ?: false)))},enabled=state!=null && !pending){Text(if(state?.optBoolean("adaptive_upload")==true) "关闭大流退让" else "开启大流退让")}}
+                        item { OutlinedButton(onClick={send("update_rules")},enabled=state!=null && !pending && state?.optBoolean("rule_update_running")!=true){Text("更新规则")}}
+                        item { Text("规则更新："+(state?.optString("rule_update_status") ?: "未知")) }
+                        item { OutlinedButton(onClick={send("test_node",mapOf("name" to (state?.optJSONArray("nodes")?.optString(0) ?: ""),"protocol" to (state?.optJSONArray("protocol_order")?.optString(0) ?: "anchor")))},enabled=state!=null && !pending){Text("测试当前节点与协议")}}
+                        item { Text("最近测量："+Diagnostics.probe(state?.optJSONObject("last_probe"))) }
+                        item { Text("路径能力（仅按需测量）："+Diagnostics.paths(state)) }
+                        item { Text("作用域冷却（不代表节点整体不可用）："+Diagnostics.cooldowns(state)) }
+                        item { Text("脱敏诊断："+Diagnostics.events(state)) }
                         item { Text("活动连接", style = MaterialTheme.typography.titleMedium) }
                         val flows = state?.optJSONArray("flows")
                         items(flows?.length() ?: 0) { i -> val flow = flows!!.getJSONObject(i)

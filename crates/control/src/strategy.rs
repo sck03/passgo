@@ -37,13 +37,6 @@ impl Strategy {
             Self::UrlTest => "URLTest",
         }
     }
-
-    pub const fn snapshot_name(self) -> &'static str {
-        match self {
-            Self::Manual => "Manual", // Preserve the v1 spelling for existing clients.
-            _ => self.label(),
-        }
-    }
 }
 
 impl FromStr for Strategy {
@@ -73,7 +66,6 @@ mod tests {
             (Strategy::UrlTest, "URLTest", "urltest", "URLTest"),
         ] {
             assert_eq!((strategy.label(), strategy.key()), (label, key));
-            assert_eq!(strategy.snapshot_name(), snapshot);
             for spelling in [label, key, snapshot, &label.to_ascii_lowercase()] {
                 assert_eq!(spelling.parse(), Ok(strategy));
                 let value = serde_json::Value::from(spelling);

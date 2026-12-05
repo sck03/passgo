@@ -7,7 +7,7 @@ pub enum Work {
     Scan(std::path::PathBuf),
     Control(Command),
     Launch(String),
-    Visible(bool),
+    Wake,
 }
 pub struct Reply {
     pub operation: bool,
@@ -24,6 +24,7 @@ pub fn start(
     window: usize,
     rx: mpsc::Receiver<Work>,
     tx: mpsc::SyncSender<Event>,
+    visibility: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     std::thread::spawn(move || {
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
@@ -32,9 +33,9 @@ pub fn start(
         else {
             return;
         };
-        let mut visible = true;
         let mut first = true;
         loop {
+            let visible = visibility.load(std::sync::atomic::Ordering::Acquire);
             let work = if first {
                 first = false;
                 Ok(Work::Control(Command::Snapshot))
@@ -53,9 +54,8 @@ pub fn start(
                     notify(window, &tx, Event::Scan(super::profiles::scan(&path)));
                     continue;
                 }
-                Ok(Work::Visible(value)) => {
-                    visible = value;
-                    if !visible {
+                Ok(Work::Wake) => {
+                    if !visibility.load(std::sync::atomic::Ordering::Acquire) {
                         continue;
                     }
                     (Command::Snapshot, false)

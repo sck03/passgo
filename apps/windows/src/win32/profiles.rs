@@ -57,7 +57,20 @@ pub(super) fn download(url: &str, path: &Path) -> Result<(), String> {
         .stdin
         .take()
         .is_some_and(|mut input| input.write_all(url.as_bytes()).is_ok());
-    let status = child.wait().map_err(|_| "订阅下载未完成")?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(40);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("订阅下载超时，已终止本次下载；请检查候选文件后重试".into());
+            }
+        }
+    };
     if !sent || !status.success() {
         return Err(
             "下载失败，请检查 HTTPS 地址、PassGo TOML 格式及输出文件名（须为新文件）".into(),

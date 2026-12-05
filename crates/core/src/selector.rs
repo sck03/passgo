@@ -85,6 +85,28 @@ pub struct Selector {
     choices: HashMap<String, (String, Instant)>,
 }
 impl Selector {
+    /// Aggregate only: keys may contain private addresses and must never enter a snapshot.
+    pub(crate) fn cooldowns(&self, layer: &str, now: Instant) -> passgo_control::CooldownView {
+        let mut view = passgo_control::CooldownView {
+            layer: layer.into(),
+            reason: "SCOPED_REPEATED_FAILURES".into(),
+            ..Default::default()
+        };
+        for health in self.health.values() {
+            if let Some(until) = health.until {
+                if until > now {
+                    view.cooling_scopes += 1;
+                    view.max_retry_after_ms = view
+                        .max_retry_after_ms
+                        .max(until.duration_since(now).as_millis() as u64);
+                } else {
+                    view.awaiting_confirmation_scopes += 1;
+                }
+            }
+        }
+        view
+    }
+
     pub(crate) fn current(&self, scope: &str) -> Option<&str> {
         self.choices.get(scope).map(|(key, _)| key.as_str())
     }
@@ -261,6 +283,23 @@ impl Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cooldown_diagnostics_do_not_expose_keys_or_change_probe_state() {
+        let mut selector = Selector::default();
+        let now = Instant::now();
+        selector.failure("private-address".into(), now);
+        selector.failure("private-address".into(), now);
+        let first = selector.cooldowns("address", now);
+        assert_eq!(first.cooling_scopes, 1);
+        assert_eq!(first.max_retry_after_ms, 20_000);
+        let expired = selector.cooldowns("address", now + Duration::from_secs(21));
+        assert_eq!(expired.awaiting_confirmation_scopes, 1);
+        assert!(
+            !serde_json::to_string(&expired)
+                .expect("view")
+                .contains("private-address")
+        );
+    }
     #[test]
     fn unknown_candidates_keep_configured_order_and_contexts_do_not_share_failures() {
         let mut selector = Selector::default();

@@ -184,6 +184,7 @@ async fn stopped_dns_neither_allocates_fakeip_nor_sends_direct_queries() {
     assert!(
         client
             .command(passgo_control::Command::Stop {
+                expected_instance: client.snapshot().instance,
                 expected_generation: 1
             })
             .await
@@ -204,6 +205,7 @@ async fn stopped_dns_neither_allocates_fakeip_nor_sends_direct_queries() {
     assert!(
         client
             .command(passgo_control::Command::Start {
+                expected_instance: client.snapshot().instance,
                 expected_generation: 2
             })
             .await
@@ -233,6 +235,7 @@ async fn network_change_cancels_pending_direct_dns_without_retry() {
         .unwrap();
     let response = client
         .command(passgo_control::Command::NetworkChanged {
+            expected_instance: client.snapshot().instance,
             expected_generation: 1,
         })
         .await;
@@ -281,6 +284,7 @@ async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configura
             assert!(
                 client
                     .command(passgo_control::Command::NetworkChanged {
+                        expected_instance: client.snapshot().instance,
                         expected_generation: 1
                     })
                     .await
@@ -292,6 +296,7 @@ async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configura
             assert!(
                 client
                     .command(passgo_control::Command::UploadLimit {
+                        expected_instance: client.snapshot().instance,
                         expected_generation: 2,
                         bytes_per_second: 1000000
                     })

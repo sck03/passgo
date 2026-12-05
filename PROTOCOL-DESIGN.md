@@ -1,6 +1,6 @@
 # PassGo：统一 Rust 核心的三种 TCP/UDP 代理协议规范
 
-规范修订：2026-12-04。实现及测试证据见 [IMPLEMENTATION](docs/IMPLEMENTATION.md)，配置编辑契约见 [CONFIG-EDITOR](docs/CONFIG-EDITOR.md)，旧进度移至 [DESIGN-HISTORY](docs/DESIGN-HISTORY.md)。规范要求不代表已通过发布验收。
+规范修订：2026-12-05。实现及测试证据见 [IMPLEMENTATION](docs/IMPLEMENTATION.md)，配置编辑契约见 [CONFIG-EDITOR](docs/CONFIG-EDITOR.md)，旧进度移至 [DESIGN-HISTORY](docs/DESIGN-HISTORY.md)。规范要求不代表已通过发布验收。
 
 **文档版 v0.12 · 2026-12-03 · 线路 v1 开发预览，未冻结发布。** 本文是[统一 Rust 核心总体设计](CORE-ARCHITECTURE.md)的线路规范，并与[客户端设计](CLIENT-DESIGN.md)配套。Anchor、Quota、Folio 均已有 Rust TCP/UDP 实现；[双栈验收](DUAL-STACK.md)与性能门槛分项记录，详见[实现状态](docs/IMPLEMENTATION.md)。服务端 `geoip:cn → block` 的拒绝语义不变。
 
@@ -221,3 +221,9 @@ CA 仅改变指定节点的 TLS 信任材料，server_name 验证继续生效。
 ## 15. 本轮编辑器改动的线路边界
 
 本轮扩展本地配置接口，未修改 Anchor/Quota/Folio 线路版本、OPEN 终止规则、UDP 交付保证或能力协商。规则表单中的 resumable、repair、native_udp、udp_queue_ms 仍由核心按原有硬要求校验；UI 不能制造能力或绕过拒绝。离线 explain 的 yes/no/unknown 追踪直接调用实际匹配器，仅使用给定元数据；追踪截断不改变完整配置的最终决策，不产生 DNS、拨号或测速流量。
+
+## 16. 观测与性能优化边界（2026-12-05）
+
+本次仅升级本机控制 API v2；线路 v1 的授权、OPEN/OK、拒绝终态、实际写入 ACK、半关闭和 UDP 不重放规则不变。当前实现保留客户端 32 个业务槽、服务端全局 64/每设备 8 和现有 64 KiB 窗口，不能把规范允许上限当作当前实现可用并发。没有足够高 RTT/弱网证据时不增加窗口或引入新的资源配置档。
+
+新增诊断只记录编码后提交给承载的分类字节、预算前过期 UDP 和可选发送未确认次数。提交不等于实际 WAN 发送或对端交付；Anchor 重传数据没有单列总量，TLS/QUIC/IP 开销和底层重传也不能从这些计数相减得到。性能报告必须给出样本数、环境、p50/p95、有效字节与 CPU/RSS，并把本地编辑响应优化和线路吞吐收益分开。既有 Folio/Quota 收益门槛及历史失败保持有效。

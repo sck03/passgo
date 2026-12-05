@@ -25,6 +25,8 @@ jobs:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check
       - run: python scripts/protocol_vectors.py --check
+      - run: node scripts/test_luci.js
+      - run: cargo check --locked -p passgo-control --no-default-features
       - run: python -B scripts/test_network_supervisor.py
       - run: python -B scripts/test_network_acceptance.py
       - name: Validate workspace cleanup guards

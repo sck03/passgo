@@ -83,7 +83,7 @@ class TunnelLifecycleTest {
             networks.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
         fun snapshot() = JSONObject(String(Native.command(TunnelService.handle,
-            """{"version":1,"command":{"type":"snapshot"}}""".toByteArray()))).getJSONObject("snapshot")
+            """{"version":2,"command":{"type":"snapshot"}}""".toByteArray()))).getJSONObject("snapshot")
         var first = 0L
         var originalFailure: Throwable? = null
         try {

@@ -6,6 +6,7 @@ import NetworkExtension
     @Published var status = "未连接"
     @Published var error = ""
     @Published var busy = false
+    @Published var probe = "未测量"
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
     private var connectionRevision: UInt64 = 0
@@ -31,7 +32,7 @@ import NetworkExtension
     private func refreshStatus() {
         connectionRevision &+= 1
         switch manager?.connection.status {
-        case .connected: status = "运行中"
+        case .connected: status = snapshot.isEmpty ? "VPN 已连接，核心状态待确认" : "运行中"
         case .connecting, .reasserting: status = "正在连接"
         case .disconnecting: status = "正在断开"
         default: status = "已断开"; snapshot = [:]
@@ -53,27 +54,38 @@ import NetworkExtension
     }
     func command(_ type: String, values: [String: Any] = [:]) async {
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
-        guard !busy else { return }
         let mutation = type != "snapshot"
+        guard !busy || !mutation else { return }
+        if mutation && snapshot.isEmpty { error = "核心状态未知，请先刷新"; return }
         if mutation { busy = true }
         defer { if mutation { busy = false } }
         let revision = connectionRevision
         do {
             var command = values; command["type"] = type
-            if type != "snapshot" { command["expected_generation"] = snapshot["generation"] }
-            let data = try JSONSerialization.data(withJSONObject: ["version": 1, "command": command])
+            if type != "snapshot" { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
+            let data = try JSONSerialization.data(withJSONObject: ["version": 2, "command": command])
             let response = try await CoreControl.request(session, data: data)
             guard connected, revision == connectionRevision else { return }
             guard let response, let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
             if let message = object["error"] as? String { throw ProfileStore.failure(message) }
+            if let measured = object["probe"] as? [String: Any] { probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "")：\(measured["delay_ms"] ?? 0) ms" }
             let next = object["snapshot"] as? [String: Any] ?? [:]
             let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value ?? 0
             let previousSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
             if next["instance"] as? String != snapshot["instance"] as? String ||
                 nextSequence >= previousSequence {
                 snapshot = next
+                status = next.isEmpty ? "核心状态未知" : "运行中"
             }
             if type != "snapshot" { error = "" }
-        } catch { if connected && revision == connectionRevision { self.error = error.localizedDescription } }
+        } catch {
+            guard connected, revision == connectionRevision else { return }
+            self.error = error.localizedDescription
+            snapshot = [:]; status = "VPN 已连接，核心状态未知"
+            if mutation {
+                // Read-only reconciliation after a missing reply or a stale precondition.
+                await command("snapshot")
+            }
+        }
     }
 }

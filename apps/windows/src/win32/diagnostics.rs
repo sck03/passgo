@@ -1,0 +1,73 @@
+use passgo_control::Snapshot;
+pub(super) fn describe(s: &Snapshot) -> String {
+    let paths = s
+        .paths
+        .iter()
+        .map(|p| {
+            format!(
+                "{} / {}：{} · UDP {} · 修复 {} · {}",
+                p.node,
+                p.carrier,
+                p.reason,
+                p.native_udp
+                    .map_or("未验证", |v| if v { "可用" } else { "不支持" }),
+                p.folio_repair
+                    .map_or("未验证", |v| if v { "可用" } else { "不支持" }),
+                p.verified_seconds_ago
+                    .map_or_else(|| "尚未测量".into(), |age| format!("{age} 秒前"))
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let cooldowns = s
+        .cooldowns
+        .iter()
+        .map(|c| {
+            format!(
+                "{}：冷却 {} 个作用域，等待确认 {}，最长 {} ms · {}",
+                c.layer,
+                c.cooling_scopes,
+                c.awaiting_confirmation_scopes,
+                c.max_retry_after_ms,
+                c.reason
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let paths =
+        format!("{paths}\n\n选择器（按业务作用域统计，不表示节点整体不可用）：\n{cooldowns}");
+    let events = s
+        .events
+        .iter()
+        .rev()
+        .take(8)
+        .map(|e| format!("#{} {}", e.id, e.reason))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "核心：{} · 配置 {} · 网络 {}\n活动连接 {} / 32；待预算任务 {} / 256\n应用上传 {} B · 应用下载 {} B\n预算计费 {} B；共享上限 {} B/s\n提交给承载：数据 {} B · 控制 {} B · 补洞 {} B · 校验 {} B · 恢复控制 {} B\n预算前过期 UDP {}；可选发送未确认 {}\nWAN：未测量；重传及封装字节不能由以上数字推断。\n接管：{}\n\n{}\n\n最近事件：\n{}",
+        s.status,
+        s.generation,
+        s.network_generation,
+        s.flows.len(),
+        s.budget.pending_jobs,
+        s.application_upload_bytes,
+        s.application_download_bytes,
+        s.upload_bytes,
+        s.upload_bytes_per_second,
+        s.budget.encoded_data_bytes,
+        s.budget.control_bytes,
+        s.budget.repair_bytes,
+        s.budget.redundancy_bytes,
+        s.budget.recovery_control_bytes,
+        s.budget.udp_expired_before_send,
+        s.budget.optional_send_unconfirmed,
+        if s.egress_managed {
+            "套接字隔离已设置；实际路由/DNS 与恢复状态须由网络管理器核实"
+        } else {
+            "本地入口模式；未由宿主网络管理器接管"
+        },
+        paths,
+        events
+    )
+}

@@ -1,6 +1,6 @@
 # PassGo 客户端设计：原生界面，共用 Rust 核心
 
-规范修订：2026-12-04。实现及测试证据见 [IMPLEMENTATION](docs/IMPLEMENTATION.md)，配置编辑契约见 [CONFIG-EDITOR](docs/CONFIG-EDITOR.md)，旧进度移至 [DESIGN-HISTORY](docs/DESIGN-HISTORY.md)。规范要求不代表已通过发布验收。
+规范修订：2026-12-05。实现及测试证据见 [IMPLEMENTATION](docs/IMPLEMENTATION.md)，配置编辑契约见 [CONFIG-EDITOR](docs/CONFIG-EDITOR.md)，旧进度移至 [DESIGN-HISTORY](docs/DESIGN-HISTORY.md)。规范要求不代表已通过发布验收。
 
 Windows 开发预览已经采用五页侧栏。打开仪表盘查看运行状态，进入代理页配置节点组与协议组，进入配置页管理本地文件及订阅。当前实现使用 Rust、Win32 系统控件和少量 GDI 绘制。窗口、托盘和后台核心各自拥有独立生命周期，关窗收起到托盘，退出界面后核心继续转发。
 
@@ -48,7 +48,7 @@ Windows 开发预览已经采用五页侧栏。打开仪表盘查看运行状态
 
 ## 4. 高级 DNS/TUN 可视化编辑（2026-12-04）
 
-Windows 工具页提供原生编辑窗口，按 DNS、DNS 例外、TUN 三组显示控件；Android 与 Apple 在配置页提供同源表单。字段说明、初始值和数据类型来自 `passgo-control::profile` v1 与 `core::config::editor`，前端不解析 TOML、不实现分流、也不启动第二份代理核心。CLI `edit-profile --config <文件>` 和移动 `pg_profile` 使用同一有界 JSON 契约。该离线编辑接口只返回显式选择文件的网络字段与节点名称，不把 token_env、令牌或完整配置加入常规状态快照。
+Windows 工具页提供原生编辑窗口，按共享 schema 动态显示 DNS、DNS 例外、TUN、URLTest 和节点分组；Android、Apple 与 LuCI 使用同源表单。字段说明、初始值和数据类型来自 `passgo-control::profile` v1 与 `core::config::editor`，前端不解析 TOML、不实现分流、也不启动第二份代理核心。CLI `edit-profile --config <文件>` 和移动 `pg_profile` 使用同一有界 JSON 契约。显式打开的离线编辑器返回所选文件的网络字段、节点地址、token_env 引用名称与 CA 路径，但不读取密钥存储中的令牌；常规状态快照仍不返回这些私有配置字段或完整配置。
 
 | 分组 | 可编辑项及约束 | 确认与失败行为 |
 |---|---|---|
@@ -122,3 +122,20 @@ Windows 使用 Win32 列表、下拉框、文本控件及按钮；Android 使用
 Android 相机采用 CameraX 最新帧策略、约 640 像素灰度输入、每 300ms 至多一次识别，关闭页面解除绑定并停止分析；Apple 使用 AVFoundation 的 QR 元数据输出，在离开页面或应用非活动时停止会话。图片输入受压缩文件和解码像素上限约束。扫码结果必须是唯一 HTTPS URL，先确认来源，再下载/预览，再确认替换。权限拒绝、无摄像头、多个码或无效码提供图片/URL 替代入口。Windows 保持 PNG 二维码导入；本轮不宣称 Windows 摄像头预览或 OpenWrt 浏览器摄像头能力。
 
 移动端节点组和协议组均提供 Selector、Fallback、URLTest、Auto，并显示核心已确认策略；手动成员按钮使用 Selector，策略更改保留当前配置序列首项。URLTest 的探测前提、频率和共享预算不由 UI 更改。无通用 sing-box/Mihomo 配置转换功能；外部核心的出站协议不能通过改字段名变成 PassGo 线路。
+
+## 10. 三轮优化后的交互契约（2026-12-05）
+
+| 操作 | Windows | Android / Apple | LuCI |
+|---|---|---|---|
+| 节点、URLTest、DNS/TUN 字段 | 原生动态分组、按工作区分页 | 共享 schema 表单 | 配置编辑页、分组折叠 |
+| 整份导入及历史 | 预览后确认；最多 8 份历史 | 预览后恢复；凭据独立 | 同一离线事务 |
+| 版本冲突 | 保留表单草稿，读取确认状态 | 不显示失败请求为已生效 | 原样提交页面 instance/generation |
+| 限速、退让、规则更新、成员测量 | 共享控制 API | 工具页同源控制 | 对应工具与策略页 |
+| 实际路径/故障诊断 | 被动能力、预算分类、事件 | 按需能力与脱敏事件 | 能力表、依赖/恢复检查 |
+| 系统接管与恢复 | 网络管理器拥有 | VPN/Network Extension 拥有 | procd/网络管理器拥有 |
+
+保存文件、热应用确认、daemon 重启完成和系统路由/DNS 接管成功分别显示。监听变更后 Windows 可显式请求 daemon 重启；端点改变、TUN 和托管网络不走这个本地监听流程。未连接或请求失败显示未知，不将未知当作已停止或已接管。关闭 Windows UI 不停止后台核心。
+
+基础编辑器的组名、字段及分页来自共享 schema，初始窗口、最小尺寸和 DPI 改变均受显示器工作区约束；保存/取消与翻页入口常驻。历史读写在后台线程执行，恢复期间冻结当前编辑会话。规则纯草稿变换无需子进程。LuCI 连接行按实例+连接编号更新，保留控件和焦点，实例改变清空；页面隐藏时暂停采样。
+
+Android 的规则/网络/导入草稿及有界撤销历史由 ViewModel 持有，旋转恢复，显式取消才丢弃；不承诺进程被系统杀死后的恢复，不把令牌落入 SavedState。Apple 使用既有可观察状态保存编辑会话。新增功能的设备覆盖及当前提交证据见 IMPLEMENTATION；模拟器、未签名构建与人工无障碍不是同一验收。

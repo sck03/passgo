@@ -97,6 +97,10 @@ pub(super) fn replace(path: &Path, data: &[u8], expected: Option<[u8; 32]>) -> R
     file.sync_all()?;
     drop(file);
     check_revision(path, expected)?;
+    if expected.is_some() {
+        super::history::record(path)?;
+    }
+    check_revision(path, expected)?;
     std::fs::rename(&staged.0, path)?;
     #[cfg(unix)]
     if let Some(parent) = path.parent().and_then(|p| File::open(p).ok()) {
@@ -116,7 +120,7 @@ fn check_revision(path: &Path, expected: Option<[u8; 32]>) -> Result<()> {
     }
     Ok(())
 }
-struct Staged(PathBuf);
+pub(super) struct Staged(pub(super) PathBuf);
 impl Drop for Staged {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);

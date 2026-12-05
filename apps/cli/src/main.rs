@@ -1,6 +1,7 @@
 mod daemon;
 mod explain;
 mod profile;
+mod restart;
 mod router;
 mod rules;
 mod soak;
@@ -125,6 +126,11 @@ enum Command {
     Control {
         #[arg(long)]
         endpoint: String,
+        /// Use the exact instance and generation displayed by a management frontend.
+        #[arg(long, requires = "expected_generation")]
+        expected_instance: Option<String>,
+        #[arg(long, requires = "expected_instance")]
+        expected_generation: Option<u64>,
         #[command(subcommand)]
         action: Control,
     },
@@ -200,6 +206,10 @@ enum Control {
     Apply {
         config: PathBuf,
     },
+    /// Restart an unmanaged daemon using a validated new configuration; rollback on failure.
+    Restart {
+        config: PathBuf,
+    },
 }
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -236,6 +246,7 @@ async fn run(args: Args) -> Result<()> {
         } => router::run(&network, &settings, &owner),
         Command::NetworkPlan { config } => {
             let config = passgo_core::config::ClientConfig::load(&config)?;
+            config.validate_runtime(true)?;
             let tun = config.tun.as_ref().ok_or("TUN configuration required")?;
             let ipv6 = tun
                 .ipv6
@@ -313,7 +324,12 @@ async fn run(args: Args) -> Result<()> {
         }
         Command::Keygen { out_dir } => tools::keygen(&out_dir),
         Command::DevCert { out_dir, name } => tools::certificate(&out_dir, name),
-        Command::Control { endpoint, action } => control(&endpoint, action).await,
+        Command::Control {
+            endpoint,
+            action,
+            expected_instance,
+            expected_generation,
+        } => control(&endpoint, action, expected_instance, expected_generation).await,
         Command::Bench {
             config,
             target,
@@ -354,11 +370,18 @@ async fn request(endpoint: &str, command: ControlCommand) -> Result<passgo_contr
             .into()
     })
 }
-async fn control(endpoint: &str, action: Control) -> Result<()> {
+async fn control(
+    endpoint: &str,
+    action: Control,
+    expected_instance: Option<String>,
+    expected_generation: Option<u64>,
+) -> Result<()> {
     let snapshot = request(endpoint, ControlCommand::Snapshot).await?;
-    let expected_generation = snapshot.generation;
+    let expected_generation = expected_generation.unwrap_or(snapshot.generation);
+    let expected_instance = expected_instance.unwrap_or_else(|| snapshot.instance.clone());
     let command = match action {
         Control::Mode { mode } => ControlCommand::OutboundMode {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             mode,
         },
@@ -368,6 +391,7 @@ async fn control(endpoint: &str, action: Control) -> Result<()> {
                 Request {
                     version: VERSION,
                     command: ControlCommand::TestNode {
+                        expected_instance: expected_instance.clone(),
                         expected_generation,
                         name,
                         protocol,
@@ -384,36 +408,45 @@ async fn control(endpoint: &str, action: Control) -> Result<()> {
             return Ok(());
         }
         Control::Adaptive { enabled } => ControlCommand::AdaptiveUpload {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             enabled,
         },
         Control::CloseFlow { flow_id } => ControlCommand::CloseFlow {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             flow_id,
         },
         Control::NetworkChanged => ControlCommand::NetworkChanged {
+            expected_instance: expected_instance.clone(),
             expected_generation,
         },
         Control::Family { family } => ControlCommand::Family {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             family,
         },
         Control::SelectNode { name, strategy } => ControlCommand::SelectNode {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             name,
             strategy: strategy.key().into(),
         },
         Control::Limit { bytes_per_second } => ControlCommand::UploadLimit {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             bytes_per_second,
         },
         Control::UpdateRules => ControlCommand::UpdateRules {
+            expected_instance: expected_instance.clone(),
             expected_generation,
         },
         Control::UpdateSubscription => ControlCommand::UpdateSubscription {
+            expected_instance: expected_instance.clone(),
             expected_generation,
         },
         Control::Routing { profile } => ControlCommand::Routing {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             profile,
         },
@@ -422,27 +455,37 @@ async fn control(endpoint: &str, action: Control) -> Result<()> {
             return Ok(());
         }
         Control::Start => ControlCommand::Start {
+            expected_instance: expected_instance.clone(),
             expected_generation,
         },
         Control::Stop => ControlCommand::Stop {
+            expected_instance: expected_instance.clone(),
             expected_generation,
         },
         Control::Select { protocol, strategy } => ControlCommand::Select {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             protocol,
             strategy: strategy.key().into(),
         },
+        Control::Restart { config } => ControlCommand::RestartFile {
+            expected_instance: expected_instance.clone(),
+            expected_generation,
+            path: config.canonicalize()?.to_string_lossy().into_owned(),
+        },
         Control::Apply { config } => ControlCommand::ApplyFile {
+            expected_instance: expected_instance.clone(),
             expected_generation,
             path: config.canonicalize()?.to_string_lossy().into_owned(),
         },
         Control::Watch => {
             let mut sequence = snapshot.sequence;
+            let mut instance = snapshot.instance.clone();
             println!("{}", serde_json::to_string(&snapshot)?);
             loop {
                 tokio::select! {
                     _=tokio::signal::ctrl_c()=>return Ok(()),
-                    result=request(endpoint,ControlCommand::Watch{after_sequence:sequence})=>{let next=result?;sequence=next.sequence;println!("{}",serde_json::to_string(&next)?);}
+                    result=request(endpoint,ControlCommand::Watch{after_instance:instance.clone(),after_sequence:sequence})=>{let next=result?;sequence=next.sequence;instance=next.instance.clone();println!("{}",serde_json::to_string(&next)?);}
                 }
             }
         }
