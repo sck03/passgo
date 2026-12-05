@@ -28,9 +28,27 @@ private struct ProfileResponse: Decodable {
     let version: Int
     let profile: ProfileView?
     let error: String?
+    let explanation: FieldPreview?
+}
+private struct FieldChange: Decodable {
+    let label: String
+    let before: String
+    let after: String
+}
+private struct FieldPreview: Decodable {
+    let impact: String
+    let changes: [FieldChange]
 }
 
 private enum EditorCore {
+    static func preview(_ action: [String: Any]) throws -> FieldPreview {
+        var action = action
+        action["type"] = "preview"
+        let response = try JSONDecoder().decode(ProfileResponse.self, from: ProfileAPI.data(action))
+        guard response.version == 1, response.error == nil, let preview = response.explanation
+        else { throw ProfileStore.failure(response.error ?? "配置预览失败") }
+        return preview
+    }
     static func request(_ action: [String: Any]) throws -> ProfileView {
         let response = try JSONDecoder().decode(ProfileResponse.self, from: ProfileAPI.data(action))
         guard response.version == 1, response.error == nil, let profile = response.profile
@@ -61,13 +79,28 @@ struct ProfileEditor: View {
     @State private var confirming = false
     @State private var removing = false
     @State private var removingSections = false
+    @State private var previewing = false
+    @State private var previewText = ""
+    @State private var staged: [String: Any]?
     private var sectionsToRemove: [String] {
         ["dns", "tun", "url_test"].filter { section in
             let key = section + ".enabled"
             return values[key] == "false" && profile?.fields.contains(where: { $0.key == key && $0.value == "true" }) == true
         }
     }
-    private func save() { send(["type": "save", "revision": profile?.revision ?? "", "values": values, "confirm_remove": sectionsToRemove]) }
+    private func save() {
+        guard !busy, !active else { return }
+        let action: [String: Any] = ["type": "save", "revision": profile?.revision ?? "", "values": values, "confirm_remove": sectionsToRemove]
+        busy = true
+        Task {
+            do {
+                let preview = try await Task.detached { try EditorCore.preview(action) }.value
+                previewText = "来源：当前本地配置 + 字段草稿\n" + preview.impact + "\n" + preview.changes.map { "\($0.label)：\($0.before) → \($0.after)" }.joined(separator: "\n")
+                staged = action; previewing = true
+            } catch { status = "预览失败：" + error.localizedDescription }
+            busy = false
+        }
+    }
     private var groups: [String] { (profile?.fields ?? []).reduce(into: [String]()) { result, field in if !result.contains(field.group) { result.append(field.group) } } }
     private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
     var body: some View {
@@ -119,6 +152,10 @@ struct ProfileEditor: View {
             .frame(minWidth: 320, minHeight: 440)
             .task { if profile == nil { send(["type": "inspect"]) } }
             .interactiveDismissDisabled(busy)
+            .alert("确认配置变更", isPresented: $previewing) {
+                Button("确认保存") { if let action = staged { staged = nil; send(action) } }.disabled(active || busy)
+                Button("取消", role: .cancel) { staged = nil }
+            } message: { Text(previewText) }
             .alert("确认移除配置段", isPresented: $removingSections) {
                 Button("确认删除并保存", role: .destructive) { save() }.disabled(active || busy)
                 Button("取消", role: .cancel) {}

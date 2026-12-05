@@ -141,7 +141,17 @@ pub async fn resolve_query(client: Arc<Client>, query: Bytes, tcp: bool) -> Resu
     tokio::select! { biased;
         _ = cancel.cancelled() => failed(),
         _ = network.cancelled() => failed(),
-        reply = resolve(query.clone(), client, state, tcp) => reply,
+        reply = resolve(query.clone(), client.clone(), state, tcp) => match reply {
+            Ok(reply) => Ok(reply),
+            Err(error) => {
+                client.event(None, match error {
+                    Error::Protocol(Reject::Limit) => "DNS_CAPACITY",
+                    Error::Cancelled => "DNS_CANCELLED",
+                    _ => "DNS_UNAVAILABLE",
+                });
+                failed()
+            }
+        },
     }
 }
 async fn resolve(
@@ -257,7 +267,7 @@ async fn resolve(
             let mut tunnel = client
                 .open_proxy_udp(
                     Target::new(r.ip().to_string(), r.port())?,
-                    FlowOptions::udp(false),
+                    FlowOptions::udp(false).packet_size(4096),
                     state.clone(),
                 )
                 .await?;

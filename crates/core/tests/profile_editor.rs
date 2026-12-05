@@ -66,6 +66,38 @@ fn values(view: &View) -> BTreeMap<String, String> {
 }
 
 #[test]
+fn structured_preview_shares_validation_is_bounded_and_does_not_write() {
+    let path = fixture();
+    let old = std::fs::read(&path).unwrap();
+    let view = inspect(&path);
+    let preview = |key: &str, value: &str, revision: &str| {
+        call(
+            &path,
+            Action::Preview {
+                revision: revision.into(),
+                values: BTreeMap::from([(key.into(), value.into())]),
+                confirm_remove: vec![],
+            },
+        )
+    };
+    let response = preview("dns.cache_capacity", "42", &view.revision);
+    assert!(response.error.is_none());
+    let changes = response.explanation.unwrap();
+    assert_eq!(changes["changes"][0]["key"], "dns.cache_capacity");
+    assert_eq!(changes["changes"][0]["after"], "42");
+    assert_eq!(changes["source"], "local_profile");
+    for (key, value, revision) in [
+        ("dns.cache_capacity", "513", view.revision.as_str()),
+        ("unknown", "value", view.revision.as_str()),
+        ("dns.enabled", "false", view.revision.as_str()),
+        ("dns.cache_capacity", "42", "stale"),
+    ] {
+        assert!(preview(key, value, revision).error.is_some());
+    }
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+}
+
+#[test]
 fn full_import_is_validated_revision_checked_and_digest_bound() {
     use passgo_core::config::import;
     let path = fixture();

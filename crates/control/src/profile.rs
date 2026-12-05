@@ -17,6 +17,13 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Inspect {},
+    /// Validate a bounded field overlay without writing or changing live state.
+    Preview {
+        revision: String,
+        values: BTreeMap<String, String>,
+        #[serde(default)]
+        confirm_remove: Vec<String>,
+    },
     History {},
     Restore {
         revision: String,

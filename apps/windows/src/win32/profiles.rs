@@ -38,7 +38,11 @@ pub(super) unsafe fn choose_file(owner: HWND, filter: &str, save: bool) -> Optio
         })
     }
 }
-pub(super) fn download(url: &str, path: &Path) -> Result<(), String> {
+pub(super) fn download(
+    url: &str,
+    path: &Path,
+    stopped: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
     let helper = std::env::current_exe()
         .ok()
         .map(|p| p.with_file_name("passgo.exe"))
@@ -61,7 +65,10 @@ pub(super) fn download(url: &str, path: &Path) -> Result<(), String> {
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
-            Ok(None) if std::time::Instant::now() < deadline => {
+            Ok(None)
+                if std::time::Instant::now() < deadline
+                    && !stopped.load(std::sync::atomic::Ordering::Acquire) =>
+            {
                 std::thread::sleep(std::time::Duration::from_millis(25))
             }
             _ => {

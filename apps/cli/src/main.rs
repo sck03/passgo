@@ -5,6 +5,7 @@ mod restart;
 mod router;
 mod rules;
 mod soak;
+mod system_proxy;
 mod tools;
 use clap::{Parser, Subcommand, ValueEnum};
 use passgo_control::{Command as ControlCommand, Request, Strategy, VERSION, ipc};
@@ -25,6 +26,10 @@ enum Role {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Restore an abandoned per-user system-proxy lease without enabling it.
+    ProxyRecover,
+    #[command(hide = true)]
+    ProxyOwner { port: u16 },
     /// Explain an offline routing/DNS decision without resolving or connecting.
     Explain {
         #[arg(short, long)]
@@ -156,6 +161,10 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Control {
+    /// Enable or restore the daemon-owned Windows system HTTP/HTTPS proxy.
+    SystemProxy {
+        enabled: bool,
+    },
     /// Default route for new requests; explicit rules retain priority.
     Mode {
         mode: String,
@@ -224,6 +233,8 @@ async fn main() -> ExitCode {
 async fn run(args: Args) -> Result<()> {
     passgo_socket::configure_from_env()?;
     match args.command {
+        Command::ProxyRecover => Ok(passgo_system_proxy::run_owner(0)?),
+        Command::ProxyOwner { port } => Ok(passgo_system_proxy::run_owner(port)?),
         Command::Explain {
             config,
             host,
@@ -457,6 +468,11 @@ async fn control(
         Control::Start => ControlCommand::Start {
             expected_instance: expected_instance.clone(),
             expected_generation,
+        },
+        Control::SystemProxy { enabled } => ControlCommand::SystemProxy {
+            expected_instance: expected_instance.clone(),
+            expected_generation,
+            enabled,
         },
         Control::Stop => ControlCommand::Stop {
             expected_instance: expected_instance.clone(),

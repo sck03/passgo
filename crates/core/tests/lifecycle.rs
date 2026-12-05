@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 mod support;
+use bytes::Bytes;
 use passgo_control::Command;
 use passgo_core::{
     Error,
@@ -13,6 +14,56 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
 };
+
+#[tokio::test]
+async fn quic_sized_udp_selects_reliable_delivery_before_business_open() {
+    let fixture = support::Fixture::new(false).await;
+    for protocol in Protocol::ALL {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let client = fixture.client(protocol, Carrier::H3);
+        let mut tunnel = client
+            .open_udp(
+                Target::new(address.ip().to_string(), address.port()).unwrap(),
+                FlowOptions::udp(false).packet_size(1200),
+            )
+            .await
+            .unwrap();
+        assert_eq!(client.snapshot().flows[0].mode, "stream-dgram");
+        let payload = Bytes::from(vec![0x5a; 1200]);
+        tunnel.send(payload.clone()).await.unwrap();
+        let mut packet = [0; 16001];
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&packet[..n], &payload);
+        socket.send_to(&packet[..n], peer).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), tunnel.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            payload
+        );
+        tunnel.close().await;
+        assert!(
+            client
+                .open_udp(
+                    Target::new(address.ip().to_string(), address.port()).unwrap(),
+                    FlowOptions::udp(true).packet_size(1200)
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), socket.recv_from(&mut packet))
+                .await
+                .is_err()
+        );
+    }
+    fixture.server.shutdown().await;
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn simultaneous_full_duplex_preserves_backpressure_and_half_closes() {

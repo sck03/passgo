@@ -1,5 +1,39 @@
 //! Bounded diagnostics; never stores a destination, credential or payload.
 use super::*;
+
+#[derive(Default)]
+pub(super) struct RateMeter {
+    previous: Option<(Instant, [u64; 2])>,
+    rate: Option<[u64; 2]>,
+}
+impl RateMeter {
+    pub fn sample(&mut self, now: Instant, bytes: [u64; 2], running: bool) -> Option<[u64; 2]> {
+        if !running {
+            self.previous = None;
+            self.rate = None;
+            return None;
+        }
+        if let Some((at, previous)) = self.previous {
+            let interval = now.saturating_duration_since(at);
+            if interval < Duration::from_millis(250) {
+                return self.rate;
+            }
+            self.rate = if interval > Duration::from_secs(10)
+                || bytes.iter().zip(previous).any(|(a, b)| *a < b)
+            {
+                None
+            } else {
+                Some(std::array::from_fn(|i| {
+                    ((bytes[i] - previous[i]) as u128 * 1_000_000_000 / interval.as_nanos())
+                        .min(u64::MAX as u128) as u64
+                }))
+            };
+        }
+        self.previous = Some((now, bytes));
+        self.rate
+    }
+}
+
 use std::{
     collections::VecDeque,
     pin::Pin,
@@ -31,7 +65,7 @@ impl FlowRecord {
     }
 }
 impl Client {
-    pub(super) fn event(&self, flow_id: Option<u64>, reason: &str) {
+    pub(crate) fn event(&self, flow_id: Option<u64>, reason: &str) {
         let mut diagnostics = self.diagnostics.write().expect("diagnostics");
         diagnostics.next = diagnostics.next.saturating_add(1);
         let id = diagnostics.next;
@@ -152,5 +186,40 @@ impl AsyncWrite for Metered {
         cx: &mut TaskContext<'_>,
     ) -> Poll<std::io::Result<()>> {
         Pin::new(&mut self.io).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod rate_tests {
+    use super::*;
+    #[test]
+    fn rates_require_fresh_monotonic_samples_and_reset_when_stopped() {
+        let mut meter = RateMeter::default();
+        let at = Instant::now();
+        assert_eq!(meter.sample(at, [0, 0], true), None);
+        assert_eq!(
+            meter.sample(at + Duration::from_secs(2), [2000, 4000], true),
+            Some([1000, 2000])
+        );
+        assert_eq!(
+            meter.sample(at + Duration::from_millis(2100), [2000, 4000], true),
+            Some([1000, 2000])
+        );
+        assert_eq!(
+            meter.sample(at + Duration::from_secs(20), [2000, 4000], true),
+            None
+        );
+        assert_eq!(
+            meter.sample(at + Duration::from_secs(21), [2000, 4000], true),
+            Some([0, 0])
+        );
+        assert_eq!(
+            meter.sample(at + Duration::from_secs(21), [2000, 4000], false),
+            None
+        );
+        assert_eq!(
+            meter.sample(at + Duration::from_secs(22), [2000, 4000], true),
+            None
+        );
     }
 }

@@ -48,12 +48,24 @@ impl Form {
 
 #[derive(Default)]
 pub(super) struct Forms {
+    instance: Option<String>,
     generations: [Option<u64>; 5],
     pending: &'static [Form],
     pending_change: bool,
     rendering: bool,
 }
 impl Forms {
+    pub(super) fn discard_page(&mut self, page: Page) {
+        let forms: &[Form] = match page {
+            Page::Proxies => &[Form::Node, Form::Protocol],
+            Page::Tools => &[Form::Family, Form::Limit],
+            Page::Profiles => &[Form::Routing],
+            _ => &[],
+        };
+        for form in forms {
+            self.generations[*form as usize] = None;
+        }
+    }
     pub(super) fn edit(&mut self, form: Form, generation: u64) {
         if !self.rendering {
             self.generations[form as usize].get_or_insert(generation);
@@ -78,15 +90,18 @@ impl Forms {
                 | MODE_GLOBAL
                 | MODE_DIRECT
                 | ADAPTIVE
+                | SYSTEM_PROXY
                 | CONNECT
         );
     }
-    pub(super) fn complete(&mut self) -> bool {
-        for form in self.pending {
-            self.generations[*form as usize] = None;
+    pub(super) fn complete(&mut self, confirmed: bool) -> bool {
+        if confirmed {
+            for form in self.pending {
+                self.generations[*form as usize] = None;
+            }
         }
         self.pending = &[];
-        std::mem::take(&mut self.pending_change)
+        std::mem::take(&mut self.pending_change) && confirmed
     }
     pub(super) fn confirm_change(&mut self, previous: u64, confirmed: u64) {
         // Only our own confirmed, single-revision change can advance other
@@ -99,8 +114,11 @@ impl Forms {
             }
         }
     }
-    pub(super) fn reset(&mut self) {
-        self.generations = [None; 5];
+    pub(super) fn observe_instance(&mut self, instance: &str) {
+        if self.instance.as_deref() != Some(instance) {
+            self.generations = [None; 5];
+            self.instance = Some(instance.into());
+        }
     }
     fn clean(&self, form: Form) -> bool {
         self.generations[form as usize].is_none()
@@ -192,5 +210,36 @@ impl App {
             .and_then(|value| Strategy::ALL.iter().position(|s| *s == value))
             .unwrap_or(usize::MAX);
         unsafe { SendMessageW(self.h(id), CB_SETCURSEL, index, 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn failed_save_preserves_draft_and_other_groups_only_rebase_after_confirmation() {
+        let mut forms = Forms::default();
+        forms.observe_instance("instance-a");
+        forms.edit(Form::Limit, 4);
+        forms.edit(Form::Node, 4);
+        forms.begin(APPLY_LIMIT);
+        assert!(!forms.complete(false));
+        assert_eq!(forms.generation(APPLY_LIMIT, 5), 4);
+        forms.observe_instance("instance-a");
+        assert_eq!(forms.generation(APPLY_LIMIT, 5), 4);
+        assert!(!forms.clean(Form::Limit));
+        assert!(forms.pending.is_empty());
+        forms.begin(APPLY_LIMIT);
+        assert!(forms.complete(true));
+        forms.confirm_change(4, 5);
+        assert!(forms.clean(Form::Limit));
+        assert_eq!(forms.generation(NODE, 6), 5);
+        forms.confirm_change(5, 7);
+        assert_eq!(forms.generation(NODE, 7), 5);
+        forms.discard_page(Page::Tools);
+        assert_eq!(forms.generation(APPLY_LIMIT, 7), 7);
+        assert_eq!(forms.generation(NODE, 7), 5);
+        forms.observe_instance("instance-b");
+        assert!(forms.clean(Form::Node));
     }
 }

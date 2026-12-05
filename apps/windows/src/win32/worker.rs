@@ -19,6 +19,17 @@ pub enum Event {
     Scan(Option<String>),
 }
 
+enum FileWork {
+    Download(String, std::path::PathBuf),
+    Scan(std::path::PathBuf),
+}
+struct StopFiles(std::sync::Arc<std::sync::atomic::AtomicBool>);
+impl Drop for StopFiles {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub fn start(
     endpoint: String,
     window: usize,
@@ -26,7 +37,26 @@ pub fn start(
     tx: mpsc::SyncSender<Event>,
     visibility: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
+    let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (files, pending_files) = mpsc::sync_channel::<FileWork>(1);
+    let file_tx = tx.clone();
+    let file_stop = stopped.clone();
     std::thread::spawn(move || {
+        while let Ok(work) = pending_files.recv() {
+            if file_stop.load(std::sync::atomic::Ordering::Acquire) {
+                break;
+            }
+            let event = match work {
+                FileWork::Download(url, path) => Event::Download(
+                    super::profiles::download(&url, &path, &file_stop).map(|_| path),
+                ),
+                FileWork::Scan(path) => Event::Scan(super::profiles::scan(&path)),
+            };
+            notify(window, &file_tx, event);
+        }
+    });
+    std::thread::spawn(move || {
+        let _stop_files = StopFiles(stopped);
         let Ok(rt) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -46,12 +76,15 @@ pub fn start(
             };
             let (command, operation) = match work {
                 Ok(Work::Download(url, path)) => {
-                    let result = super::profiles::download(&url, &path).map(|_| path);
-                    notify(window, &tx, Event::Download(result));
+                    if files.try_send(FileWork::Download(url, path)).is_err() {
+                        notify(window, &tx, Event::Download(Err("文件任务繁忙".into())));
+                    }
                     continue;
                 }
                 Ok(Work::Scan(path)) => {
-                    notify(window, &tx, Event::Scan(super::profiles::scan(&path)));
+                    if files.try_send(FileWork::Scan(path)).is_err() {
+                        notify(window, &tx, Event::Scan(None));
+                    }
                     continue;
                 }
                 Ok(Work::Wake) => {

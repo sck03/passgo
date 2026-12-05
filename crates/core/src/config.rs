@@ -287,6 +287,7 @@ impl ClientConfig {
         for (i, n) in self.nodes.iter().enumerate() {
             if n.name.is_empty()
                 || n.name.len() > 64
+                || n.name.chars().any(char::is_control)
                 || n.port == 0
                 || n.token_env.is_empty()
                 || n.token_env.len() > 128

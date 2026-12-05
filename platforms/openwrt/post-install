@@ -6,4 +6,10 @@ chmod 700 /etc/passgo
 chmod 600 /etc/config/passgo
 /etc/init.d/rpcd reload
 rm -f /tmp/luci-indexcache
+# The pre-upgrade hook has recovered the old process before replacing it.
+# Preserve the user's enable flag and require the usual ownership/confirmation path.
+if [ "$(uci -q get passgo.main.enabled || echo 0)" = 1 ]; then
+    /usr/libexec/passgo-supervisor validate
+    /etc/init.d/passgo restart
+fi
 exit 0

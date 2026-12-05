@@ -25,9 +25,10 @@ pub async fn forward(
                 if !flows.contains_key(&key) {
                     if flows.len()>=32{continue;}
                     let(tx,mut rx)=mpsc::channel::<Bytes>(8);flows.insert(key,tx);let c=client.clone();let reply=replies.clone();
+                    let options=FlowOptions::udp(false).packet_size(data.len());
                     tasks.spawn(async move{
                         let Ok(target_addr)=Target::new(target.ip().to_string(),target.port())else{return};
-                        let Ok(mut tunnel)=c.open_udp(target_addr,FlowOptions::udp(false)).await else{return};
+                        let Ok(mut tunnel)=c.open_udp(target_addr,options).await else{return};
                         loop {tokio::select!{
                             packet=rx.recv()=>{let Some(packet)=packet else{break};if tunnel.send(packet).await.is_err(){break;}},
                             answer=tunnel.recv()=>{let Ok(answer)=answer else{break};let _=reply.try_send((answer.to_vec(),target,source));},

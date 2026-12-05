@@ -72,6 +72,51 @@ fn configured(f: &support::Fixture, resolver: std::net::SocketAddr) -> Arc<Clien
 }
 
 #[tokio::test]
+async fn exhausted_fakeip_returns_servfail_without_upstream_and_keeps_existing_ids() {
+    let f = support::Fixture::new(false).await;
+    let sensor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let client = configured(&f, sensor.local_addr().unwrap());
+    for index in 0..32768 {
+        client
+            .fake_ip
+            .allocate(&format!("n{index}.example"), false)
+            .unwrap();
+    }
+    for tcp in [false, true] {
+        let request = query("overflow.example", 1);
+        let reply = dns::resolve_query(client.clone(), request.clone(), tcp)
+            .await
+            .unwrap();
+        assert_eq!(&reply[..2], &request[..2]);
+        assert_eq!(reply[3] & 15, 2);
+        assert_eq!(&reply[6..12], &[0; 6]);
+        assert_eq!(&reply[12..], &request[12..]);
+    }
+    let reply = dns::resolve_query(client.clone(), query("n0.example", 1), false)
+        .await
+        .unwrap();
+    assert_eq!(reply[3] & 15, 0);
+    let status = client.snapshot();
+    let map = status.fake_ip.unwrap();
+    assert_eq!(
+        (map.used, map.capacity, map.state.as_str()),
+        (Some(32768), 32768, "full")
+    );
+    assert!(status.events.iter().any(|e| e.reason == "DNS_CAPACITY"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), sensor.recv(&mut [0; 512]))
+            .await
+            .is_err()
+    );
+    assert!(
+        dns::resolve_query(client, Bytes::from_static(b"bad"), false)
+            .await
+            .is_err()
+    );
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
 async fn category_and_record_type_conditions_reject_before_any_upstream_query() {
     let f = support::Fixture::new(false).await;
     let sensor = UdpSocket::bind("127.0.0.1:0").await.unwrap();

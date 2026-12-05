@@ -35,7 +35,7 @@ arches=("${OPENWRT_ARCH:-$arch}")
 if [[ "$target" == aarch64-unknown-linux-musl && -z "${OPENWRT_ARCH:-}" ]]; then arches+=(aarch64); fi
 for package_arch in "${arches[@]}"; do
     [[ "$package_arch" =~ ^[A-Za-z0-9_-]+$ ]] || exit 2
-    fakeroot "$apk_tool" mkpkg --info 'name:passgo' --info 'version:0.1.0-r1' --info "arch:$package_arch" --info 'description:PassGo' --info 'license:MIT OR Apache-2.0' --info 'origin:passgo' --info 'maintainer:PassGo contributors' --info 'depends:kmod-tun ip-full nftables rpcd luci-base jsonfilter flock' --files "$data" --script "post-install:$package/post-install" --script "post-upgrade:$package/post-install" --script "pre-deinstall:$package/pre-deinstall" --output "$PWD/dist/openwrt/passgo-0.1.0-r1-$package_arch.apk"
+    fakeroot "$apk_tool" mkpkg --info 'name:passgo' --info 'version:0.1.0-r1' --info "arch:$package_arch" --info 'description:PassGo' --info 'license:MIT OR Apache-2.0' --info 'origin:passgo' --info 'maintainer:PassGo contributors' --info 'depends:kmod-tun ip-full nftables firewall4 rpcd luci-base jsonfilter flock' --files "$data" --script "post-install:$package/post-install" --script "post-upgrade:$package/post-install" --script "pre-upgrade:$package/pre-deinstall" --script "pre-deinstall:$package/pre-deinstall" --output "$PWD/dist/openwrt/passgo-0.1.0-r1-$package_arch.apk"
 done
 cp "target/$target/release/passgo" "dist/openwrt/passgo-$target"
 cp scripts/install-openwrt.sh dist/openwrt/

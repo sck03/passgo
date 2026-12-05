@@ -41,11 +41,10 @@ pub(crate) fn endpoint_from_socket(
 pub(crate) async fn connect(
     addr: SocketAddr,
     name: &str,
-    ca: Option<&[u8]>,
+    config: Arc<rustls::ClientConfig>,
 ) -> Result<Arc<ClientConnection>> {
-    let crypto =
-        quinn::crypto::rustls::QuicClientConfig::try_from((*tls::client(ca, b"h3")?).clone())
-            .map_err(|_| Error::Tls)?;
+    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from((*config).clone())
+        .map_err(|_| Error::Tls)?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(transport_config());
     let bind = if addr.is_ipv6() {

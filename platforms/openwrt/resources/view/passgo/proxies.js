@@ -24,8 +24,18 @@ return view.extend({
         add('节点组','node',(c.nodes || []).map(function(n){return [n,n];}),(c.nodes || [])[0],c.node_strategy || 'fallback');
         add('协议组','protocol',['anchor','quota','folio'].map(function(n){return[n,n];}),String((c.protocol_order || [])[0] || '').toLowerCase(),c.protocol_strategy || 'fallback');
         add('到节点地址族','family',[['auto','自动'],['ipv4-only','仅 IPv4'],['ipv6-only','仅 IPv6']],c.node_family);
+        add('大流自适应退让','adaptive',[['true','启用'],['false','关闭']],String(!!c.adaptive_upload));
+        var probeNode=pg.select((c.nodes || []).map(function(n){return[n,n];}),(c.nodes || [])[0]);
+        var probeProtocol=pg.select(['anchor','quota','folio'].map(function(n){return[n,n];}),'quota');
+        var probeResult=E('p',{},'仅在手动测量时发出请求，需要配置 URLTest 地址。');
+        rows.push(E('div',{},[probeNode,' ',probeProtocol,' ',pg.button('测量节点',function(){
+            return pg.mutate('test_node',[probeNode.value,probeProtocol.value],['node','protocol'],c).then(function(r){
+                var p=r.probe || r;probeResult.textContent=p.delay_ms!=null ? p.node+' / '+p.protocol+' / '+p.carrier+' · '+p.delay_ms+' ms' : '未返回测量结果';
+            });
+        }),probeResult]));
         var limitRevision=c, limit=E('input',{type:'number',min:1024,max:1000000000,value:c.upload_bytes_per_second || 2500000});
         rows.push(E('div',{'class':'cbi-value'},[E('label',{'class':'cbi-value-title'},'共享上行限额 B/s'),E('div',{'class':'cbi-value-field'},[limit,' ',pg.button('应用',function(){return apply(['limit',limit.value,''],limitRevision).finally(function(){limitRevision=c;});})])]));
+        if(c.url_test) rows.push(E('div',{},[E('h3',{},'按需测量'),E('p',{},'缓存间隔 '+c.url_test.interval_secs+' 秒 · 切换容差 '+c.url_test.tolerance_ms+' ms；仅影响新连接。空闲时不发起测试，既有连接不因排名改变而中断。'),pg.table(c.url_test.samples.map(function(p){return[p.node+' / '+p.protocol+' / '+p.carrier,(p.delay_ms==null?'未测得延迟':p.delay_ms+' ms')+' · '+(p.age_ms==null?'测量中':p.age_ms+' ms 前')+' · '+(p.fresh?'有效':'过期或未完成')+' · '+p.reason];}))]));
         return E('div',{},[E('h2',{},'代理策略'),E('p',{},'三协议共用身份、连接池和预算。这里的限额约束 PassGo 实例；全网整形由系统 SQM 管理。'),confirmed,E('div',{},rows),E('h3',{},'候选路径能力'),pg.table((c.paths || []).map(function(p){return [p.node+' / '+p.carrier,p.reason+' · 原生 UDP '+(p.native_udp==null?'未验证':p.native_udp)+' · Folio 修复 '+(p.folio_repair==null?'未验证':p.folio_repair)+' · '+(p.verified_seconds_ago==null?'未测量':p.verified_seconds_ago+' 秒前')];}))]);
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

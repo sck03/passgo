@@ -1,0 +1,66 @@
+use passgo_control::*;
+#[test]
+fn maximum_bounded_telemetry_fits_one_control_message() {
+    // Configured node names are <=64 UTF-8 bytes without control characters.
+    // Quotes exercise the worst permitted JSON escaping overhead.
+    let node = "\"".repeat(64);
+    let snapshot = Snapshot {
+        instance: "f".repeat(32),
+        nodes: vec![node.clone(); 16],
+        flows: (0..32)
+            .map(|_| FlowView {
+                id: u64::MAX,
+                node: node.clone(),
+                protocol: "Anchor".into(),
+                carrier: "H3".into(),
+                mode: "stream-dgram".into(),
+                node_family: "IPv6".into(),
+                target_family: "unverified".into(),
+                application_upload_bytes: u64::MAX,
+                application_download_bytes: u64::MAX,
+                configuration_generation: u64::MAX,
+                network_generation: u64::MAX,
+            })
+            .collect(),
+        paths: (0..32)
+            .map(|_| PathView {
+                node: node.clone(),
+                protocols: vec!["Anchor".into(), "Quota".into(), "Folio".into()],
+                reason: "A".repeat(64),
+                carrier: "H3".into(),
+                node_family: "IPv6".into(),
+                verified_seconds_ago: Some(u64::MAX),
+                ..Default::default()
+            })
+            .collect(),
+        events: (0..64)
+            .map(|_| EventView {
+                id: u64::MAX,
+                flow_id: Some(u64::MAX),
+                reason: "A".repeat(64),
+            })
+            .collect(),
+        url_test: Some(UrlTestView {
+            samples: (0..32)
+                .map(|_| ProbeSampleView {
+                    node: node.clone(),
+                    protocol: "Anchor".into(),
+                    carrier: "H3".into(),
+                    age_ms: Some(u64::MAX),
+                    delay_ms: Some(u64::MAX),
+                    fresh: false,
+                    reason: "TERMINAL_MODE_UNAVAILABLE".into(),
+                })
+                .collect(),
+            total: 96,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let bytes = serde_json::to_vec(&Response::ok(snapshot)).expect("valid telemetry");
+    assert!(
+        bytes.len() < 60000,
+        "{} bytes must leave room below 64 KiB",
+        bytes.len()
+    );
+}

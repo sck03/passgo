@@ -1,8 +1,28 @@
 # 实现状态与验收证据
 
-修订：2026-12-05。本轮从 `b41f036` 继续完成三轮优化，仍为开发预览。设计要求、实现行为和验收分别描述；此前完整记录及失败证据归档至 [DESIGN-HISTORY](DESIGN-HISTORY.md)。真实主机、凭据及原始远端日志仅保存在忽略的 `.local`。
+修订：2026-12-05。本轮从 `642f91c` 继续完善，仍为开发预览。设计要求、实现行为和验收分别描述；此前完整记录及失败证据归档至 [DESIGN-HISTORY](DESIGN-HISTORY.md)。真实主机、凭据及原始远端日志仅保存在忽略的 `.local`。
 
-## 本轮交付范围
+## 当前交付
+
+| 范围 | 行为与边界 | 回归证据 |
+|---|---|---|
+| HTTP 混合入口 | 同端口 SOCKS5/CONNECT/普通 HTTP，OPEN 后才确认，流式限缓冲、去逐跳头/代理凭据、取消升级隧道；拒绝异常 authority/端口 | http_ingress 四项真实回环，含提前字节、半关闭、无拨号、停止释放 |
+| Windows 系统代理 | 独立平台模块及 daemon 拥有者子进程，先持久日志，管道断开恢复、外部改动不覆盖、未知不显示关闭、显式恢复残留 | 纯所有权恢复测试；本轮不修改宿主系统代理，真实 WinINet/崩溃竞争仍未验收 |
+| DNS/FakeIP | 耗尽和写失败返回 SERVFAIL，原映射保留、不消耗失败 ID、非阻塞容量/状态诊断 | 满容量 UDP/TCP 查询、写失败与日志锁注入 |
+| UDP 准入 | 显式模式/最低容量、首包约束，三协议 1200 字节在 OPEN 前选可靠载包；原生保守上限仍 1000 | lifecycle、session；native-only 失败且目标未收包，不代表真实 QUIC/PMTU 通过 |
+| 测量/性能 | TLS 准备缓存 32 项/5 秒；URLTest 总 15 秒截止，32 条样本/新鲜度/原因；共享应用速率 | URLTest 过期/无空闲探测/终态、速率重置、最大有界快照小于 60,000 字节 |
+| 原生前端/配置 | Win32 动作与渲染分离、失败保草稿、独立容量 1 下载队列；Apple 控制最多 2 个、输出复用；四端共享字段预览 | forms、profile_editor、LuCI 取消预览零写入；移动编译与设备证据看本提交 Actions |
+| OpenWrt | 补齐 firewall4 包依赖/启动检查，升级前恢复、升级后按 enabled 校验，巡检两条 fw4 规则及捕获归属；LuCI 增量状态/退让/测速 | 本地脚本/DOM 回归；apk 安装升级及实机 fw4/LAN/双栈另行验收 |
+
+当前工作区 fmt、严格 workspace/all-targets Clippy、完整 Rust 测试 **186 通过、0 失败、1 个长测未默认运行**，control 无默认特性构建通过。线路向量、网络 supervisor、验收脚本、LuCI 和清理守卫通过。HTTP 无效端口回归首次发现解析器将超范围端口表示为空值，导致入口采用默认 80；已增加原始 authority 的显式端口检查，保留失败日志并确认修复通过。
+
+新日志使用 `.local/logs/improve-*`，摘要使用 `.local/reports/improve-*`。对应提交的跨平台 `Rust checks` 和 `Build packages(platform=all, verify=true)`、release 原生界面/daemon 回归以及包校验结果由交付报告记录；本地通过不能代替这些门槛。清理报告 `.local/reports/cleanup.json` 记录逻辑字节数，先验证当前源码新包 SHA256SUMS 才替换旧平台包。保留活动配置/凭据/持久 FakeIP、必要失败证据、许可证和规则发布源历史。
+
+参考取舍：沿用 sing-box/mihomo 的容差与按需语义，增加选择解释；借鉴 Clash Verge Rev 的配置来源/覆盖预览而不执行脚本；借鉴 FlClash 的分组/原生交互与 Nikki/Momo 的平台恢复。2026-12-05 已读取其官方 URLTest 文档及项目 README，核验记录在 `improve-references.json`。没有导入外部代理内核或以 UI/缓存修改宣称公网性能提升。
+
+## 前序交付范围
+
+本次 release 本地回归另通过独立 daemon 重启/回退以及隔离 Windows 桌面的真实 SOCKS/IPC/原生控件测试：失败草稿保留、显式重置仅影响当前页、界面退出后原 TCP 保持、停止/启动及设置持久化。单条回环的 2 秒空闲观测 RSS 为 18,333,696 字节，期间 CPU 累计量未增加；32 个 8192 字节回环样本 p50/p95 为 5.126/6.335 ms，仅为本机样本，不证明公网吞吐或弱网改进。摘要见 `improve-native-smoke.json`；此前测试说明如下。
 
 | 轮次 | 实现 | 验证入口 |
 |---|---|---|
@@ -26,7 +46,7 @@
 
 ## 验证与复现
 
-本轮最终本地工作区测试通过 173 项（另有一项显式长测未默认执行）；fmt、workspace/all-targets Clippy 严格检查和 control 无默认特性构建通过。vendor/h3 原有依赖警告仍可见，未关闭工作区告警。独立线路验证 48 合法/182 非法向量；网络 supervisor 六项、验收脚本一项、LuCI 策略/版本/行复用测试及清理脚本验证通过。
+前序本地工作区测试通过 173 项（另有一项显式长测未默认执行）；fmt、workspace/all-targets Clippy 严格检查和 control 无默认特性构建通过。vendor/h3 原有依赖警告仍可见，未关闭工作区告警。独立线路验证 48 合法/182 非法向量；网络 supervisor 六项、验收脚本一项、LuCI 策略/版本/行复用测试及清理脚本验证通过。
 
 ```text
 cargo fmt --all -- --check

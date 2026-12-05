@@ -107,7 +107,17 @@ impl Layout {
         {
             l.put(p as usize, 8, 84 + i as i32 * 48, rail - 16, 40);
         }
-        l.put(PAGE_TITLE, x, 20, width, 36);
+        let editable = matches!(page, Page::Proxies | Page::Profiles | Page::Tools);
+        l.put(
+            PAGE_TITLE,
+            x,
+            20,
+            width - if editable { 164 } else { 0 },
+            36,
+        );
+        if editable {
+            l.put(RESET_DRAFT, right - 156, 20, 156, 34);
+        }
         // Shared feedback is visible even when an operation is completed on a different page.
         l.put(DETAIL, x, h - 44, width, 40);
         match page {
@@ -227,14 +237,20 @@ impl Layout {
                 l.put(LIMIT_LABEL, left, 180, 90, 22);
                 l.put(LIMIT, left + 100, 175, inner - 218, 28);
                 l.put(APPLY_LIMIT, right - inset - 106, 171, 106, 34);
-                l.card(x, 240, width, 102);
+                l.card(x, 240, width, 110);
                 l.put(CORE_LABEL, left, 251, inner, 22);
-                let bw = (inner - 16) / 3;
-                for (i, id) in [ADAPTIVE, UPDATE_RULES, DIAGNOSTICS]
+                let bw = (inner - 8) / 2;
+                for (i, id) in [ADAPTIVE, UPDATE_RULES, DIAGNOSTICS, SYSTEM_PROXY]
                     .into_iter()
                     .enumerate()
                 {
-                    l.put(id, left + i as i32 * (bw + 8), 289, bw, 34);
+                    l.put(
+                        id,
+                        left + (i % 2) as i32 * (bw + 8),
+                        275 + (i / 2) as i32 * 36,
+                        bw,
+                        32,
+                    );
                 }
                 l.card(x, 356, width, 88);
                 let cell = (inner - 12) / 2;

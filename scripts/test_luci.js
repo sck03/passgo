@@ -13,7 +13,8 @@ class Element {
 const E=(tag,attrs,children)=>new Element(tag,attrs,children);
 const calls=[];
 let current={instance:'a'.repeat(32),generation:1,node_strategy:'Fallback',protocol_strategy:'URLTest',nodes:['one'],protocol_order:['Quota'],flows:[],events:[]};
-const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});return Promise.resolve(method==='status'?{core:current}:current);}};
+let failStatus=false;
+const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});if(method==='status'&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(method==='status'?{core:current}:current);}};
 const ui={addNotification:()=>{}};
 const pg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(rpc,ui,{extend:x=>x},E);
 for(const key of ['Manual','Fallback','URLTest','Auto','Selector']) {
@@ -32,6 +33,16 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(mutation.args.at(-1),'1','must submit displayed generation, not a refreshed revision');
   assert.equal(mutation.args.at(-2),'a'.repeat(32));
   global.document={hidden:false};
+  const overview=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,pg,E);
+  current={...current,running:true};const overviewPage=overview.render({core:current});
+  const running=walk(overviewPage,n=>n.tagName==='TD' && n.textContent==='运行中');
+  assert.ok(running);
+  failStatus=true;await poll.tick();assert.equal(running.textContent,'状态未知');
+  assert.equal(walk(overviewPage,n=>n.tagName==='TD' && n.textContent==='运行中'),undefined);
+  failStatus=false;await poll.tick();assert.equal(running.textContent,'运行中','retain cell identity after recovery');
+  assert.ok(walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点'));
+  assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"test_node":{"node":"","protocol":"","instance":"","generation":""}'));
+  assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));
   const connections=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/connections.js','utf8'))(view,poll,pg,E);
   const flow={id:1,node:'one',protocol:'quota',carrier:'h2',node_family:'ipv4',target_family:'unverified',application_upload_bytes:1,application_download_bytes:2};
   current={...current,flows:[flow]};const table=connections.render({core:current});
@@ -40,6 +51,20 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(walk(table,n=>n.tagName==='BUTTON' && n.textContent==='关闭连接 1'),button,'refresh must retain focused controls');
   current={...current,instance:'b'.repeat(32)};await poll.tick();
   assert.notEqual(walk(table,n=>n.tagName==='BUTTON' && n.textContent==='关闭连接 1'),button,'restart must discard old flow identity');
+  const edits=[];
+  const profile={revision:'original',fields:[{key:'dns.cache_capacity',label:'缓存',group:'DNS',value:'0',boolean:false}],nodes:[]};
+  const editorPg={...pg,call:async(method,args)=>{
+    assert.equal(method,'profile_editor');const action=JSON.parse(args[0]).action;edits.push(action);
+    return action.type==='preview'?{explanation:{impact:'下次启动生效',changes:[{label:'缓存',before:'0',after:'42'}]}}:{profile};
+  }};
+  const editor=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/editor.js','utf8'))(view,editorPg,E);
+  const form=editor.render({profile});walk(form,n=>n.tagName==='INPUT').value='42';
+  const save=walk(form,n=>n.tagName==='BUTTON' && n.textContent==='保存配置');
+  global.window={confirm:()=>false};await save.attrs.click({currentTarget:save});
+  assert.deepEqual(edits.map(e=>e.type),['preview'],'cancelled preview must not save');
+  global.window.confirm=()=>true;await save.attrs.click({currentTarget:save});
+  assert.deepEqual(edits.map(e=>e.type),['preview','preview','save']);
+  assert.equal(edits[2].revision,'original');assert.equal(edits[2].values['dns.cache_capacity'],'42');
   for(const file of fs.readdirSync('platforms/openwrt/resources/view/passgo'))new Function(fs.readFileSync('platforms/openwrt/resources/view/passgo/'+file,'utf8'));
   console.log('LuCI mappings, observed revisions, stable rows, restart identities and syntax passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -4,6 +4,8 @@ import Network
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let lifecycle = DispatchQueue(label: "org.passgo.lifecycle")
     private let output = DispatchQueue(label: "org.passgo.output")
+    private let commands = DispatchQueue(label: "org.passgo.commands")
+    private let commandSlots = DispatchSemaphore(value: 2)
     private let lock = NSLock()
     private var core: Core?
     private var monitor: NWPathMonitor?
@@ -66,9 +68,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
     private func writePackets(_ core: Core) {
+        var buffer = [UInt8](repeating: 0, count: 9000)
         do {
             while current() === core {
-                let packet = try core.output()
+                let packet = try core.output(into: &buffer)
                 if let first = packet.first {
                     let family = NSNumber(value: first >> 4 == 6 ? AF_INET6 : AF_INET)
                     guard packetFlow.writePackets([packet], withProtocols: [family]) else { throw ProfileStore.failure("系统包出口失败") }
@@ -85,7 +88,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lifecycle.async { self.stopCore(); completionHandler() }
     }
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        lifecycle.async { completionHandler?(self.current()?.command(messageData)) }
+        guard messageData.count <= 65536, commandSlots.wait(timeout: .now()) == .success else {
+            completionHandler?(nil); return
+        }
+        let observed = current()
+        commands.async {
+            defer { self.commandSlots.signal() }
+            guard let core = observed, self.current() === core else { completionHandler?(nil); return }
+            let reply = core.command(messageData)
+            completionHandler?(self.current() === core ? reply : nil)
+        }
     }
     override func wake() { lifecycle.async { self.current()?.changed() } }
 }

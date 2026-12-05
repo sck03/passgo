@@ -4,7 +4,10 @@ use passgo_protocol::{Error as Reject, Target};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::{Arc, Mutex, RwLock},
+    sync::{
+        Arc, Mutex, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -18,27 +21,45 @@ struct Maps {
 struct Journal {
     next: u32,
     file: Option<std::fs::File>,
-    failed: bool,
 }
 pub struct FakeIp {
     maps: RwLock<Maps>,
     journal: Mutex<Journal>,
     writers: Arc<Semaphore>,
     capacity: u32,
+    failed: AtomicBool,
     #[cfg(test)]
     journal_waiters: std::sync::atomic::AtomicUsize,
 }
 impl FakeIp {
+    /// Never waits for journal I/O; diagnostic reads cannot delay control/stop.
+    pub fn status(&self) -> passgo_control::FakeIpView {
+        let used = self.maps.try_read().ok().map(|m| m.forward.len());
+        passgo_control::FakeIpView {
+            capacity: self.capacity as usize,
+            used,
+            state: if self.failed.load(Ordering::Acquire) {
+                "write_failed"
+            } else if used.is_none() {
+                "busy"
+            } else if used == Some(self.capacity as usize) {
+                "full"
+            } else {
+                "ready"
+            }
+            .into(),
+        }
+    }
     pub fn new(capacity: u32) -> Self {
         Self {
             maps: RwLock::new(Maps::default()),
             journal: Mutex::new(Journal {
                 next: 1,
                 file: None,
-                failed: false,
             }),
             writers: Arc::new(Semaphore::new(WRITERS)),
             capacity: capacity.min(131070),
+            failed: AtomicBool::new(false),
             #[cfg(test)]
             journal_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -81,7 +102,7 @@ impl FakeIp {
         if let Some(id) = self.lookup(&host)? {
             return Ok(address(id, v6));
         }
-        if journal.failed {
+        if self.failed.load(Ordering::Acquire) {
             return Err(Error::Config(
                 "FakeIP journal write failed; restart after repair",
             ));
@@ -93,7 +114,7 @@ impl FakeIp {
         if let Some(file) = &mut journal.file {
             use std::io::Write;
             if let Err(error) = writeln!(file, "{id} {host}").and_then(|()| file.sync_data()) {
-                journal.failed = true;
+                self.failed.store(true, Ordering::Release);
                 return Err(error.into());
             }
         }
@@ -234,6 +255,23 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn failed_journal_never_publishes_or_reuses_ids_and_status_does_not_wait_on_io() {
+        let map = FakeIp::new(4);
+        let existing = map.allocate("existing.example", false).unwrap();
+        // A read-only handle injects a deterministic write failure on every OS.
+        map.journal.lock().unwrap().file =
+            Some(std::fs::File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap());
+        assert!(map.allocate("failed.example", false).is_err());
+        assert_eq!(map.status().state, "write_failed");
+        assert_eq!(map.status().used, Some(1));
+        assert!(map.allocate("other.example", true).is_err());
+        assert_eq!(map.allocate("existing.example", false).unwrap(), existing);
+        let journal = map.journal.lock().unwrap();
+        assert_eq!(journal.next, 2);
+        assert_eq!(map.status().state, "write_failed");
+    }
 
     #[test]
     fn journal_serialization_does_not_lock_existing_mapping_reads() {

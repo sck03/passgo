@@ -29,7 +29,12 @@ return view.extend({
             pg.button('保存配置',function(){
                 var values={},removed=[];profile.fields.forEach(function(f){values[f.key]=f.boolean?String(inputs[f.key].checked):inputs[f.key].value;if(f.key.endsWith('.enabled') && f.value==='true' && values[f.key]==='false')removed.push(f.key.split('.')[0]);});
                 if(removed.length && !window.confirm('停用将删除配置段 '+removed.join(', ')+'。确认？'))return;
-                return request({type:'save',revision:profile.revision,values:values,confirm_remove:removed}).then(function(r){draw(r.profile);message.textContent='保存已确认，下次启动生效。';});
+                var action={type:'save',revision:profile.revision,values:values,confirm_remove:removed};
+                return request(Object.assign({},action,{type:'preview'})).then(function(r){
+                    var p=r.explanation,changes=p.changes.map(function(c){return c.label+': '+c.before+' → '+c.after;}).join('\n');
+                    if(!window.confirm('来源：当前本地配置 + 字段草稿\n'+p.impact+'\n'+changes))return;
+                    return request(action).then(function(saved){draw(saved.profile);message.textContent='保存已确认，下次启动生效。';});
+                });
             }),pg.button('重新读取',function(){if(window.confirm('放弃当前草稿并读取已保存配置？'))return request({type:'inspect'}).then(function(r){draw(r.profile);});}),pg.button('配置历史',showHistory),history]);
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

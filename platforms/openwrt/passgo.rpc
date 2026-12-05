@@ -23,7 +23,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"diagnostics":{},"gateway":{},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"diagnostics":{},"gateway":{},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status)
@@ -40,8 +40,19 @@ call)
         printf '{"core":%s,"gateway":%s}\n' "$core" "$gateway" ;;
     diagnostics)
         json_init; json_add_boolean ok 1; json_add_object dependencies
-        for tool in ip nft flock ubus uci python3 sha256sum; do json_add_boolean "$tool" "$(command -v "$tool" >/dev/null 2>&1 && echo 1 || echo 0)"; done
+        for tool in ip nft flock ubus uci jsonfilter fw4 sha256sum; do json_add_boolean "$tool" "$(command -v "$tool" >/dev/null 2>&1 && echo 1 || echo 0)"; done
         json_close_object
+        json_add_boolean core_available "$([ -x "$CORE" ] && echo 1 || echo 0)"
+        json_add_boolean tun_available "$([ -c /dev/net/tun ] && echo 1 || echo 0)"
+        json_add_boolean fw4_ready "$(nft list chain inet fw4 forward >/dev/null 2>&1 && echo 1 || echo 0)"
+        owned_rules=0; capture_owned=0
+        tag=$(cat "$STATE/owner" 2>/dev/null || true)
+        if [ "${#tag}" = 39 ] && printf '%s' "$tag" | grep -Eq '^passgo-[0-9a-f]{32}$'; then
+            owned_rules=$(nft list chain inet fw4 forward 2>/dev/null | grep -Fc "comment \"$tag\"" || true)
+            capture_owned=$(nft list table inet passgo_capture 2>/dev/null | grep -Fq "comment \"$tag\"" && echo 1 || echo 0)
+        fi
+        json_add_int owned_forward_rules "$owned_rules"
+        json_add_boolean capture_owned "$capture_owned"
         json_add_string phase "$(cat "$STATE/phase" 2>/dev/null || echo stopped)"
         json_add_boolean rollback_pending "$([ -f "$STATE/deadline" ] && [ ! -f "$STATE/confirmed" ] && echo 1 || echo 0)"
         json_add_boolean journal_present "$([ -d "$STATE" ] && echo 1 || echo 0)"
@@ -154,6 +165,11 @@ call)
             load_input; precondition; json_get_var id id
             case "$id" in ''|*[!0-9]*) exit 1 ;; esac
             [ "${#id}" -le 20 ] && mutate close-flow "$id" ;;
+        test_node)
+            load_input; precondition; json_get_var node node; json_get_var protocol protocol
+            [ -n "$node" ] && [ "${#node}" -le 128 ] || exit 1
+            case "$protocol" in anchor|quota|folio) ;; *) exit 1 ;; esac
+            mutate test-node -- "$node" "$protocol" ;;
         update_rules) load_input; precondition; mutate update-rules ;;
         update_subscription) load_input; precondition; mutate update-subscription ;;
         *) exit 1 ;;

@@ -7,6 +7,30 @@ use serde::{Deserialize, Serialize};
 pub use strategy::Strategy;
 pub const VERSION: u16 = 2;
 #[derive(Clone, Serialize, Deserialize, Default)]
+pub struct FakeIpView {
+    pub capacity: usize,
+    pub used: Option<usize>,
+    pub state: String,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct ProbeSampleView {
+    pub node: String,
+    pub protocol: String,
+    pub carrier: String,
+    pub age_ms: Option<u64>,
+    pub delay_ms: Option<u64>,
+    pub fresh: bool,
+    pub reason: String,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct UrlTestView {
+    pub interval_secs: u64,
+    pub tolerance_ms: u64,
+    pub samples: Vec<ProbeSampleView>,
+    pub total: usize,
+    pub busy: bool,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FlowView {
     pub id: u64,
     pub node: String,
@@ -64,6 +88,18 @@ pub struct CooldownView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub url_test: Option<UrlTestView>,
+    /// None on unsupported platforms or while ownership is unconfirmed.
+    #[serde(default)]
+    pub system_proxy: Option<bool>,
+    /// Sampled application bytes, not WAN throughput. None means no fresh interval.
+    #[serde(default)]
+    pub application_upload_rate: Option<u64>,
+    #[serde(default)]
+    pub application_download_rate: Option<u64>,
+    #[serde(default)]
+    pub fake_ip: Option<FakeIpView>,
     #[serde(default)]
     pub cooldowns: Vec<CooldownView>,
     pub instance: String,
@@ -130,6 +166,11 @@ pub struct Snapshot {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    SystemProxy {
+        expected_instance: String,
+        expected_generation: u64,
+        enabled: bool,
+    },
     Snapshot,
     Watch {
         after_instance: String,
@@ -225,6 +266,9 @@ impl Command {
         match self {
             Self::Snapshot | Self::Watch { .. } => None,
             Self::Start {
+                expected_instance, ..
+            }
+            | Self::SystemProxy {
                 expected_instance, ..
             }
             | Self::Stop {

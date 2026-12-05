@@ -12,7 +12,7 @@ pub(super) struct Plan<'a> {
 #[derive(Clone, Copy)]
 enum Outcome {
     Measured(Duration),
-    Unavailable,
+    Unavailable(&'static str),
     Terminal(Reject),
 }
 type Sample = Option<(tokio::time::Instant, Outcome)>;
@@ -21,6 +21,48 @@ type Entry = Arc<Mutex<Sample>>;
 pub(super) struct Measurements {
     // At most 16 configured nodes × 3 protocols × 2 carriers per revision.
     samples: Mutex<HashMap<(String, Protocol, Carrier), Entry>>,
+}
+impl Measurements {
+    /// Bounded, nonblocking telemetry; reading a page never starts a probe.
+    pub(super) fn snapshot(&self, config: &UrlTestConfig) -> passgo_control::UrlTestView {
+        let mut view = passgo_control::UrlTestView {
+            interval_secs: config.interval_secs,
+            tolerance_ms: config.tolerance_ms,
+            ..Default::default()
+        };
+        let Ok(samples) = self.samples.try_lock() else {
+            view.busy = true;
+            return view;
+        };
+        view.total = samples.len();
+        let mut entries: Vec<_> = samples.iter().collect();
+        entries.sort_by_key(|((node, p, c), _)| (node.as_str(), format!("{p:?}{c:?}")));
+        for ((node, protocol, carrier), entry) in entries.into_iter().take(32) {
+            let mut row = passgo_control::ProbeSampleView {
+                node: node.clone(),
+                protocol: format!("{protocol:?}"),
+                carrier: format!("{carrier:?}"),
+                reason: "MEASURING".into(),
+                ..Default::default()
+            };
+            if let Ok(sample) = entry.try_lock()
+                && let Some((at, outcome)) = *sample
+            {
+                row.age_ms = Some(at.elapsed().as_millis().min(u64::MAX as u128) as u64);
+                row.fresh = at.elapsed() < Duration::from_secs(config.interval_secs);
+                row.reason = match outcome {
+                    Outcome::Measured(delay) => {
+                        row.delay_ms = Some(delay.as_millis() as u64);
+                        "MEASURED".into()
+                    }
+                    Outcome::Unavailable(reason) => reason.into(),
+                    Outcome::Terminal(reason) => format!("TERMINAL_{reason}"),
+                };
+            }
+            view.samples.push(row);
+        }
+        view
+    }
 }
 
 fn rank<T>(entries: &mut [(Duration, T)], current: impl Fn(&T) -> bool, tolerance: Duration) {
@@ -211,7 +253,7 @@ impl Client {
         };
         match outcome {
             Outcome::Measured(delay) => Ok(Some(delay)),
-            Outcome::Unavailable => Ok(None),
+            Outcome::Unavailable(_) => Ok(None),
             Outcome::Terminal(reason) => Err(reason.into()),
         }
     }
@@ -240,7 +282,7 @@ impl Client {
                 || rule.requirements.apply(&mut options).is_err()
                 || !options.allows(protocol)
             {
-                return Outcome::Unavailable;
+                return Outcome::Unavailable("RULE_CONSTRAINT");
             }
         }
         let started = Instant::now();
@@ -268,7 +310,10 @@ impl Client {
             Ok(Err(Error::Protocol(reason @ (Reject::Denied | Reject::Auth)))) => {
                 return Outcome::Terminal(reason);
             }
-            _ => return Outcome::Unavailable,
+            Ok(Err(Error::Protocol(Reject::ModeUnavailable | Reject::Capability))) => {
+                return Outcome::Unavailable("CAPABILITY");
+            }
+            _ => return Outcome::Unavailable("PREPARE_FAILED"),
         };
         // On cancellation another waiter must see that this OPEN may have reached the target.
         *sample = Some((
@@ -319,7 +364,7 @@ impl Client {
             Ok(Err(Error::Transport(passgo_transport::Error::Tls))) => {
                 Outcome::Terminal(Reject::Auth)
             }
-            _ => Outcome::Unavailable,
+            _ => Outcome::Unavailable("HTTP_FAILED"),
         }
     }
 }

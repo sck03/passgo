@@ -48,6 +48,9 @@ async fn run_client(
     let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
+    let proxy = Arc::new(super::system_proxy::Manager::default());
+    let platform_commands = Arc::new(tokio::sync::Semaphore::new(16));
+    let platform_lock = Arc::new(tokio::sync::Mutex::new(()));
     let monitoring = client.clone();
     let monitor_stop = cancel.clone();
     tasks.spawn(async move {
@@ -81,7 +84,7 @@ async fn run_client(
     });
     for addr in &config.listen {
         let listener = tokio::net::TcpListener::bind(addr).await?;
-        println!("SOCKS5 {}", listener.local_addr()?);
+        println!("SOCKS5/HTTP {}", listener.local_addr()?);
         let c = client.clone();
         let stop = cancel.clone();
         tasks.spawn(async move {
@@ -107,11 +110,60 @@ async fn run_client(
     }
     if let Some(endpoint) = config.control {
         let c = client.clone();
+        let proxy = proxy.clone();
         let handler: ipc::Handler = Arc::new(move |req| {
             let c = c.clone();
             let restart = restart.clone();
             let pending = pending.clone();
-            Box::pin(async move { super::restart::command(c, req.command, restart, pending).await })
+            let proxy = proxy.clone();
+            let platform_lock = platform_lock.clone();
+            let slots = platform_commands.clone();
+            Box::pin(async move {
+                if matches!(req.command, Command::Snapshot | Command::Watch { .. }) {
+                    let mut response =
+                        super::restart::command(c, req.command, restart, pending).await;
+                    proxy.annotate(&mut response);
+                    return response;
+                }
+                if !matches!(
+                    req.command,
+                    Command::SystemProxy { .. }
+                        | Command::Stop { .. }
+                        | Command::RestartFile { .. }
+                ) {
+                    let mut response =
+                        super::restart::command(c, req.command, restart, pending).await;
+                    proxy.annotate(&mut response);
+                    return response;
+                }
+                let Ok(slot) = slots.try_acquire_owned() else {
+                    return passgo_control::Response::error("CONTROL_BUSY");
+                };
+                // Once admitted, platform ownership completes even if the UI disconnects.
+                tokio::spawn(async move {
+                    let _slot = slot;
+                    let _serial = platform_lock.lock().await;
+                    let mut response =
+                        if let Some(response) = proxy.command(c.clone(), &req.command).await {
+                            response
+                        } else {
+                            let stopping = matches!(
+                                req.command,
+                                Command::Stop { .. } | Command::RestartFile { .. }
+                            );
+                            let mut response =
+                                super::restart::command(c, req.command, restart, pending).await;
+                            if stopping && response.error.is_none() && !proxy.stop().await {
+                                response.error = Some("SYSTEM_PROXY_RESTORE_UNCONFIRMED".into());
+                            }
+                            response
+                        };
+                    proxy.annotate(&mut response);
+                    response
+                })
+                .await
+                .unwrap_or_else(|_| passgo_control::Response::error("CONTROL_FAILED"))
+            })
         });
         tasks.spawn(async move {
             ipc::serve(&endpoint, handler).await?;
@@ -137,6 +189,9 @@ async fn run_client(
         }
     };
     cancel.cancel();
+    if !proxy.stop().await {
+        eprintln!("system proxy restore unconfirmed; run proxy-recover");
+    }
     client.cancellation().cancel();
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}

@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/protocol", "crates/transport", "crates/core", "crates/control", "crates/net", "crates/network-watch", "crates/rules", "crates/platform", "crates/socket", "apps/cli", "apps/windows"]
+members = ["crates/protocol", "crates/transport", "crates/core", "crates/control", "crates/net", "crates/network-watch", "crates/rules", "crates/platform", "crates/socket", "crates/system-proxy", "apps/cli", "apps/windows"]
 exclude = ["vendor/h3-0.0.8", "vendor/h3-datagram-0.0.2", "vendor/netstack-smoltcp-0.2.5"]
 resolver = "2"
 
@@ -22,7 +22,7 @@ regex = "1"
 flate2 = "1"
 tar = "0.4"
 bytes = "1.11"
-tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs"] }
+tokio = { version = "1.48", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal", "fs", "process"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 thiserror = "2"
 serde = { version = "1", features = ["derive"] }

@@ -75,6 +75,44 @@ impl Context {
 }
 
 impl Client {
+    async fn prepared_tls(
+        &self,
+        key: &str,
+        node: &Node,
+        carrier: Carrier,
+    ) -> Result<passgo_transport::ClientTls> {
+        {
+            let mut cache = self.tls_configs.lock().await;
+            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(5));
+            if let Some((_, tls)) = cache.get(key) {
+                return Ok(tls.clone());
+            }
+        }
+        // Disk I/O and parsing never hold the cache lock. The key includes
+        // configuration/network revisions; old flows retain their own trust.
+        let ca = if let Some(path) = &node.ca_file {
+            use tokio::io::AsyncReadExt;
+            let mut bytes = Vec::new();
+            tokio::fs::File::open(path)
+                .await?
+                .take(16385)
+                .read_to_end(&mut bytes)
+                .await?;
+            if bytes.len() > 16384 {
+                return Err(passgo_transport::Error::Tls.into());
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        let tls = passgo_transport::ClientTls::new(ca.as_deref(), carrier)?;
+        let mut cache = self.tls_configs.lock().await;
+        if cache.len() >= 32 {
+            cache.clear();
+        }
+        cache.insert(key.into(), (Instant::now(), tls.clone()));
+        Ok(tls)
+    }
     pub(super) async fn open_link(
         self: &Arc<Self>,
         state: &ClientState,
@@ -221,14 +259,26 @@ impl Client {
         }
         let test_nodes = new_flow && config.node_strategy == Strategy::UrlTest;
         let test_paths = new_flow && config.protocol_strategy == Strategy::UrlTest;
+        let selection_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         if test_nodes {
-            plans = self
-                .rank_nodes_by_url(state, &scope, plans, test_paths)
-                .await?;
+            plans = tokio::time::timeout_at(
+                selection_deadline,
+                self.rank_nodes_by_url(state, &scope, plans, test_paths),
+            )
+            .await
+            .map_err(|_| Reject::Timeout)??;
         }
         let mut last = Error::Protocol(Reject::ModeUnavailable);
         for mut plan in plans {
-            if test_paths && !test_nodes && self.test_paths(state, &mut plan, true).await?.is_none()
+            if test_paths
+                && !test_nodes
+                && tokio::time::timeout_at(
+                    selection_deadline,
+                    self.test_paths(state, &mut plan, true),
+                )
+                .await
+                .map_err(|_| Reject::Timeout)??
+                .is_none()
             {
                 continue;
             }
@@ -365,10 +415,7 @@ impl Client {
             );
             return Ok((conn, caps));
         }
-        let ca = match &node.ca_file {
-            Some(path) => Some(tokio::fs::read(path).await?),
-            None => None,
-        };
+        let tls = self.prepared_tls(key, node, carrier).await?;
         let addresses = tokio::time::timeout(
             Duration::from_secs(5),
             tokio::net::lookup_host((node.host.as_str(), node.port)),
@@ -398,12 +445,12 @@ impl Client {
         let mut attempts = tokio::task::JoinSet::new();
         for (i, addr) in addresses.into_iter().enumerate() {
             let name = node.server_name.clone();
-            let ca = ca.clone();
+            let tls = tls.clone();
             let key = path_key(&addr);
             let health = self.address_selector.clone();
             attempts.spawn(async move {
                 tokio::time::sleep(Duration::from_millis(i as u64 * 250)).await;
-                match ClientConnection::connect(addr, &name, ca.as_deref(), carrier).await {
+                match ClientConnection::connect_prepared(addr, &name, tls).await {
                     Ok(conn) => Ok((conn, key)),
                     Err(e) => {
                         if !matches!(
@@ -604,7 +651,7 @@ pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> St
 }
 fn flow_scope(state: &ClientState, o: &FlowOptions) -> String {
     format!(
-        "{}/{}/{:?}/{:?}/{:?}/{}/{}/{}/{}/{:?}",
+        "{}/{}/{:?}/{:?}/{:?}/{}/{}/{}/{}/{:?}/{}",
         state.generation,
         state.network_generation,
         state.config.family,
@@ -614,7 +661,8 @@ fn flow_scope(state: &ClientState, o: &FlowOptions) -> String {
         o.require_repair,
         o.queue_ms,
         o.require_resume,
-        o.class
+        o.class,
+        o.min_packet
     )
 }
 fn candidate_key(node_key: &str, p: Protocol, carrier: Carrier) -> String {

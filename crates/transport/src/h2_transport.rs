@@ -9,12 +9,12 @@ use tokio::{net::TcpListener, sync::Semaphore};
 pub(crate) async fn connect(
     addr: SocketAddr,
     name: &str,
-    ca: Option<&[u8]>,
+    config: Arc<rustls::ClientConfig>,
 ) -> Result<Arc<ClientConnection>> {
     let tcp = passgo_socket::tcp(addr).await?;
     tcp.set_nodelay(true)?;
     let name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Error::Tls)?;
-    let tls = tokio_rustls::TlsConnector::from(tls::client(ca, b"h2")?)
+    let tls = tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)
         .await
         .map_err(|_| Error::Tls)?;

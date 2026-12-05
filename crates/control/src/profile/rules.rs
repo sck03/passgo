@@ -75,6 +75,16 @@ const ROUTE: &[Spec] = &[
     ("requirements.repair", "必须修复", "boolean"),
     ("requirements.native_udp", "必须原生 UDP", "boolean"),
     (
+        "requirements.udp_mode",
+        "UDP 模式：native-dgram / stream-dgram（可空）",
+        "text",
+    ),
+    (
+        "requirements.udp_min_packet",
+        "UDP 最小可用包长（0–16000 字节）",
+        "number",
+    ),
+    (
         "requirements.udp_queue_ms",
         "UDP 排队毫秒（0–10000）",
         "number",

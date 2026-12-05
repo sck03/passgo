@@ -101,6 +101,26 @@ pub(crate) enum ClientInner {
         routes: channel::Routes,
     },
 }
+/// Immutable TLS preparation; no sockets or idle network activity are retained.
+#[derive(Clone)]
+pub struct ClientTls {
+    config: Arc<rustls::ClientConfig>,
+    carrier: Carrier,
+}
+impl ClientTls {
+    pub fn new(ca: Option<&[u8]>, carrier: Carrier) -> Result<Self> {
+        Ok(Self {
+            config: tls::client(
+                ca,
+                match carrier {
+                    Carrier::H2 => b"h2",
+                    Carrier::H3 => b"h3",
+                },
+            )?,
+            carrier,
+        })
+    }
+}
 impl ClientConnection {
     /// Current payload space for a request datagram, including the conservative
     /// request-ID allowance used by Stream. Both H3 and QUIC must allow it.
@@ -121,10 +141,17 @@ impl ClientConnection {
         ca: Option<&[u8]>,
         carrier: Carrier,
     ) -> Result<Arc<Self>> {
+        Self::connect_prepared(addr, name, ClientTls::new(ca, carrier)?).await
+    }
+    pub async fn connect_prepared(
+        addr: SocketAddr,
+        name: &str,
+        tls: ClientTls,
+    ) -> Result<Arc<Self>> {
         tokio::time::timeout(Duration::from_secs(8), async {
-            match carrier {
-                Carrier::H2 => h2_transport::connect(addr, name, ca).await,
-                Carrier::H3 => h3_transport::connect(addr, name, ca).await,
+            match tls.carrier {
+                Carrier::H2 => h2_transport::connect(addr, name, tls.config).await,
+                Carrier::H3 => h3_transport::connect(addr, name, tls.config).await,
             }
         })
         .await

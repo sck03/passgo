@@ -91,6 +91,8 @@ class MainActivity : ComponentActivity() {
                 when (tab) {
                     0 -> {
                         item { Text("上传 "+(state?.optLong("application_upload_bytes") ?: 0)+" B   下载 "+(state?.optLong("application_download_bytes") ?: 0)+" B") }
+                        item { Text("应用速率 ↑ "+(state?.opt("application_upload_rate")?.takeUnless { it == org.json.JSONObject.NULL } ?: "待采样")+" / ↓ "+(state?.opt("application_download_rate")?.takeUnless { it == org.json.JSONObject.NULL } ?: "待采样")+" B/s") }
+                        item { state?.optJSONObject("fake_ip")?.let { Text("FakeIP "+it.opt("used")+" / "+it.optInt("capacity")+" · "+it.optString("state")) } }
                         item { Text("活动连接 "+(state?.optJSONArray("flows")?.length() ?: 0)) }
                         item { Button(onClick = {
                             if (TunnelService.handle > 0) startService(Intent(this@MainActivity, TunnelService::class.java).setAction("stop"))
@@ -137,6 +139,14 @@ class MainActivity : ComponentActivity() {
                         item { Text("规则更新："+(state?.optString("rule_update_status") ?: "未知")) }
                         item { OutlinedButton(onClick={send("test_node",mapOf("name" to (state?.optJSONArray("nodes")?.optString(0) ?: ""),"protocol" to (state?.optJSONArray("protocol_order")?.optString(0) ?: "anchor")))},enabled=state!=null && !pending){Text("测试当前节点与协议")}}
                         item { Text("最近测量："+Diagnostics.probe(state?.optJSONObject("last_probe"))) }
+                        val measurements = state?.optJSONObject("url_test")
+                        if (measurements != null) {
+                            item { Text("按需测量有效期 ${measurements.optLong("interval_secs")} 秒，容差 ${measurements.optLong("tolerance_ms")} ms。仅影响新连接；空闲时不探测，已有连接保持原路径。") }
+                            val samples = measurements.optJSONArray("samples")
+                            items(samples?.length() ?: 0) { index -> val sample = samples!!.getJSONObject(index)
+                                Text("${sample.optString("node")} / ${sample.optString("protocol")} / ${sample.optString("carrier")} · ${sample.optString("delay_ms", "未知")} ms · ${sample.optString("age_ms", "未知")} ms 前 · ${if(sample.optBoolean("fresh")) "有效" else "已过期或未测量"} · ${sample.optString("reason")}")
+                            }
+                        }
                         item { Text("路径能力（仅按需测量）："+Diagnostics.paths(state)) }
                         item { Text("作用域冷却（不代表节点整体不可用）："+Diagnostics.cooldowns(state)) }
                         item { Text("脱敏诊断："+Diagnostics.events(state)) }

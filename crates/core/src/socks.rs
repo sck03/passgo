@@ -91,6 +91,17 @@ async fn reply(socket: &mut TcpStream, code: u8, addr: SocketAddr) -> Result<()>
 }
 async fn handle(mut socket: TcpStream, client: Arc<Client>) -> Result<()> {
     socket.set_nodelay(true)?;
+    let mut first = [0];
+    if tokio::time::timeout(Duration::from_secs(5), socket.peek(&mut first))
+        .await
+        .map_err(|_| Reject::Timeout)??
+        != 1
+    {
+        return Err(Reject::Protocol.into());
+    }
+    if first[0] != 5 {
+        return crate::http_proxy::serve(socket, client).await;
+    }
     let (command, target) = tokio::time::timeout(Duration::from_secs(5), handshake(&mut socket))
         .await
         .map_err(|_| Reject::Timeout)??;
@@ -199,7 +210,8 @@ async fn associate(mut control: TcpStream, request: Target, client: Arc<Client>)
                let(n,peer)=packet?;if peer.ip()!=expected.ip()||request.port!=0&&peer.port()!=request.port||source.is_some_and(|s|s!=peer){continue}
         if n<4||data[..3]!=[0,0,0]{continue}let Ok((target,used))=decode_address(&data[3..n])else{continue};source=Some(peer);let payload=Bytes::copy_from_slice(&data[3+used..n]);
                flows.retain(|_,tx|!tx.is_closed());if !flows.contains_key(&target){if flows.len()>=8{continue}let(tx,mut rx)=mpsc::channel::<Bytes>(8);flows.insert(target.clone(),tx);let target=target.clone();let c=client.clone();let udp=udp.clone();let child=children.child_token();
-                tasks.spawn(async move{let Ok(mut tunnel)=c.open_udp(target.clone(),FlowOptions::udp(false)).await else{return};loop{tokio::select!{_ = child.cancelled()=>break,packet=rx.recv()=>{let Some(packet)=packet else{break};if tunnel.send(packet).await.is_err(){break}},packet=tunnel.recv()=>{let Ok(packet)=packet else{break};let mut reply=vec![0,0,0];if encode_address(&target,&mut reply).is_err(){break}reply.extend_from_slice(&packet);if udp.send_to(&reply,peer).await.is_err(){break}}}}let _=tokio::time::timeout(Duration::from_secs(1),tunnel.close()).await;});
+                let options=FlowOptions::udp(false).packet_size(payload.len());
+                tasks.spawn(async move{let Ok(mut tunnel)=c.open_udp(target.clone(),options).await else{return};loop{tokio::select!{_ = child.cancelled()=>break,packet=rx.recv()=>{let Some(packet)=packet else{break};if tunnel.send(packet).await.is_err(){break}},packet=tunnel.recv()=>{let Ok(packet)=packet else{break};let mut reply=vec![0,0,0];if encode_address(&target,&mut reply).is_err(){break}reply.extend_from_slice(&packet);if udp.send_to(&reply,peer).await.is_err(){break}}}}let _=tokio::time::timeout(Duration::from_secs(1),tunnel.close()).await;});
                }
                if let Some(tx)=flows.get(&target){let _=tx.try_send(payload);}
               }}

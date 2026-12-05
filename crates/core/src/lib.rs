@@ -3,6 +3,7 @@ pub mod budget;
 pub mod client;
 pub mod config;
 pub mod dns;
+mod http_proxy;
 pub mod policy;
 pub mod route;
 pub mod selector;

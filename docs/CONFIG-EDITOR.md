@@ -38,6 +38,10 @@ Windows 的布尔字段使用原生复选框。条件列表、字段和结构操
 
 ## 保存与确认
 
+字段 `preview` 接收 `revision`、有界 `values`（可只包含已知字段的子集）与 `confirm_remove`。核心叠加“当前本地文件 → 字段草稿”，复用 Save 的规范化/完整校验，返回 `source`、`precedence`、`changes` 和 `impact`；不写盘、不拨号、不改变运行态。差异值最多显示 128 UTF-8 字节，`truncated` 明确标记，不截短真正保存值。Windows、Android、Apple、LuCI 在确认后提交同一完整草稿和原 revision；Save 仍重新校验，不把预览结果当作跳过检查的授权。此为单次结构化覆盖，不保存另一层隐式配置、不执行 Merge/Script。
+
+路由硬要求新增 `udp_mode` 与 `udp_min_packet`，分别约束交付模式及最低包容量；只在 UDP 生效。与 native_udp、repair 不相容的组合被共享校验拒绝。节点名称限 64 UTF-8 字节且拒绝控制字符，避免多行标签和快照编码膨胀。
+
 整份导入：preview 返回目标 revision（不存在时为 absent）和候选 SHA-256；commit 同时核对二者，在同一所有权锁下重新验证并替换。拒绝 symlink/非普通目标及锁文件，临时文件失败即回收。原配置损坏但大小有界时可通过该流程恢复。正文、URL、凭据不进入默认状态快照或跟踪文件。
 
 字段保存、规则保存必须使用最初读取的 revision。活动配置由 daemon/Network Extension 独占；离线保存不能绕过。Windows 首次修改另存新文件，后续修改仍校验副本 revision，回到主界面显式应用。移动端和路由器停止服务后原位保存。关闭 DNS/TUN/URLTest 需要 confirm_remove，明确告知会删除整段及规则；凭据、证书文件、规则包、持久 FakeIP 数据不随之清除。监听/TUN 变更仍遵守核心的重启要求。

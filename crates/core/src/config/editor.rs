@@ -465,6 +465,70 @@ fn execute(path: &Path, action: Action) -> Result<View> {
     view(&config, store.revision())
 }
 
+fn preview(
+    path: &Path,
+    revision: &str,
+    overlay: BTreeMap<String, String>,
+    confirm_remove: &[String],
+) -> Result<serde_json::Value> {
+    let (config, current) = load(path)?;
+    if revision != current {
+        return Err(Error::Config("PROFILE_CONFLICT"));
+    }
+    let before = view(&config, current.clone())?;
+    let mut values: BTreeMap<_, _> = before
+        .fields
+        .iter()
+        .map(|f| (f.key.clone(), f.value.clone()))
+        .collect();
+    if overlay.len() > values.len() || overlay.keys().any(|key| !values.contains_key(key)) {
+        return Err(invalid());
+    }
+    values.extend(overlay);
+    let root = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()?;
+    let next = edit(&config, values, &root, confirm_remove)?;
+    let after = view(&next, current.clone())?;
+    let bounded = |text: &str| {
+        let mut end = text.len().min(128);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == text.len() {
+            text.to_owned()
+        } else {
+            format!("{}…", &text[..end])
+        }
+    };
+    let changes: Vec<_> = before
+        .fields
+        .iter()
+        .filter_map(|old| {
+            let new = after.fields.iter().find(|new| new.key == old.key)?;
+            (old.value != new.value).then(|| {
+                serde_json::json!({
+                    "key": old.key, "label": old.label,
+                    "before": bounded(&old.value), "after": bounded(&new.value),
+                    "truncated": old.value.len() > 128 || new.value.len() > 128,
+                })
+            })
+        })
+        .collect();
+    if load(path)?.1 != current {
+        return Err(Error::Config("PROFILE_CONFLICT"));
+    }
+    Ok(serde_json::json!({
+        "source": "local_profile", "revision": current,
+        "precedence": ["current_profile", "structured_fields"],
+        "changes": changes,
+        "impact": "保存仅修改配置；重新应用或启动后生效，存量流不会迁移",
+        "normalized": true
+    }))
+}
+
 pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
     let result = (|| {
         if bytes.len() > MAX_MESSAGE {
@@ -475,6 +539,14 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
             return Err(Error::Config("VERSION"));
         }
         match request.action {
+            Action::Preview {
+                revision,
+                values,
+                confirm_remove,
+            } => Ok(Response {
+                explanation: Some(preview(path, &revision, values, &confirm_remove)?),
+                ..Response::empty()
+            }),
             Action::History {} => Ok(Response {
                 explanation: Some(super::history::list(path)?),
                 ..Response::empty()

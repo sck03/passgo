@@ -34,8 +34,43 @@ pub(super) fn describe(s: &Snapshot) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
+    let measurements = s.url_test.as_ref().map_or_else(
+        || "URLTest 未配置".into(),
+        |v| {
+            format!(
+                "按需测量：间隔 {} 秒，容差 {} ms；仅影响新连接，空闲不测量。显示 {}/{}。\n{}",
+                v.interval_secs,
+                v.tolerance_ms,
+                v.samples.len(),
+                v.total,
+                v.samples
+                    .iter()
+                    .map(|p| format!(
+                        "{} / {} / {}：{:?} ms · {:?} ms 前 · {} · {}",
+                        p.node,
+                        p.protocol,
+                        p.carrier,
+                        p.delay_ms,
+                        p.age_ms,
+                        if p.fresh {
+                            "有效"
+                        } else {
+                            "过期/未完成"
+                        },
+                        p.reason
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        },
+    );
+    let fake = s.fake_ip.as_ref().map_or_else(
+        || "未启用".into(),
+        |v| format!("{:?}/{} · {}", v.used, v.capacity, v.state),
+    );
     let paths =
         format!("{paths}\n\n选择器（按业务作用域统计，不表示节点整体不可用）：\n{cooldowns}");
+    let paths = format!("{paths}\n\n{measurements}\nFakeIP：{fake}");
     let events = s
         .events
         .iter()

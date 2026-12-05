@@ -15,6 +15,7 @@ PassGo 是共享 Rust 核心与原生客户端：Anchor、Quota、Folio 共用�
 | crates/net / network-watch | TUN 数据入口、系统网络通知；复用 core |
 | crates/rules | PGC1/PGR1 原生规则编译与匹配 |
 | crates/platform | 移动系统 VPN 生命周期和有界 C ABI |
+| crates/system-proxy | Windows 当前用户系统代理所有权和恢复；不包含路由或代理核心 |
 | apps/cli / windows | CLI、独立 daemon、Win32 原生控件与托盘 |
 | apps/android / apple | Compose/VpnService、SwiftUI/Network Extension |
 | platforms/openwrt | LuCI、ubus、UCI、procd 与网关回滚 |

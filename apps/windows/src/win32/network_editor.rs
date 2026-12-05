@@ -38,6 +38,7 @@ struct Editor {
     pending: bool,
     output: Option<PathBuf>,
     saved: Option<PathBuf>,
+    staged: Option<Action>,
 }
 
 pub(super) fn exchange(path: PathBuf, action: Action) -> Result<Response, String> {
@@ -429,11 +430,16 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                         EnableWindow(*control, 0);
                     }
                     SetTimer(h, 1, 100, None);
-                    app.request(Action::Save {
+                    app.staged = Some(Action::Save {
+                        revision: revision.clone(),
+                        values: values.clone(),
+                        confirm_remove: confirm_remove.clone(),
+                        output: Some(output.to_string_lossy().into_owned()),
+                    });
+                    app.request(Action::Preview {
                         revision,
                         values,
                         confirm_remove,
-                        output: Some(output.to_string_lossy().into_owned()),
                     });
                 }
                 0
@@ -454,6 +460,67 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                     }
                     match result {
                         Ok(Response {
+                            explanation: Some(preview),
+                            error: None,
+                            version: 1,
+                            ..
+                        }) => {
+                            let compact = |value: &serde_json::Value| {
+                                let text = value.as_str().unwrap_or("");
+                                let shown: String = text
+                                    .chars()
+                                    .take(24)
+                                    .map(|c| if c == '\n' { '↵' } else { c })
+                                    .collect();
+                                if text.chars().count() > 24 {
+                                    format!("{shown}…")
+                                } else {
+                                    shown
+                                }
+                            };
+                            let changes = preview["changes"]
+                                .as_array()
+                                .map(|rows| {
+                                    rows.iter()
+                                        .take(4)
+                                        .map(|r| {
+                                            format!(
+                                                "{}：{} → {}",
+                                                r["label"].as_str().unwrap_or("字段"),
+                                                compact(&r["before"]),
+                                                compact(&r["after"])
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                })
+                                .unwrap_or_default();
+                            let text = format!(
+                                "来源：当前本地配置 + 字段草稿\n{}\n共 {} 项变更，以下最多显示前 4 项摘要；完整值见表单。\n\n{}",
+                                preview["impact"].as_str().unwrap_or(""),
+                                preview["changes"].as_array().map_or(0, Vec::len),
+                                changes
+                            );
+                            if MessageBoxW(
+                                h,
+                                wide(&text).as_ptr(),
+                                wide("确认配置变更").as_ptr(),
+                                MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2,
+                            ) == IDYES
+                            {
+                                if let Some(action) = app.staged.take() {
+                                    for control in &app.controls {
+                                        EnableWindow(*control, 0);
+                                    }
+                                    SetTimer(h, 1, 100, None);
+                                    app.request(action);
+                                }
+                            } else {
+                                app.staged = None;
+                                app.output = None;
+                            }
+                        }
+                        Ok(Response {
                             profile: Some(view),
                             error: None,
                             version: 1,
@@ -467,6 +534,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                             }
                         }
                         response => {
+                            app.staged = None;
                             app.output = None;
                             let error = match response {
                                 Ok(r) => r.error.unwrap_or_else(|| "VERSION".into()),
@@ -540,6 +608,7 @@ pub(super) unsafe fn show(owner: HWND, path: PathBuf) -> Option<PathBuf> {
             pending: false,
             output: None,
             saved: None,
+            staged: None,
         });
         let dpi = GetDpiForWindow(owner) as i32;
         let area = super::layout::work_area(owner);

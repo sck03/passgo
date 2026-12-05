@@ -107,17 +107,19 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
         click(502)
         before = control('status')
         for group, member, apply in [(203, 202, 107), (205, 204, 105)]:
-            original = msg(child(hwnd, group), 0x0147)  # CB_GETCURSEL
             chosen = msg(child(hwnd, member), 0x0147)
             if member == 204:
-                select(member, (chosen + 1) % 3)
+                chosen = (chosen + 1) % 3
+                select(member, chosen)
             select(group, 2)  # URLTest, no test URL in this fixture
             click(apply)
-            wait(lambda: msg(child(hwnd, group), 0x0147) == original and 'URL' in text(302),
-                 'daemon refusal must restore the confirmed group and explain why')
+            wait(lambda: msg(child(hwnd, group), 0x0147) == 2 and 'URL' in text(302),
+                 'daemon refusal must preserve the draft and explain why')
             assert msg(child(hwnd, member), 0x0147) == chosen
             assert control('status')['generation'] == before['generation']
             assert text(210) == '12.5', 'refusing one group must preserve unrelated drafts'
+        click(131)
+        assert text(210) == '12.5', 'resetting this page must preserve another page draft'
         click(501)
         for button, mode in [(117, 'global'), (118, 'direct'), (116, 'rule')]:
             click(button)
@@ -135,8 +137,10 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
         click(113)
         wait(lambda: '配置已被其他界面修改' in text(302), 'stale draft must retain its original generation')
         assert control('status')['generation'] == current['generation']
+        assert text(210) == '13.5', 'conflict must preserve the unsaved value'
+        click(131)
         wait(lambda: text(210) == f'{current["upload_bytes_per_second"] / 125000:.6f}',
-             'conflicted group must restore confirmed values')
+             'explicit reset must restore confirmed values')
         edit(210, '12.5')
         click(113)
         wait(lambda: text(302) == '后台核心已确认', 'fresh draft acknowledgement')

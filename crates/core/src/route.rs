@@ -48,6 +48,10 @@ pub struct Requirements {
     pub repair: bool,
     #[serde(default)]
     pub native_udp: bool,
+    /// Explicit delivery policy; None keeps the caller's allowed modes.
+    pub udp_mode: Option<passgo_protocol::Mode>,
+    #[serde(default)]
+    pub udp_min_packet: usize,
     #[serde(default)]
     pub udp_queue_ms: u64,
 }
@@ -59,6 +63,10 @@ impl Requirements {
         options.require_resume |= self.resumable;
         options.require_repair |= self.repair;
         if options.kind == passgo_protocol::Kind::Udp {
+            options.min_packet = options.min_packet.max(self.udp_min_packet);
+            if let Some(mode) = self.udp_mode {
+                options.modes.retain(|m| *m == mode);
+            }
             if self.native_udp {
                 options
                     .modes
@@ -81,6 +89,10 @@ impl Rule {
             condition.validate(&mut Validation::default(), false)?;
         }
         if self.requirements.udp_queue_ms > 10_000
+            || self.requirements.udp_min_packet > 16_000
+            || self.requirements.udp_mode == Some(passgo_protocol::Mode::Stream)
+            || self.requirements.udp_mode == Some(passgo_protocol::Mode::StreamDgram)
+                && (self.requirements.native_udp || self.requirements.repair)
             || self.requirements.resumable
                 && (self.requirements.repair || self.requirements.udp_queue_ms != 0)
             || self.requirements.repair && self.requirements.udp_queue_ms != 0

@@ -6,7 +6,26 @@ impl Client {
         // configuration must never consume the sequence of a newer publication.
         let state = self.state.read().expect("state lock");
         let config = &state.config;
+        let upload = self.traffic.upload.load(Ordering::Relaxed);
+        let download = self.traffic.download.load(Ordering::Relaxed);
+        let rates = self.rates.lock().expect("rate meter").sample(
+            Instant::now(),
+            [upload, download],
+            state.running,
+        );
         Snapshot {
+            url_test: config
+                .url_test
+                .as_ref()
+                .map(|c| state.url_tests.snapshot(c)),
+            system_proxy: None,
+            application_upload_rate: rates.map(|r| r[0]),
+            application_download_rate: rates.map(|r| r[1]),
+            fake_ip: config
+                .dns
+                .as_ref()
+                .filter(|d| d.fake_ip)
+                .map(|_| self.fake_ip.status()),
             instance: self.instance.clone(),
             paths: self.capability_snapshot(&state),
             cooldowns: self.cooldown_snapshot(),
@@ -42,8 +61,8 @@ impl Client {
             persistent_configuration: self.store.is_some(),
             network_monitor_active: self.network_monitor.load(Ordering::Acquire),
             network_generation: state.network_generation,
-            application_upload_bytes: self.traffic.upload.load(Ordering::Relaxed),
-            application_download_bytes: self.traffic.download.load(Ordering::Relaxed),
+            application_upload_bytes: upload,
+            application_download_bytes: download,
             events: self
                 .diagnostics
                 .read()
@@ -108,6 +127,7 @@ impl Client {
         }
         let old = std::mem::replace(&mut next.network_cancel, CancellationToken::new());
         next.url_tests = Default::default();
+        self.tls_configs.lock().await.clear();
         self.pool.lock().await.clear();
         self.clear_health().await;
         *self.dns_cache.lock().expect("DNS cache") = Default::default();
@@ -177,6 +197,25 @@ impl Client {
         })
         .await
         .unwrap_or_else(|_| Response::error("CONTROL_FAILED"))
+    }
+    /// Platform owner has confirmed a reversible OS operation. Publish its CAS
+    /// revision without adding platform I/O or a second backend to the core.
+    pub async fn confirm_platform_change(&self, instance: &str, generation: u64) -> Response {
+        let _serial = self.control_lock.lock().await;
+        if instance != self.instance {
+            return Response::error("INSTANCE_CONFLICT");
+        }
+        let mut state = self.state();
+        if generation != state.generation {
+            return Response::error("CONFLICT");
+        }
+        let Some(next) = generation.checked_add(1) else {
+            return Response::error("LIMIT");
+        };
+        state.generation = next;
+        *self.state.write().expect("state") = state;
+        self.event(None, "PLATFORM_CONFIRMED");
+        Response::ok(self.snapshot())
     }
     async fn mutate(self: &Arc<Self>, command: Command) -> Response {
         let _serial = self.control_lock.lock().await;

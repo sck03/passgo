@@ -52,6 +52,10 @@ private struct DashboardView: View {
             Text(model.status)
             Text("上传 " + String(describing: model.snapshot["application_upload_bytes"] ?? 0) + " B")
             Text("下载 " + String(describing: model.snapshot["application_download_bytes"] ?? 0) + " B")
+            Text("应用速率 ↑ \((model.snapshot["application_upload_rate"] as? NSNumber)?.stringValue ?? "待采样") / ↓ \((model.snapshot["application_download_rate"] as? NSNumber)?.stringValue ?? "待采样") B/s")
+            if let fake = model.snapshot["fake_ip"] as? [String: Any] {
+                Text("FakeIP \(String(describing: fake["used"] ?? "未知")) / \(String(describing: fake["capacity"] ?? "未知")) · \(String(describing: fake["state"] ?? "未知"))")
+            }
             Button(model.active ? "断开" : "连接") { Task { await model.toggle() } }.disabled(model.busy)
             if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
         }
@@ -109,6 +113,14 @@ private struct ToolsView: View {
             Text("规则更新：" + (model.snapshot["rule_update_status"] as? String ?? "未知"))
             Button("测试当前节点与协议") { Task { await model.command("test_node", values:["name":(model.snapshot["nodes"] as? [String])?.first ?? "", "protocol":(model.snapshot["protocol_order"] as? [String])?.first ?? "anchor"]) } }
             Text(model.probe)
+            if let measurements = model.snapshot["url_test"] as? [String: Any] {
+                Text("按需测量有效期 \(measurements["interval_secs"] ?? 0) 秒，容差 \(measurements["tolerance_ms"] ?? 0) ms。仅影响新连接；空闲时不探测，已有连接保持原路径。")
+                let samples = measurements["samples"] as? [[String: Any]] ?? []
+                ForEach(samples.indices, id: \.self) { index in
+                    let sample = samples[index]
+                    Text("\(sample["node"] ?? "") / \(sample["protocol"] ?? "") / \(sample["carrier"] ?? "") · \(sample["delay_ms"] ?? "未知") ms · \(sample["age_ms"] ?? "未知") ms 前 · \(sample["fresh"] as? Bool == true ? "有效" : "已过期或未测量") · \(sample["reason"] ?? "")")
+                }
+            }
             ForEach((model.snapshot["paths"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
                 let path = (model.snapshot["paths"] as? [[String: Any]] ?? [])[index]
                 Text("\(path["node"] ?? "") / \(path["carrier"] ?? "")：\(path["reason"] ?? "未知")")

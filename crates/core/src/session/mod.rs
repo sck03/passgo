@@ -32,12 +32,14 @@ pub struct Options {
     pub require_resume: bool,
     pub queue_ms: u64,
     pub class: Class,
+    /// Local admission requirement; never permits retry after a business OPEN.
+    pub min_packet: usize,
 }
 impl Options {
     /// Narrow the wire offer to the selected request, before revealing the target.
     pub(crate) fn bind_path(&mut self, native_limit: usize) -> Result<usize> {
         let payload = native_payload(native_limit);
-        if payload == 0 {
+        if payload == 0 || self.kind == Kind::Udp && payload < self.min_packet {
             if self.require_repair {
                 return Err(passgo_protocol::Error::ModeUnavailable.into());
             }
@@ -66,6 +68,8 @@ impl Options {
                     || self.modes[..i].contains(mode)
             })
             || self.queue_ms > 10_000
+            || self.min_packet > 16_000
+            || self.kind == Kind::Tcp && self.min_packet != 0
             || self.kind == Kind::Tcp && self.queue_ms != 0
             || (self.repair || self.require_repair) && self.queue_ms != 0
             || self.require_resume && (self.require_repair || self.queue_ms != 0)
@@ -88,6 +92,7 @@ impl Options {
             require_resume: false,
             queue_ms: 0,
             class: Class::Normal,
+            min_packet: 0,
         }
     }
     pub fn udp(native_only: bool) -> Self {
@@ -103,7 +108,12 @@ impl Options {
             require_resume: false,
             queue_ms: 0,
             class: Class::Normal,
+            min_packet: 0,
         }
+    }
+    pub fn packet_size(mut self, size: usize) -> Self {
+        self.min_packet = size;
+        self
     }
 }
 #[derive(Clone)]
@@ -480,7 +490,8 @@ pub(crate) fn read_ok(f: &Frame, p: Protocol, options: &Options) -> Result<Negot
     }
     let window = lim[2].u()? as usize;
     let max_packet = usize::try_from(lim[1].u()?).map_err(|_| passgo_protocol::Error::TooLarge)?;
-    if max_packet > 16_000
+    if max_packet < options.min_packet
+        || max_packet > 16_000
         || max_packet > window
         || (options.kind == Kind::Tcp && max_packet != 0)
         || (options.kind == Kind::Udp && max_packet == 0)

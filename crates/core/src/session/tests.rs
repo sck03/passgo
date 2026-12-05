@@ -1,6 +1,24 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 
+#[test]
+fn packet_requirement_is_enforced_before_open_and_on_accept() {
+    let mut compatible = Options::udp(false).packet_size(1200);
+    assert_eq!(compatible.bind_path(1200).unwrap(), 16_000);
+    assert_eq!(compatible.modes, [Mode::StreamDgram]);
+    assert!(
+        Options::udp(true)
+            .packet_size(1200)
+            .bind_path(1200)
+            .is_err()
+    );
+    assert!(Options::udp(false).packet_size(16001).validate().is_err());
+    assert!(read_ok(&accept(Kind::Udp), Protocol::Quota, &compatible).is_err());
+    let mut repair = Options::udp(false).packet_size(1200);
+    repair.require_repair = true;
+    assert!(repair.bind_path(1200).is_err());
+}
+
 fn accept(kind: Kind) -> Frame {
     Frame::new(
         Protocol::Quota,

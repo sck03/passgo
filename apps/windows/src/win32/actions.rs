@@ -1,0 +1,360 @@
+//! Native UI actions submit versioned commands; routing stays in core.
+use super::*;
+
+impl App {
+    pub(super) unsafe fn remember_profile(&self, path: &str) {
+        unsafe {
+            let picker = self.h(PATH);
+            let label = wide(path);
+            let ptr = label.as_ptr() as isize;
+            let old = SendMessageW(picker, CB_FINDSTRINGEXACT, usize::MAX, ptr);
+            if old >= 0 {
+                SendMessageW(picker, CB_DELETESTRING, old as usize, 0);
+            }
+            if SendMessageW(picker, CB_GETCOUNT, 0, 0) >= 12 {
+                SendMessageW(picker, CB_DELETESTRING, 11, 0);
+            }
+            SendMessageW(picker, CB_INSERTSTRING, 0, ptr);
+            SendMessageW(picker, CB_SETCURSEL, 0, 0);
+        }
+    }
+    pub(super) unsafe fn browse(&self, h: HWND) -> bool {
+        unsafe {
+            if let Some(path) =
+                profiles::choose_file(h, "PassGo 配置\0*.toml\0所有文件\0*.*\0", false)
+            {
+                self.remember_profile(&path.to_string_lossy());
+                true
+            } else {
+                false
+            }
+        }
+    }
+    pub(super) unsafe fn command(&mut self, h: HWND, id: usize, notification: u32) {
+        unsafe {
+            if id == FILTER && notification == EN_CHANGE {
+                self.filter(false);
+                return;
+            }
+            if let Some(form) = forms::Form::edited(id)
+                && ((id == LIMIT && notification == EN_CHANGE)
+                    || (id != LIMIT && notification == CBN_SELCHANGE))
+            {
+                if let Some(s) = &self.snapshot {
+                    self.forms.edit(form, s.generation);
+                }
+                return;
+            }
+            if notification != BN_CLICKED {
+                return;
+            }
+            if let Some(page) = Page::ALL.into_iter().find(|p| *p as usize == id) {
+                self.navigate(h, page);
+                return;
+            }
+            match id {
+                RESET_DRAFT if !self.pending => {
+                    self.forms.discard_page(self.page);
+                    if let Some(snapshot) = self.snapshot.clone() {
+                        self.show_form(&snapshot);
+                    }
+                    let _ = self.tx.try_send(Work::Control(Command::Snapshot));
+                    self.set(DETAIL, "已重置本页策略草稿；其他页和配置文件输入保留");
+                    return;
+                }
+                RULE_EDITOR => {
+                    if let Some(path) = profiles::choose_file(h, "TOML 配置\0*.toml\0\0", false)
+                        && let Some(saved) = rule_editor::show(h, path)
+                    {
+                        self.set(PATH, &saved.to_string_lossy());
+                        self.set(DETAIL, "规则副本已保存，请应用配置使其生效。");
+                    }
+                    return;
+                }
+                ADVANCED => {
+                    self.navigate(h, Page::Profiles);
+                    let choice = MessageBoxW(
+                        h,
+                        wide("编辑现有配置请选择“是”；从表单新建配置请选择“否”。").as_ptr(),
+                        wide("节点与网络配置").as_ptr(),
+                        MB_YESNOCANCEL,
+                    );
+                    if choice == IDCANCEL {
+                        return;
+                    }
+                    if let Some(path) =
+                        profiles::choose_file(h, "TOML 配置\0*.toml\0\0", choice == IDNO)
+                        && let Some(saved) = network_editor::show(h, path)
+                    {
+                        self.set(PATH, &saved.to_string_lossy());
+                        self.set(
+                            DETAIL,
+                            "新配置已保存。应用时由核心校验；TUN 或监听变化需重启核心。",
+                        );
+                    }
+                    return;
+                }
+                SCAN | DOWNLOAD => {
+                    if self.pending {
+                        return;
+                    }
+                    let work = if id == SCAN {
+                        let Some(path) =
+                            profiles::choose_file(h, "二维码 PNG 图片\0*.png\0", false)
+                        else {
+                            return;
+                        };
+                        Work::Scan(path)
+                    } else {
+                        let url = text(self.h(SUBSCRIPTION));
+                        if !url.trim().starts_with("https://") {
+                            self.set(DETAIL, "请输入 HTTPS 订阅地址");
+                            return;
+                        }
+                        let Some(path) = profiles::choose_file(h, "新 PassGo 配置\0*.toml\0", true)
+                        else {
+                            return;
+                        };
+                        Work::Download(url, path)
+                    };
+                    if self.tx.try_send(work).is_ok() {
+                        self.pending = true;
+                        self.enable();
+                        self.set(
+                            DETAIL,
+                            if id == SCAN {
+                                "正在读取二维码…"
+                            } else {
+                                "正在经本机网络下载订阅…"
+                            },
+                        );
+                    }
+                    return;
+                }
+                DASH_FLOWS | TOOLS_FLOWS => {
+                    self.navigate(h, Page::Connections);
+                    return;
+                }
+                TOGGLE_NAV | TOGGLE_THEME => {
+                    if id == TOGGLE_NAV {
+                        self.prefs.connections_tab = !self.prefs.connections_tab;
+                        self.set(
+                            id,
+                            if self.prefs.connections_tab {
+                                "将连接收入工具"
+                            } else {
+                                "将连接加入侧栏"
+                            },
+                        );
+                        self.layout(h);
+                    } else {
+                        self.prefs.appearance = (self.prefs.appearance + 1) % 3;
+                        self.set(id, self.prefs.theme_label());
+                        self.fonts(h, GetDpiForWindow(h));
+                        RedrawWindow(
+                            h,
+                            null(),
+                            null_mut(),
+                            RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_ERASE,
+                        );
+                    }
+                    if !self.prefs.save() {
+                        self.set(DETAIL, "界面偏好仅在本次生效，保存失败");
+                    }
+                    return;
+                }
+                EXIT => {
+                    DestroyWindow(h);
+                    return;
+                }
+                BROWSE => {
+                    self.browse(h);
+                    return;
+                }
+                EDIT => {
+                    let path = text(self.h(PATH));
+                    if std::path::Path::new(&path).is_file() {
+                        let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
+                    } else {
+                        self.set(DETAIL, "请先选择要编辑的 TOML 配置文件");
+                    }
+                    return;
+                }
+                DIAGNOSTICS => {
+                    let content = self
+                        .snapshot
+                        .as_ref()
+                        .map(diagnostics::describe)
+                        .unwrap_or_else(|| "核心状态未知，请刷新。".into());
+                    MessageBoxW(
+                        h,
+                        wide(&content).as_ptr(),
+                        wide("PassGo · 诊断").as_ptr(),
+                        MB_OK | MB_ICONINFORMATION,
+                    );
+                    return;
+                }
+                _ => {}
+            }
+            if self.pending {
+                return;
+            }
+            let work = if id == CONNECT && self.snapshot.is_none() {
+                if text(self.h(PATH)).is_empty() && !self.browse(h) {
+                    return;
+                }
+                Work::Launch(text(self.h(PATH)))
+            } else {
+                let Some(s) = &self.snapshot else { return };
+                let expected_generation = self.forms.generation(id, s.generation);
+                let expected_instance = s.instance.clone();
+                let command = match id {
+                    SYSTEM_PROXY => {
+                        let enabled = s.system_proxy == Some(false);
+                        if enabled && MessageBoxW(h, wide("启用当前用户的 HTTP/HTTPS 系统代理？使用 PassGo 本地混合入口；停止核心会恢复原设置，退出界面不影响代理。").as_ptr(),wide("系统代理").as_ptr(), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }
+                        Command::SystemProxy {
+                            expected_instance: expected_instance.clone(),
+                            expected_generation,
+                            enabled,
+                        }
+                    }
+                    MODE_RULE | MODE_GLOBAL | MODE_DIRECT => Command::OutboundMode {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                        mode: match id {
+                            MODE_GLOBAL => "global",
+                            MODE_DIRECT => "direct",
+                            _ => "rule",
+                        }
+                        .into(),
+                    },
+                    TEST_NODE => Command::TestNode {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                        name: text(self.h(NODES)),
+                        protocol: ["anchor", "quota", "folio"][selection(self.h(PROTOCOL)).min(2)]
+                            .into(),
+                    },
+                    ADAPTIVE => Command::AdaptiveUpload {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                        enabled: !s.adaptive_upload,
+                    },
+                    CLOSE_FLOW => {
+                        let selected = SendMessageW(
+                            self.h(FLOWS),
+                            LVM_GETNEXTITEM,
+                            usize::MAX,
+                            LVNI_SELECTED as isize,
+                        );
+                        let flow = usize::try_from(selected)
+                            .ok()
+                            .and_then(|i| self.rows.get(i));
+                        let Some(flow) = flow else {
+                            self.set(DETAIL, "请先选择一条活动连接");
+                            return;
+                        };
+                        Command::CloseFlow {
+                            expected_instance: expected_instance.clone(),
+                            expected_generation,
+                            flow_id: flow.id,
+                        }
+                    }
+                    APPLY_LIMIT => {
+                        let rate = text(self.h(LIMIT))
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|rate| {
+                                rate.is_finite() && *rate >= 0.008192 && *rate <= 8000.0
+                            });
+                        let Some(rate) = rate else {
+                            self.set(DETAIL, "请输入 0.008192–8000 Mbit/s 的上行上限");
+                            return;
+                        };
+                        Command::UploadLimit {
+                            expected_instance: expected_instance.clone(),
+                            expected_generation,
+                            bytes_per_second: (rate * 125_000.0).round() as u64,
+                        }
+                    }
+                    APPLY_FAMILY => Command::Family {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                        family: ["auto", "ipv4-only", "ipv6-only"]
+                            [selection(self.h(FAMILY)).min(2)]
+                        .into(),
+                    },
+                    UPDATE_RULES => Command::UpdateRules {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                    },
+                    UPDATE_SUBSCRIPTION => Command::UpdateSubscription {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                    },
+                    CONNECT => {
+                        if s.running {
+                            Command::Stop {
+                                expected_instance: expected_instance.clone(),
+                                expected_generation,
+                            }
+                        } else {
+                            Command::Start {
+                                expected_instance: expected_instance.clone(),
+                                expected_generation,
+                            }
+                        }
+                    }
+                    APPLY => Command::ApplyFile {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                        path: text(self.h(PATH)),
+                    },
+                    NODE | SELECT => {
+                        let group = self.h(if id == NODE { NODE_STRATEGY } else { STRATEGY });
+                        let index = SendMessageW(group, CB_GETCURSEL, 0, 0);
+                        let Some(strategy) = Strategy::ALL.get(index as usize) else {
+                            self.set(DETAIL, "请选择节点组或协议组的策略");
+                            return;
+                        };
+                        if id == NODE {
+                            Command::SelectNode {
+                                expected_instance: expected_instance.clone(),
+                                expected_generation,
+                                name: text(self.h(NODES)),
+                                strategy: strategy.key().into(),
+                            }
+                        } else {
+                            Command::Select {
+                                expected_instance: expected_instance.clone(),
+                                expected_generation,
+                                protocol: ["anchor", "quota", "folio"]
+                                    [selection(self.h(PROTOCOL)).min(2)]
+                                .into(),
+                                strategy: strategy.key().into(),
+                            }
+                        }
+                    }
+                    PROFILE => Command::Routing {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                        profile: ["balanced", "proxy-all", "bypass-cn"]
+                            [selection(self.h(PROFILES)).min(2)]
+                        .into(),
+                    },
+                    _ => return,
+                };
+                Work::Control(command)
+            };
+            if self.tx.try_send(work).is_ok() {
+                self.pending = true;
+                self.forms.begin(id);
+                self.set(DETAIL, "正在等待后台核心确认…");
+                self.enable();
+            } else {
+                self.set(DETAIL, "操作队列忙，请稍后重试");
+            }
+        }
+    }
+}

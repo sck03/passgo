@@ -1,4 +1,5 @@
 #!/bin/sh
+set -eu
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
 /etc/init.d/passgo stop
 /usr/libexec/passgo-supervisor recover

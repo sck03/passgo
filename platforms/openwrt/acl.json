@@ -29,6 +29,7 @@
           "credentials",
           "set",
           "close_flow",
+          "test_node",
           "update_rules",
           "update_subscription"
         ]

@@ -313,6 +313,17 @@ async fn failed_and_rejected_probe_urls_produce_zero_business_opens() {
                 Reject::Denied
             };
             assert!(matches!(error, Error::Protocol(e) if e == expected));
+            let view = client.snapshot().url_test.unwrap();
+            assert!(
+                view.samples
+                    .iter()
+                    .all(|sample| sample.fresh && sample.delay_ms.is_none())
+            );
+            assert!(view.samples.iter().all(|sample| if action == "proxy" {
+                sample.reason == "HTTP_FAILED"
+            } else {
+                sample.reason.starts_with("TERMINAL_")
+            }));
         }
         assert_eq!(
             probe.count.load(SeqCst),
@@ -346,10 +357,34 @@ async fn expires_on_demand_and_bounds_concurrent_measurements() {
         .unwrap();
     assert_eq!(probe.count.load(SeqCst), 6);
     assert!((2..=4).contains(&probe.peak.load(SeqCst)));
+    let observed = client.snapshot().url_test.unwrap();
+    assert_eq!(observed.total, 6);
+    assert!(
+        observed
+            .samples
+            .iter()
+            .all(|sample| sample.fresh && sample.delay_ms.is_some())
+    );
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(11)).await;
     tokio::time::resume();
     assert_eq!(probe.count.load(SeqCst), 6);
+    for _ in 0..4 {
+        assert!(
+            client
+                .snapshot()
+                .url_test
+                .unwrap()
+                .samples
+                .iter()
+                .all(|sample| !sample.fresh)
+        );
+    }
+    assert_eq!(
+        probe.count.load(SeqCst),
+        6,
+        "telemetry must not generate idle probes"
+    );
     let _next = client.open_tcp(business, FlowOptions::tcp()).await.unwrap();
     assert_eq!(probe.count.load(SeqCst), 12);
     expect_connections(&listener, 2).await;

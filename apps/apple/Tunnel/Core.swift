@@ -23,8 +23,7 @@ final class Core {
     func input(_ data: Data) -> Int {
         data.withUnsafeBytes { pg_input(id, $0.bindMemory(to: UInt8.self).baseAddress, data.count) }
     }
-    func output() throws -> Data {
-        var buffer = [UInt8](repeating: 0, count: 9000)
+    func output(into buffer: inout [UInt8]) throws -> Data {
         let n = buffer.withUnsafeMutableBufferPointer { pg_output(id, $0.baseAddress, $0.count) }
         guard n >= 0 else { throw ProfileStore.failure("包通道已关闭") }
         return Data(buffer.prefix(n))

@@ -34,6 +34,8 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     var certificate by session.certificate
     var removing by session.removing
     var removeSections by session.removeSections
+    var staged by session.staged
+    var preview by session.preview
     fun request(action: JSONObject) {
         if (busy || !enabled) return
         busy = true
@@ -50,8 +52,17 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         }
     }
     fun save(confirmed: List<String> = emptyList()) {
-        request(JSONObject().put("type", "save").put("revision", profile!!.getString("revision"))
-            .put("values", JSONObject(values.toMap())).put("confirm_remove", org.json.JSONArray(confirmed)))
+        if (busy || !enabled) return
+        val action = JSONObject().put("type", "save").put("revision", profile!!.getString("revision"))
+            .put("values", JSONObject(values.toMap())).put("confirm_remove", org.json.JSONArray(confirmed))
+        busy = true
+        scope.launch {
+            try {
+                preview = ProfileApi.request(store, JSONObject(action.toString()).put("type", "preview")).getJSONObject("explanation")
+                staged = action
+            } catch (e: Exception) { status = "预览失败：${e.message ?: "请检查配置"}" }
+            finally { busy = false }
+        }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null && enabled && !busy) {
@@ -119,6 +130,14 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         }
     }
     if(removeSections.isNotEmpty()) AlertDialog(onDismissRequest={removeSections=emptyList()},title={Text("确认移除配置段")},text={Text("关闭 ${removeSections.joinToString()} 会删除对应整段配置及其规则。此操作在保存成功后生效。")},confirmButton={TextButton(onClick={val sections=removeSections;removeSections=emptyList();save(sections)},enabled=enabled && !busy){Text("确认删除并保存")}},dismissButton={TextButton(onClick={removeSections=emptyList()}){Text("取消")}})
+    preview?.let { p ->
+        val changes = p.getJSONArray("changes")
+        AlertDialog(onDismissRequest = { preview = null; staged = null }, title = { Text("确认配置变更") },
+            text = { LazyColumn { item { Text("来源：当前本地配置 + 字段草稿\n" + p.getString("impact")) }
+                items(changes.length()) { i -> val c = changes.getJSONObject(i); Text("${c.getString("label")}：${c.getString("before")} → ${c.getString("after")}") } } },
+            confirmButton = { TextButton(onClick = { val action = staged; preview = null; staged = null; if (action != null) request(action) }, enabled = enabled && !busy) { Text("确认保存") } },
+            dismissButton = { TextButton(onClick = { preview = null; staged = null }) { Text("取消") } })
+    }
     certificate?.let { bytes ->
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         AlertDialog(onDismissRequest = { certificate = null }, title = { Text("为 $node 导入信任证书") },
@@ -150,4 +169,6 @@ internal class NetworkEditorState : ViewModel() {
     val removing = mutableStateOf("")
     val removeSections = mutableStateOf<List<String>>(emptyList())
     val values = mutableStateMapOf<String, String>()
+    val staged = mutableStateOf<JSONObject?>(null)
+    val preview = mutableStateOf<JSONObject?>(null)
 }

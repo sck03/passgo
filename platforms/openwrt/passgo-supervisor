@@ -71,6 +71,10 @@ recover() {
     fi
 }
 prepare() {
+    for tool in ip nft flock ubus uci jsonfilter sha256sum fw4; do
+        command -v "$tool" >/dev/null 2>&1 || { echo "Missing dependency: $tool" >&2; return 1; }
+    done
+    nft list chain inet fw4 forward >/dev/null 2>&1 || { echo 'fw4 forward chain required' >&2; return 1; }
     . /etc/openwrt_release
     case "$DISTRIB_RELEASE" in 25.12*|2[6-9].*|[3-9][0-9].*) ;; *) echo 'OpenWrt 25.12 or newer required' >&2; return 1 ;; esac
     secrets
@@ -189,7 +193,8 @@ while kill -0 "$child" 2>/dev/null; do
     state=$("$CORE" control --endpoint "$ENDPOINT" status) || exit 1
     [ "$(printf '%s' "$state" | jsonfilter -e '@.running')" = true ] || exit 1
     # fw4 reload can remove our tagged forwarding exceptions: recover and let procd restart.
-    nft list chain inet fw4 forward | grep -Fq "comment \"$tag\"" || exit 1
+    [ "$(nft list chain inet fw4 forward | grep -Fc "comment \"$tag\"" || true)" = 2 ] || exit 1
+    owned_table || exit 1
     sleep 2
 done
 wait "$child"
