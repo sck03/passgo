@@ -42,6 +42,8 @@ cargo build --release -p passgo -p passgo-desktop
 
 以上是配置/编辑器改动的定向验证，不是完整发布验收。线路或传输变更仍按 AGENTS.md 运行相应故障测试与回环对端；完整工作区测试入口为 cargo test --workspace。
 
+GitHub 的 Build packages 工作流默认 `verify=true`，同时运行已有 Android 模拟器与 Linux 网络/恢复验收。仅需跨平台编译打包时可显式设置 `verify=false`；构建记录会保留这些步骤的跳过状态，不能据此宣称设备或网络验收通过。
+
 ```text
 passgo keygen --out-dir .local/device
 passgo dev-cert --out-dir .local/certs --name localhost

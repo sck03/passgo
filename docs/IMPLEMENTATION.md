@@ -1,5 +1,14 @@
 # 实现状态与验收证据
 
+## 2026-12-05 续接收尾
+
+本轮收尾沿用此前授权，仅进行必要的编辑器/构建验证，不新增真实网络、模拟器或长稳验收。配置事务、四端规则编辑及移动扫码的功能范围见下一节。
+
+- Windows 配置页按有效高度采用紧凑布局，配置文件、订阅、模板和底部反馈各自保留空间。最终工作树通过 fmt、workspace/all-targets 严格 Clippy 和 Windows GUI release 构建；隔离桌面在 1920×1080/200% 实际打开配置页及嵌套编辑器，并检查 150%、1280×720/100% 动态缩放。模板操作和状态栏无重叠，测试进程已退出，显示设置已恢复。
+- `7687de9` 的 Build packages `47327716209` 已完成：Windows、Linux、Android、Apple、OpenWrt aarch64/armv7/x86_64 七项构建全部成功，`verify=false`。Android 为 debug APK，Apple 为未签名包，不能据此签收真机或网络功能。
+- 同提交 Rust checks `47327680785` 的 Windows 回环测试在 `Fixture::new` 创建服务监听时遇到 WSAEACCES `10013`，尚未进入 Quota 包龄断言。本地该单项复跑通过，但不能把复跑成功当作已定位或修复原 CI 失败；已有 17 次有界端口重选也不能排除全部宿主绑定失败。本轮不据此改动协议或放宽断言。
+- 最终交付的源码提交、CI 结果、各平台产物 SHA-256、受限清理前后体积及文件保护校验，单列于私有 `.local/reports/final-continuation-*.json`。旧测试失败证据保留，清理不移除有效规则、持久 FakeIP、配置/凭据、许可证或源代码。
+
 ## 2026-12-04 配置事务、嵌套规则与扫码重构
 
 本节针对本轮工作树，取代下方历史“待编写”描述，不能把此前提交的测试移记到本轮。
@@ -8,10 +17,13 @@
 - 增加四端嵌套规则编辑、分页与顺序、有限撤销/重做、字段草稿；复用现有匹配器。离线 explain 统一到 core，提供有界 yes/no/unknown 条件追踪；前端预览已保存配置。
 - 移动端新增 CameraX/AVFoundation 摄像头与图片 QR、HTTPS 引导预览/确认；补齐节点/协议两组 Selector/Fallback/URLTest/Auto。Windows 保持原生 Win32、独立 daemon；不新增外部代理内核。
 - 本地已通过：fmt、workspace/all-targets 严格 Clippy；core 的 configuration 7、dns_rules 3、profile_editor 8、rules 2，共 20 项；control 草稿 2 项；platform 灰度扫码边界 1 项；清理保留/校验/路径逃逸回归。JNI C 语法及警告检查、LuCI JavaScript 与 rpc shell 语法通过。Windows CLI/GUI release 构建通过。此次不运行完整工作区/网络/长稳验收。
-- Android/Apple/OpenWrt/Linux 构建及原生窗口检查在交付时补记。摄像头真机权限、识别率、VoiceOver/TalkBack/Narrator、真实跨屏及签名安装仍为未验收项。
+- 续接修复 Android 规则编辑 Composable 的缺失闭合括号、Apple 属性包装器的多变量声明，以及 Windows 在高缩放工作区中的控件重叠。原生布尔条件使用复选框；取消规则切换或拒绝无效字段时恢复选中项。配置页在有效高度较小时收紧布局，保持模板、嵌套编辑入口和反馈分离。
+- 本地续接：fmt、workspace/all-targets 严格 Clippy、profile_editor 8 项与清理脚本回归通过；Windows release 构建通过。隔离桌面 1920×1080/200% 完成中文名称、布尔字段、AND 包裹、撤销/重做、另存并检查原文件未变；150% 和 1280×720/100% 动态缩放布局已检查。无实际节点拨号。
+- 平台打包工作流增加 `verify` 开关，默认仍为 true。本轮使用 false 仅验证平台构建，未执行额外 Android 模拟器和 Linux 长恢复/压力验收。自动 Rust CI 保留既有检查；其运行结果在续接交付记录中单列，不把已通过构建抵扣测试失败。
+- 摄像头真机权限、识别率、VoiceOver/TalkBack/Narrator、真实跨屏及签名安装仍为未验收项。四份规范及状态文件从 `a1bdc67` 起已纳入仓库；下面“仅本地保存”仅描述当时历史。
 
 
-## 2026-12-04 本轮收尾：d261a159c69c
+## 历史记录：2026-12-04 收尾 d261a159c69c
 
 最终源码为 `d261a159c69cee53b0dd06cd1e20d875864a5aee`，已确认本地 `main` 与 GitHub `origin/main` 相同。本轮续接补齐最终提交验收、当前产物和清理；四份设计与本记录仅本地保存。前述 `6eb565e`、`2e68690` 的证据保留为历史，不冒充最终提交结果。
 
@@ -28,7 +40,7 @@
 
 详细记录为 `.local/reports/continuation-local.json`、`continuation-ci.json`、`continuation-platform-acceptance.json`、`continuation-native-ui.json`。受限清理先校验当前包、记录保护文件哈希，再按既有固定白名单移除缓存、临时夹具、旧程序包和已逐项验证解压一致的外层 ZIP；结果见 `continuation-cleanup.json` 与 `continuation-protected-result.json`。保留有效规则、持久状态、私有配置/凭据、源码历史与备份、许可证、失败原始记录和当前跨平台程序。
 
-**仍未完成的发布门槛：** 35 项真实网络清单当前仍未签收；公网双栈、真实 DNS 泄漏/PMTU/物理切网/系统恢复、当前源码实际 24 小时、移动签名真机和人工读屏仍无本轮证据。复杂条件规则的完整可视化编辑和摄像头扫码仍为后续功能。历史 H3 churn 偶发 Protocol(Dial) 根因未确认；Folio/Quota 的既定性能收益门槛也没有因本次构建成功而改变。
+**该历史提交未完成的发布门槛：** 35 项真实网络清单未签收；公网双栈、真实 DNS 泄漏/PMTU/物理切网/系统恢复、当时源码实际 24 小时、移动签名真机和人工读屏无证据。复杂条件规则可视化编辑和摄像头扫码当时尚未实现，其后实现与验证见本文顶部。历史 H3 churn 偶发 Protocol(Dial) 根因未确认；Folio/Quota 的既定性能收益门槛也没有因构建成功而改变。
 
 ## 2026-12-04 高级配置、移动信任与验收补项
 

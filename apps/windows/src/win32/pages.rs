@@ -152,26 +152,46 @@ impl Layout {
                 l.put(PROBE_RESULT, left + 134, 378, inner - 134, 48);
             }
             Page::Profiles => {
-                l.card(x, 76, width, 114);
+                let compact = h < 540;
+                let config_y = if compact { 124 } else { 150 };
+                let subscription_y = if compact { 176 } else { 202 };
+                let url_y = subscription_y + if compact { 40 } else { 52 };
+                let refresh_y = url_y + 46;
+                let template_y = refresh_y + 60;
+                l.card(x, 76, width, if compact { 88 } else { 114 });
                 l.put(CONFIG_LABEL, left, 86, inner, 24);
-                l.put(CONFIG_HINT, left, 113, inner, 20);
-                l.put(PATH, left, 150, inner - 250, 184);
-                l.put(BROWSE, right - inset - 240, 146, 66, 34);
-                l.put(EDIT, right - inset - 167, 146, 62, 34);
-                l.put(APPLY, right - inset - 96, 146, 96, 34);
-                l.card(x, 202, width, 146);
-                l.put(SUBSCRIPTION_LABEL, left, 214, inner, 24);
-                l.put(SUBSCRIPTION, left, 254, inner - 210, 28);
-                l.put(SCAN, right - inset - 200, 250, 92, 34);
-                l.put(DOWNLOAD, right - inset - 100, 250, 100, 34);
-                l.put(UPDATE_SUBSCRIPTION, left, 300, 132, 34);
-                l.put(SUBSCRIPTION_STATUS, left + 144, 304, inner - 144, 24);
-                l.card(x, 360, width, 118);
-                l.put(TEMPLATE_LABEL, left, 370, inner, 22);
-                l.put(RULE_NOTE, left, 398, inner - 118, 21);
-                l.put(RULE_EDITOR, right - inset - 106, 390, 106, 32);
-                l.put(PROFILES, left, 433, inner - 118, 160);
-                l.put(PROFILE, right - inset - 106, 429, 106, 34);
+                if !compact {
+                    l.put(CONFIG_HINT, left, 113, inner, 20);
+                }
+                l.put(PATH, left, config_y, inner - 250, 184);
+                l.put(BROWSE, right - inset - 240, config_y - 4, 66, 34);
+                l.put(EDIT, right - inset - 167, config_y - 4, 62, 34);
+                l.put(APPLY, right - inset - 96, config_y - 4, 96, 34);
+                l.card(x, subscription_y, width, refresh_y - subscription_y + 48);
+                l.put(SUBSCRIPTION_LABEL, left, subscription_y + 12, inner, 24);
+                l.put(SUBSCRIPTION, left, url_y, inner - 210, 28);
+                l.put(SCAN, right - inset - 200, url_y - 4, 92, 34);
+                l.put(DOWNLOAD, right - inset - 100, url_y - 4, 100, 34);
+                l.put(UPDATE_SUBSCRIPTION, left, refresh_y, 132, 34);
+                l.put(
+                    SUBSCRIPTION_STATUS,
+                    left + 144,
+                    refresh_y + 4,
+                    inner - 144,
+                    24,
+                );
+                let template_row = template_y + if compact { 58 } else { 73 };
+                l.card(
+                    x,
+                    template_y,
+                    width,
+                    template_row - template_y + if compact { 36 } else { 45 },
+                );
+                l.put(TEMPLATE_LABEL, left, template_y + 10, inner - 118, 22);
+                l.put(RULE_NOTE, left, template_y + 35, inner - 118, 21);
+                l.put(RULE_EDITOR, right - inset - 106, template_y + 10, 106, 32);
+                l.put(PROFILES, left, template_row, inner - 118, 160);
+                l.put(PROFILE, right - inset - 106, template_row - 4, 106, 34);
             }
             Page::Connections => {
                 l.put(COUNT, x, 80, 82, 28);
