@@ -20,3 +20,4 @@ gradle --no-daemon -p apps/android assembleDebug
 find apps/android/app/build/outputs/apk/debug -name '*.apk' -exec cp '{}' dist/android/ \;
 python scripts/package-notices.py dist/android
 python3 scripts/check-android-libraries.py "$ndk/llvm-readelf" dist/android
+python3 scripts/package-checksums.py dist/android

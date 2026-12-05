@@ -21,6 +21,12 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
     Arc::new(t)
 }
 pub fn endpoint(addr: SocketAddr, tls: Arc<rustls::ServerConfig>) -> Result<quinn::Endpoint> {
+    endpoint_from_socket(crate::socket::udp_socket(addr)?, tls)
+}
+pub(crate) fn endpoint_from_socket(
+    socket: std::net::UdpSocket,
+    tls: Arc<rustls::ServerConfig>,
+) -> Result<quinn::Endpoint> {
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from((*tls).clone())
         .map_err(|_| Error::Tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -28,7 +34,7 @@ pub fn endpoint(addr: SocketAddr, tls: Arc<rustls::ServerConfig>) -> Result<quin
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(config),
-        crate::socket::udp_socket(addr)?,
+        socket,
         Arc::new(quinn::TokioRuntime),
     )?)
 }

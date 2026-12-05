@@ -33,3 +33,13 @@ jobs:
         run: ./scripts/test_cleanup.ps1
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Record Windows port allocation diagnostics after failure
+        if: failure() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          foreach ($family in @('ipv4', 'ipv6')) {
+            foreach ($protocol in @('tcp', 'udp')) {
+              netsh interface $family show dynamicportrange protocol=$protocol
+              netsh interface $family show excludedportrange protocol=$protocol
+            }
+          }

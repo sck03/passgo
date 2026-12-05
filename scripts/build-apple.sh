@@ -24,3 +24,4 @@ for entry in 'PassGo-iOS:generic/platform=iOS' 'PassGo-macOS:generic/platform=ma
 done
 ditto -c -k --keepParent "$build/PassGoCore.xcframework" dist/apple/PassGoCore.xcframework.zip
 python3 scripts/package-notices.py dist/apple
+python3 scripts/package-checksums.py dist/apple
