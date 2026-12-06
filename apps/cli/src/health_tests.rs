@@ -32,18 +32,26 @@ async fn monitor_exits_on_stopped_or_replaced_core() {
                 }
             })
         });
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests");
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/tests")
+            .join(format!("health-{}-{replaced}", std::process::id()));
         std::fs::create_dir_all(&root).expect("fixture directory");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("private IPC directory");
+        }
+        let root = root.canonicalize().expect("fixture path");
         let endpoint = if cfg!(windows) {
             format!(r"\\.\pipe\passgo-health-{}-{replaced}", std::process::id())
         } else {
-            root.join(format!("health-{}-{replaced}.sock", std::process::id()))
-                .to_string_lossy()
-                .into_owned()
+            root.join("control.sock").to_string_lossy().into_owned()
         };
         let server_endpoint = endpoint.clone();
         let server = tokio::spawn(async move { ipc::serve(&server_endpoint, handler).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!server.is_finished(), "IPC fixture failed to bind");
         let error = tokio::time::timeout(Duration::from_secs(5), monitor(&endpoint, true))
             .await
             .expect("bounded detection")
