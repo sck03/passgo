@@ -109,14 +109,21 @@ class TunnelLifecycleTest {
             }
             assertEquals(0, Native.networkChanged(first))
             context.startService(Intent(context, TunnelService::class.java).setAction("stop"))
-            until("first stop releases VPN") { TunnelService.handle == 0L && vpn() == null }
+            until("first stop releases VPN") { TunnelService.handle == 0L && vpn() == null && TunnelService.state.value == "已断开" }
+            // A live VPN may produce packets at any time. Exercise JNI output on
+            // an idle, independent core instead of competing with its reader.
+            val secrets = store.secrets()
+            val isolated = try { Native.start(store.profile.path, secrets) } finally { secrets.fill(0) }
+            assertTrue(isolated > 0)
+            try {
+                val reused = ByteArray(9000)
+                repeat(2) { assertEquals(0, Native.output(isolated, reused)) }
+                assertTrue(Native.output(isolated, ByteArray(1)) < 0)
+            } finally { Native.stop(isolated) }
             context.startForegroundService(Intent(context, TunnelService::class.java))
             until("restart") { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
             assertNotEquals(first, TunnelService.handle)
             assertTrue(snapshot().getBoolean("running"))
-            val reused = ByteArray(9000)
-            assertEquals(0, Native.output(TunnelService.handle, reused))
-            assertTrue(Native.output(TunnelService.handle, ByteArray(1)) < 0)
             for (attempt in 0 until 3) {
                 context.startService(Intent(context, TunnelService::class.java).setAction("stop"))
                 until("churn stop $attempt") { TunnelService.handle == 0L && vpn() == null && TunnelService.state.value == "已断开" }

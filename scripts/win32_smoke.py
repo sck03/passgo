@@ -86,6 +86,13 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
             if not previous:
                 raise C.WinError(C.get_last_error())
             try:
+                # A background desktop may have an existing topmost window or
+                # tray popup. Place only this owned test window on its screen.
+                position = api('SetWindowPos', W.BOOL, W.HWND, W.HWND,
+                               C.c_int, C.c_int, C.c_int, C.c_int, W.UINT)
+                width = min(1152, u.GetSystemMetrics(0) - 80)
+                height = min(864, u.GetSystemMetrics(1) - 80)
+                assert position(hwnd, -1, 20, 20, width, height, 0x0040)
                 visual = verify_pixels(u, hwnd, child, shown, click, text, wait, traffic_burst)
             finally:
                 dpi_context(previous)
