@@ -29,22 +29,30 @@ coverage/
 *.p12
 *.mobileprovision
 
-# Public, sanitized project contracts and evidence summaries. Private evidence stays in .local.
-!/README.md
-!/CORE-ARCHITECTURE.md
-!/PROTOCOL-DESIGN.md
-!/CLIENT-DESIGN.md
-!/DUAL-STACK.md
-!/AGENTS.md
-!/THIRD-PARTY.md
-!/docs/AGENTS.md
-!/docs/IMPLEMENTATION.md
-!/docs/CONFIG-EDITOR.md
-!/docs/DESIGN-HISTORY.md
-!/docs/NETWORK-TESTING.md
-!/docs/RULE-DATA.md
-!/apps/AGENTS.md
-!/crates/AGENTS.md
-!/crates/net/AGENTS.md
-!/scripts/AGENTS.md
-!/vendor/AGENTS.md
+# Project documentation and agent instructions stay local.
+# Only source, build/test assets and required third-party licenses are published.
+*.[mM][dD]
+*.markdown
+*.rst
+*.adoc
+*.asciidoc
+*.pdf
+*.doc
+*.docx
+*.odt
+*.rtf
+*.tex
+*.epub
+*.ppt
+*.pptx
+*.odp
+*.txt
+[dD][oO][cC][sS]/
+[dD][oO][cC]/
+[rR][eE][aA][dD][mM][eE]*
+[aA][gG][eE][nN][tT][sS].[mM][dD]
+!**/CMakeLists.txt
+!**/requirements*.txt
+!/licenses/**
+!/assets/rules/licenses/**
+!/assets/rules/THIRD-PARTY-NOTICES.md
