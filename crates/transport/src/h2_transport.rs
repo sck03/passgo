@@ -12,7 +12,6 @@ pub(crate) async fn connect(
     config: Arc<rustls::ClientConfig>,
 ) -> Result<Arc<ClientConnection>> {
     let tcp = passgo_socket::tcp(addr).await?;
-    tcp.set_nodelay(true)?;
     let name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Error::Tls)?;
     let tls = tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)
@@ -191,6 +190,7 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
         tx,
         rx,
         native_rx: None,
+        datagram_counters: Arc::default(),
         native_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         datagram: None,
         _route: None,

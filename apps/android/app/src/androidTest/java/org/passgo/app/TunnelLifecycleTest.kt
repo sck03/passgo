@@ -114,6 +114,20 @@ class TunnelLifecycleTest {
             until("restart") { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
             assertNotEquals(first, TunnelService.handle)
             assertTrue(snapshot().getBoolean("running"))
+            val reused = ByteArray(9000)
+            assertEquals(0, Native.output(TunnelService.handle, reused))
+            assertTrue(Native.output(TunnelService.handle, ByteArray(1)) < 0)
+            for (attempt in 0 until 3) {
+                context.startService(Intent(context, TunnelService::class.java).setAction("stop"))
+                until("churn stop $attempt") { TunnelService.handle == 0L && vpn() == null && TunnelService.state.value == "已断开" }
+                context.startForegroundService(Intent(context, TunnelService::class.java))
+                until("cancel start entered $attempt") { TunnelService.state.value != "已断开" }
+                context.startService(Intent(context, TunnelService::class.java).setAction("stop"))
+                until("cancel start $attempt") { TunnelService.handle == 0L && vpn() == null && TunnelService.state.value == "已断开" }
+                context.startForegroundService(Intent(context, TunnelService::class.java))
+                until("churn restart $attempt") { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }
+                assertTrue(snapshot().getBoolean("running"))
+            }
         } catch (error: Throwable) { originalFailure = error; throw error }
         finally {
             context.startService(Intent(context, TunnelService::class.java).setAction("stop"))

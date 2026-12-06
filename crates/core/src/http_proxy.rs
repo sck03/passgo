@@ -17,6 +17,7 @@ use std::{
     time::Duration,
 };
 type ReplyBody = http_body_util::combinators::BoxBody<Bytes, hyper::Error>;
+mod progress;
 
 fn response(status: StatusCode) -> Response<ReplyBody> {
     let mut reply = Response::new(
@@ -151,6 +152,7 @@ async fn forward(mut request: Request<Incoming>, client: Arc<Client>) -> Respons
     let (app, pipe) = tokio::io::duplex(16384);
     let transfer = tokio::spawn(tunnel.forward_io(Box::new(pipe)));
     let abort_transfer = Abort(transfer.abort_handle());
+    let (app, writes) = progress::ProgressIo::new(app);
     let Ok((mut sender, connection)) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(32768)
         .handshake(TokioIo::new(app))
@@ -166,7 +168,13 @@ async fn forward(mut request: Request<Incoming>, client: Arc<Client>) -> Respons
         })
         .abort_handle(),
     );
-    match tokio::time::timeout(Duration::from_secs(30), sender.send_request(request)).await {
+    match progress::response(
+        sender.send_request(request),
+        writes,
+        Duration::from_secs(30),
+    )
+    .await
+    {
         Ok(Ok(mut reply)) => {
             strip_hop_headers(reply.headers_mut());
             let (parts, body) = reply.into_parts();

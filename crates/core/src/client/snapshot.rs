@@ -1,0 +1,103 @@
+use super::*;
+
+impl Client {
+    pub fn snapshot(&self) -> Snapshot {
+        // Keep the configuration read lock until its sequence is sampled. An old
+        // configuration must never consume the sequence of a newer publication.
+        let state = self.state.read().expect("state lock");
+        let config = &state.config;
+        let upload = self.traffic.upload.load(Ordering::Relaxed);
+        let download = self.traffic.download.load(Ordering::Relaxed);
+        let rates = self.rates.lock().expect("rate meter").sample(
+            Instant::now(),
+            [upload, download],
+            state.running,
+        );
+        Snapshot {
+            url_test: config
+                .url_test
+                .as_ref()
+                .map(|c| state.url_tests.snapshot(c)),
+            system_proxy: None,
+            application_upload_rate: rates.map(|r| r[0]),
+            application_download_rate: rates.map(|r| r[1]),
+            fake_ip: config
+                .dns
+                .as_ref()
+                .filter(|d| d.fake_ip)
+                .map(|_| self.fake_ip.status()),
+            instance: self.instance.clone(),
+            paths: self.capability_snapshot(&state),
+            cooldowns: self.cooldown_snapshot(),
+            budget: self.budget.metrics(),
+            egress_managed: passgo_socket::managed(),
+            generation: state.generation,
+            sequence: *self.sequence.borrow(),
+            running: state.running,
+            status: if state.running {
+                "运行中"
+            } else {
+                "已断开"
+            }
+            .into(),
+            nodes: config.nodes.iter().map(|n| n.name.clone()).collect(),
+            protocol_order: config
+                .protocols
+                .iter()
+                .map(|p| format!("{p:?}").to_ascii_lowercase())
+                .collect(),
+            node_strategy: config.node_strategy.key().into(),
+            protocol_strategy: config.protocol_strategy.key().into(),
+            node_family: match config.family {
+                Family::Auto => "auto",
+                Family::Ipv4Only => "ipv4-only",
+                Family::Ipv6Only => "ipv6-only",
+            }
+            .into(),
+            upload_bytes: self.budget.charged.load(Ordering::Relaxed),
+            upload_bytes_per_second: config.upload_bytes_per_second,
+            adaptive_upload: config.adaptive_upload,
+            bulk_bytes_per_second: self.budget.bulk_bytes_per_second(),
+            persistent_configuration: self.store.is_some(),
+            network_monitor_active: self.network_monitor.load(Ordering::Acquire),
+            network_generation: state.network_generation,
+            application_upload_bytes: upload,
+            application_download_bytes: download,
+            events: self
+                .diagnostics
+                .read()
+                .expect("diagnostics")
+                .events
+                .iter()
+                .cloned()
+                .collect(),
+            flows: self
+                .flows
+                .read()
+                .map(|f| f.values().map(telemetry::FlowRecord::snapshot).collect())
+                .unwrap_or_default(),
+            reason: "节点/协议/地址族仅影响新连接；共享上限即时生效；到目标地址族未验证".into(),
+            routing_profile: config.routing.profile.text().into(),
+            outbound_mode: config.routing.mode.text().into(),
+            tun_configured: config.tun.is_some(),
+            dns_configured: config.dns.is_some(),
+            rule_set_count: config.routing.count(),
+            cn_rules_ready: config.routing.has("cn"),
+            rule_update_status: self
+                .rule_updates
+                .status
+                .read()
+                .expect("rule status")
+                .clone(),
+            rule_update_running: self.rule_updates.running.load(Ordering::Acquire),
+            subscription_configured: config.subscription.is_some(),
+            subscription_update_running: self.subscription_updates.running.load(Ordering::Acquire),
+            subscription_update_status: self
+                .subscription_updates
+                .status
+                .read()
+                .expect("subscription status")
+                .clone(),
+        }
+    }
+}

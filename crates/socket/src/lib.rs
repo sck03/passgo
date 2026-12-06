@@ -44,6 +44,8 @@ fn protect(socket: &Socket, ipv6: bool) -> io::Result<()> {
 pub async fn tcp(addr: SocketAddr) -> io::Result<tokio::net::TcpStream> {
     let socket = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     protect(&socket, addr.is_ipv6())?;
+    // Windows can reject this option after an immediately completed connect.
+    socket.set_tcp_nodelay(true)?;
     socket.set_nonblocking(true)?;
     let socket = tokio::net::TcpSocket::from_std_stream(socket.into());
     socket.connect(addr).await

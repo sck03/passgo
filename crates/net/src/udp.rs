@@ -32,7 +32,6 @@ pub async fn forward(
                         loop {tokio::select!{
                             packet=rx.recv()=>{let Some(packet)=packet else{break};if tunnel.send(packet).await.is_err(){break;}},
                             answer=tunnel.recv()=>{let Ok(answer)=answer else{break};let _=reply.try_send((answer.to_vec(),target,source));},
-                            _=tokio::time::sleep(Duration::from_secs(120))=>break,
                         }}
                         tunnel.close().await;
                     });

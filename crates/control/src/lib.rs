@@ -32,6 +32,10 @@ pub struct UrlTestView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FlowView {
+    #[serde(default)]
+    pub selection_reason: String,
+    #[serde(default)]
+    pub datagrams: Option<DatagramView>,
     pub id: u64,
     pub node: String,
     pub protocol: String,
@@ -47,6 +51,16 @@ pub struct FlowView {
     pub configuration_generation: u64,
     #[serde(default)]
     pub network_generation: u64,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct DatagramView {
+    pub sent: u64,
+    pub received: u64,
+    pub queue_dropped: u64,
+    pub too_large: u64,
+    pub send_failed: u64,
+    pub send_wait_micros: u64,
+    pub application_dropped: u64,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct EventView {
@@ -166,6 +180,8 @@ pub struct Snapshot {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Command {
+    /// Minimal readiness response; no flow list, selector locks or rate sampling.
+    Health,
     SystemProxy {
         expected_instance: String,
         expected_generation: u64,
@@ -264,7 +280,7 @@ impl Command {
     /// Required mutation precondition. A restart must invalidate every old command.
     pub fn expected_instance(&self) -> Option<&str> {
         match self {
-            Self::Snapshot | Self::Watch { .. } => None,
+            Self::Health | Self::Snapshot | Self::Watch { .. } => None,
             Self::Start {
                 expected_instance, ..
             }
@@ -335,6 +351,14 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub health: Option<HealthView>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct HealthView {
+    pub instance: String,
+    pub generation: u64,
+    pub running: bool,
 }
 #[derive(Serialize, Deserialize)]
 pub struct ProbeView {
@@ -350,6 +374,7 @@ impl Response {
             snapshot: Some(snapshot),
             error: None,
             probe: None,
+            health: None,
         }
     }
     pub fn error(code: &str) -> Self {
@@ -358,6 +383,7 @@ impl Response {
             snapshot: None,
             error: Some(code.into()),
             probe: None,
+            health: None,
         }
     }
 }

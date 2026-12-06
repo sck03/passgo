@@ -64,13 +64,46 @@ pub(super) fn describe(s: &Snapshot) -> String {
             )
         },
     );
+    let choices = s
+        .flows
+        .iter()
+        .map(|f| {
+            format!(
+                "#{} {} / {} · {}",
+                f.id, f.node, f.protocol, f.selection_reason
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let paths = format!("{paths}\n\n活动流选择依据（只影响新流）：\n{choices}");
     let fake = s.fake_ip.as_ref().map_or_else(
         || "未启用".into(),
         |v| format!("{:?}/{} · {}", v.used, v.capacity, v.state),
     );
     let paths =
         format!("{paths}\n\n选择器（按业务作用域统计，不表示节点整体不可用）：\n{cooldowns}");
-    let paths = format!("{paths}\n\n{measurements}\nFakeIP：{fake}");
+    let datagrams = s
+        .flows
+        .iter()
+        .filter_map(|flow| {
+            flow.datagrams.as_ref().map(|d| {
+                format!(
+                    "#{} 原生提交 {} / 收包 {} / 队列丢弃 {} / 应用丢弃 {} / 超限 {} / 发送失败 {}",
+                    flow.id,
+                    d.sent,
+                    d.received,
+                    d.queue_dropped,
+                    d.application_dropped,
+                    d.too_large,
+                    d.send_failed
+                )
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let paths = format!(
+        "{paths}\n\n{measurements}\nFakeIP：{fake}\n\n本路径数据报（提交不代表交付，未测链路丢包率）：\n{datagrams}"
+    );
     let events = s
         .events
         .iter()

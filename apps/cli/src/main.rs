@@ -1,5 +1,6 @@
 mod daemon;
 mod explain;
+mod health;
 mod profile;
 mod restart;
 mod router;
@@ -161,6 +162,10 @@ enum Command {
 }
 #[derive(Subcommand)]
 enum Control {
+    /// Fail if the daemon is stopped or unreachable, without creating a full snapshot.
+    Health,
+    /// Keep one local monitor process; exit on failed health or a changed daemon instance.
+    Monitor,
     /// Enable or restore the daemon-owned Windows system HTTP/HTTPS proxy.
     SystemProxy {
         enabled: bool,
@@ -387,10 +392,14 @@ async fn control(
     expected_instance: Option<String>,
     expected_generation: Option<u64>,
 ) -> Result<()> {
+    if matches!(action, Control::Health | Control::Monitor) {
+        return health::monitor(endpoint, matches!(action, Control::Monitor)).await;
+    }
     let snapshot = request(endpoint, ControlCommand::Snapshot).await?;
     let expected_generation = expected_generation.unwrap_or(snapshot.generation);
     let expected_instance = expected_instance.unwrap_or_else(|| snapshot.instance.clone());
     let command = match action {
+        Control::Health | Control::Monitor => unreachable!("handled above"),
         Control::Mode { mode } => ControlCommand::OutboundMode {
             expected_instance: expected_instance.clone(),
             expected_generation,

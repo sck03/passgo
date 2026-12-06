@@ -45,6 +45,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub(super) struct Counters {
     pub upload: AtomicU64,
     pub download: AtomicU64,
+    pub udp_dropped: AtomicU64,
 }
 #[derive(Default)]
 pub(super) struct Diagnostics {
@@ -55,12 +56,28 @@ pub(super) struct FlowRecord {
     pub view: FlowView,
     pub counters: Arc<Counters>,
     pub cancel: CancellationToken,
+    pub datagrams: Option<Arc<passgo_transport::DatagramCounters>>,
 }
 impl FlowRecord {
     pub fn snapshot(&self) -> FlowView {
         let mut view = self.view.clone();
         view.application_upload_bytes = self.counters.upload.load(Ordering::Relaxed);
         view.application_download_bytes = self.counters.download.load(Ordering::Relaxed);
+        view.datagrams = self
+            .datagrams
+            .as_ref()
+            .map(|d| passgo_control::DatagramView {
+                sent: d.sent.load(Ordering::Relaxed),
+                received: d.received.load(Ordering::Relaxed),
+                queue_dropped: d
+                    .queue_dropped
+                    .load(Ordering::Relaxed)
+                    .saturating_add(d.byte_dropped.load(Ordering::Relaxed)),
+                too_large: d.too_large.load(Ordering::Relaxed),
+                send_failed: d.send_failed.load(Ordering::Relaxed),
+                send_wait_micros: d.send_wait_micros.load(Ordering::Relaxed),
+                application_dropped: self.counters.udp_dropped.load(Ordering::Relaxed),
+            });
         view
     }
 }
@@ -100,6 +117,18 @@ pub(super) fn code(error: &Error) -> String {
     }
 }
 impl FlowGuard {
+    pub fn datagrams(&self, link: &Link) {
+        if let Some(record) = self
+            .client
+            .flows
+            .write()
+            .expect("flows lock")
+            .get_mut(&self.id)
+        {
+            record.datagrams =
+                (link.stream.carrier == Carrier::H3).then(|| link.stream.datagram_counters.clone());
+        }
+    }
     pub fn finish(&mut self, result: &Result<()>) {
         self.reason = Some(result.as_ref().map_or_else(code, |_| "COMPLETED".into()));
     }
@@ -111,6 +140,7 @@ impl FlowGuard {
         })
     }
     pub fn reattached(&self, link: &Link) {
+        self.datagrams(link);
         let generation = self.client.state().network_generation;
         if let Some(record) = self
             .client

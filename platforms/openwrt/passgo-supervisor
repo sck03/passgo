@@ -151,7 +151,8 @@ mv "$STATE/owner.new" "$STATE/owner"
 digest > "$STATE/digest"
 echo "$(( $(date +%s) + 90 ))" > "$STATE/deadline"
 sync "$STATE/owner"
-trap 'recover' EXIT
+monitor_pid=
+trap '[ -z "$monitor_pid" ] || { kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true; }; recover' EXIT
 trap 'exit 0' INT TERM
 # The watchdog and daemon must not inherit our lock.
 /usr/libexec/passgo-supervisor watch 9>&- &
@@ -161,7 +162,7 @@ echo "$child $(awk '{print $22}' "/proc/$child/stat")" > "$STATE/child"
 ready=0
 for i in $(seq 1 60); do
     kill -0 "$child" 2>/dev/null || exit 1
-    if ip link show dev "$tun" >/dev/null 2>&1 && "$CORE" control --endpoint "$ENDPOINT" status >/dev/null 2>&1; then ready=1; break; fi
+    if ip link show dev "$tun" >/dev/null 2>&1 && "$CORE" control --endpoint "$ENDPOINT" health >/dev/null 2>&1; then ready=1; break; fi
     sleep 1
 done
 [ "$ready" = 1 ] || exit 1
@@ -177,6 +178,10 @@ nft -f "$STATE/transition.nft"
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
 if [ "$(cat /etc/passgo/confirmed 2>/dev/null || true)" = "$(cat "$STATE/digest")" ]; then : > "$STATE/confirmed"; fi
+# One persistent local IPC monitor replaces repeated CLI startup/full snapshots.
+# Ownership checks keep their original two-second bound and never generate WAN traffic.
+"$CORE" control --endpoint "$ENDPOINT" monitor >/dev/null 2>&1 9>&- &
+monitor_pid=$!
 while kill -0 "$child" 2>/dev/null; do
     if [ ! -f "$STATE/confirmed" ] && [ "$(date +%s)" -ge "$(cat "$STATE/deadline")" ]; then
         : > "$STATE/stop"
@@ -190,8 +195,7 @@ while kill -0 "$child" 2>/dev/null; do
         (/etc/init.d/passgo reload >/dev/null 2>&1) 9>&- &
         exit 0
     fi
-    state=$("$CORE" control --endpoint "$ENDPOINT" status) || exit 1
-    [ "$(printf '%s' "$state" | jsonfilter -e '@.running')" = true ] || exit 1
+    kill -0 "$monitor_pid" 2>/dev/null || exit 1
     # fw4 reload can remove our tagged forwarding exceptions: recover and let procd restart.
     [ "$(nft list chain inet fw4 forward | grep -Fc "comment \"$tag\"" || true)" = 2 ] || exit 1
     owned_table || exit 1

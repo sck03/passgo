@@ -31,7 +31,10 @@ async fn execute(
     pending: Arc<AtomicBool>,
 ) -> Response {
     if pending.load(Ordering::Acquire)
-        && !matches!(command, Command::Snapshot | Command::Watch { .. })
+        && !matches!(
+            command,
+            Command::Health | Command::Snapshot | Command::Watch { .. }
+        )
     {
         return Response::error("RESTART_PENDING");
     }

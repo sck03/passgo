@@ -13,6 +13,7 @@ pub mod tls;
 mod url_test;
 use bytes::Bytes;
 pub use channel::{Event, Stream};
+pub use datagram::DatagramCounters;
 pub use h2_transport::serve as serve_h2;
 pub use h3_transport::{endpoint as h3_endpoint, serve as serve_h3};
 use passgo_protocol::Protocol;

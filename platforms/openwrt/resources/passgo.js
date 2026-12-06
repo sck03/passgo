@@ -28,6 +28,10 @@ return baseclass.extend({
         value = String(value || '').toLowerCase();
         return value === 'selector' ? 'manual' : value === 'url-test' ? 'urltest' : value;
     },
+    selection: function(value) {
+        var names={DIRECT_RULE:'规则直连',RULE_PIN:'规则指定',PINNED:'手动固定',ELIGIBLE_ORDER:'合格候选顺序',INSUFFICIENT_SAMPLES:'样本不足，保留顺序',STABILITY_HOLD:'容差或保持期内保留',HTTP_DELAY_TOLERANCE:'HTTP 延迟及容差',OPEN_LATENCY:'开流延迟',FIRST_BYTE_P95:'首响应 p95',APPLICATION_GOODPUT:'应用有效速率',UDP_SEQUENCE_COVERAGE:'UDP 序列覆盖率'};
+        return String(value || '未知').replace(/node:/g,'节点 ').replace(/path:/g,'协议 ').replace(/;/g,'；').replace(/[A-Z_]+/g,function(key){return names[key] || key;});
+    },
     mutate: function(name, args, params, snapshot) {
         if (!snapshot || !snapshot.instance || !snapshot.generation) return Promise.reject(new Error('核心状态未知，请刷新后重试。'));
         return this.call(name, (args || []).concat([snapshot.instance, String(snapshot.generation)]), (params || []).concat(['instance','generation']));

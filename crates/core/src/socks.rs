@@ -206,17 +206,79 @@ async fn associate(mut control: TcpStream, request: Target, client: Arc<Client>)
     let mut data = vec![0; 65536];
     let mut byte = [0];
     loop {
-        tokio::select! {_ = cancel.cancelled()=>break,_ = control.read(&mut byte)=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},packet=udp.recv_from(&mut data)=>{
-               let(n,peer)=packet?;if peer.ip()!=expected.ip()||request.port!=0&&peer.port()!=request.port||source.is_some_and(|s|s!=peer){continue}
-        if n<4||data[..3]!=[0,0,0]{continue}let Ok((target,used))=decode_address(&data[3..n])else{continue};source=Some(peer);let payload=Bytes::copy_from_slice(&data[3+used..n]);
-               flows.retain(|_,tx|!tx.is_closed());if !flows.contains_key(&target){if flows.len()>=8{continue}let(tx,mut rx)=mpsc::channel::<Bytes>(8);flows.insert(target.clone(),tx);let target=target.clone();let c=client.clone();let udp=udp.clone();let child=children.child_token();
-                let options=FlowOptions::udp(false).packet_size(payload.len());
-                tasks.spawn(async move{let Ok(mut tunnel)=c.open_udp(target.clone(),options).await else{return};loop{tokio::select!{_ = child.cancelled()=>break,packet=rx.recv()=>{let Some(packet)=packet else{break};if tunnel.send(packet).await.is_err(){break}},packet=tunnel.recv()=>{let Ok(packet)=packet else{break};let mut reply=vec![0,0,0];if encode_address(&target,&mut reply).is_err(){break}reply.extend_from_slice(&packet);if udp.send_to(&reply,peer).await.is_err(){break}}}}let _=tokio::time::timeout(Duration::from_secs(1),tunnel.close()).await;});
-               }
-               if let Some(tx)=flows.get(&target){let _=tx.try_send(payload);}
-              }}
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => break,
+            _ = control.read(&mut byte) => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            packet = udp.recv_from(&mut data) => {
+                let (n, peer) = packet?;
+                if peer.ip() != expected.ip() || request.port != 0 && peer.port() != request.port || source.is_some_and(|s| s != peer) {
+                    continue;
+                }
+                if n < 4 || data[..3] != [0, 0, 0] { continue; }
+                let Ok((target, used)) = decode_address(&data[3..n]) else { continue; };
+                source = Some(peer);
+                let payload = Bytes::copy_from_slice(&data[3 + used..n]);
+                flows.retain(|_, tx| !tx.is_closed());
+                if !flows.contains_key(&target) {
+                    if flows.len() >= 8 { continue; }
+                    let (tx, rx) = mpsc::channel(8);
+                    flows.insert(target.clone(), tx);
+                    tasks.spawn(relay_udp(client.clone(), target.clone(), payload.len(), rx, udp.clone(), peer, children.child_token()));
+                }
+                if let Some(tx) = flows.get(&target) { let _ = tx.try_send(payload); }
+            }
+        }
     }
     children.cancel();
     while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+async fn relay_udp(
+    client: Arc<Client>,
+    target: Target,
+    first_size: usize,
+    mut rx: mpsc::Receiver<Bytes>,
+    socket: Arc<UdpSocket>,
+    peer: SocketAddr,
+    cancel: CancellationToken,
+) {
+    let options = FlowOptions::udp(false).packet_size(first_size);
+    let opened = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => return,
+        result = client.open_udp(target.clone(), options) => result,
+    };
+    let Ok(mut tunnel) = opened else {
+        return;
+    };
+    // Encode the fixed association header once and reuse its bounded reply buffer.
+    let mut reply = vec![0, 0, 0];
+    if encode_address(&target, &mut reply).is_err() {
+        return;
+    }
+    let prefix = reply.len();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {},
+        _ = async {
+            loop {
+                tokio::select! {
+                    packet = rx.recv() => {
+                        let Some(packet) = packet else { break; };
+                        if tunnel.send(packet).await.is_err() { break; }
+                    }
+                    packet = tunnel.recv() => {
+                        let Ok(packet) = packet else { break; };
+                        reply.truncate(prefix);
+                        reply.extend_from_slice(&packet);
+                        if socket.send_to(&reply, peer).await.is_err() { break; }
+                    }
+                }
+            }
+        } => {},
+    }
+    let _ = tokio::time::timeout(Duration::from_secs(1), tunnel.close()).await;
 }

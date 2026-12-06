@@ -4,6 +4,46 @@ use super::*;
 impl App {
     pub(super) unsafe fn update(&mut self, h: HWND, reply: Reply) {
         unsafe {
+            if reply.measurement {
+                self.measuring = false;
+                let message = match reply.result {
+                    Ok(response) if response.error.is_none() => {
+                        match (response.snapshot, response.probe, &self.snapshot) {
+                            (Some(observed), Some(probe), Some(current))
+                                if observed.instance == current.instance
+                                    && observed.generation == current.generation
+                                    && observed.network_generation
+                                        == current.network_generation =>
+                            {
+                                format!(
+                                    "{} · {} / {}　{} ms（HTTP 响应；UDP 交付质量另计）",
+                                    probe.node, probe.protocol, probe.carrier, probe.delay_ms
+                                )
+                            }
+                            _ => "测量期间配置或网络已变化，请重新测试".into(),
+                        }
+                    }
+                    Ok(response) => response.error.unwrap_or_else(|| "测量未确认".into()),
+                    Err(error) => error,
+                };
+                self.set(PROBE_RESULT, &message);
+                self.enable();
+                return;
+            }
+            if !reply.operation
+                && reply
+                    .result
+                    .as_ref()
+                    .ok()
+                    .and_then(|r| r.snapshot.as_ref())
+                    .is_some_and(|next| {
+                        self.snapshot.as_ref().is_some_and(|old| {
+                            old.instance == next.instance && old.sequence > next.sequence
+                        })
+                    })
+            {
+                return;
+            }
             let old_mode = self.mode_button();
             let mut chart_dirty = false;
             if reply.operation {

@@ -11,6 +11,7 @@ pub enum Work {
 }
 pub struct Reply {
     pub operation: bool,
+    pub measurement: bool,
     pub result: Result<Response, String>,
 }
 pub enum Event {
@@ -18,7 +19,6 @@ pub enum Event {
     Download(Result<std::path::PathBuf, String>),
     Scan(Option<String>),
 }
-
 enum FileWork {
     Download(String, std::path::PathBuf),
     Scan(std::path::PathBuf),
@@ -29,11 +29,17 @@ impl Drop for StopFiles {
         self.0.store(true, std::sync::atomic::Ordering::Release);
     }
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Read,
+    Operation,
+    Measurement,
+}
 
 pub fn start(
     endpoint: String,
     window: usize,
-    rx: mpsc::Receiver<Work>,
+    mut rx: tokio::sync::mpsc::Receiver<Work>,
     tx: mpsc::SyncSender<Event>,
     visibility: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
@@ -63,117 +69,123 @@ pub fn start(
         else {
             return;
         };
-        let mut first = true;
-        loop {
-            let visible = visibility.load(std::sync::atomic::Ordering::Acquire);
-            let work = if first {
-                first = false;
-                Ok(Work::Control(Command::Snapshot))
-            } else if visible {
-                rx.recv_timeout(Duration::from_secs(2))
-            } else {
-                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
-            };
-            let (command, operation) = match work {
-                Ok(Work::Download(url, path)) => {
-                    if files.try_send(FileWork::Download(url, path)).is_err() {
-                        notify(window, &tx, Event::Download(Err("文件任务繁忙".into())));
-                    }
-                    continue;
+        rt.block_on(async move {
+            // At most one read, mutation and measurement. A slow probe cannot
+            // block a stop or refresh; mutations retain their original CAS.
+            let mut jobs = tokio::task::JoinSet::new();
+            let mut busy = [false; 3];
+            let mut revision = 0u64;
+            let mut refresh = true;
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                if refresh && !busy[Kind::Read as usize] {
+                    refresh = false;
+                    busy[Kind::Read as usize] = true;
+                    let endpoint = endpoint.clone();
+                    jobs.spawn(async move { (Kind::Read, revision, request(&endpoint, Command::Snapshot).await) });
                 }
-                Ok(Work::Scan(path)) => {
-                    if files.try_send(FileWork::Scan(path)).is_err() {
-                        notify(window, &tx, Event::Scan(None));
-                    }
-                    continue;
-                }
-                Ok(Work::Wake) => {
-                    if !visibility.load(std::sync::atomic::Ordering::Acquire) {
+                let work = tokio::select! {
+                    work = rx.recv() => match work { Some(work) => work, None => break },
+                    _ = interval.tick(), if visibility.load(std::sync::atomic::Ordering::Acquire) => {
+                        refresh = true;
                         continue;
                     }
-                    (Command::Snapshot, false)
-                }
-                Ok(Work::Control(command)) => {
-                    let operation = !matches!(command, Command::Snapshot | Command::Watch { .. });
-                    (command, operation)
-                }
-                Ok(Work::Launch(path)) => {
-                    let launched = std::env::current_exe().and_then(|exe| {
-                        let parent = exe.parent().ok_or(std::io::ErrorKind::NotFound)?;
-                        std::process::Command::new(parent.join("passgo.exe"))
-                            .args(["client", "--config", &path, "--reload"])
-                            .creation_flags(0x08000000)
-                            .spawn()
-                    });
-                    if launched.is_err() {
-                        publish(
-                            window,
-                            &tx,
-                            Err("无法启动核心，请检查配置及同目录的 passgo.exe".into()),
-                            true,
-                        );
+                    result = jobs.join_next(), if !jobs.is_empty() => {
+                        if let Some(Ok((kind, observed, result))) = result {
+                            busy[kind as usize] = false;
+                            if kind == Kind::Operation {
+                                revision = revision.wrapping_add(1);
+                                refresh = true;
+                            }
+                            // A read begun before a completed mutation may describe
+                            // the old daemon instance. Reconcile instead of publishing it.
+                            if kind != Kind::Read || observed == revision {
+                                publish(window, &tx, result, kind);
+                            } else { refresh = true; }
+                        } else {
+                            jobs.abort_all();
+                            while jobs.join_next().await.is_some() {}
+                            for kind in [Kind::Operation, Kind::Measurement] {
+                                if busy[kind as usize] { publish(window, &tx, Err("控制任务中断，请核对状态".into()), kind); }
+                            }
+                            busy = [false; 3];
+                            refresh = true;
+                        }
                         continue;
                     }
-                    // The first IPC request may precede the new daemon's listener.
-                    let ready = rt
-                        .block_on(async {
-                            tokio::time::timeout(Duration::from_secs(6), async {
-                                loop {
-                                    if let Ok(response) = ipc::request(
-                                        &endpoint,
-                                        Request {
-                                            version: VERSION,
-                                            command: Command::Snapshot,
-                                        },
-                                    )
-                                    .await
-                                    {
-                                        break response;
-                                    }
-                                    tokio::time::sleep(Duration::from_millis(100)).await;
-                                }
-                            })
-                            .await
-                        })
-                        .map_err(|_| "核心启动后未能连接，请检查配置".into());
-                    publish(window, &tx, ready, true);
+                };
+                let (command, kind) = match work {
+                    Work::Download(url, path) => {
+                        if files.try_send(FileWork::Download(url, path)).is_err() { notify(window, &tx, Event::Download(Err("文件任务繁忙".into()))); }
+                        continue;
+                    }
+                    Work::Scan(path) => {
+                        if files.try_send(FileWork::Scan(path)).is_err() { notify(window, &tx, Event::Scan(None)); }
+                        continue;
+                    }
+                    Work::Wake => { refresh = visibility.load(std::sync::atomic::Ordering::Acquire); continue; }
+                    Work::Launch(path) => {
+                        if busy[Kind::Operation as usize] { publish(window, &tx, Err("控制任务繁忙".into()), Kind::Operation); continue; }
+                        busy[Kind::Operation as usize] = true;
+                        let endpoint = endpoint.clone();
+                        jobs.spawn(async move { (Kind::Operation, revision, launch(&endpoint, &path).await) });
+                        continue;
+                    }
+                    Work::Control(command) => {
+                        let kind = match command { Command::Snapshot | Command::Watch { .. } => Kind::Read, Command::TestNode { .. } => Kind::Measurement, _ => Kind::Operation };
+                        (command, kind)
+                    }
+                };
+                if busy[kind as usize] {
+                    if kind == Kind::Read { refresh = true; }
+                    else { publish(window, &tx, Err("控制任务繁忙".into()), kind); }
                     continue;
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => (Command::Snapshot, false),
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            };
-            let result = request(&rt, &endpoint, command);
-            let refresh = operation && result.is_err();
-            publish(window, &tx, result, operation);
-            if refresh {
-                // Reconcile even while hidden. Only read state; a mutation may
-                // already have committed despite losing its acknowledgement.
-                let result = request(&rt, &endpoint, Command::Snapshot);
-                publish(window, &tx, result, false);
+                busy[kind as usize] = true;
+                let endpoint = endpoint.clone();
+                jobs.spawn(async move { (kind, revision, request(&endpoint, command).await) });
             }
-        }
+        });
     });
 }
-fn request(
-    rt: &tokio::runtime::Runtime,
-    endpoint: &str,
-    command: Command,
-) -> Result<Response, String> {
-    let response = rt
-        .block_on(ipc::request(
-            endpoint,
-            Request {
-                version: VERSION,
-                command,
-            },
-        ))
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::TimedOut {
-                "未收到核心确认，操作结果未知，请刷新状态后核对".to_owned()
-            } else {
-                "无法连接后台核心".to_owned()
+async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
+    std::env::current_exe()
+        .and_then(|exe| {
+            let parent = exe.parent().ok_or(std::io::ErrorKind::NotFound)?;
+            std::process::Command::new(parent.join("passgo.exe"))
+                .args(["client", "--config", path, "--reload"])
+                .creation_flags(0x08000000)
+                .spawn()
+        })
+        .map_err(|_| "无法启动核心，请检查配置及同目录的 passgo.exe".to_owned())?;
+    tokio::time::timeout(Duration::from_secs(6), async {
+        loop {
+            if let Ok(response) = request(endpoint, Command::Snapshot).await {
+                return response;
             }
-        })?;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| "核心启动后未能连接，请检查配置".into())
+}
+async fn request(endpoint: &str, command: Command) -> Result<Response, String> {
+    let response = ipc::request(
+        endpoint,
+        Request {
+            version: VERSION,
+            command,
+        },
+    )
+    .await
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::TimedOut {
+            "未收到核心确认，操作结果未知，请刷新状态后核对".to_owned()
+        } else {
+            "无法连接后台核心".to_owned()
+        }
+    })?;
     if response.error.as_deref() == Some("TIMEOUT") {
         return Err("未收到核心确认，操作结果未知，请刷新状态后核对".into());
     }
@@ -183,19 +195,100 @@ fn publish(
     window: usize,
     tx: &mpsc::SyncSender<Event>,
     result: Result<Response, String>,
-    operation: bool,
+    kind: Kind,
 ) {
     notify(
         window,
         tx,
-        Event::Core(Box::new(Reply { operation, result })),
+        Event::Core(Box::new(Reply {
+            operation: kind == Kind::Operation,
+            measurement: kind == Kind::Measurement,
+            result,
+        })),
     );
 }
 fn notify(window: usize, tx: &mpsc::SyncSender<Event>, event: Event) {
     if tx.send(event).is_ok() {
-        // A message wakes the UI only when work completes; HWND carries no Rust pointers.
+        // HWND carries no Rust pointers. Only completion wakes the native UI.
         unsafe {
             PostMessageW(window as _, super::UPDATE, 0, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, atomic::AtomicBool};
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn slow_measurement_does_not_block_refresh_or_stop() {
+        let endpoint = format!(r"\\.\pipe\passgo-ui-scheduling-{}", std::process::id());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let started = entered.clone();
+        let handler: ipc::Handler = Arc::new(move |request| {
+            let entered = entered.clone();
+            Box::pin(async move {
+                if matches!(request.command, Command::TestNode { .. }) {
+                    entered.notify_one();
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                Response::ok(passgo_control::Snapshot {
+                    instance: "fixture".into(),
+                    generation: 1,
+                    ..Default::default()
+                })
+            })
+        });
+        let serving_endpoint = endpoint.clone();
+        let server = tokio::spawn(async move { ipc::serve(&serving_endpoint, handler).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (commands, rx) = tokio::sync::mpsc::channel(8);
+        let (tx, events) = mpsc::sync_channel(8);
+        start(endpoint, 0, rx, tx, Arc::new(AtomicBool::new(true)));
+        commands
+            .send(Work::Control(Command::TestNode {
+                expected_instance: "fixture".into(),
+                expected_generation: 1,
+                name: "node".into(),
+                protocol: "quota".into(),
+            }))
+            .await
+            .expect("probe");
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("probe began");
+        commands
+            .send(Work::Control(Command::Snapshot))
+            .await
+            .expect("refresh");
+        commands
+            .send(Work::Control(Command::Stop {
+                expected_instance: "fixture".into(),
+                expected_generation: 1,
+            }))
+            .await
+            .expect("stop");
+        let results = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            let mut read = false;
+            let mut stopped = false;
+            while !read || !stopped {
+                let event = events
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                    .expect("read and stop before measurement");
+                if let Event::Core(reply) = event {
+                    assert!(!reply.measurement);
+                    assert!(reply.result.is_ok());
+                    if reply.operation {
+                        stopped = true;
+                    } else {
+                        read = true;
+                    }
+                }
+            }
+        });
+        results.await.expect("bounded worker result");
+        drop(commands);
+        server.abort();
     }
 }

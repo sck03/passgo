@@ -27,18 +27,6 @@ jobs:
         if: inputs.verify
         timeout-minutes: 12
         run: cargo test --locked --release -p passgo-core --test anchor_resilience -- --ignored --nocapture
-      - name: Preserve release acceptance evidence
-        if: always() && inputs.verify
-        uses: actions/upload-artifact@v4
-        with:
-          name: linux-release-acceptance
-          path: |
-            .local/reports/loopback-*/results.json
-            .local/reports/loopback-*/soak.jsonl
-            .local/reports/loopback-*/resources.jsonl
-            .local/reports/anchor-recovery-*/results.json
-            target/release/passgo
-          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: linux-x86_64

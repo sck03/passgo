@@ -14,6 +14,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+mod idle;
+use idle::Idle;
 
 struct Queued {
     at: Instant,
@@ -169,15 +171,17 @@ impl UdpTunnel {
             let _close_queue = close_queue;
             let mut guard = guard;
             let mut buffer = vec![0; 65536];
+            let mut idle = Idle::new();
             let result: Result<()> = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
                 result = async {
                     loop {
-                        tokio::select! {
+                        let progress = tokio::time::timeout_at(idle.deadline(), async {
+                          tokio::select! {
                             packet = queue.recv() => {
-                                let Some(packet) = packet else { return Ok(()) };
-                                let Some(data) = packet.data else { return Ok(()) };
+                                let Some(packet) = packet else { return Ok(false) };
+                                let Some(data) = packet.data else { return Ok(false) };
                                 client.budget.acquire_for(data.len(), Arc::from("local"), class.into()).await;
                                 if socket.send(&data).await? != data.len() {
                                     return Err(Reject::TooLarge.into());
@@ -187,8 +191,17 @@ impl UdpTunnel {
                                 let n = received?;
                                 if incoming.capacity() > 1 {
                                     let _ = incoming.try_send(Ok(Bytes::copy_from_slice(&buffer[..n])));
+                                } else {
+                                    guard.counters.udp_dropped.fetch_add(1, Ordering::Relaxed);
                                 }
                             }
+                          }
+                          Ok(true)
+                        }).await;
+                        match progress {
+                            Ok(Ok(true)) => idle.touch(),
+                            Ok(Err(error)) => return Err(error),
+                            Ok(Ok(false)) | Err(_) => return Ok(()),
                         }
                     }
                 } => result,
@@ -220,29 +233,40 @@ async fn forward_udp(
     current_limit: &AtomicUsize,
 ) -> Result<()> {
     let mut state = UdpState::new(link);
-    let mut activity = tokio::time::Instant::now();
+    let mut idle = Idle::new();
     let mut sample_pending = true;
     loop {
-        let result = tokio::select! { biased;
+        let deadline = idle.deadline();
+        let operation = async {
+            tokio::select! { biased;
             _ = tokio::time::sleep_until(state.deadline()), if state.pending() => state.tick(link).await,
             event = link.stream.recv() => {
-                activity = tokio::time::Instant::now();
                 match event { Ok(event) => state.receive(event, link).await, Err(e) => Err(e.into()) }
             }
             packet = queue.recv() => {
-                let Some(packet) = packet else { return Ok(()) };
+                let Some(packet) = packet else { return Ok(None) };
                 let Some(data) = packet.data else {
                     link.send(&link.bound("CLOSE", vec![V::from("NORMAL")])).await?;
                     link.stream.finish().await?;
-                    return Ok(());
+                    return Ok(None);
                 };
-                activity = tokio::time::Instant::now();
-                state.send_at(data, link, packet.at).await.map(|()| Vec::new())
+                state.send_at(data, link, packet.at).await?;
+                idle.touch();
+                Ok(Vec::new())
             }
-            _ = tokio::time::sleep_until(activity + Duration::from_secs(120)) => return Ok(()),
+        }.map(Some)
+        };
+        // Includes budget waits and backpressure inside the selected branch.
+        let result = match tokio::time::timeout_at(deadline, operation).await {
+            Ok(Ok(Some(packets))) => Ok(packets),
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(None)) | Err(_) => return Ok(()),
         };
         match result {
             Ok(packets) => {
+                if !packets.is_empty() {
+                    idle.touch();
+                }
                 if sample_pending && let Some(count) = state.settled_count() {
                     sample_pending = false;
                     context
@@ -255,6 +279,8 @@ async fn forward_udp(
                 for packet in packets {
                     if incoming.capacity() > 1 {
                         let _ = incoming.try_send(Ok(packet));
+                    } else {
+                        guard.counters.udp_dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
                 if state.closed {

@@ -85,10 +85,14 @@ JNIEXPORT jint JNICALL Java_org_passgo_app_Native_input(JNIEnv *env, jobject sel
     (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte *)packet);
     return (jint)pg_input((uint64_t)h, packet, (size_t)len);
 }
-JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_output(JNIEnv *env, jobject self, jlong h) {
+JNIEXPORT jint JNICALL Java_org_passgo_app_Native_output(JNIEnv *env, jobject self, jlong h, jbyteArray output) {
     (void)self; uint8_t packet[9000];
-    intptr_t n = pg_output((uint64_t)h, packet, sizeof(packet));
-    return result(env, packet, n);
+    if (!output) return -1;
+    jsize capacity = (*env)->GetArrayLength(env, output);
+    if (capacity < 1 || capacity > 9000) return -1;
+    intptr_t n = pg_output((uint64_t)h, packet, (size_t)capacity);
+    if (n > 0) (*env)->SetByteArrayRegion(env, output, 0, (jsize)n, (const jbyte *)packet);
+    return (*env)->ExceptionCheck(env) ? -1 : (jint)n;
 }
 JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_settings(JNIEnv *env, jobject self, jlong h) {
     (void)self; uint8_t data[65536];

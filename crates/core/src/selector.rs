@@ -137,10 +137,10 @@ impl Selector {
         strategy: Strategy,
         goal: Objective,
         now: Instant,
-    ) {
+    ) -> &'static str {
         if strategy == Strategy::Manual {
             candidates.truncate(1);
-            return;
+            return "PINNED";
         }
         candidates.retain(|(k, _)| {
             self.health
@@ -148,7 +148,7 @@ impl Selector {
                 .is_none_or(|h| h.until.is_none_or(|t| t <= now))
         });
         if strategy != Strategy::Auto || candidates.len() < 2 {
-            return;
+            return "ELIGIBLE_ORDER";
         }
         let score = |key: &String, goal| self.health.get(key).and_then(|h| h.score(goal));
         let goal = if candidates.iter().all(|(key, _)| score(key, goal).is_some()) {
@@ -159,7 +159,7 @@ impl Selector {
         let mut costs = HashMap::with_capacity(candidates.len());
         for (key, _) in candidates.iter() {
             let Some(cost) = score(key, goal) else {
-                return;
+                return "INSUFFICIENT_SAMPLES";
             };
             costs.insert(key.clone(), cost);
         }
@@ -170,6 +170,13 @@ impl Selector {
                 || costs[&candidates[0].0] >= costs[current] * 0.8)
         {
             candidates[..=i].rotate_right(1);
+            return "STABILITY_HOLD";
+        }
+        match goal {
+            Objective::Open => "OPEN_LATENCY",
+            Objective::FirstByte => "FIRST_BYTE_P95",
+            Objective::Goodput => "APPLICATION_GOODPUT",
+            Objective::DatagramCoverage => "UDP_SEQUENCE_COVERAGE",
         }
     }
     pub fn success(&mut self, key: String, elapsed: Duration, now: Instant) {
@@ -351,21 +358,39 @@ mod tests {
         }
         let first = |scope, goal, secs| {
             let mut members = vec![(String::from("a"), ()), (String::from("b"), ())];
-            selector.rank(
+            let reason = selector.rank(
                 scope,
                 &mut members,
                 Strategy::Auto,
                 goal,
                 now + Duration::from_secs(secs),
             );
-            members.remove(0).0
+            (members.remove(0).0, reason)
         };
-        assert_eq!(first("a", Objective::FirstByte, 1), "a");
-        assert_eq!(first("b", Objective::Goodput, 1), "b");
-        assert_eq!(first("a", Objective::FirstByte, 31), "b");
-        assert_eq!(first("b", Objective::Goodput, 31), "a");
-        assert_eq!(first("b", Objective::DatagramCoverage, 31), "a");
-        assert_eq!(first("b", Objective::Open, 31), "b");
+        assert_eq!(
+            first("a", Objective::FirstByte, 1),
+            ("a".into(), "STABILITY_HOLD")
+        );
+        assert_eq!(
+            first("b", Objective::Goodput, 1),
+            ("b".into(), "STABILITY_HOLD")
+        );
+        assert_eq!(
+            first("a", Objective::FirstByte, 31),
+            ("b".into(), "FIRST_BYTE_P95")
+        );
+        assert_eq!(
+            first("b", Objective::Goodput, 31),
+            ("a".into(), "APPLICATION_GOODPUT")
+        );
+        assert_eq!(
+            first("b", Objective::DatagramCoverage, 31),
+            ("a".into(), "UDP_SEQUENCE_COVERAGE")
+        );
+        assert_eq!(
+            first("b", Objective::Open, 31),
+            ("b".into(), "STABILITY_HOLD")
+        );
     }
 
     #[test]

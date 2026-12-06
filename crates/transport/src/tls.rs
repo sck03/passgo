@@ -4,11 +4,38 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer},
 };
 use std::{io::BufReader, sync::Arc};
+pub const MAX_TRUST_BYTES: usize = 16 * 1024;
+pub const MAX_TRUST_CERTIFICATES: usize = 16;
+
+fn bounded_ca(bytes: Vec<u8>) -> Result<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > MAX_TRUST_BYTES {
+        return Err(Error::Tls);
+    }
+    Ok(bytes)
+}
+pub fn load_ca(path: &std::path::Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take((MAX_TRUST_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    bounded_ca(bytes)
+}
+pub async fn load_ca_async(path: &std::path::Path) -> Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Vec::new();
+    tokio::fs::File::open(path)
+        .await?
+        .take((MAX_TRUST_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .await?;
+    bounded_ca(bytes)
+}
+
 /// Import only bounded public X.509 certificates. Never accept a private key,
 /// an empty trust store, or ignored text surrounding PEM objects.
-pub fn import_certificate(bytes: &[u8]) -> Result<Vec<u8>> {
-    use base64::Engine;
-    if bytes.is_empty() || bytes.len() > 16384 {
+fn trust_certificates(bytes: &[u8]) -> Result<Vec<CertificateDer<'static>>> {
+    if bytes.is_empty() || bytes.len() > MAX_TRUST_BYTES {
         return Err(Error::Tls);
     }
     let certs = if bytes.starts_with(b"-----") || bytes.first().is_some_and(u8::is_ascii_whitespace)
@@ -17,7 +44,9 @@ pub fn import_certificate(bytes: &[u8]) -> Result<Vec<u8>> {
         let mut result = Vec::new();
         const END: &str = "-----END CERTIFICATE-----";
         while !text.is_empty() {
-            if !text.starts_with("-----BEGIN CERTIFICATE-----") || result.len() == 16 {
+            if !text.starts_with("-----BEGIN CERTIFICATE-----")
+                || result.len() == MAX_TRUST_CERTIFICATES
+            {
                 return Err(Error::Tls);
             }
             let end = text.find(END).ok_or(Error::Tls)? + END.len();
@@ -32,9 +61,16 @@ pub fn import_certificate(bytes: &[u8]) -> Result<Vec<u8>> {
     } else {
         vec![CertificateDer::from(bytes.to_vec())]
     };
+    if certs.is_empty() {
+        return Err(Error::Tls);
+    }
+    Ok(certs)
+}
+pub fn import_certificate(bytes: &[u8]) -> Result<Vec<u8>> {
+    use base64::Engine;
     let mut roots = RootCertStore::empty();
     let mut pem = String::new();
-    for cert in certs {
+    for cert in trust_certificates(bytes)? {
         roots.add(cert.clone()).map_err(|_| Error::Tls)?;
         pem.push_str("-----BEGIN CERTIFICATE-----\n");
         let encoded = base64::engine::general_purpose::STANDARD.encode(cert.as_ref());
@@ -44,7 +80,7 @@ pub fn import_certificate(bytes: &[u8]) -> Result<Vec<u8>> {
         }
         pem.push_str("-----END CERTIFICATE-----\n");
     }
-    if roots.is_empty() {
+    if pem.len() > MAX_TRUST_BYTES {
         return Err(Error::Tls);
     }
     Ok(pem.into_bytes())
@@ -62,7 +98,7 @@ pub fn private_key(pem: &[u8]) -> Result<PrivateKeyDer<'static>> {
 pub fn client(ca: Option<&[u8]>, alpn: &[u8]) -> Result<Arc<ClientConfig>> {
     let mut roots = RootCertStore::empty();
     if let Some(ca) = ca {
-        for cert in certificates(ca)? {
+        for cert in trust_certificates(ca)? {
             roots.add(cert).map_err(|_| Error::Tls)?;
         }
     } else {

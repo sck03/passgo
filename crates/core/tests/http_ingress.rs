@@ -33,6 +33,35 @@ async fn headers(socket: &mut TcpStream) -> Vec<u8> {
         assert!(bytes.len() < 32768);
     }
 }
+
+#[tokio::test]
+async fn http_upload_progress_outlives_the_response_header_idle_limit() {
+    let f = support::Fixture::new(false).await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = target.local_addr().unwrap();
+    let (proxy, cancel, task) = ingress(f.client(Protocol::Quota, Carrier::H2)).await;
+    tokio::time::timeout(Duration::from_secs(45), async {
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = target.accept().await.unwrap();
+            headers(&mut socket).await;
+            let mut body = [0; 33];
+            socket.read_exact(&mut body).await.unwrap();
+            assert_eq!(&body, &[b'x'; 33]);
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+        });
+        let mut app = TcpStream::connect(proxy).await.unwrap();
+        app.write_all(format!("POST http://{address}/ HTTP/1.1\r\nHost: {address}\r\nContent-Length: 33\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        for index in 0..33 {
+            if index != 0 { tokio::time::sleep(Duration::from_secs(1)).await; }
+            app.write_all(b"x").await.unwrap();
+        }
+        assert!(headers(&mut app).await.starts_with(b"HTTP/1.1 200"));
+        peer.await.unwrap();
+    }).await.unwrap();
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    f.server.shutdown().await;
+}
 #[tokio::test]
 async fn connect_waits_for_open_and_preserves_early_bytes_and_half_close() {
     let f = support::Fixture::new(false).await;

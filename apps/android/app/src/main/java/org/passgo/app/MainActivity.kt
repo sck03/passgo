@@ -37,6 +37,8 @@ class MainActivity : ComponentActivity() {
         var credentials by remember { mutableStateOf("") }
         var uploadLimit by rememberSaveable { mutableStateOf("") }
         var pending by remember { mutableStateOf(false) }
+        var measuring by remember { mutableStateOf(false) }
+        var connectionFilter by rememberSaveable { mutableStateOf("") }
         val service by TunnelService.state.collectAsStateWithLifecycle()
         val scope = rememberCoroutineScope()
         val owner = LocalLifecycleOwner.current
@@ -44,25 +46,32 @@ class MainActivity : ComponentActivity() {
         val control = remember { CoreControl() }
         fun publish(next: JSONObject) {
             val previous = state
-            if (previous != null && previous.optString("instance") == next.optString("instance") && !next.has("last_probe") && previous.has("last_probe"))
+            if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("last_probe") && previous.has("last_probe"))
                 next.put("last_probe", previous.getJSONObject("last_probe"))
             if (previous == null || previous.optString("instance") != next.optString("instance") ||
                 next.optLong("sequence") >= previous.optLong("sequence")) state = next
         }
         fun send(type: String, values: Map<String, Any> = emptyMap()) {
-            if (pending) return
-            pending = true
+            val probe = type == "test_node"
+            if (if (probe) measuring || pending else pending) return
+            if (probe) measuring = true else pending = true
+            val instance = state?.optString("instance") ?: ""
+            val generation = state?.optLong("generation") ?: 0
             scope.launch {
                 try {
-                    val command = JSONObject().put("type", type).put("expected_instance", state?.getString("instance") ?: "").put("expected_generation", state?.getLong("generation") ?: 0)
+                    val command = JSONObject().put("type", type).put("expected_instance", instance).put("expected_generation", generation)
                     values.forEach { (key, value) -> command.put(key, value) }
-                    publish(control.request(command)); error = ""
+                    val next = control.request(command)
+                    if (!probe || (state?.optString("instance") == instance && state?.optLong("generation") == generation && state?.optLong("network_generation") == next.optLong("network_generation"))) publish(next)
+                    error = ""
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     error = e.message ?: "操作未确认，请核对当前状态"
                     state = null
                     try { publish(control.request(JSONObject().put("type", "snapshot"))) } catch (_: Exception) { }
                 }
-                finally { pending = false }
+                finally { if (probe) measuring = false else pending = false }
             }
         }
         LaunchedEffect(owner) {
@@ -95,14 +104,15 @@ class MainActivity : ComponentActivity() {
                         item { state?.optJSONObject("fake_ip")?.let { Text("FakeIP "+it.opt("used")+" / "+it.optInt("capacity")+" · "+it.optString("state")) } }
                         item { Text("活动连接 "+(state?.optJSONArray("flows")?.length() ?: 0)) }
                         item { Button(onClick = {
-                            if (TunnelService.handle > 0) startService(Intent(this@MainActivity, TunnelService::class.java).setAction("stop"))
+                            if (TunnelService.handle > 0 || service == "正在连接") startService(Intent(this@MainActivity, TunnelService::class.java).setAction("stop"))
                             else { val intent = VpnService.prepare(this@MainActivity); if (intent != null) permission.launch(intent) else startForegroundService(Intent(this@MainActivity, TunnelService::class.java)) }
-                        }, enabled = service != "正在连接") { Text(if (TunnelService.handle > 0) "断开" else "连接") } }
+                        }, enabled = service != "正在断开") { Text(if (service == "正在连接") "取消连接" else if (TunnelService.handle > 0) "断开" else "连接") } }
+                        item { Text("配置：${if (store.profile.exists()) "已保存到本机" else "尚未导入"}；核心：${if (state != null) "已确认配置代数 ${state?.optLong("generation")}" else "尚未确认"}；VPN：$service。保存文件后需连接并确认生效。") }
                     }
                     1 -> {
                         item { Text("协议策略："+(state?.optString("protocol_strategy") ?: "未连接")) }
                         items(listOf("selector", "fallback", "urltest", "auto")) { strategy ->
-                            OutlinedButton(onClick = { send("select", mapOf("protocol" to (state?.optJSONArray("protocol_order")?.optString(0) ?: "anchor"), "strategy" to strategy)) }, enabled = state != null && !pending) { Text("协议组 · $strategy") }
+                            OutlinedButton(onClick = { send("select", mapOf("protocol" to (state?.optJSONArray("protocol_order")?.optString(0) ?: "anchor"), "strategy" to strategy)) }, enabled = state != null && !pending) { Text("协议组 · ${Diagnostics.label(strategy)}") }
                         }
                         items(listOf("anchor", "quota", "folio")) { protocol ->
                             OutlinedButton(onClick = { send("select", mapOf("protocol" to protocol, "strategy" to "selector")) }, enabled = state != null && !pending) { Text(protocol) }
@@ -127,17 +137,19 @@ class MainActivity : ComponentActivity() {
                         item { Button(onClick = { scope.launch { try { withContext(Dispatchers.IO) { store.saveSecrets(credentials) }; credentials = ""; error = "凭据已保存" } catch (_: Exception) { error = "凭据格式无效" } } }, enabled = TunnelService.handle == 0L) { Text("保存凭据") } }
                     }
                     3 -> {
+                        item { Text("网络与带宽", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
                         item { Text("到节点地址族："+(state?.optString("node_family") ?: "未连接")) }
-                        items(listOf("auto", "ipv4-only", "ipv6-only")) { family -> OutlinedButton(onClick = { send("family", mapOf("family" to family)) }, enabled = state != null && !pending) { Text(family) } }
+                        items(listOf("auto", "ipv4-only", "ipv6-only")) { family -> OutlinedButton(onClick = { send("family", mapOf("family" to family)) }, enabled = state != null && !pending) { Text(Diagnostics.label(family)) } }
                         item { Text("出口模式："+(state?.optString("outbound_mode") ?: "未连接")) }
-                        items(listOf("rule", "global", "direct")) { mode -> OutlinedButton(onClick = { send("outbound_mode", mapOf("mode" to mode)) }, enabled = state != null && !pending) { Text(mode) } }
+                        items(listOf("rule", "global", "direct")) { mode -> OutlinedButton(onClick = { send("outbound_mode", mapOf("mode" to mode)) }, enabled = state != null && !pending) { Text(Diagnostics.label(mode)) } }
                         item { Text("共享上限：${state?.optLong("upload_bytes_per_second") ?: 0} B/s；已计预算 ${state?.optLong("upload_bytes") ?: 0} B。WAN 未测量。") }
-                        item { OutlinedTextField(uploadLimit, { if(it.length <= 10 && it.all(Char::isDigit)) uploadLimit=it }, label={Text("新共享上限 B/s（1024–1000000000）")}) }
-                        item { Button(onClick={uploadLimit.toLongOrNull()?.let { send("upload_limit",mapOf("bytes_per_second" to it)) }},enabled=state!=null && !pending && (uploadLimit.toLongOrNull() ?: 0) in 1024L..1000000000L){Text("应用共享上限")}}
+                        item { OutlinedTextField(uploadLimit, { if(it.length <= 12 && it.all { c -> c.isDigit() || c == '.' }) uploadLimit=it }, label={Text("新共享上限 Mbit/s（1 Mbit/s = 125000 B/s）")}) }
+                        item { Button(onClick={Diagnostics.uploadBytes(uploadLimit)?.let { send("upload_limit",mapOf("bytes_per_second" to it)) }},enabled=state!=null && !pending && Diagnostics.uploadBytes(uploadLimit)!=null){Text("应用共享上限")}}
                         item { OutlinedButton(onClick={send("adaptive_upload",mapOf("enabled" to !(state?.optBoolean("adaptive_upload") ?: false)))},enabled=state!=null && !pending){Text(if(state?.optBoolean("adaptive_upload")==true) "关闭大流退让" else "开启大流退让")}}
                         item { OutlinedButton(onClick={send("update_rules")},enabled=state!=null && !pending && state?.optBoolean("rule_update_running")!=true){Text("更新规则")}}
                         item { Text("规则更新："+(state?.optString("rule_update_status") ?: "未知")) }
-                        item { OutlinedButton(onClick={send("test_node",mapOf("name" to (state?.optJSONArray("nodes")?.optString(0) ?: ""),"protocol" to (state?.optJSONArray("protocol_order")?.optString(0) ?: "anchor")))},enabled=state!=null && !pending){Text("测试当前节点与协议")}}
+                        item { Text("测量与诊断", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
+                        item { OutlinedButton(onClick={send("test_node",mapOf("name" to (state?.optJSONArray("nodes")?.optString(0) ?: ""),"protocol" to (state?.optJSONArray("protocol_order")?.optString(0) ?: "anchor")))},enabled=state!=null && !pending && !measuring){Text(if(measuring) "正在测量，仍可断开或修改设置" else "测试当前节点与协议")}}
                         item { Text("最近测量："+Diagnostics.probe(state?.optJSONObject("last_probe"))) }
                         val measurements = state?.optJSONObject("url_test")
                         if (measurements != null) {
@@ -151,10 +163,14 @@ class MainActivity : ComponentActivity() {
                         item { Text("作用域冷却（不代表节点整体不可用）："+Diagnostics.cooldowns(state)) }
                         item { Text("脱敏诊断："+Diagnostics.events(state)) }
                         item { Text("活动连接", style = MaterialTheme.typography.titleMedium) }
+                        item { OutlinedTextField(connectionFilter, { if (it.length <= 128) connectionFilter = it }, label = { Text("筛选节点、协议或承载") }) }
                         val flows = state?.optJSONArray("flows")
                         items(flows?.length() ?: 0) { i -> val flow = flows!!.getJSONObject(i)
+                            if (connectionFilter.isNotBlank() && listOf("node", "protocol", "carrier").none { flow.optString(it).contains(connectionFilter, ignoreCase = true) }) return@items
                             Text(flow.optString("node")+" / "+flow.optString("protocol")+" / "+flow.optString("carrier"))
                             Text(flow.optString("node_family")+" → "+flow.optString("target_family"))
+                            Text("选择依据："+Diagnostics.selection(flow.optString("selection_reason")))
+                            Text(Diagnostics.datagrams(flow.optJSONObject("datagrams")))
                             TextButton(onClick = { send("close_flow", mapOf("flow_id" to flow.getLong("id"))) }, enabled = !pending,
                                 modifier = Modifier.semantics { contentDescription = "关闭 ${flow.optString("node")} 的 ${flow.optString("protocol")} 连接 ${flow.optLong("id")}" }) { Text("关闭连接") }
                         }

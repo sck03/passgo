@@ -8,7 +8,7 @@ object Native {
     external fun start(path: String, secrets: ByteArray): Long
     external fun stop(handle: Long): Int
     external fun input(handle: Long, packet: ByteArray, length: Int): Int
-    external fun output(handle: Long): ByteArray
+    external fun output(handle: Long, buffer: ByteArray): Int
     external fun settings(handle: Long): ByteArray
     external fun command(handle: Long, request: ByteArray): ByteArray
     external fun networkChanged(handle: Long): Int

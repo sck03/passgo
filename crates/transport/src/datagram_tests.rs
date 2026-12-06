@@ -76,6 +76,27 @@ async fn authenticated_native_window_survives_delayed_consumer() {
             &[sequence as u8; 1000]
         );
     }
+    assert_eq!(
+        sender
+            .datagram_counters
+            .sent
+            .load(std::sync::atomic::Ordering::Relaxed),
+        40
+    );
+    assert_eq!(
+        receiver
+            .datagram_counters
+            .received
+            .load(std::sync::atomic::Ordering::Relaxed),
+        40
+    );
+    assert_eq!(
+        receiver
+            .datagram_counters
+            .queue_dropped
+            .load(std::sync::atomic::Ordering::Relaxed),
+        0
+    );
     stop.cancel();
     serving
         .await

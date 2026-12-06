@@ -4,9 +4,24 @@ import org.json.JSONObject
 
 /** Presentation only. Unknown capability values remain unknown. */
 internal object Diagnostics {
+    fun selection(value: String) = value.replace("node:", "节点 ").replace("path:", "协议 ").replace(";", "；")
+        .replace("DIRECT_RULE", "规则直连").replace("RULE_PIN", "规则指定").replace("PINNED", "手动固定")
+        .replace("ELIGIBLE_ORDER", "合格候选顺序").replace("INSUFFICIENT_SAMPLES", "样本不足，保留顺序")
+        .replace("STABILITY_HOLD", "容差或冷却期内保持").replace("HTTP_DELAY_TOLERANCE", "HTTP 延迟及容差")
+        .replace("OPEN_LATENCY", "开流延迟").replace("FIRST_BYTE_P95", "首响应 p95")
+        .replace("APPLICATION_GOODPUT", "应用有效速率").replace("UDP_SEQUENCE_COVERAGE", "UDP 序列覆盖率")
+    fun label(key: String) = when(key) {
+        "selector" -> "手动选择"; "fallback" -> "顺序回退"; "urltest" -> "响应延迟优选"; "auto" -> "自动"
+        "ipv4-only" -> "仅 IPv4"; "ipv6-only" -> "仅 IPv6"
+        "rule" -> "规则分流"; "global" -> "全局代理"; "direct" -> "直连"; else -> key
+    }
+    fun uploadBytes(value: String): Long? = value.toBigDecimalOrNull()?.multiply(java.math.BigDecimal(125000))?.let {
+        runCatching { it.longValueExact() }.getOrNull()?.takeIf { bytes -> bytes in 1024L..1000000000L }
+    }
+    fun datagrams(value: JSONObject?) = value?.let { "本路径原生数据报：提交 ${it.optLong("sent")}，收包 ${it.optLong("received")}，队列丢弃 ${it.optLong("queue_dropped")}，超限 ${it.optLong("too_large")}。未测量链路丢包率。" } ?: "此连接无原生数据报观测"
     private fun capability(value: JSONObject, key: String) =
         if (value.isNull(key) || !value.has(key)) "未验证" else if (value.optBoolean(key)) "支持" else "不支持"
-    fun probe(value: JSONObject?) = value?.let { "${it.optString("node")} / ${it.optString("protocol")} / ${it.optString("carrier")}：${it.optLong("delay_ms")} ms" } ?: "未测量"
+    fun probe(value: JSONObject?) = value?.let { "${it.optString("node")} / ${it.optString("protocol")} / ${it.optString("carrier")}：${it.optLong("delay_ms")} ms（HTTP 响应；不代表 UDP 交付质量）" } ?: "未测量"
     fun paths(state: JSONObject?): String {
         val paths = state?.optJSONArray("paths") ?: return "未知"
         return (0 until paths.length()).joinToString("\n") { i ->

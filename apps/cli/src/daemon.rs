@@ -119,7 +119,10 @@ async fn run_client(
             let platform_lock = platform_lock.clone();
             let slots = platform_commands.clone();
             Box::pin(async move {
-                if matches!(req.command, Command::Snapshot | Command::Watch { .. }) {
+                if matches!(
+                    req.command,
+                    Command::Health | Command::Snapshot | Command::Watch { .. }
+                ) {
                     let mut response =
                         super::restart::command(c, req.command, restart, pending).await;
                     proxy.annotate(&mut response);

@@ -2,14 +2,22 @@ package org.passgo.app
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
-/** Serializes management traffic; only confirmed snapshots leave this boundary. */
+/** Bounded independent reads/probes; mutations still serialize and retain CAS. */
 class CoreControl {
-    private val requests = Mutex()
-    suspend fun request(command: JSONObject): JSONObject = requests.withLock {
+    private val writes = Mutex()
+    private val reads = Mutex()
+    private val probes = Mutex()
+    suspend fun request(command: JSONObject): JSONObject {
+        val gate = when (command.optString("type")) {
+            "snapshot", "watch" -> reads
+            "test_node" -> probes
+            else -> writes
+        }
+        check(gate.tryLock()) { "同类操作正在进行，请稍后重试" }
+        try {
         val handle = TunnelService.handle
         check(handle > 0) { "服务未连接" }
         val result = withContext(Dispatchers.IO) {
@@ -20,6 +28,7 @@ class CoreControl {
         check(result.isNull("error")) { result.optString("error") }
         val snapshot = result.getJSONObject("snapshot")
         if (!result.isNull("probe")) snapshot.put("last_probe", result.getJSONObject("probe"))
-        snapshot
+        return snapshot
+        } finally { gate.unlock() }
     }
 }

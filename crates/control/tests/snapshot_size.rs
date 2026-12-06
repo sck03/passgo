@@ -9,6 +9,16 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         nodes: vec![node.clone(); 16],
         flows: (0..32)
             .map(|_| FlowView {
+                selection_reason: "A".repeat(64),
+                datagrams: Some(DatagramView {
+                    sent: u64::MAX,
+                    received: u64::MAX,
+                    queue_dropped: u64::MAX,
+                    too_large: u64::MAX,
+                    send_failed: u64::MAX,
+                    send_wait_micros: u64::MAX,
+                    application_dropped: u64::MAX,
+                }),
                 id: u64::MAX,
                 node: node.clone(),
                 protocol: "Anchor".into(),

@@ -196,7 +196,7 @@ impl App {
                 }
                 _ => {}
             }
-            if self.pending {
+            if self.pending || (id == TEST_NODE && self.measuring) {
                 return;
             }
             let work = if id == CONNECT && self.snapshot.is_none() {
@@ -348,8 +348,12 @@ impl App {
                 Work::Control(command)
             };
             if self.tx.try_send(work).is_ok() {
-                self.pending = true;
-                self.forms.begin(id);
+                if id == TEST_NODE {
+                    self.measuring = true;
+                } else {
+                    self.pending = true;
+                    self.forms.begin(id);
+                }
                 self.set(DETAIL, "正在等待后台核心确认…");
                 self.enable();
             } else {

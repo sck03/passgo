@@ -122,6 +122,7 @@ macro_rules! bridge {
         let (incoming, rx) = mpsc::channel(1);
         let (native, native_rx) = crate::datagram::channel();
         let native_active = native.active.clone();
+        let datagram_counters = native.counters.clone();
         let errors = incoming.clone();
         let routes: Routes = $routes;
         routes
@@ -181,6 +182,7 @@ macro_rules! bridge {
             rx,
             native_rx: Some(native_rx),
             native_active,
+            datagram_counters,
             datagram: if $native { Some(($conn, id)) } else { None },
             _route: Some(Route {
                 routes,

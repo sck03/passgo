@@ -162,7 +162,10 @@ pub(crate) async fn echo(
             flow.send(data.clone().into()).await?;
             let reply = tokio::time::timeout(Duration::from_secs(5), flow.recv())
                 .await
-                .map_err(|_| format!("UDP echo timed out after {completed} verified payload bytes; delivery is unknown and was not replayed"))??;
+                .map_err(|_| {
+                    let stats: Vec<_> = client.snapshot().flows.into_iter().filter_map(|flow| flow.datagrams).collect();
+                    format!("UDP echo timed out after {completed} verified payload bytes; delivery is unknown and was not replayed; local_datagrams={}", serde_json::to_string(&stats).unwrap_or_default())
+                })??;
             if reply.as_ref() != data {
                 return Err("UDP echo payload mismatch".into());
             }
@@ -171,10 +174,16 @@ pub(crate) async fn echo(
             }
             completed += data.len();
         }
+        let datagrams: Vec<_> = client
+            .snapshot()
+            .flows
+            .into_iter()
+            .filter_map(|flow| flow.datagrams)
+            .collect();
         flow.close().await;
         latencies.sort_by(f64::total_cmp);
         Ok(
-            serde_json::json!({"setup_seconds":setup,"elapsed_seconds":started.elapsed().as_secs_f64(),"rtt_p95_ms_first_4096":latencies[latencies.len()*95/100]}),
+            serde_json::json!({"setup_seconds":setup,"elapsed_seconds":started.elapsed().as_secs_f64(),"rtt_p95_ms_first_4096":latencies[latencies.len()*95/100],"local_datagrams":datagrams}),
         )
     } else {
         let tunnel = client.open_tcp(target, FlowOptions::tcp()).await?;

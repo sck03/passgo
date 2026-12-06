@@ -128,7 +128,7 @@ struct App {
     scroll: i32,
     prefs: Preferences,
     traffic: Traffic,
-    tx: mpsc::SyncSender<Work>,
+    tx: tokio::sync::mpsc::Sender<Work>,
     rx: mpsc::Receiver<worker::Event>,
     snapshot: Option<Snapshot>,
     controls: Vec<Control>,
@@ -138,6 +138,7 @@ struct App {
     tray: NOTIFYICONDATAW,
     small_icon: HICON,
     pending: bool,
+    measuring: bool,
     forms: forms::Forms,
     visible: bool,
     visibility: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -167,7 +168,7 @@ pub fn run() {
             _ => {}
         }
     }
-    let (tx, commands) = mpsc::sync_channel(8);
+    let (tx, commands) = tokio::sync::mpsc::channel(8);
     let (results, rx) = mpsc::sync_channel(8);
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -207,6 +208,7 @@ pub fn run() {
             tray: std::mem::zeroed(),
             small_icon,
             pending: false,
+            measuring: false,
             forms: forms::Forms::default(),
             visible: true,
             visibility: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -854,7 +856,10 @@ impl App {
             for id in [MODE_RULE, MODE_GLOBAL, MODE_DIRECT] {
                 EnableWindow(self.h(id), (ready && modes) as i32);
             }
-            EnableWindow(self.h(TEST_NODE), (ready && running) as i32);
+            EnableWindow(
+                self.h(TEST_NODE),
+                (ready && running && !self.measuring) as i32,
+            );
             EnableWindow(
                 self.h(SYSTEM_PROXY),
                 (ready

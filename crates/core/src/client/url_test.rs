@@ -7,6 +7,7 @@ pub(super) struct Plan<'a> {
     pub node: &'a Node,
     pub key: String,
     pub paths: Vec<(String, (Protocol, Carrier))>,
+    pub reason: &'static str,
 }
 
 #[derive(Clone, Copy)]

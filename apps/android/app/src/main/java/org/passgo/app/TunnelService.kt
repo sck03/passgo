@@ -10,6 +10,7 @@ import android.system.OsConstants
 import android.system.StructPollfd
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 import org.json.JSONObject
 
 class TunnelService : VpnService() {
@@ -18,9 +19,12 @@ class TunnelService : VpnService() {
         val state = MutableStateFlow("已断开")
         // A replacement Service must wait for the previous core's stop to finish.
         private val lifecycle = Executors.newSingleThreadExecutor()
+        @Volatile private var owner: TunnelService? = null
     }
     private var tunnel: ParcelFileDescriptor? = null
-    private var ownedHandle = 0L
+    @Volatile private var ownedHandle = 0L
+    @Volatile private var ownedGeneration = 0L
+    private val generation = AtomicLong()
     @Volatile private var lastStartId = 0
     private var packets = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
@@ -35,14 +39,17 @@ class TunnelService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         if (intent?.action == "stop") { stopCore(); return START_NOT_STICKY }
+        owner = this
+        if (handle != 0L && state.value != "正在断开") return START_NOT_STICKY
+        val request = generation.incrementAndGet()
+        state.value = "正在连接"
         val notifications = getSystemService(NotificationManager::class.java)
         notifications.createNotificationChannel(NotificationChannel("tunnel", "连接状态", NotificationManager.IMPORTANCE_LOW))
         val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         startForeground(1, Notification.Builder(this, "tunnel").setContentTitle("PassGo").setContentText("连接服务运行中")
             .setSmallIcon(android.R.drawable.stat_sys_upload_done).setContentIntent(pending).build())
         lifecycle.execute {
-            if (handle != 0L) return@execute
-            state.value = "正在连接"
+            if (generation.get() != request || handle != 0L || owner !== this) return@execute
             if (packets.isShutdown) packets = Executors.newFixedThreadPool(2)
             var id = 0L
             try {
@@ -50,6 +57,7 @@ class TunnelService : VpnService() {
                 val secrets = store.secrets()
                 try { id = Native.start(store.profile.absolutePath, secrets) } finally { secrets.fill(0) }
                 check(id > 0)
+                check(generation.get() == request && owner === this)
                 val settings = JSONObject(String(Native.settings(id)))
                 val builder = Builder().setSession("PassGo").setMtu(settings.getInt("mtu"))
                     .addAddress(settings.getString("ipv4"), settings.getInt("ipv4_prefix"))
@@ -60,9 +68,12 @@ class TunnelService : VpnService() {
                 // Exclude the service UID before establishing the tunnel. This covers
                 // core TCP, QUIC, direct DNS, bootstrap and rule-update sockets alike.
                 builder.addDisallowedApplication(packageName)
+                check(generation.get() == request && owner === this)
                 tunnel = builder.establish() ?: error("VPN permission revoked")
+                check(generation.get() == request && owner === this)
                 handle = id
                 ownedHandle = id
+                ownedGeneration = request
                 getSystemService(ConnectivityManager::class.java).registerNetworkCallback(
                     NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                         .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), callback)
@@ -79,35 +90,49 @@ class TunnelService : VpnService() {
                             catch (error: ErrnoException) { if (retry(error)) continue else throw error }
                         if (n <= 0) break
                         if (n <= mtu && Native.input(id, data, n) == -1) break
-                    } } catch (_: Exception) {} finally { if (handle == id) stopCore() }
+                    } } catch (_: Exception) {} finally { stopCore(id) }
                 }
                 packets.execute {
-                    try { while (handle == id) {
-                        val data = Native.output(id)
-                        if (data.isEmpty()) continue
+                    try { val data = ByteArray(mtu); while (handle == id) {
+                        val size = Native.output(id, data)
+                        check(size >= 0)
+                        if (size == 0) continue
                         while (handle == id) {
                             if (Os.poll(outputPoll, 250) == 0) continue
-                            try { check(Os.write(descriptor, data, 0, data.size) == data.size); break }
+                            try { check(Os.write(descriptor, data, 0, size) == size); break }
                             catch (error: ErrnoException) { if (!retry(error)) throw error }
                         }
                     } }
-                    catch (_: Exception) { if (handle == id) stopCore() }
+                    catch (_: Exception) { stopCore(id) }
                 }
-                state.value = "运行中"
+                main.post { if (generation.get() == request && owner === this) state.value = "运行中" }
             } catch (_: Exception) {
-                handle = 0; ownedHandle = 0; tunnel?.close(); tunnel = null
+                if (handle == id) handle = 0
+                ownedHandle = 0; runCatching { tunnel?.close() }; tunnel = null
+                if (monitoring) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback) }
+                monitoring = false
+                packets.shutdownNow()
                 if (id > 0) Native.stop(id)
-                state.value = "连接失败，请检查配置、凭据和 VPN 授权"
-                stopSelf()
+                main.post { if (generation.get() == request && owner === this) {
+                    state.value = "连接失败，请检查配置、凭据和 VPN 授权"
+                    stopSelfResult(startId)
+                } }
             }
         }
         return START_NOT_STICKY
     }
     override fun onRevoke() { state.value = "VPN 授权已撤销"; stopCore() }
-    private fun stopCore() {
+    private fun stopCore(expected: Long? = null) {
+        // Packet readers can fail together. Serialize their generation checks
+        // with Service commands so only the current lifecycle can request stop.
+        if (Looper.myLooper() != main.looper) { main.post { stopCore(expected) }; return }
+        if (expected != null && (ownedHandle != expected || ownedGeneration != generation.get())) return
         val requestStart = lastStartId
+        val request = generation.incrementAndGet()
+        if (owner === this) state.value = "正在断开"
         main.removeCallbacks(changed)
         lifecycle.execute {
+            if (expected != null && ownedHandle != expected) return@execute
             if (monitoring) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback) }
             monitoring = false
             val id = ownedHandle; ownedHandle = 0
@@ -115,8 +140,8 @@ class TunnelService : VpnService() {
             runCatching { tunnel?.close() }; tunnel = null
             packets.shutdownNow()
             if (id > 0) Native.stop(id)
-            if (handle == 0L && (state.value == "运行中" || state.value == "正在连接")) state.value = "已断开"
-            main.post { if (lastStartId == requestStart && ownedHandle == 0L) {
+            main.post { if (lastStartId == requestStart && generation.get() == request && ownedHandle == 0L) {
+                if (owner === this) { state.value = "已断开"; owner = null }
                 stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(requestStart)
             } }
         }

@@ -81,6 +81,7 @@ pub struct Stream {
     pub(crate) _tasks: Tasks,
     pub(crate) _connection: Option<Arc<crate::ClientConnection>>,
     pub peer: std::net::SocketAddr,
+    pub datagram_counters: Arc<crate::DatagramCounters>,
 }
 impl Stream {
     /// Admit bounded native bytes after local authorization. A client waiting
@@ -145,12 +146,29 @@ impl Stream {
     pub async fn send_datagram(&self, payload: Bytes) -> Result<()> {
         let (conn, id) = self.datagram.as_ref().ok_or(Error::Capability)?;
         if payload.len() > self.native_limit() {
+            self.datagram_counters
+                .too_large
+                .fetch_add(1, Ordering::Relaxed);
             return Err(Error::Wire(passgo_protocol::Error::TooLarge));
         }
         let mut d = h3_datagram::datagram::Datagram::new(*id, payload).encode();
-        conn.send_datagram_wait(d.copy_to_bytes(d.remaining()))
+        let started = std::time::Instant::now();
+        let result = conn
+            .send_datagram_wait(d.copy_to_bytes(d.remaining()))
             .await
-            .map_err(|_| Error::Closed)
+            .map_err(|_| Error::Closed);
+        self.datagram_counters.send_wait_micros.fetch_add(
+            started.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
+        if result.is_ok() {
+            self.datagram_counters.sent.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.datagram_counters
+                .send_failed
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        result
     }
     pub async fn recv(&mut self) -> Result<Event> {
         if let Some(native) = &mut self.native_rx {

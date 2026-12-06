@@ -4,6 +4,7 @@ mod control;
 mod flows;
 mod quality;
 mod rules;
+mod snapshot;
 mod subscription;
 mod telemetry;
 mod udp;
@@ -93,6 +94,7 @@ pub(super) struct Context {
     state: ClientState,
 }
 struct Ready {
+    reason: String,
     link: Link,
     context: Context,
     node_name: String,
@@ -108,8 +110,28 @@ pub(super) struct FlowGuard {
 }
 impl Drop for FlowGuard {
     fn drop(&mut self) {
-        if let Ok(mut flows) = self.client.flows.write() {
-            flows.remove(&self.id);
+        let closed = self
+            .client
+            .flows
+            .write()
+            .ok()
+            .and_then(|mut flows| flows.remove(&self.id));
+        if let Some(d) = closed.and_then(|record| record.snapshot().datagrams) {
+            self.client.event(
+                Some(self.id),
+                &format!("UDP_PATH sent={} recv={}", d.sent, d.received),
+            );
+            for (reason, count) in [
+                ("UDP_QUEUE_DROP", d.queue_dropped),
+                ("UDP_TOO_LARGE", d.too_large),
+                ("UDP_SEND_FAILED", d.send_failed),
+                ("UDP_APP_DROP", d.application_dropped),
+            ] {
+                if count != 0 {
+                    self.client
+                        .event(Some(self.id), &format!("{reason} count={count}"));
+                }
+            }
         }
         self.client
             .event(Some(self.id), self.reason.as_deref().unwrap_or("CANCELLED"));
@@ -306,7 +328,6 @@ impl Client {
                 )
                 .await
                 .map_err(|_| Reject::Timeout)??;
-                socket.set_nodelay(true)?;
                 let guard = self.track_direct(permit, "tcp", &state);
                 guard.target_family(socket.peer_addr()?);
                 return Ok(TcpTunnel::direct(
@@ -453,6 +474,7 @@ impl Client {
                 mode: kind.into(),
                 node_family: "不适用".into(),
                 target_family: "未验证".into(),
+                selection_reason: "DIRECT_RULE".into(),
                 ..FlowView::default()
             },
             permit,
@@ -476,9 +498,12 @@ impl Client {
             }
             .into(),
             target_family: "未验证".into(),
+            selection_reason: ready.reason.clone(),
             ..FlowView::default()
         };
-        self.register(flow, permit, &ready.context.state)
+        let guard = self.register(flow, permit, &ready.context.state);
+        guard.datagrams(&ready.link);
+        guard
     }
     fn register(
         self: &Arc<Self>,
@@ -495,6 +520,7 @@ impl Client {
         self.flows.write().expect("flows lock").insert(
             id,
             telemetry::FlowRecord {
+                datagrams: None,
                 view,
                 counters: counters.clone(),
                 cancel: cancel.clone(),
@@ -532,7 +558,8 @@ fn validate_secrets(config: &ClientConfig, credentials: &TokenProvider) -> Resul
     for node in &config.nodes {
         token(node, credentials)?;
         if let Some(path) = &node.ca_file {
-            passgo_transport::tls::client(Some(&std::fs::read(path)?), b"h2")?;
+            let ca = passgo_transport::tls::load_ca(path)?;
+            passgo_transport::tls::client(Some(&ca), b"h2")?;
         }
     }
     Ok(())
