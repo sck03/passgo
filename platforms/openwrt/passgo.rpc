@@ -79,8 +79,9 @@ call)
             trap 'rm -f "$tmp/settings.json" "$tmp/network.json" "$tmp/passgo" "$tmp/.uci/passgo"; rmdir "$tmp/.uci" "$tmp" 2>/dev/null || true' EXIT
             printf '%s' "$value" > "$tmp/settings.json"
             [ ! -f /etc/passgo/environment ] || { set -a; . /etc/passgo/environment; set +a; }
-            "$CORE" network-plan --config /etc/passgo/client.toml > "$tmp/network.json" 2>/dev/null || { reply 0 IMPORT_CORE_PROFILE_FIRST; exit 0; }
-            "$CORE" router-plan --network "$tmp/network.json" --settings "$tmp/settings.json" --owner passgo-00000000000000000000000000000000 >/dev/null 2>&1 || { reply 0 INVALID_GATEWAY_POLICY; exit 0; }
+            # Validate the candidate's real interfaces and runtime dependencies
+            # before replacing the saved settings or stopping a working daemon.
+            /usr/libexec/passgo-supervisor validate "$tmp/settings.json" >/dev/null 2>&1 || { reply 0 INVALID_GATEWAY_POLICY; exit 0; }
             cp /etc/config/passgo "$tmp/passgo"
             mkdir "$tmp/.uci"
             json_load "$value"; json_select values; json_select main

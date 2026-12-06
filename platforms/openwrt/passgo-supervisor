@@ -80,7 +80,7 @@ prepare() {
     secrets
     "$CORE" check client --config "$CONFIG" >/dev/null
     "$CORE" network-plan --config "$CONFIG" > "$1/network.json"
-    ubus call uci get '{"config":"passgo"}' > "$1/settings.json"
+    if [ -n "${3:-}" ]; then cp "$3" "$1/settings.json"; else ubus call uci get '{"config":"passgo"}' > "$1/settings.json"; fi
     "$CORE" router-plan --network "$1/network.json" --settings "$1/settings.json" --owner "$2" > "$1/plan.json"
     jsonfilter -i "$1/plan.json" -e '@.nft' > "$1/active.nft"
     jsonfilter -i "$1/plan.json" -e '@.blocked_nft' > "$1/blocked.nft"
@@ -95,11 +95,27 @@ restore_confirmed() {
         uci commit passgo
     fi
 }
+finish_run() {
+    result=$?
+    trap - EXIT
+    [ -z "$monitor_pid" ] || { kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true; }
+    if [ "$result" -ne 0 ] && [ "$startup_pending" = 1 ] && [ ! -f "$STATE/confirmed" ] && [ ! -f "$STATE/stop" ]; then
+        # The guard exists before prepare: missing interfaces, dependencies,
+        # listener startup and partial capture all restore the confirmed pair.
+        : > "$STATE/stop"
+        recover || return 1
+        restore_confirmed
+        logger -t passgo 'Unconfirmed gateway startup failed; previous configuration restored'
+        (/etc/init.d/passgo reload >/dev/null 2>&1) 9>&- &
+    else
+        recover
+    fi
+}
 case "${1:-}" in
 validate)
     tmp=$(mktemp -d /var/run/passgo-validate.XXXXXX)
     trap 'rm -f "$tmp/network.json" "$tmp/settings.json" "$tmp/plan.json" "$tmp/active.nft" "$tmp/blocked.nft"; rmdir "$tmp"' EXIT
-    prepare "$tmp" passgo-00000000000000000000000000000000
+    prepare "$tmp" passgo-00000000000000000000000000000000 "${2:-}"
     # nft check runs separately during installation tests and before capture.
     exit 0 ;;
 confirm)
@@ -127,6 +143,11 @@ recover
 # A procd respawn after rollback must respect the restored enable flag.
 [ "$(uci -q get passgo.main.enabled || echo 0)" = 1 ] || exit 0
 rm -f "$STATE/stop" "$STATE/confirmed"
+monitor_pid=
+startup_pending=1
+[ "$(digest)" != "$(cat /etc/passgo/confirmed 2>/dev/null || true)" ] || startup_pending=0
+trap finish_run EXIT
+trap 'exit 0' INT TERM
 if [ "$(cat "$STATE/phase" 2>/dev/null || true)" = blocked ]; then
     owner || exit 1
 else
@@ -151,9 +172,6 @@ mv "$STATE/owner.new" "$STATE/owner"
 digest > "$STATE/digest"
 echo "$(( $(date +%s) + 90 ))" > "$STATE/deadline"
 sync "$STATE/owner"
-monitor_pid=
-trap '[ -z "$monitor_pid" ] || { kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true; }; recover' EXIT
-trap 'exit 0' INT TERM
 # The watchdog and daemon must not inherit our lock.
 /usr/libexec/passgo-supervisor watch 9>&- &
 "$CORE" client --config "$CONFIG" 9>&- &

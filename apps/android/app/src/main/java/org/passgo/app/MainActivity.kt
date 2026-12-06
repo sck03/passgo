@@ -38,6 +38,8 @@ class MainActivity : ComponentActivity() {
         var uploadLimit by rememberSaveable { mutableStateOf("") }
         var pending by remember { mutableStateOf(false) }
         var measuring by remember { mutableStateOf(false) }
+        var testNode by rememberSaveable { mutableStateOf("") }
+        var testProtocol by rememberSaveable { mutableStateOf("") }
         var connectionFilter by rememberSaveable { mutableStateOf("") }
         val service by TunnelService.state.collectAsStateWithLifecycle()
         val scope = rememberCoroutineScope()
@@ -149,7 +151,9 @@ class MainActivity : ComponentActivity() {
                         item { OutlinedButton(onClick={send("update_rules")},enabled=state!=null && !pending && state?.optBoolean("rule_update_running")!=true){Text("更新规则")}}
                         item { Text("规则更新："+(state?.optString("rule_update_status") ?: "未知")) }
                         item { Text("测量与诊断", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
-                        item { OutlinedButton(onClick={send("test_node",mapOf("name" to (state?.optJSONArray("nodes")?.optString(0) ?: ""),"protocol" to (state?.optJSONArray("protocol_order")?.optString(0) ?: "anchor")))},enabled=state!=null && !pending && !measuring){Text(if(measuring) "正在测量，仍可断开或修改设置" else "测试当前节点与协议")}}
+                        item { MeasurementSelection(state, testNode, testProtocol, { testNode = it }, { testProtocol = it }) }
+                        item { OutlinedButton(onClick={send("test_node",mapOf("name" to testNode,"protocol" to testProtocol))},enabled=state!=null && !pending && !measuring && Diagnostics.containsNode(state, testNode) && testProtocol in Diagnostics.protocols(state)){Text(if(measuring) "正在测量，仍可断开或修改设置" else "测试所选节点与协议")}}
+                        item { Text("测量不修改策略；活动连接的实际路径在连接详情中显示。") }
                         item { Text("最近测量："+Diagnostics.probe(state?.optJSONObject("last_probe"))) }
                         val measurements = state?.optJSONObject("url_test")
                         if (measurements != null) {

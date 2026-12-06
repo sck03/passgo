@@ -80,22 +80,28 @@ impl PacketRunner {
         });
         let c = client.clone();
         let mut listener = tcp.ok_or(io::ErrorKind::Unsupported)?;
-        tasks.spawn(async move{
-            let slots=Arc::new(Semaphore::new(64));let mut flows=tokio::task::JoinSet::new();
-            loop{tokio::select!{
-                Some(_)=flows.join_next(),if !flows.is_empty()=>{},
-                connection=listener.next()=>{let Some((mut stream,_source,target))=connection else{return Ok(())};let Ok(permit)=slots.clone().try_acquire_owned()else{continue};let c=c.clone();
-                    flows.spawn(async move{let _permit=permit;if hijack_dns&&target.port()==53{
-                        let _=tokio::time::timeout(Duration::from_secs(30),async{
-                            loop {let len=stream.read_u16().await? as usize;if len>4096{return Err::<(),_>(io::Error::from(io::ErrorKind::InvalidData));}
-                                let mut query=vec![0;len];stream.read_exact(&mut query).await?;
-                                let answer=dns::resolve_query(c.clone(),query.into(),true).await.map_err(io::Error::other)?;
-                                stream.write_u16(answer.len() as u16).await?;stream.write_all(&answer).await?;
+        tasks.spawn(async move {
+            let slots = Arc::new(Semaphore::new(64));
+            let mut flows = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(_) = flows.join_next(), if !flows.is_empty() => {},
+                    connection = listener.next() => {
+                        let Some((stream, _source, target)) = connection else { return Ok(()) };
+                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                        let client = c.clone();
+                        flows.spawn(async move {
+                            let _permit = permit;
+                            if hijack_dns && target.port() == 53 {
+                                let _ = tokio::time::timeout(Duration::from_secs(30), dns_stream(stream, client)).await;
+                            } else if let Ok(target) = Target::new(target.ip().to_string(), target.port())
+                                && let Ok(flow) = client.open_tcp(target, FlowOptions::tcp()).await {
+                                let _ = flow.forward_io(Box::new(stream)).await;
                             }
-                        }).await;
-                    }else if let Ok(target)=Target::new(target.ip().to_string(),target.port())&& let Ok(flow)=c.open_tcp(target,FlowOptions::tcp()).await{let _=flow.forward_io(Box::new(stream)).await;}});
+                        });
+                    }
                 }
-            }}
+            }
         });
         tasks.spawn(udp::forward(
             udp.ok_or(io::ErrorKind::Unsupported)?,
@@ -106,6 +112,25 @@ impl PacketRunner {
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
         result
+    }
+}
+
+async fn dns_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    mut stream: S,
+    client: Arc<Client>,
+) -> io::Result<()> {
+    loop {
+        let len = stream.read_u16().await? as usize;
+        if len > 4096 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let mut query = vec![0; len];
+        stream.read_exact(&mut query).await?;
+        let answer = dns::resolve_query(client.clone(), query.into(), true)
+            .await
+            .map_err(io::Error::other)?;
+        stream.write_u16(answer.len() as u16).await?;
+        stream.write_all(&answer).await?;
     }
 }
 

@@ -100,7 +100,7 @@ impl Client {
                 return "SAVE_FAILED";
             }
         }
-        self.pool.lock().await.clear();
+        self.clear_connections().await;
         self.clear_health().await;
         *self.dns_cache.lock().expect("DNS cache") = Default::default();
         next.config = config;

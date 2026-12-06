@@ -38,6 +38,7 @@ impl Client {
         family: Family,
         fresh: bool,
     ) -> Result<(Arc<ClientConnection>, Capabilities)> {
+        let epoch = self.pool_epoch.load(Ordering::Acquire);
         let creation = {
             let mut pending = self.connecting.lock().await;
             pending.retain(|_, lock| lock.strong_count() > 0);
@@ -56,7 +57,9 @@ impl Client {
             pool.get(key)
                 .and_then(|(c, caps, at)| c.upgrade().map(|c| (c, caps.clone(), *at)))
         };
-        if let Some((conn, caps, at)) = cached {
+        if let Some((conn, caps, at)) = cached
+            && !conn.is_closed().await
+        {
             if !fresh && at.elapsed() < Duration::from_secs(5) {
                 return Ok((conn, caps));
             }
@@ -138,6 +141,7 @@ impl Client {
             key.into(),
             (Arc::downgrade(&conn), caps.clone(), Instant::now()),
         );
+        self.retain_connection(key, &conn, epoch).await;
         Ok((conn, caps))
     }
     async fn read_capabilities(

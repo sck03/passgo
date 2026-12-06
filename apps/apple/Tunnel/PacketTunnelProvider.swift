@@ -6,6 +6,10 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let output = DispatchQueue(label: "org.passgo.output")
     private let commands = DispatchQueue(label: "org.passgo.commands")
     private let commandSlots = DispatchSemaphore(value: 2)
+    private let reads = DispatchQueue(label: "org.passgo.reads")
+    private let readSlots = DispatchSemaphore(value: 1)
+    private let measurements = DispatchQueue(label: "org.passgo.measurements")
+    private let measurementSlots = DispatchSemaphore(value: 1)
     private let lock = NSLock()
     private var core: Core?
     private var monitor: NWPathMonitor?
@@ -88,12 +92,19 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         lifecycle.async { self.stopCore(); completionHandler() }
     }
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
-        guard messageData.count <= 65536, commandSlots.wait(timeout: .now()) == .success else {
+        guard messageData.count <= 65536,
+              let request = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
+              let command = request["command"] as? [String: Any], let type = command["type"] as? String else {
             completionHandler?(nil); return
         }
+        let read = ["snapshot", "watch", "health"].contains(type)
+        let measurement = type == "test_node"
+        let slots = read ? readSlots : (measurement ? measurementSlots : commandSlots)
+        let queue = read ? reads : (measurement ? measurements : commands)
+        guard slots.wait(timeout: .now()) == .success else { completionHandler?(nil); return }
         let observed = current()
-        commands.async {
-            defer { self.commandSlots.signal() }
+        queue.async {
+            defer { slots.signal() }
             guard let core = observed, self.current() === core else { completionHandler?(nil); return }
             let reply = core.command(messageData)
             completionHandler?(self.current() === core ? reply : nil)

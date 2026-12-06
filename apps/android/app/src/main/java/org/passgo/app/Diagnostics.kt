@@ -4,6 +4,15 @@ import org.json.JSONObject
 
 /** Presentation only. Unknown capability values remain unknown. */
 internal object Diagnostics {
+    fun nodes(state: JSONObject?): List<String> {
+        val nodes = state?.optJSONArray("nodes") ?: return emptyList()
+        return (0 until nodes.length()).map { nodes.optString(it) }
+    }
+    fun protocols(state: JSONObject?): List<String> {
+        val protocols = state?.optJSONArray("protocol_order") ?: return emptyList()
+        return (0 until protocols.length()).map { protocols.optString(it).lowercase(java.util.Locale.ROOT) }
+    }
+    fun containsNode(state: JSONObject?, name: String) = name.isNotEmpty() && name in nodes(state)
     fun selection(value: String) = value.replace("node:", "节点 ").replace("path:", "协议 ").replace(";", "；")
         .replace("DIRECT_RULE", "规则直连").replace("RULE_PIN", "规则指定").replace("PINNED", "手动固定")
         .replace("ELIGIBLE_ORDER", "合格候选顺序").replace("INSUFFICIENT_SAMPLES", "样本不足，保留顺序")

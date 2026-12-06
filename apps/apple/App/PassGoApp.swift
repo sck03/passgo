@@ -56,7 +56,7 @@ private struct DashboardView: View {
             if let fake = model.snapshot["fake_ip"] as? [String: Any] {
                 Text("FakeIP \(String(describing: fake["used"] ?? "未知")) / \(String(describing: fake["capacity"] ?? "未知")) · \(String(describing: fake["state"] ?? "未知"))")
             }
-            Button(model.active ? "断开" : "连接") { Task { await model.toggle() } }.disabled(model.busy)
+            Button(model.active ? "断开" : "连接") { Task { await model.toggle() } }.disabled(model.busy && !model.active)
             if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
         }
     }
@@ -65,6 +65,7 @@ private struct DashboardView: View {
 private struct ProxiesView: View {
     @ObservedObject var model: Model
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
+
     var body: some View {
         Form {
             Text("协议策略：" + (model.snapshot["protocol_strategy"] as? String ?? "未连接"))
@@ -87,7 +88,11 @@ private struct ProxiesView: View {
 
 private struct ToolsView: View {
     @State private var uploadLimit = ""
+    @State private var testNode = ""
+    @State private var testProtocol = ""
     @ObservedObject var model: Model
+    private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
+    private var protocols: [String] { (model.snapshot["protocol_order"] as? [String] ?? []).map { $0.lowercased() } }
     private var flows: [[String: Any]] { model.snapshot["flows"] as? [[String: Any]] ?? [] }
     private func description(_ flow: [String: Any]) -> String {
         let protocolName = flow["protocol"] as? String ?? ""
@@ -111,7 +116,18 @@ private struct ToolsView: View {
             Button(model.snapshot["adaptive_upload"] as? Bool == true ? "关闭大流退让" : "开启大流退让") { Task { await model.command("adaptive_upload", values:["enabled": !(model.snapshot["adaptive_upload"] as? Bool ?? false)]) } }
             Button("更新规则") { Task { await model.command("update_rules") } }
             Text("规则更新：" + (model.snapshot["rule_update_status"] as? String ?? "未知"))
-            Button("测试当前节点与协议") { Task { await model.command("test_node", values:["name":(model.snapshot["nodes"] as? [String])?.first ?? "", "protocol":(model.snapshot["protocol_order"] as? [String])?.first ?? "anchor"]) } }
+            Picker("测试节点", selection: $testNode) {
+                Text("请选择节点").tag("")
+                ForEach(nodes, id: \.self) { Text($0).tag($0) }
+            }
+            Picker("测试协议", selection: $testProtocol) {
+                Text("请选择协议").tag("")
+                ForEach(protocols, id: \.self) { Text($0).tag($0) }
+            }
+            Button(model.measuring ? "正在测量，仍可断开" : "测试所选节点与协议") {
+                Task { await model.command("test_node", values:["name":testNode, "protocol":testProtocol]) }
+            }.disabled(model.measuring || !nodes.contains(testNode) || !protocols.contains(testProtocol))
+            Text("测量不修改策略；活动连接的实际路径在连接详情中显示。")
             Text(model.probe)
             if let measurements = model.snapshot["url_test"] as? [String: Any] {
                 Text("按需测量有效期 \(measurements["interval_secs"] ?? 0) 秒，容差 \(measurements["tolerance_ms"] ?? 0) ms。仅影响新连接；空闲时不探测，已有连接保持原路径。")

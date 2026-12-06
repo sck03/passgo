@@ -1,4 +1,5 @@
 mod flows;
+mod opening;
 mod rules;
 use crate::{
     budget::Budget,
@@ -361,12 +362,19 @@ impl Server {
         // Business slots take over before DNS/dial. Keep the independent opening
         // pool available to STATUS/ATTACH even when all 64 business slots are full.
         drop(permit);
-        let socket = match n.kind {
-            Kind::Tcp => self.policy.tcp(&target).await.map(flows::Socket::Tcp),
-            Kind::Udp => self.policy.udp(&target).await.map(flows::Socket::Udp),
+        let opening = async {
+            match n.kind {
+                Kind::Tcp => self.policy.tcp(&target).await.map(flows::Socket::Tcp),
+                Kind::Udp => self.policy.udp(&target).await.map(flows::Socket::Udp),
+            }
         };
+        // A reset/EOF during DNS or dial owns cancellation, not an eventual
+        // failed OK write. Reliable business records before OK are invalid;
+        // early native datagrams remain isolated in the transport queue.
+        let socket = opening::run(&mut request.stream, opening).await;
         let socket = match socket {
             Ok(s) => s,
+            Err(Error::Cancelled) => return,
             Err(e) => {
                 self.reject(&request, session::reason(&e)).await;
                 return;

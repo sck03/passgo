@@ -29,6 +29,7 @@ jobs:
       - run: node scripts/test_luci.js
       - run: cargo check --locked -p passgo-control --no-default-features
       - run: python -B scripts/test_network_supervisor.py
+      - run: python -B scripts/test_openwrt_startup.py
       - run: python -B scripts/test_network_acceptance.py
       - name: Validate workspace cleanup guards
         if: runner.os == 'Windows'

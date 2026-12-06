@@ -123,6 +123,19 @@ impl ClientTls {
     }
 }
 impl ClientConnection {
+    /// Inspect established transport state without sending traffic.
+    pub async fn is_closed(&self) -> bool {
+        match &self.inner {
+            ClientInner::H2(sender) => {
+                let mut sender = sender.lock().await;
+                matches!(
+                    futures_util::poll!(std::future::poll_fn(|cx| sender.poll_ready(cx))),
+                    std::task::Poll::Ready(Err(_))
+                )
+            }
+            ClientInner::H3 { conn, .. } => conn.close_reason().is_some(),
+        }
+    }
     /// Current payload space for a request datagram, including the conservative
     /// request-ID allowance used by Stream. Both H3 and QUIC must allow it.
     pub async fn native_limit(&self) -> usize {

@@ -162,7 +162,11 @@ impl Policy {
         Ok(all)
     }
     pub async fn tcp(self: &Arc<Self>, target: &Target) -> Result<EgressTcp> {
-        for addr in self.resolve(target).await? {
+        let deadline = tokio::time::Instant::now() + crate::dial::OPEN_TIMEOUT;
+        let addresses = tokio::time::timeout_at(deadline, self.resolve(target))
+            .await
+            .map_err(|_| Reject::Timeout)??;
+        crate::dial::connect(addresses, deadline, 2, |addr| async move {
             self.check(addr.ip())?;
             let socket = if addr.is_ipv6() {
                 tokio::net::TcpSocket::new_v6()?
@@ -182,8 +186,9 @@ impl Policy {
                     peer: addr,
                 });
             }
-        }
-        Err(Reject::Dial.into())
+            Err(Reject::Dial.into())
+        })
+        .await
     }
     pub async fn udp(self: &Arc<Self>, target: &Target) -> Result<EgressUdp> {
         for addr in self.resolve(target).await? {

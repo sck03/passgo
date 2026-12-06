@@ -1,0 +1,153 @@
+//! Small, time-bounded reuse without keepalive traffic.
+use super::*;
+
+pub(in crate::client) struct Warm {
+    connection: Arc<ClientConnection>,
+    expires: tokio::time::Instant,
+    cancel: CancellationToken,
+}
+impl Drop for Warm {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Client {
+    pub(in crate::client) async fn clear_connections(&self) {
+        let mut warm = self.warm.lock().await;
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+        warm.clear();
+        self.pool.lock().await.clear();
+    }
+    pub(super) async fn retain_connection(
+        &self,
+        key: &str,
+        connection: &Arc<ClientConnection>,
+        epoch: u64,
+    ) {
+        let mut warm = self.warm.lock().await;
+        if self.pool_epoch.load(Ordering::Acquire) != epoch {
+            return;
+        }
+        if warm.len() >= 4
+            && !warm.contains_key(key)
+            && let Some(oldest) = warm
+                .iter()
+                .min_by_key(|(_, e)| e.expires)
+                .map(|(k, _)| k.clone())
+        {
+            warm.remove(&oldest);
+        }
+        let expires = tokio::time::Instant::now() + Duration::from_secs(2);
+        let cancel = CancellationToken::new();
+        warm.insert(
+            key.into(),
+            Warm {
+                connection: connection.clone(),
+                expires,
+                cancel: cancel.clone(),
+            },
+        );
+        let weak = Arc::downgrade(&self.warm);
+        let key = key.to_owned();
+        let identity = Arc::downgrade(connection);
+        tokio::spawn(async move {
+            tokio::select! { biased;
+                _ = cancel.cancelled() => {},
+                _ = tokio::time::sleep_until(expires) => {
+                    if let Some(warm) = weak.upgrade() {
+                        let mut warm = warm.lock().await;
+                        if warm.get(&key).is_some_and(|entry| entry.expires == expires && identity.ptr_eq(&Arc::downgrade(&entry.connection))) {
+                            warm.remove(&key);
+                        }
+                    }
+                },
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use passgo_transport::{Gateway, Identity};
+
+    #[tokio::test]
+    async fn reuse_is_bounded_expires_and_clears_on_stop_or_network_change() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("cert");
+        let pem = cert.cert.pem();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listen");
+        let address = listener.local_addr().expect("address");
+        let tls = passgo_transport::tls::server(
+            pem.as_bytes(),
+            cert.signing_key.serialize_pem().as_bytes(),
+            b"h2",
+        )
+        .expect("tls");
+        let (incoming, _requests) = tokio::sync::mpsc::channel(1);
+        let stop = CancellationToken::new();
+        let serving = tokio::spawn(passgo_transport::serve_h2(
+            listener,
+            tls,
+            Gateway {
+                authenticate: Arc::new(|_| {
+                    Some(Identity {
+                        id: "retention".into(),
+                        cancel: CancellationToken::new(),
+                    })
+                }),
+                capabilities: Arc::new(|_| bytes::Bytes::new()),
+                incoming,
+                path: "/passgo".into(),
+            },
+            stop.clone(),
+        ));
+        let connection =
+            ClientConnection::connect(address, "localhost", Some(pem.as_bytes()), Carrier::H2)
+                .await
+                .expect("connect");
+        assert!(!connection.is_closed().await);
+        let config: ClientConfig = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TOKEN'").expect("config");
+        let client =
+            Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).expect("client");
+        for n in 0..5 {
+            client
+                .retain_connection(&n.to_string(), &connection, 0)
+                .await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        {
+            let warm = client.warm.lock().await;
+            assert_eq!(warm.len(), 4);
+            assert!(!warm.contains_key("0"));
+        }
+        client.network_changed().await.expect("network");
+        assert!(client.warm.lock().await.is_empty());
+        // A dial that began before invalidation cannot repopulate the cache.
+        client.retain_connection("late", &connection, 0).await;
+        assert!(client.warm.lock().await.is_empty());
+        client.retain_connection("stopped", &connection, 1).await;
+        let snapshot = client.snapshot();
+        let response = client
+            .command(Command::Stop {
+                expected_instance: snapshot.instance,
+                expected_generation: snapshot.generation,
+            })
+            .await;
+        assert!(response.error.is_none());
+        assert!(client.warm.lock().await.is_empty());
+        // Only the cache owns this connection; expiration must free it even
+        // when there is no next request to prune the pool.
+        let weak = Arc::downgrade(&connection);
+        client.retain_connection("expires", &connection, 2).await;
+        drop(connection);
+        assert!(weak.upgrade().is_some());
+        tokio::time::sleep(Duration::from_millis(2100)).await;
+        assert!(client.warm.lock().await.is_empty());
+        assert!(weak.upgrade().is_none());
+        stop.cancel();
+        serving.abort();
+    }
+}

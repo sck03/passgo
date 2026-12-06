@@ -6,6 +6,8 @@ import NetworkExtension
     @Published var status = "未连接"
     @Published var error = ""
     @Published var busy = false
+    @Published var measuring = false
+    private var reading = false
     @Published var probe = "未测量"
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -35,11 +37,13 @@ import NetworkExtension
         case .connected: status = snapshot.isEmpty ? "VPN 已连接，核心状态待确认" : "运行中"
         case .connecting, .reasserting: status = "正在连接"
         case .disconnecting: status = "正在断开"
-        default: status = "已断开"; snapshot = [:]
+        default: status = "已断开"; snapshot = [:]; probe = "未测量"
         }
     }
     func toggle() async {
-        guard !busy, let manager else { return }
+        guard let manager else { return }
+        if active { manager.connection.stopVPNTunnel(); return }
+        guard !busy else { return }
         busy = true; defer { busy = false }
         do {
             if active { manager.connection.stopVPNTunnel() }
@@ -54,12 +58,15 @@ import NetworkExtension
     }
     func command(_ type: String, values: [String: Any] = [:]) async {
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
-        let mutation = type != "snapshot"
-        guard !busy || !mutation else { return }
-        if mutation && snapshot.isEmpty { error = "核心状态未知，请先刷新"; return }
-        if mutation { busy = true }
-        defer { if mutation { busy = false } }
+        let measurement = type == "test_node"
+        let read = ["snapshot", "watch", "health"].contains(type)
+        let mutation = !measurement && !read
+        guard !(mutation && busy), !(measurement && measuring), !(read && reading) else { return }
+        if !read && snapshot.isEmpty { error = "核心状态未知，请先刷新"; return }
+        if mutation { busy = true }; if measurement { measuring = true }; if read { reading = true }
+        defer { if mutation { busy = false }; if measurement { measuring = false }; if read { reading = false } }
         let revision = connectionRevision
+        let observedSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
         do {
             var command = values; command["type"] = type
             if type != "snapshot" { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
@@ -68,21 +75,29 @@ import NetworkExtension
             guard connected, revision == connectionRevision else { return }
             guard let response, let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
             if let message = object["error"] as? String { throw ProfileStore.failure(message) }
-            if let measured = object["probe"] as? [String: Any] { probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "")：\(measured["delay_ms"] ?? 0) ms" }
+
             let next = object["snapshot"] as? [String: Any] ?? [:]
             let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value ?? 0
             let previousSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
+            guard next["instance"] as? String != snapshot["instance"] as? String || nextSequence >= previousSequence else { return }
             if next["instance"] as? String != snapshot["instance"] as? String ||
-                nextSequence >= previousSequence {
-                snapshot = next
-                status = next.isEmpty ? "核心状态未知" : "运行中"
+                next["generation"] as? NSNumber != snapshot["generation"] as? NSNumber ||
+                next["network_generation"] as? NSNumber != snapshot["network_generation"] as? NSNumber {
+                probe = "未测量（配置或网络已变化）"
+            }
+            snapshot = next
+            status = next.isEmpty ? "核心状态未知" : "运行中"
+            if let measured = object["probe"] as? [String: Any] {
+                probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "") / \(measured["carrier"] ?? "")：\(measured["delay_ms"] ?? 0) ms（HTTP 响应）"
             }
             if type != "snapshot" { error = "" }
         } catch {
             guard connected, revision == connectionRevision else { return }
             self.error = error.localizedDescription
-            snapshot = [:]; status = "VPN 已连接，核心状态未知"
-            if mutation {
+            if ((snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0) <= observedSequence {
+                snapshot = [:]; status = "VPN 已连接，核心状态未知"; probe = "未测量"
+            }
+            if !read {
                 // Read-only reconciliation after a missing reply or a stale precondition.
                 await command("snapshot")
             }

@@ -29,7 +29,7 @@ impl Client {
         let old = std::mem::replace(&mut next.network_cancel, CancellationToken::new());
         next.url_tests = Default::default();
         self.tls_configs.lock().await.clear();
-        self.pool.lock().await.clear();
+        self.clear_connections().await;
         self.clear_health().await;
         *self.dns_cache.lock().expect("DNS cache") = Default::default();
         *self.state.write().expect("state lock") = next;
@@ -393,7 +393,7 @@ impl Client {
             }
         }
         if clear_pool {
-            self.pool.lock().await.clear();
+            self.clear_connections().await;
         }
         self.clear_health().await;
         next.generation = generation;
