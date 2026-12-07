@@ -47,7 +47,7 @@ function profileRequest(action) {
     });
 }
 function checked(result) {
-    if (result.ok === false || result.error) throw new Error(result.code || result.error);
+    if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.code || result.error));error.field=result.error_field;error.outcome=result.outcome;throw error; }
     return result;
 }
 return baseclass.extend({

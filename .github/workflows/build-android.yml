@@ -50,6 +50,7 @@ jobs:
             adb install -r apps/android/app/build/outputs/apk/debug/app-x86_64-debug.apk
             adb shell appops set org.passgo.app ACTIVATE_VPN allow
             gradle --no-daemon -p apps/android connectedDebugAndroidTest
+            python3 scripts/test_android_draft_restart.py
       - uses: actions/upload-artifact@v4
         with:
           name: android-debug-apks

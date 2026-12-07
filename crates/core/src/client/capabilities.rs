@@ -33,12 +33,30 @@ impl Client {
         conn: &ClientConnection,
         caps: &Capabilities,
     ) {
-        let native = caps.udp && conn.native_limit().await > 256;
+        let payload = crate::session::native_payload(conn.native_limit().await);
+        let common = caps
+            .protocols
+            .iter()
+            .any(|p| state.config.protocols.contains(p));
+        let udp = caps.udp && common;
+        let native = udp && payload != 0;
         let view = PathView {
             node: node.name.clone(),
             carrier: format!("{:?}", conn.carrier).to_ascii_lowercase(),
             node_family: if conn.peer.is_ipv4() { "ipv4" } else { "ipv6" }.into(),
             native_udp: Some(native),
+            native_payload: udp.then_some(payload),
+            reliable_payload: udp.then_some(crate::session::STREAM_PACKET),
+            udp_reason: if !common {
+                "NO_COMMON_PROTOCOL"
+            } else if !caps.udp {
+                "PEER_UDP_DISABLED"
+            } else if payload == 0 {
+                "NO_NATIVE_DATAGRAM_PATH"
+            } else {
+                "PATH_MTU_AND_ENVELOPE_LIMIT"
+            }
+            .into(),
             folio_repair: Some(
                 native && caps.protocols.contains(&Protocol::Folio) && caps.folio_repair,
             ),
@@ -115,6 +133,9 @@ impl Observation {
         if age >= Duration::from_secs(5) {
             view.reason = "STALE_CAPABILITIES".into();
             view.native_udp = None;
+            view.native_payload = None;
+            view.reliable_payload = None;
+            view.udp_reason = "STALE_CAPABILITIES".into();
             view.folio_repair = None;
             view.anchor_resume = None;
             view.protocols.clear();
@@ -134,6 +155,8 @@ mod tests {
             at,
             view: PathView {
                 native_udp: Some(true),
+                native_payload: Some(1000),
+                reliable_payload: Some(16000),
                 folio_repair: Some(true),
                 anchor_resume: Some(true),
                 protocols: vec!["anchor".into()],
@@ -155,6 +178,8 @@ mod tests {
                 && stale.anchor_resume.is_none()
         );
         assert!(stale.protocols.is_empty());
+        assert!(stale.native_payload.is_none() && stale.reliable_payload.is_none());
+        assert_eq!(stale.udp_reason, "STALE_CAPABILITIES");
         assert_eq!(observation.snapshot(at).protocols, vec!["anchor"]);
     }
 }

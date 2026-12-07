@@ -15,7 +15,7 @@ internal object Diagnostics {
     fun resources(state: JSONObject?): String = state?.optJSONObject("resources")?.let {
         "业务 ${it.optInt("flows_used")}/${it.optInt("flows_limit")}（含建连），测速 ${it.optInt("measurements_used")}/${it.optInt("measurements_limit")}，配置操作 ${it.optInt("commands_used")}/${it.optInt("commands_limit")}" +
         "\n" + it.optString("limits", "") + "\n本机 UDP 入口丢弃：" + (it.optJSONObject("udp_ingress")?.let { d ->
-            "${d.optLong("packets")} 包 / ${d.optLong("bytes")} B；队列满 ${d.optLong("queue_full")}，队列关闭 ${d.optLong("queue_closed")}，关联上限 ${d.optLong("flow_limit")}，DNS 名额 ${d.optLong("dns_limit")}" } ?: "未知")
+            "${d.optLong("packets")} 包 / ${d.optLong("bytes")} B；队列满 ${d.optLong("queue_full")}，队列关闭 ${d.optLong("queue_closed")}，关联上限 ${d.optLong("flow_limit")}，DNS 名额 ${d.optLong("dns_limit")}；包入口拒绝 ${d.optJSONObject("packet_rejections") ?: "无"}" } ?: "未知")
     } ?: "未知"
     fun nodes(state: JSONObject?): List<String> {
         val nodes = state?.optJSONArray("nodes") ?: return emptyList()
@@ -53,7 +53,7 @@ internal object Diagnostics {
         return (0 until paths.length()).joinToString("\n") { i ->
             val p = paths.getJSONObject(i)
             val age = if (p.isNull("verified_seconds_ago")) "尚未测量" else "${p.optLong("verified_seconds_ago")} 秒前"
-            "${p.optString("node")} / ${p.optString("carrier")}：对端协议 ${p.optJSONArray("protocols") ?: "未知"}；原生 UDP ${capability(p, "native_udp")}，修复 ${capability(p, "folio_repair")}，续接 ${capability(p, "anchor_resume")}；$age · ${p.optString("reason") }"
+            "${p.optString("node")} / ${p.optString("carrier")}：对端协议 ${p.optJSONArray("protocols") ?: "未知"}；原生 UDP ${capability(p, "native_udp")}，修复 ${capability(p, "folio_repair")}，续接 ${capability(p, "anchor_resume")}；$age · ${p.optString("reason") }\n原生载荷上限 ${p.opt("native_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B；可靠载包本地上限 ${p.opt("reliable_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B（关联以协商值为准）；${p.optString("udp_reason")}"
         }.ifEmpty { "尚未测量" }
     }
     fun cooldowns(state: JSONObject?): String {

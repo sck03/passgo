@@ -24,6 +24,7 @@ const NEXT: usize = 3005;
 const PAGE: usize = 3006;
 const HISTORY: usize = 3007;
 const BACKUP: usize = 3008;
+const VERIFY: usize = 3009;
 pub(super) const HISTORY_DONE: u32 = WM_APP + 37;
 
 struct Editor {
@@ -39,6 +40,7 @@ struct Editor {
     pending: bool,
     output: Option<PathBuf>,
     saved: Option<PathBuf>,
+    verify_path: Option<PathBuf>,
     staged: Option<Action>,
 }
 
@@ -153,7 +155,18 @@ impl Editor {
     }
     fn request(&mut self, action: Action) {
         self.pending = true;
-        let path = self.path.clone();
+        if let Action::Save {
+            output: Some(output),
+            ..
+        } = &action
+        {
+            self.verify_path = Some(PathBuf::from(output));
+        }
+        let path = if matches!(action, Action::Verify { .. }) {
+            self.verify_path.as_ref().unwrap_or(&self.path).clone()
+        } else {
+            self.path.clone()
+        };
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let _ = tx.send(exchange(path, action));
@@ -250,12 +263,51 @@ impl Editor {
             place(NEXT, width - 110, height - 82, 90, 28);
             SetWindowTextW(
                 GetDlgItem(h, PAGE as i32),
-                wide(&format!("第 {} / {} 页", self.page + 1, pages)).as_ptr(),
+                wide(&format!(
+                    "第 {} / {} 页 · 本组 {}–{} / {} 项",
+                    self.page + 1,
+                    pages,
+                    if count == 0 {
+                        0
+                    } else {
+                        self.page * capacity + 1
+                    },
+                    ((self.page + 1) * capacity).min(count),
+                    count
+                ))
+                .as_ptr(),
             );
             EnableWindow(GetDlgItem(h, PREV as i32), i32::from(self.page > 0));
             EnableWindow(GetDlgItem(h, NEXT as i32), i32::from(self.page + 1 < pages));
             place(SAVE, 20, height - 44, 190, 30);
+            place(VERIFY, 220, height - 44, 110, 30);
             place(CANCEL, width - 110, height - 44, 90, 30);
+        }
+    }
+    unsafe fn focus_field(&mut self, h: HWND, key: &str) {
+        unsafe {
+            let Some(view) = &self.view else { return };
+            let Some(index) = view.fields.iter().position(|f| f.key == key) else {
+                return;
+            };
+            let group = view.fields[index].group.clone();
+            self.group = self.groups.iter().position(|g| g == &group).unwrap_or(0);
+            let position = view.fields[..index]
+                .iter()
+                .filter(|f| f.group == group)
+                .count();
+            let multiline = view
+                .fields
+                .iter()
+                .any(|f| f.group == group && f.key.contains("real_ip_"));
+            let mut rect: RECT = std::mem::zeroed();
+            GetClientRect(h, &mut rect);
+            let height = rect.bottom * 96 / GetDpiForWindow(h) as i32;
+            let capacity = ((height - 202) / if multiline { 92 } else { 46 }).max(1) as usize;
+            self.page = position / capacity;
+            SendMessageW(GetDlgItem(h, GROUP as i32), CB_SETCURSEL, self.group, 0);
+            self.layout(h);
+            SetFocus(GetDlgItem(h, (FIELD + index) as i32));
         }
     }
     unsafe fn populate(&mut self, h: HWND, view: View) {
@@ -366,6 +418,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                 app.add(h, PAGE, "STATIC", "", 0);
                 app.add(h, HISTORY, "BUTTON", "历史恢复…", WS_TABSTOP);
                 app.add(h, BACKUP, "BUTTON", "导出备份…", WS_TABSTOP);
+                app.add(h, VERIFY, "BUTTON", "只读核对", WS_TABSTOP);
                 EnableWindow(GetDlgItem(h, SAVE as i32), 0);
                 SetTimer(h, 1, 100, None);
                 app.request(Action::Inspect {});
@@ -378,7 +431,13 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             }
             WM_COMMAND => {
                 let id = w & 0xffff;
-                if (id == HISTORY || id == BACKUP) && !app.pending {
+                if id == VERIFY && !app.pending {
+                    if let Some(view) = &app.view {
+                        let revision = view.revision.clone();
+                        app.request(Action::Verify { revision });
+                        SetTimer(h, 1, 100, None);
+                    }
+                } else if (id == HISTORY || id == BACKUP) && !app.pending {
                     app.pending = true;
                     EnableWindow(h, 0);
                     if id == BACKUP {
@@ -508,6 +567,17 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                     }
                     match result {
                         Ok(Response {
+                            explanation: Some(value),
+                            error: None,
+                            ..
+                        }) if value["verification"] == true => {
+                            SetWindowTextW(
+                                GetDlgItem(h, STATUS as i32),
+                                wide(value["note"].as_str().unwrap_or("核对未完成；草稿保留"))
+                                    .as_ptr(),
+                            );
+                        }
+                        Ok(Response {
                             explanation: Some(preview),
                             error: None,
                             version: 1,
@@ -551,7 +621,19 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                                 }),
                                 changes
                             );
-                            if MessageBoxW(
+                            if preview["valid"] == false {
+                                app.staged = None;
+                                app.output = None;
+                                MessageBoxW(
+                                    h,
+                                    wide(&text).as_ptr(),
+                                    wide("校验失败 · 未提交").as_ptr(),
+                                    MB_OK | MB_ICONWARNING,
+                                );
+                                if let Some(key) = preview["error_field"].as_str() {
+                                    app.focus_field(h, key);
+                                }
+                            } else if MessageBoxW(
                                 h,
                                 wide(&text).as_ptr(),
                                 wide("确认配置变更").as_ptr(),
@@ -587,15 +669,26 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                             app.staged = None;
                             app.output = None;
                             let error = match response {
-                                Ok(r) => r.error.unwrap_or_else(|| "VERSION".into()),
+                                Ok(r) => {
+                                    if let Some(key) = r.error_field.as_deref() {
+                                        app.focus_field(h, key);
+                                    }
+                                    format!(
+                                        "{}：{}",
+                                        if r.outcome == "not_committed" {
+                                            "未提交"
+                                        } else {
+                                            "结果未知待核对"
+                                        },
+                                        r.error.unwrap_or_else(|| "VERSION".into())
+                                    )
+                                }
                                 Err(e) => e,
                             };
                             SetWindowTextW(
                                 GetDlgItem(h, STATUS as i32),
-                                wide(&format!(
-                                    "配置操作：{error}。版本冲突或结果未确认时，请关闭并重新读取。"
-                                ))
-                                .as_ptr(),
+                                wide(&format!("配置操作：{error}。草稿保留；可使用只读核对。"))
+                                    .as_ptr(),
                             );
                         }
                     }
@@ -658,6 +751,7 @@ pub(super) unsafe fn show(owner: HWND, path: PathBuf) -> Option<PathBuf> {
             pending: false,
             output: None,
             saved: None,
+            verify_path: None,
             staged: None,
         });
         let dpi = GetDpiForWindow(owner) as i32;

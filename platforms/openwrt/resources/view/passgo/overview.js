@@ -12,6 +12,8 @@ return view.extend({
             var rows=[
                 ['核心状态', value.core ? (c.running ? '运行中' : '已停止') : '状态未知'], ['网关接管', g.phase || '状态未知'],
                 ['最近核心确认', lastConfirmed],
+                ['保存 / 应用 / 接管', (g.configured?'本地已保存':'本地未保存')+' / 核心代数 '+(c.generation||'未确认')+' / '+(g.phase||'未确认')],
+                ['包入口拒绝分类', JSON.stringify(c.resources && c.resources.udp_ingress && c.resources.udp_ingress.packet_rejections || {})],
                 ['待确认时间', g.pending ? g.pending + ' 秒，超时恢复上次确认配置' : '无待确认变更'],
                 ['核心配置 / 凭据', (g.configured ? '已导入' : '未导入') + ' / ' + (g.credentials ? '已保存' : '未保存')],
                 ['出站模式', c.outbound_mode], ['节点 / 协议策略', (c.node_strategy || '—') + ' / ' + (c.protocol_strategy || '—')],

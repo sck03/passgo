@@ -125,6 +125,8 @@ impl FlowGuard {
             .expect("flows lock")
             .get_mut(&self.id)
         {
+            record.view.negotiated_payload =
+                (link.n.kind == Kind::Udp).then_some(link.n.max_packet);
             record.datagrams =
                 (link.stream.carrier == Carrier::H3).then(|| link.stream.datagram_counters.clone());
         }

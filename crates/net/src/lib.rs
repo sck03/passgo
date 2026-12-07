@@ -1,4 +1,5 @@
 //! Bounded IP-packet ingress; route, DNS and protocol decisions remain in passgo-core.
+mod control;
 mod packet;
 mod udp;
 use bytes::Bytes;
@@ -61,10 +62,22 @@ impl PacketRunner {
         let (mut stack_tx, mut stack_rx) = stack.split();
         let mut tasks = tokio::task::JoinSet::<io::Result<()>>::new();
         tasks.spawn(runner.ok_or(io::ErrorKind::Unsupported)?);
+        let feedback = self.output.clone();
+        let ingress = client.clone();
         tasks.spawn(async move {
-            while let Some(p) = self.input.recv().await {
-                if packet::valid(&p, mtu) {
-                    stack_tx.send(p).await?;
+            let mut limiter = control::Limiter::default();
+            while let Some(mut p) = self.input.recv().await {
+                match packet::prepare(&mut p, mtu) {
+                    Ok(()) => stack_tx.send(p).await?,
+                    Err(reason) => {
+                        ingress.record_ingress_drop(reason, p.len());
+                        if matches!(reason, passgo_core::client::IngressDrop::PacketMtu)
+                            && limiter.admit()
+                            && let Some(reply) = control::too_big(&p, mtu)
+                        {
+                            ingress.enqueue_ingress(&feedback, reply.len(), reply);
+                        }
+                    }
                 }
             }
             Ok(())
@@ -87,7 +100,7 @@ impl PacketRunner {
                 tokio::select! {
                     Some(_) = flows.join_next(), if !flows.is_empty() => {},
                     connection = listener.next() => {
-                        let Some((stream, _source, target)) = connection else { return Ok(()) };
+                        let Some((stream, source, target)) = connection else { return Ok(()) };
                         let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
                         let client = c.clone();
                         flows.spawn(async move {
@@ -95,7 +108,7 @@ impl PacketRunner {
                             if hijack_dns && target.port() == 53 {
                                 let _ = tokio::time::timeout(Duration::from_secs(30), dns_stream(stream, client)).await;
                             } else if let Ok(target) = Target::new(target.ip().to_string(), target.port())
-                                && let Ok(flow) = client.open_tcp(target, FlowOptions::tcp()).await {
+                                && let Ok(flow) = client.open_tcp(target, FlowOptions::tcp().metadata(passgo_core::route::FlowMetadata::ingress("tun", source))).await {
                                 let _ = flow.forward_io(Box::new(stream)).await;
                             }
                         });
@@ -107,6 +120,7 @@ impl PacketRunner {
             udp.ok_or(io::ErrorKind::Unsupported)?,
             client,
             hijack_dns,
+            mtu,
         ));
         let result = tokio::select! {_=cancel.cancelled()=>Ok(()),done=tasks.join_next()=>match done{Some(Ok(r))=>r,Some(Err(e))=>Err(io::Error::other(e)),None=>Ok(())}};
         tasks.abort_all();

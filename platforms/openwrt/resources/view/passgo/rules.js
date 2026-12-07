@@ -65,7 +65,7 @@ return view.extend({
                         button('删除',function(){if(!window.confirm('删除第 '+(item.index+1)+' 条规则？'))return;return call({type:'remove_rule',kind:kind,revision:page.revision,index:item.index}).then(function(){return load();});})
                     ]));
                 });
-                if(page)content.push(E('div',{},[button('上一页',function(){return load(Math.max(0,page.offset-32));},page.offset===0),' 共 '+page.total+' 条 ',button('下一页',function(){return load(page.offset+32);},page.offset+32>=page.total)]));
+                if(page)content.push(E('div',{},[button('上一页',function(){return load(Math.max(0,page.offset-32));},page.offset===0),' 当前 '+(page.total?page.offset+1:0)+'–'+(page.offset+page.items.length)+' / '+page.total+' 条'+(page.offset+page.items.length<page.total?'（后续见下一页）':'（已到末页）'),button('下一页',function(){return load(page.offset+32);},page.offset+32>=page.total)]));
             } else {
                 content.push(E('h3',{},'条件树'));
                 draft.rows.forEach(function(row){var selected=JSON.stringify(row.path)===JSON.stringify(draft.selection);content.push(E('div',{style:'margin-left:'+(row.depth*16)+'px'},button((selected?'● ':'○ ')+row.label,function(){return edit(null,row.path);})));});

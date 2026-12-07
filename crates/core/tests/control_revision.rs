@@ -80,4 +80,17 @@ fn managed_configuration_rejects_system_dns_bootstrap_on_all_node_families() {
     config.nodes[0].host = "node.example.invalid".into();
     config.validate_runtime(false).unwrap();
     assert!(config.validate_runtime(true).is_err());
+    config.nodes[0].bootstrap_resolver = Some("192.0.2.53:53".parse().unwrap());
+    config.validate_runtime(true).unwrap();
+    config.validate().unwrap();
+    for peer in [
+        "198.18.0.1:53",
+        "[fd00:7061:7373::5]:53",
+        "0.0.0.0:53",
+        "224.0.0.1:53",
+        "192.0.2.53:0",
+    ] {
+        config.nodes[0].bootstrap_resolver = Some(peer.parse().unwrap());
+        assert!(config.validate().is_err());
+    }
 }

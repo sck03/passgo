@@ -18,12 +18,16 @@ pub(super) fn describe(s: &Snapshot) -> String {
         r.udp_ingress.flow_limit,
         r.udp_ingress.dns_limit
     );
+    let resources = format!(
+        "{resources}\n包入口拒绝分类：{:?}",
+        r.udp_ingress.packet_rejections
+    );
     let paths = s
         .paths
         .iter()
         .map(|p| {
             format!(
-                "{} / {}：{} · 对端协议 [{}] · 原生 UDP {} · 修复 {} · 续接 {} · {}",
+                "{} / {}：{} · 对端协议 [{}] · 原生 UDP {} · 修复 {} · 续接 {} · {}\n原生载荷上限 {:?} B；可靠载包本地上限 {:?} B（关联以协商值为准）；{}",
                 p.node,
                 p.carrier,
                 p.reason,
@@ -35,7 +39,8 @@ pub(super) fn describe(s: &Snapshot) -> String {
                 p.anchor_resume
                     .map_or("未验证", |v| if v { "支持" } else { "不支持" }),
                 p.verified_seconds_ago
-                    .map_or_else(|| "尚未测量".into(), |age| format!("{age} 秒前"))
+                    .map_or_else(|| "尚未测量".into(), |age| format!("{age} 秒前")),
+                p.native_payload, p.reliable_payload, p.udp_reason
             )
         })
         .collect::<Vec<_>>()
@@ -110,6 +115,15 @@ pub(super) fn describe(s: &Snapshot) -> String {
     );
     let paths =
         format!("{paths}\n\n选择器（按业务作用域统计，不表示节点整体不可用）：\n{cooldowns}");
+    let payloads = s
+        .flows
+        .iter()
+        .filter_map(|f| {
+            f.negotiated_payload
+                .map(|n| format!("#{} {}：实际协商载荷 {} B", f.id, f.mode, n))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let datagrams = s
         .flows
         .iter()
@@ -130,7 +144,7 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let paths = format!(
-        "{paths}\n\n{measurements}\nFakeIP：{fake}\n\n本路径数据报（提交不代表交付，未测链路丢包率）：\n{datagrams}"
+        "{paths}\n\n{measurements}\nFakeIP：{fake}\n\n本路径数据报（提交不代表交付，未测链路丢包率）：\n{payloads}\n{datagrams}"
     );
     let events = s
         .events

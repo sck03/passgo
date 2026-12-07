@@ -50,6 +50,7 @@ private struct DashboardView: View {
     var body: some View {
         Form {
             Text(model.status)
+            Text("本地文件：\((try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath:$0.path) } == true ? "已保存" : "未保存")；核心应用：\(model.snapshot["generation"] ?? "未确认")；系统 VPN 接管：\(model.connected ? "已确认" : "未确认")")
             Text("上传 " + String(describing: model.snapshot["application_upload_bytes"] ?? 0) + " B")
             Text("下载 " + String(describing: model.snapshot["application_download_bytes"] ?? 0) + " B")
             Text("应用速率 ↑ \((model.snapshot["application_upload_rate"] as? NSNumber)?.stringValue ?? "待采样") / ↓ \((model.snapshot["application_download_rate"] as? NSNumber)?.stringValue ?? "待采样") B/s")
@@ -142,6 +143,7 @@ private struct ToolsView: View {
             if let r = model.snapshot["resources"] as? [String: Any] {
                 Text(r["limits"] as? String ?? "")
                 if let d = r["udp_ingress"] as? [String: Any] {
+                    Text("包入口拒绝分类：\(String(describing: d["packet_rejections"] ?? "无"))")
                     Text("本机 UDP 入口丢弃 \(d["packets"] ?? 0) 包 / \(d["bytes"] ?? 0) B；队列满 \(d["queue_full"] ?? 0)，队列关闭 \(d["queue_closed"] ?? 0)，关联上限 \(d["flow_limit"] ?? 0)，DNS 名额 \(d["dns_limit"] ?? 0)")
                 }
                 Text("资源占用：业务 \(r["flows_used"] ?? 0)/\(r["flows_limit"] ?? 0)（含建连），测速 \(r["measurements_used"] ?? 0)/\(r["measurements_limit"] ?? 0)，配置操作 \(r["commands_used"] ?? 0)/\(r["commands_limit"] ?? 0)")
@@ -158,6 +160,7 @@ private struct ToolsView: View {
             ForEach((model.snapshot["paths"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
                 let path = (model.snapshot["paths"] as? [[String: Any]] ?? [])[index]
                 Text("\(path["node"] ?? "") / \(path["carrier"] ?? "")：\(path["reason"] ?? "未知")")
+                Text("原生载荷上限 \((path["native_payload"] as? Int).map(String.init) ?? "未知") B；可靠载包本地上限 \((path["reliable_payload"] as? Int).map(String.init) ?? "未知") B（未知/过期见原因，关联以协商值为准）；\(path["udp_reason"] ?? "未测量")")
                 Text("对端协议 \((path["protocols"] as? [String] ?? []).joined(separator: " / "))；原生 UDP \((path["native_udp"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，修复 \((path["folio_repair"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，续接 \((path["anchor_resume"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")")
             }
             ForEach((model.snapshot["cooldowns"] as? [[String: Any]] ?? []).indices, id: \.self) { index in

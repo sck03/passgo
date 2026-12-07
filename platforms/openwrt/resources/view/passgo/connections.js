@@ -19,7 +19,7 @@ return view.extend({
                     row.appendChild(E('td',{},pg.button('关闭连接 '+f.id,function(){return pg.mutate('close_flow',[String(f.id)],['id'],current).then(function(next){draw({core:next});});})));
                     rows.set(f.id,row);table.appendChild(row);
                 }
-                var d=f.datagrams, packets=d ? '提交 '+d.sent+' / 收包 '+d.received+' / 队列丢弃 '+d.queue_dropped+' / 应用丢弃 '+d.application_dropped : '无观测';
+                var d=f.datagrams, packets=d ? '提交 '+d.sent+' / 收包 '+d.received+' / 队列丢弃 '+d.queue_dropped+' / 应用丢弃 '+d.application_dropped : '无观测';packets+='；'+f.mode+' 协商载荷 '+(f.negotiated_payload==null?'不适用/未知':f.negotiated_payload+' B');
                 [f.id,f.node,f.protocol+' / '+f.carrier,f.node_family+' / '+f.target_family,f.application_upload_bytes+' / '+f.application_download_bytes,pg.selection(f.selection_reason,c.selection_reasons),packets].forEach(function(text,i){text=String(text);if(row.children[i].textContent!==text)row.children[i].textContent=text;});
             });
             rows.forEach(function(row,id){if(!alive.has(id)){row.remove();rows.delete(id);}});

@@ -41,7 +41,7 @@ use std::{
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 pub use udp::UdpTunnel;
-type Pool = HashMap<String, (Weak<ClientConnection>, Capabilities, Instant)>;
+type Pool = HashMap<String, (Weak<ClientConnection>, Capabilities, Instant, Instant)>;
 const FLOW_SLOTS: usize = 32;
 const PROBE_SLOTS: usize = 4;
 const CONTROL_SLOTS: usize = 16;
@@ -318,9 +318,12 @@ impl Client {
         let rule = if force_proxy {
             None
         } else {
-            config
-                .routing
-                .decide_flow(&config.rules, &target, options.kind)
+            config.routing.decide_flow_metadata(
+                &config.rules,
+                &target,
+                options.kind,
+                &options.metadata,
+            )
         };
         if let Some(rule) = rule {
             rule.requirements.apply(&mut options)?;
@@ -422,9 +425,12 @@ impl Client {
         let rule = if force_proxy {
             None
         } else {
-            config
-                .routing
-                .decide_flow(&config.rules, &target, options.kind)
+            config.routing.decide_flow_metadata(
+                &config.rules,
+                &target,
+                options.kind,
+                &options.metadata,
+            )
         };
         if let Some(rule) = rule {
             rule.requirements.apply(&mut options)?;

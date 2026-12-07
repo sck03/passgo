@@ -180,6 +180,7 @@ class MainActivity : ComponentActivity() {
                             Text(flow.optString("node")+" / "+flow.optString("protocol")+" / "+flow.optString("carrier"))
                             Text(flow.optString("node_family")+" → "+flow.optString("target_family"))
                             Text("选择依据："+Diagnostics.selection(flow.optString("selection_reason"),state?.optJSONObject("selection_reasons")))
+                            if(!flow.isNull("negotiated_payload")) Text("${flow.optString("mode")} 实际协商载荷上限 ${flow.optInt("negotiated_payload")} B")
                             Text(Diagnostics.datagrams(flow.optJSONObject("datagrams")))
                             TextButton(onClick = { send("close_flow", mapOf("flow_id" to flow.getLong("id"))) }, enabled = !pending,
                                 modifier = Modifier.semantics { contentDescription = "关闭 ${flow.optString("node")} 的 ${flow.optString("protocol")} 连接 ${flow.optLong("id")}" }) { Text("关闭连接") }

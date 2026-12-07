@@ -122,7 +122,8 @@ fn structured_preview_shares_validation_is_bounded_and_does_not_write() {
         ("dns.enabled", "false", view.revision.as_str()),
         ("dns.cache_capacity", "42", "stale"),
     ] {
-        assert!(preview(key, value, revision).error.is_some());
+        let reply = preview(key, value, revision);
+        assert!(reply.error.is_some() || reply.explanation.is_some_and(|v| v["valid"] == false));
     }
     assert_eq!(std::fs::read(&path).unwrap(), old);
 }
@@ -881,5 +882,132 @@ fn invalid_field_points_to_schema_key_without_echoing_input_or_mutating_file() {
         assert!(!error.contains("SECRET-INVALID-INPUT"));
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn node_impact_precedes_validation_and_outcomes_support_read_only_verification() {
+    let path = fixture();
+    let mut config = ClientConfig::load(&path).unwrap();
+    config.rules = toml::from_str::<ClientConfig>(&format!(
+        "{}\n[[rules]]\nname='reference'\naction='proxy'\nnode='one'\n",
+        std::fs::read_to_string(&path).unwrap()
+    ))
+    .unwrap()
+    .rules;
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let view = inspect(&path);
+    let original = std::fs::read(&path).unwrap();
+    let response = call(
+        &path,
+        Action::Preview {
+            revision: view.revision.clone(),
+            values: BTreeMap::from([("nodes.0.remove".into(), "true".into())]),
+            confirm_remove: vec![],
+        },
+    );
+    assert_eq!(response.outcome, "validation_failed");
+    let p = response.explanation.unwrap();
+    assert_eq!(p["valid"], false);
+    assert!(p["impact"].as_str().unwrap().contains("规则引用 1 条"));
+    let result = call(
+        &path,
+        Action::Save {
+            revision: view.revision.clone(),
+            values: BTreeMap::from([("tun.mtu".into(), "100".into())]),
+            confirm_remove: vec![],
+            output: None,
+        },
+    );
+    assert_eq!(result.outcome, "not_committed");
+    assert_eq!(result.error_field.as_deref(), Some("tun.mtu"));
+    assert_eq!(
+        call(
+            &path,
+            Action::Verify {
+                revision: view.revision
+            }
+        )
+        .explanation
+        .unwrap()["unchanged"],
+        true
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+#[test]
+fn private_drafts_are_bounded_revision_bound_expiring_and_never_apply() {
+    let path = fixture();
+    let view = inspect(&path);
+    let original = std::fs::read(&path).unwrap();
+    let changes = BTreeMap::from([("tun.mtu".into(), "invalid-but-recoverable".into())]);
+    let response = call(
+        &path,
+        Action::SaveDraft {
+            revision: view.revision.clone(),
+            values: changes.clone(),
+        },
+    );
+    assert_eq!(response.outcome, "draft_saved");
+    let read = call(&path, Action::ReadDraft {}).explanation.unwrap();
+    assert_eq!(read["values"]["tun.mtu"], "invalid-but-recoverable");
+    assert_eq!(read["stale"], false);
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let bad = call(
+        &path,
+        Action::SaveDraft {
+            revision: view.revision.clone(),
+            values: BTreeMap::from([("secret-token".into(), "never-persist".into())]),
+        },
+    );
+    assert!(bad.error.is_some());
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n# external edit",
+            String::from_utf8(original.clone()).unwrap()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&path, Action::ReadDraft {}).explanation.unwrap()["stale"],
+        true
+    );
+    let draft = path.with_file_name("client.toml.draft");
+    let mut value: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&draft).unwrap()).unwrap();
+    value["saved_at"] = 0.into();
+    std::fs::write(&draft, serde_json::to_vec(&value).unwrap()).unwrap();
+    let expired = call(&path, Action::ReadDraft {}).explanation.unwrap();
+    assert_eq!(expired["state"], "expired");
+    assert!(expired.get("values").is_none());
+    assert_eq!(call(&path, Action::ClearDraft {}).outcome, "draft_cleared");
+    assert!(!draft.exists());
+    let rule = passgo_control::profile::RuleDraft {
+        kind: passgo_control::profile::rules::Kind::Route,
+        index: None,
+        document: serde_json::json!({"name":"draft","action":"reject"}),
+        selection: vec![],
+    };
+    assert!(
+        call(
+            &path,
+            Action::SaveRuleDraft {
+                revision: view.revision,
+                rule,
+                values: BTreeMap::new()
+            }
+        )
+        .error
+        .is_none()
+    );
+    assert_eq!(
+        call(&path, Action::ReadRuleDraft {}).explanation.unwrap()["rule"]["document"]["name"],
+        "draft"
+    );
+    assert_eq!(
+        call(&path, Action::ReadDraft {}).explanation.unwrap()["state"],
+        "absent"
+    );
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

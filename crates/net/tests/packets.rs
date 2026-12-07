@@ -158,3 +158,29 @@ async fn tcp_packets_forward_without_duplicate_syn_dials() {
     task.await.unwrap().unwrap();
     server.abort();
 }
+
+#[tokio::test]
+async fn oversized_valid_packet_gets_local_feedback_and_count_without_opening_flow() {
+    let client = client();
+    let (mut port, runner) = packet_port();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(runner.run(client.clone(), 1280, false, cancel.clone()));
+    let mut packet = Vec::new();
+    PacketBuilder::ipv6([1; 16], [2; 16], 64)
+        .udp(1000, 2000)
+        .write(&mut packet, &[7; 1400])
+        .unwrap();
+    port.input.send(packet).await.unwrap();
+    let reply = receive(&mut port).await;
+    assert_eq!(reply[6], 58);
+    assert_eq!(reply[40], 2);
+    assert_eq!(&reply[44..48], &1280u32.to_be_bytes());
+    let snapshot = client.snapshot();
+    assert_eq!(snapshot.resources.flows_used, 0);
+    assert_eq!(
+        snapshot.resources.udp_ingress.packet_rejections["MTU_EXCEEDED"],
+        1
+    );
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}

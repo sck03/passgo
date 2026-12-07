@@ -17,6 +17,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collect
 import org.json.JSONObject
 import java.security.MessageDigest
 
@@ -36,6 +37,35 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     var removeSections by session.removeSections
     var staged by session.staged
     var preview by session.preview
+    var pendingDraft by session.pendingDraft
+    var draftStatus by session.draftStatus
+    var errorField by session.errorField
+    var reloading by remember { mutableStateOf(false) }
+    fun overlay(): Map<String, String> {
+        val fields = profile?.getJSONArray("fields") ?: return emptyMap()
+        return values.filter { (key, value) -> (0 until fields.length()).any { val f=fields.getJSONObject(it); f.getString("key")==key && f.getString("value")!=value } }
+    }
+    LaunchedEffect(Unit) {
+        snapshotFlow { Triple(profile?.optString("revision"), values.toMap(), busy) }.collect {
+            delay(600)
+            val revision = profile?.optString("revision")
+            val changed = overlay()
+            if (!busy && revision != null && changed.isNotEmpty()) {
+                try { ProfileApi.request(store, JSONObject().put("type","save_draft").put("revision",revision).put("values",JSONObject(changed))); draftStatus="私有草稿已保留 24 小时（最多 48 KiB），重启后须手动恢复" }
+                catch (e: Exception) { draftStatus="草稿未落盘：${e.message}" }
+            }
+        }
+    }
+    fun verify() {
+        if (busy) return
+        busy=true
+        scope.launch {
+            try { val current=ProfileApi.request(store,JSONObject().put("type","inspect")).getJSONObject("profile")
+                status=if(current.getString("revision")==profile?.optString("revision")) "只读核对：文件版本未改变，草稿保留" else "只读核对：文件版本已改变；草稿保留，请重新读取并核对差异，勿重复保存"
+            } catch(e: Exception) { status="只读核对失败：${e.message}" }
+            finally { busy=false }
+        }
+    }
     fun request(action: JSONObject) {
         if (busy || !enabled) return
         busy = true
@@ -45,9 +75,17 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                 profile = next; values.clear()
                 val fields = next.getJSONArray("fields")
                 for (i in 0 until fields.length()) { val f = fields.getJSONObject(i); values[f.getString("key")] = f.getString("value") }
-                status = if (action.getString("type") == "inspect") "读取完成。保存后下次连接生效。" else "配置已保存，下次连接生效。"
+                errorField=null
+                if(action.getString("type")=="inspect") {
+                    status="读取完成；本地文件已核对，核心应用与系统接管状态请在连接页查看"
+                    pendingDraft=ProfileApi.request(store,JSONObject().put("type","read_draft")).optJSONObject("explanation")?.takeIf { it.optString("state")=="available" }
+                } else {
+                    status="本地已保存；核心尚未应用；系统接管尚未确认。下次连接生效。"
+                    try { ProfileApi.request(store,JSONObject().put("type","clear_draft")); draftStatus="" } catch(_:Exception) { draftStatus="保存成功；旧草稿未清理，请手动丢弃" }
+                }
             } catch (e: Exception) {
-                status = "配置操作：${e.message ?: "未确认，请重新读取"}。版本冲突时请重新读取。"
+                errorField=(e as? ProfileFailure)?.field
+                status = "${e.message ?: "结果未知待核对"}。草稿保留，可只读核对。"
             } finally { busy = false }
         }
     }
@@ -62,7 +100,8 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         scope.launch {
             try {
                 preview = ProfileApi.request(store, JSONObject(action.toString()).put("type", "preview")).getJSONObject("explanation")
-                staged = action
+                errorField=preview?.optString("error_field")?.takeUnless { it == "null" || it.isEmpty() }
+                staged = if(preview?.optBoolean("valid",true)==true) action else null
             } catch (e: Exception) { status = "预览失败：${e.message ?: "请检查配置"}" }
             finally { busy = false }
         }
@@ -77,7 +116,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
             }
         }
     }
-    Button(onClick = { visible = true; request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) {
+    Button(onClick = { visible = true; if(profile == null) request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) {
         Text("节点、网络配置与私有 CA")
     }
     if (visible) Dialog(onDismissRequest = { if (!busy) visible = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
@@ -85,6 +124,10 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
             Column(Modifier.padding(16.dp)) {
                 Text("高级配置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
                 Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                Text(draftStatus, style=MaterialTheme.typography.bodySmall)
+                Text("字段 1–${profile?.getJSONArray("fields")?.length() ?: 0} / ${profile?.optInt("total") ?: 0}（完整分页已拼装）")
+                Row { TextButton(onClick={verify()},enabled=!busy){Text("只读核对")}
+                    TextButton(onClick={busy=true;scope.launch { try { ProfileApi.request(store,JSONObject().put("type","clear_draft"));pendingDraft=null;draftStatus="磁盘草稿已丢弃" } catch(e:Exception){status=e.message ?: "草稿清理失败"} finally{busy=false} }},enabled=!busy){Text("丢弃磁盘草稿")} }
                 if (!enabled) Text("请先断开。活动配置受核心文件锁保护。")
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val fields = profile?.getJSONArray("fields")
@@ -98,9 +141,9 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                             Switch(values[key] == "true", onCheckedChange = { values[key] = it.toString() }, enabled = enabled && !busy,
                                 modifier = Modifier.semantics { contentDescription = label })
                         } else OutlinedTextField(value = values[key] ?: "", onValueChange = { if (it.length <= 8192) values[key] = it },
-                            label = { Text(label) }, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(),
+                            label = { Text(label) }, isError=errorField==key, supportingText={if(errorField==key) Text("请按字段约束修正；配置未提交")}, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(),
                             singleLine = !key.contains("real_ip_"), maxLines = if (key.contains("real_ip_")) 5 else 1)
-                        if (key == "tun.enabled") Text(f.optString("hint"), style = MaterialTheme.typography.bodySmall)
+                        if (f.optString("hint").isNotEmpty()) Text(f.optString("hint"), style = MaterialTheme.typography.bodySmall)
                     }
                     item { Text("节点私有 CA", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
                     item { Text("证书仅供所选节点验证 TLS；不会安装到系统信任库。请先保存字段草稿，再导入证书。") }
@@ -127,7 +170,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                         }
                         if(sections.isEmpty()) save() else removeSections=sections
                     }, enabled = enabled && !busy && profile != null) { Text("保存") }
-                    TextButton(onClick = { request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) { Text("重新读取") }
+                    TextButton(onClick = { reloading=true }, enabled = enabled && !busy) { Text("重新读取") }
                     TextButton(onClick = { visible = false }, enabled = !busy) { Text("关闭") }
                 }
             }
@@ -139,8 +182,15 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         AlertDialog(onDismissRequest = { preview = null; staged = null }, title = { Text("确认配置变更") },
             text = { LazyColumn { item { Text("来源：当前本地配置 + 字段草稿\n" + p.getString("impact")) }
                 items(changes.length()) { i -> val c = changes.getJSONObject(i); Text("${c.getString("label")}：${c.getString("before")} → ${c.getString("after")}") } } },
-            confirmButton = { TextButton(onClick = { val action = staged; preview = null; staged = null; if (action != null) request(action) }, enabled = enabled && !busy) { Text("确认保存") } },
+            confirmButton = { TextButton(onClick = { val action = staged; preview = null; staged = null; if (action != null) request(action) }, enabled = enabled && !busy && p.optBoolean("valid",true)) { Text("确认保存") } },
             dismissButton = { TextButton(onClick = { preview = null; staged = null }) { Text("取消") } })
+    }
+    if(reloading) AlertDialog(onDismissRequest={reloading=false},title={Text("读取文件将替换表单草稿")},text={Text("磁盘草稿保留；只读核对不会替换表单。")},confirmButton={TextButton(onClick={reloading=false;request(JSONObject().put("type","inspect"))}){Text("重新读取")}},dismissButton={TextButton(onClick={reloading=false}){Text("取消")}})
+    pendingDraft?.let { draft ->
+        AlertDialog(onDismissRequest={pendingDraft=null},title={Text("发现进程退出前的私有草稿")},
+            text={Text(if(draft.optBoolean("stale")) "文件版本已改变。草稿仍保留，不能自动套用；请先核对已保存配置。" else "草稿不会自动提交或连接。是否恢复到表单继续编辑？")},
+            confirmButton={TextButton(onClick={ val overlay=draft.getJSONObject("values");overlay.keys().forEach { key-> if(values.containsKey(key)) values[key]=overlay.getString(key) };pendingDraft=null;status="已恢复草稿，尚未提交" },enabled=!draft.optBoolean("stale")){Text("恢复到表单")}},
+            dismissButton={TextButton(onClick={pendingDraft=null}){Text("暂不恢复")}})
     }
     certificate?.let { bytes ->
         val fingerprint = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
@@ -162,12 +212,15 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         dismissButton = { TextButton(onClick = { removing = "" }) { Text("取消") } })
 }
 
-/** Bounded in-memory drafts survive Activity recreation; nothing is written to SavedState or disk. */
+/** Activity state plus core-owned, bounded private draft recovery; certificates remain memory-only. */
 internal class NetworkEditorState : ViewModel() {
     val visible = mutableStateOf(false)
     val profile = mutableStateOf<JSONObject?>(null)
     val busy = mutableStateOf(false)
     val status = mutableStateOf("")
+    val draftStatus=mutableStateOf("")
+    val pendingDraft=mutableStateOf<JSONObject?>(null)
+    val errorField=mutableStateOf<String?>(null)
     val node = mutableStateOf("")
     val certificate = mutableStateOf<ByteArray?>(null)
     val removing = mutableStateOf("")

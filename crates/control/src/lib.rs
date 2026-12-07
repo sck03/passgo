@@ -10,7 +10,7 @@ pub use strategy::{
 };
 pub const VERSION: u16 = 2;
 /// Snapshot summary only. The measurement cache and individual results are independent.
-pub const URL_TEST_VIEW_LIMIT: usize = 20;
+pub const URL_TEST_VIEW_LIMIT: usize = 8;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FakeIpView {
     pub capacity: usize,
@@ -43,6 +43,8 @@ pub struct FlowView {
     pub selection_reason: String,
     #[serde(default)]
     pub datagrams: Option<DatagramView>,
+    #[serde(default)]
+    pub negotiated_payload: Option<usize>,
     pub id: u64,
     pub node: String,
     pub protocol: String,
@@ -81,6 +83,12 @@ pub struct PathView {
     pub carrier: String,
     pub node_family: String,
     pub native_udp: Option<bool>,
+    #[serde(default)]
+    pub native_payload: Option<usize>,
+    #[serde(default)]
+    pub reliable_payload: Option<usize>,
+    #[serde(default)]
+    pub udp_reason: String,
     pub folio_repair: Option<bool>,
     pub anchor_resume: Option<bool>,
     pub protocols: Vec<String>,
@@ -115,6 +123,8 @@ pub struct IngressView {
     pub queue_closed: u64,
     pub flow_limit: u64,
     pub dns_limit: u64,
+    #[serde(default)]
+    pub packet_rejections: std::collections::BTreeMap<String, u64>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ResourceView {

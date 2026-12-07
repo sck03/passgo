@@ -16,6 +16,11 @@ const FIELDS: &[&str] = &[
     "port_range",
     "network",
     "rule_set",
+    "source_ip_cidr",
+    "source_port",
+    "ingress",
+    "application",
+    "process",
     "all",
     "any",
     "not",
@@ -66,6 +71,12 @@ impl<'de> Visitor<'de> for Seed<'_> {
                 "port_range" => condition.port_range = map.next_value()?,
                 "network" => condition.network = map.next_value()?,
                 "rule_set" => condition.rule_set = map.next_value()?,
+                "source_ip_cidr" => condition.source_ip_cidr = map.next_value()?,
+                "source_port" => condition.source_port = map.next_value()?,
+                "ingress" => condition.ingress = map.next_value()?,
+                "application" => condition.application = map.next_value()?,
+                "process" => condition.process = map.next_value()?,
+
                 "all" | "any" => {
                     let children = map.next_value_seed(Children(Seed {
                         depth: self.depth + 1,

@@ -6,12 +6,19 @@ pub enum IngressDrop {
     QueueClosed,
     FlowLimit,
     DnsLimit,
+    PacketMalformed,
+    PacketChecksum,
+    PacketFragment,
+    PacketExtension,
+    PacketProtocol,
+    PacketMtu,
+    PacketControl,
 }
 #[derive(Default)]
 pub(super) struct Counters {
     packets: AtomicU64,
     bytes: AtomicU64,
-    reasons: [AtomicU64; 4],
+    reasons: [AtomicU64; 11],
 }
 impl Counters {
     fn record(&self, reason: IngressDrop, bytes: usize) {
@@ -28,6 +35,22 @@ impl Counters {
             queue_closed: load(&self.reasons[1]),
             flow_limit: load(&self.reasons[2]),
             dns_limit: load(&self.reasons[3]),
+            packet_rejections: [
+                "MALFORMED",
+                "CHECKSUM",
+                "FRAGMENT_UNSUPPORTED",
+                "EXTENSION_UNSUPPORTED",
+                "PROTOCOL_UNSUPPORTED",
+                "MTU_EXCEEDED",
+                "CONTROL_UNSUPPORTED",
+            ]
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, name)| {
+                let count = load(&self.reasons[i + 4]);
+                (count != 0).then(|| (name.into(), count))
+            })
+            .collect(),
         }
     }
     fn enqueue<T>(&self, tx: &tokio::sync::mpsc::Sender<T>, bytes: usize, packet: T) {

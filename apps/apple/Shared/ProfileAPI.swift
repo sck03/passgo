@@ -6,7 +6,11 @@ import PassGoCore
 enum ProfileAPI {
     static func decode(_ data: Data) throws -> [String: Any] {
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ProfileStore.failure("配置响应无效") }
-        if let error = value["error"] as? String { throw ProfileStore.failure(error) }
+        if let error = value["error"] as? String {
+            let outcome = value["outcome"] as? String ?? "unknown"
+            let label = outcome == "not_committed" ? "未提交" : outcome == "read_failed" ? "读取失败" : "结果未知待核对"
+            throw NSError(domain:"PassGo.Profile", code:1, userInfo:[NSLocalizedDescriptionKey:label + "：" + error, "field":value["error_field"] as? String ?? "", "outcome":outcome])
+        }
         guard value["version"] as? Int == 1 else { throw ProfileStore.failure("配置接口版本不兼容") }
         return value
     }

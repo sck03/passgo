@@ -5,7 +5,7 @@ import shutil
 import time
 import unittest
 import uuid
-from network_supervisor import Journal, Linux
+from network_supervisor import Journal, Linux, validate_bootstrap
 from unittest.mock import patch
 
 
@@ -94,6 +94,14 @@ class Recovery(unittest.TestCase):
             self.assertFalse(linux.obsolete(key))
             self.assertEqual(linux.read(key), {'conflict':True})
 
+
+class BootstrapPlanTests(unittest.TestCase):
+    def test_domain_requires_explicit_numeric_resolver_and_legacy_ip_still_works(self):
+        validate_bootstrap({'nodes':['127.0.0.1']})
+        validate_bootstrap({'nodes':['node.invalid'],'bootstrap_resolvers':['192.0.2.53']})
+        for plan in [{'nodes':['node.invalid']},{'nodes':['node.invalid'],'bootstrap_resolvers':['dns.invalid']},{'nodes':['node.invalid'],'bootstrap_resolvers':['0.0.0.0']},{'nodes':['node.invalid'],'bootstrap_resolvers':[]}]:
+            with self.assertRaises((RuntimeError, ValueError)):
+                validate_bootstrap(plan)
 
 if __name__ == '__main__':
     unittest.main()

@@ -18,6 +18,23 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Inspect {},
+    Verify {
+        revision: String,
+    },
+    /// Private, inert field overlays; never replayed or applied automatically.
+    SaveDraft {
+        revision: String,
+        values: BTreeMap<String, String>,
+    },
+    ReadDraft {},
+    SaveRuleDraft {
+        revision: String,
+        rule: RuleDraft,
+        values: BTreeMap<String, String>,
+    },
+    ReadRuleDraft {},
+    ClearRuleDraft {},
+    ClearDraft {},
     /// Continue a field snapshot at the same file revision.
     InspectPage {
         revision: String,
@@ -104,6 +121,14 @@ pub enum Action {
     },
 }
 
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct RuleDraft {
+    pub kind: rules::Kind,
+    pub index: Option<usize>,
+    pub document: serde_json::Value,
+    pub selection: Vec<String>,
+}
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Field {
     pub key: String,
@@ -136,6 +161,10 @@ pub struct Response {
     pub version: u16,
     pub profile: Option<View>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub outcome: String,
+    #[serde(default)]
+    pub error_field: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rules: Option<rules::Page>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -150,6 +179,8 @@ impl Response {
             version: 1,
             profile: None,
             error: None,
+            outcome: "read_only".into(),
+            error_field: None,
             rules: None,
             rule: None,
             explanation: None,

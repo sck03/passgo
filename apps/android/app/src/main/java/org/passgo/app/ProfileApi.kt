@@ -9,7 +9,7 @@ import org.json.JSONObject
 internal object ProfileApi {
     private fun decode(bytes: ByteArray): JSONObject {
         val value = JSONObject(bytes.toString(Charsets.UTF_8))
-        if (!value.isNull("error")) error(value.getString("error"))
+        if (!value.isNull("error")) throw ProfileFailure(value.optString("outcome", "unknown"), value.optString("error_field").takeUnless { it == "null" || it.isEmpty() }, value.getString("error"))
         check(value.getInt("version") == 1) { "配置接口版本不兼容" }
         return value
     }
@@ -58,7 +58,7 @@ internal object ProfileApi {
                     for (i in 0 until page.length()) fields.put(page.getJSONObject(i))
                 }
             } catch (e: Exception) {
-                if(action.getString("type") in listOf("save","import_ca","clear_ca")) error("保存已确认，但读取新配置未完成；请重新读取，勿重复保存：${e.message}")
+                if(action.getString("type") in listOf("save","import_ca","clear_ca")) throw ProfileFailure("saved_read_failed", null, "保存已确认，但读取新配置未完成；请只读核对，勿重复保存：${e.message}")
                 throw e
             }
         }
@@ -70,3 +70,7 @@ internal object ProfileApi {
             (preview?.getString("revision") ?: "").toByteArray(),(preview?.getString("candidate_sha256") ?: "").toByteArray()))
     }
 }
+
+internal class ProfileFailure(val outcome: String, val field: String?, detail: String) : IllegalStateException(
+    (when(outcome) { "not_committed" -> "未提交"; "saved_read_failed" -> "已保存，视图读取失败"; "read_failed" -> "读取失败"; else -> "结果未知待核对" }) + "：" + detail
+)

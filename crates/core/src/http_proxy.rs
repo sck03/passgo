@@ -79,7 +79,11 @@ fn strip_hop_headers(headers: &mut header::HeaderMap) {
         headers.remove(name);
     }
 }
-async fn forward(mut request: Request<Incoming>, client: Arc<Client>) -> Response<ReplyBody> {
+async fn forward(
+    mut request: Request<Incoming>,
+    client: Arc<Client>,
+    source: std::net::SocketAddr,
+) -> Response<ReplyBody> {
     let connect = request.method() == Method::CONNECT;
     let uri = request.uri();
     if (connect && (uri.scheme().is_some() || uri.path_and_query().is_some()))
@@ -111,7 +115,10 @@ async fn forward(mut request: Request<Incoming>, client: Arc<Client>) -> Respons
     };
     let tunnel = match tokio::time::timeout(
         Duration::from_secs(30),
-        client.open_tcp(target, FlowOptions::tcp()),
+        client.open_tcp(
+            target,
+            FlowOptions::tcp().metadata(crate::route::FlowMetadata::ingress("http", source)),
+        ),
     )
     .await
     {
@@ -191,9 +198,10 @@ async fn forward(mut request: Request<Incoming>, client: Arc<Client>) -> Respons
     }
 }
 pub(crate) async fn serve(socket: tokio::net::TcpStream, client: Arc<Client>) -> Result<()> {
+    let source = socket.peer_addr()?;
     let service = hyper::service::service_fn(move |request| {
         let client = client.clone();
-        async move { Ok::<_, Infallible>(forward(request, client).await) }
+        async move { Ok::<_, Infallible>(forward(request, client, source).await) }
     });
     hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())

@@ -8,7 +8,7 @@ return view.extend({
     render:function(data){
         var profile=data.profile, inputs={}, output=E('div'), message=E('p'), history=E('div');
         function draw(next){
-            profile=next;inputs={};while(output.firstChild)output.removeChild(output.firstChild);
+            profile=next;message.textContent='字段 1–'+next.fields.length+' / '+next.total+'，完整分页已读取。';inputs={};while(output.firstChild)output.removeChild(output.firstChild);
             var groups={};(profile.fields || []).forEach(function(f){
                 if(!groups[f.group]){groups[f.group]=E('details',{},[E('summary',{},f.group)]);output.appendChild(groups[f.group]);}
                 var control=f.boolean?E('input',{type:'checkbox',checked:f.value==='true'?'':null}):E('input',{type:'text',value:f.value,maxlength:8192,'class':'cbi-input-text'});
@@ -32,9 +32,10 @@ return view.extend({
                 var action={type:'save',revision:profile.revision,values:values,confirm_remove:removed};
                 return request(Object.assign({},action,{type:'preview'})).then(function(r){
                     var p=r.explanation,changes=p.changes.map(function(c){return c.label+': '+c.before+' → '+c.after;}).join('\n');
+                    if(p.valid===false){message.textContent=p.impact;if(p.error_field && inputs[p.error_field]){var field=inputs[p.error_field];field.closest('details').open=true;field.focus();field.setAttribute('aria-invalid','true');}return;}
                     if(!window.confirm('来源：当前本地配置 + 字段草稿\n'+p.impact+'\n'+changes))return;
-                    return request(action).then(function(saved){draw(saved.profile);message.textContent='保存已确认，下次启动生效。';});
+                    return request(action).then(function(saved){draw(saved.profile);message.textContent='本地已保存；核心尚未应用；系统接管尚未确认。下次启动生效。';});
                 });
-            }),pg.button('重新读取',function(){if(window.confirm('放弃当前草稿并读取已保存配置？'))return request({type:'inspect'}).then(function(r){draw(r.profile);});}),pg.button('配置历史',showHistory),history]);
+            }),pg.button('只读核对，保留草稿',function(){return request({type:'verify',revision:profile.revision}).then(function(r){message.textContent=r.explanation.note;});}),pg.button('重新读取',function(){if(window.confirm('放弃当前草稿并读取已保存配置？'))return request({type:'inspect'}).then(function(r){draw(r.profile);});}),pg.button('配置历史',showHistory),history]);
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

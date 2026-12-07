@@ -30,6 +30,17 @@ pub struct Condition {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rule_set: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_ip_cidr: Vec<ipnet::IpNet>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    source_port: Vec<u16>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ingress: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    application: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    process: Vec<String>,
+
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     all: Vec<Condition>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     any: Vec<Condition>,
@@ -106,11 +117,13 @@ pub(crate) struct Context<'a> {
     pub ip: Option<IpAddr>,
     pub port: Option<u16>,
     pub network: Option<Kind>,
+    pub metadata: Option<&'a super::FlowMetadata>,
 }
 impl<'a> Context<'a> {
     pub fn new(target: &'a Target, network: Option<Kind>, dns: bool) -> Self {
         Self {
             target,
+            metadata: None,
             ip: target
                 .host
                 .parse::<IpAddr>()
@@ -128,6 +141,7 @@ impl<'a> Context<'a> {
         }
     }
 }
+
 #[derive(Default)]
 pub(crate) struct Validation {
     nodes: usize,
@@ -147,6 +161,11 @@ impl Condition {
             self.port_range.len(),
             self.network.len(),
             self.rule_set.len(),
+            self.source_ip_cidr.len(),
+            self.source_port.len(),
+            self.ingress.len(),
+            self.application.len(),
+            self.process.len(),
         ];
         let terms: usize = sizes.iter().sum();
         budget.nodes += 1;
@@ -167,6 +186,11 @@ impl Condition {
                 || !self.port.is_empty()
                 || !self.port_range.is_empty()
                 || !self.network.is_empty()
+                || !self.source_ip_cidr.is_empty()
+                || !self.source_port.is_empty()
+                || !self.ingress.is_empty()
+                || !self.application.is_empty()
+                || !self.process.is_empty()
                 || self.rule_set.iter().any(|s| s.starts_with("ip:")))
         {
             return Err(Error::Config(
@@ -189,6 +213,13 @@ impl Condition {
                 .any(|s| s.is_empty() || s.len() > 1024)
             || self.rule_set.iter().any(|s| s.is_empty() || s.len() > 128)
             || self.port.contains(&0)
+            || self.source_port.contains(&0)
+            || self
+                .ingress
+                .iter()
+                .chain(&self.application)
+                .chain(&self.process)
+                .any(|s| s.is_empty() || s.len() > 256 || s.chars().any(char::is_control))
             || self.ip_version.iter().any(|n| ![4, 6].contains(n))
             || self.network.len() > 2
         {
@@ -279,6 +310,42 @@ impl Condition {
                 Match::known(self.network.contains(&network))
             }));
         }
+        if !self.source_ip_cidr.is_empty() {
+            result = result.and(
+                c.metadata
+                    .and_then(|m| m.source)
+                    .map_or(Match::Unknown, |s| {
+                        Match::known(
+                            self.source_ip_cidr
+                                .iter()
+                                .any(|n| n.contains(&s.ip().to_canonical())),
+                        )
+                    }),
+            );
+        }
+        if !self.source_port.is_empty() {
+            result = result.and(
+                c.metadata
+                    .and_then(|m| m.source)
+                    .map_or(Match::Unknown, |s| {
+                        Match::known(self.source_port.contains(&s.port()))
+                    }),
+            );
+        }
+        for (terms, value) in [
+            (&self.ingress, c.metadata.and_then(|m| m.ingress.as_deref())),
+            (
+                &self.application,
+                c.metadata.and_then(|m| m.application.as_deref()),
+            ),
+            (&self.process, c.metadata.and_then(|m| m.process.as_deref())),
+        ] {
+            if !terms.is_empty() {
+                result = result.and(value.map_or(Match::Unknown, |v| {
+                    Match::known(terms.iter().any(|t| t == v))
+                }));
+            }
+        }
         if !self.rule_set.is_empty() {
             result = result.and(self.rule_set.iter().fold(Match::No, |v, n| v.or(set(n, c))));
         }
@@ -317,5 +384,40 @@ impl Condition {
         if let Some(child) = &self.not {
             child.trace(context, routing, &format!("{path}/not"), rows);
         }
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+    #[test]
+    fn local_identity_remains_unknown_under_not_and_matches_only_supplied_facts() {
+        let condition:Condition=serde_json::from_value(serde_json::json!({"all":[{"ingress":["tun"]},{"source_ip_cidr":["10.0.0.0/8"]},{"not":{"application":["blocked.app"]}}]})).expect("condition");
+        condition
+            .validate(&mut Validation::default(), false)
+            .expect("validate");
+        assert!(
+            condition
+                .validate(&mut Validation::default(), true)
+                .is_err()
+        );
+        let target = Target::new("example.invalid", 443).expect("target");
+        let context = Context::new(&target, Some(Kind::Tcp), false);
+        let set = |_: &str, _: &Context<'_>| Match::Unknown;
+        assert!(condition.matches(&context, &set) == Match::Unknown);
+        let mut metadata =
+            super::super::FlowMetadata::ingress("tun", "10.0.0.2:1234".parse().expect("source"));
+        let evaluate = |metadata: &super::super::FlowMetadata| {
+            let mut c = Context::new(&target, Some(Kind::Tcp), false);
+            c.metadata = Some(metadata);
+            condition.matches(&c, &set)
+        };
+        assert!(evaluate(&metadata) == Match::Unknown);
+        metadata.application = Some("allowed.app".into());
+        assert!(evaluate(&metadata) == Match::Yes);
+        metadata.application = Some("blocked.app".into());
+        assert!(evaluate(&metadata) == Match::No);
+        metadata.process = Some("x".repeat(257));
+        assert!(metadata.validate().is_err());
     }
 }

@@ -11,7 +11,9 @@ use std::{
     path::Path,
 };
 
+mod drafts;
 mod fields;
+mod impact;
 mod paging;
 use fields::{edit, view};
 
@@ -234,7 +236,25 @@ fn preview(
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."))
         .canonicalize()?;
-    let next = edit(&config, values, &root, confirm_remove)?;
+    let node_impact = impact::describe(&config, &values);
+    let next = match edit(&config, values, &root, confirm_remove) {
+        Ok(next) => next,
+        Err(error) => {
+            let field = if let Error::ConfigField { key, .. } = &error {
+                Some(key.clone())
+            } else {
+                None
+            };
+            let message = match error {
+                Error::Config(code) => code.to_string(),
+                error @ Error::ConfigField { .. } => error.to_string(),
+                _ => "PROFILE_IO_OR_CERTIFICATE".into(),
+            };
+            return Ok(
+                serde_json::json!({"source":"local_profile", "revision":current, "valid":false, "changes":[], "change_count":0, "error_field":field, "validation_error":message, "impact":format!("未提交：{message}。先修正字段或规则引用。\n{node_impact}")}),
+            );
+        }
+    };
     let after = view(&next, current.clone())?;
     let bounded = |text: &str| {
         let mut end = text.len().min(128);
@@ -269,16 +289,17 @@ fn preview(
         return Err(Error::Config("PROFILE_CONFLICT"));
     }
     Ok(serde_json::json!({
-        "source": "local_profile", "revision": current,
+        "source": "local_profile", "revision": current, "valid": true,
         "precedence": ["current_profile", "structured_fields"],
         "changes": changes,
         "change_count": change_count,
-        "impact": format!("保存仅修改配置；重新应用或启动后生效，存量流不会迁移。共 {change_count} 个字段变化，摘要最多显示 64 项。"),
+        "impact": format!("保存仅修改配置；重新应用或启动后生效，存量流不会迁移。共 {change_count} 个字段变化，摘要最多显示 64 项。\n{node_impact}"),
         "normalized": true
     }))
 }
 
 pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
+    let mut mutation = false;
     let result = (|| {
         if bytes.len() > MAX_MESSAGE {
             return Err(invalid());
@@ -287,7 +308,32 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
         if request.version != VERSION {
             return Err(Error::Config("VERSION"));
         }
+        mutation = matches!(
+            &request.action,
+            Action::Save { .. }
+                | Action::ImportCa { .. }
+                | Action::ClearCa { .. }
+                | Action::Restore { .. }
+                | Action::PutRule { .. }
+                | Action::MoveRule { .. }
+                | Action::RemoveRule { .. }
+        );
         match request.action {
+            Action::Verify { revision } => {
+                let (_, current) = load(path)?;
+                Ok(Response {
+                    explanation: Some(
+                        serde_json::json!({"verification":true,"unchanged":revision==current,"revision":current,"note":if revision==current {"文件版本未改变；草稿保留。"} else {"文件版本已改变；草稿保留，请读取并核对差异，勿重复提交。"}}),
+                    ),
+                    ..Response::empty()
+                })
+            }
+            action @ (Action::SaveDraft { .. }
+            | Action::ReadDraft {}
+            | Action::ClearDraft {}
+            | Action::SaveRuleDraft { .. }
+            | Action::ReadRuleDraft {}
+            | Action::ClearRuleDraft {}) => drafts::execute(path, action),
             Action::InspectPage { revision, offset } => {
                 let (config, current) = load(path)?;
                 if revision != current {
@@ -354,8 +400,32 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
         }
     })();
     let response = match result {
-        Ok(response) => response,
+        Ok(mut response) => {
+            if mutation {
+                response.outcome = "saved".into();
+            } else if response
+                .explanation
+                .as_ref()
+                .is_some_and(|v| v["valid"] == false)
+            {
+                response.outcome = "validation_failed".into();
+            }
+            response
+        }
         Err(error) => Response {
+            outcome: if matches!(&error, Error::Config(_) | Error::ConfigField { .. }) {
+                "not_committed"
+            } else if mutation {
+                "unknown"
+            } else {
+                "read_failed"
+            }
+            .into(),
+            error_field: if let Error::ConfigField { key, .. } = &error {
+                Some(key.clone())
+            } else {
+                None
+            },
             error: Some(match error {
                 Error::Config(code) => code.to_string(),
                 error @ Error::ConfigField { .. } => error.to_string(),

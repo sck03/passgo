@@ -30,18 +30,18 @@ const FIELDS: &[(&str, &str, &str, bool)] = &[
     ("url_test.url", "测试 HTTP(S) URL", "URLTest", false),
     (
         "url_test.interval_secs",
-        "按需样本有效期（秒）",
+        "按需样本有效期（10–86400 秒）",
         "URLTest",
         false,
     ),
     (
         "url_test.tolerance_ms",
-        "切换容差（毫秒）",
+        "切换容差（0–5000 毫秒）",
         "URLTest",
         false,
     ),
     ("tun.enabled", "启用 TUN", "TUN", true),
-    ("tun.name", "接口名称", "TUN", false),
+    ("tun.name", "接口名称（1–32 字符）", "TUN", false),
     ("tun.ipv4", "IPv4 地址/前缀", "TUN", false),
     ("tun.ipv6", "IPv6 地址/前缀（可空）", "TUN", false),
     ("tun.mtu", "MTU（1280–9000）", "TUN", false),
@@ -186,6 +186,13 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
             ),
             ("port", "端口", node.map_or(443, |n| n.port).to_string()),
             (
+                "bootstrap_resolver",
+                "域名引导 DNS（数值 IP:端口，托管域名必填）",
+                node.and_then(|n| n.bootstrap_resolver)
+                    .map(|p| p.to_string())
+                    .unwrap_or_default(),
+            ),
+            (
                 "server_name",
                 "TLS 服务器名称",
                 node.map(|n| n.server_name.clone()).unwrap_or_default(),
@@ -292,6 +299,7 @@ pub(super) fn edit(
                 continue;
             }
             let text = values.get(key).ok_or_else(invalid)?.trim();
+            validate_field(key, text)?;
             let value = if boolean {
                 serde_json::Value::Bool(
                     text.parse()
@@ -320,6 +328,19 @@ pub(super) fn edit(
                 let address: std::net::SocketAddr = text
                     .parse()
                     .map_err(|_| field_error(key, "应为 IP:端口，IPv6 使用 [地址]:端口"))?;
+                if key == "dns.listen" && !address.ip().is_loopback() {
+                    return Err(field_error(key, "DNS 监听须为本机回环地址"));
+                }
+                if key != "dns.listen" && address.port() == 0 {
+                    return Err(field_error(key, "解析器端口须为 1–65535"));
+                }
+                if key != "dns.listen"
+                    && values
+                        .get("dns.listen")
+                        .is_some_and(|s| s.parse::<std::net::SocketAddr>().ok() == Some(address))
+                {
+                    return Err(field_error(key, "解析器不能指向自身 DNS 监听"));
+                }
                 serde_json::Value::String(address.to_string())
             } else if text.is_empty() && matches!(name, "ipv6" | "fake_ip_store" | "wintun_dll") {
                 serde_json::Value::Null
@@ -364,11 +385,54 @@ pub(super) fn edit(
         }
         if field("name")?.is_empty() {
             if index < config.nodes.len() {
-                return Err(Error::Config("NODE_NAME_REQUIRED"));
+                return Err(field_error(
+                    &format!("nodes.{index}.name"),
+                    "现有节点名称不能为空；删除请使用删除动作",
+                ));
             }
             continue;
         }
+        for key in ["name", "host", "server_name", "token_env"] {
+            let value = field(key)?;
+            if value.is_empty()
+                || value.chars().any(char::is_control)
+                || value.len()
+                    > if key == "name" {
+                        64
+                    } else if key == "token_env" {
+                        128
+                    } else {
+                        253
+                    }
+            {
+                return Err(field_error(
+                    &format!("nodes.{index}.{key}"),
+                    "不能为空、超长或包含控制字符",
+                ));
+            }
+        }
+        if nodes
+            .iter()
+            .any(|n: &crate::config::Node| n.name == field("name").unwrap_or(""))
+        {
+            return Err(field_error(
+                &format!("nodes.{index}.name"),
+                "节点名称不能重复",
+            ));
+        }
+        passgo_protocol::Target::new(field("host")?.to_string(), 1)
+            .map_err(|_| field_error(&format!("nodes.{index}.host"), "应为有效数值 IP 或域名"))?;
         nodes.push(crate::config::Node {
+            bootstrap_resolver: if field("bootstrap_resolver")?.is_empty() {
+                None
+            } else {
+                Some(field("bootstrap_resolver")?.parse().map_err(|_| {
+                    field_error(
+                        &format!("nodes.{index}.bootstrap_resolver"),
+                        "应为数值 IP:端口",
+                    )
+                })?)
+            },
             name: field("name")?.into(),
             host: field("host")?.into(),
             port: field("port")?
@@ -387,7 +451,7 @@ pub(super) fn edit(
     }
     if let Some((from, to)) = movement {
         if to == 0 || to > nodes.len() {
-            return Err(invalid());
+            return Err(field_error("nodes.move_to", "位置须在保留的节点数量范围内"));
         }
         let node = nodes.remove(from);
         nodes.insert(to - 1, node);
@@ -398,7 +462,62 @@ pub(super) fn edit(
     if let Some(tun) = &next.tun
         && tun.dns_hijack
     {
+        if tun.ipv4.prefix_len() > 30 {
+            return Err(field_error(
+                "tun.ipv4",
+                "DNS 接管要求至少两个可用 IPv4 主机地址",
+            ));
+        }
+        if tun.ipv6.is_none_or(|net| net.prefix_len() > 126) {
+            return Err(field_error(
+                "tun.ipv6",
+                "DNS 接管需要 IPv6 前缀，且长度不超过 126",
+            ));
+        }
         tun.dns_peers()?;
     }
     Ok(next)
+}
+
+fn validate_field(key: &str, value: &str) -> Result<()> {
+    let range = match key {
+        "tun.mtu" => Some((1280, 9000)),
+        "dns.cache_capacity" => Some((0, 512)),
+        "url_test.interval_secs" => Some((10, 86400)),
+        "url_test.tolerance_ms" => Some((0, 5000)),
+        _ => None,
+    };
+    if let Some((min, max)) = range {
+        let n = value
+            .parse::<u64>()
+            .map_err(|_| field_error(key, "应为非负整数"))?;
+        if !(min..=max).contains(&n) {
+            return Err(field_error(key, "超出字段标签给出的允许范围"));
+        }
+    }
+    match key {
+        "tun.ipv4" if value.parse::<ipnet::Ipv4Net>().is_err() => {
+            return Err(field_error(key, "应为 IPv4 地址/前缀"));
+        }
+        "tun.ipv6" if !value.is_empty() && value.parse::<ipnet::Ipv6Net>().is_err() => {
+            return Err(field_error(key, "应为空或 IPv6 地址/前缀"));
+        }
+        "tun.name"
+            if value.is_empty()
+                || value.len() > 32
+                || !value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+        {
+            return Err(field_error(key, "须为 1–32 个字母、数字或连字符"));
+        }
+        "url_test.url"
+            if serde_json::from_value::<passgo_transport::ProbeUrl>(serde_json::json!(value))
+                .is_err() =>
+        {
+            return Err(field_error(key, "应为受支持的 HTTP(S) 测试地址"));
+        }
+        _ => {}
+    }
+    Ok(())
 }

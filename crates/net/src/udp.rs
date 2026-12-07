@@ -11,6 +11,7 @@ async fn association(
     options: FlowOptions,
     mut packets: mpsc::Receiver<Bytes>,
     replies: mpsc::Sender<Reply>,
+    mtu: usize,
 ) {
     let Ok(address) = Target::new(target.ip().to_string(), target.port()) else {
         return;
@@ -26,6 +27,7 @@ async fn association(
             },
             answer = tunnel.recv() => {
                 let Ok(answer) = answer else { break };
+                if answer.len() > mtu - if target.is_ipv6() {48} else {28} { client.record_ingress_drop(IngressDrop::PacketMtu, answer.len()); continue; }
                 client.enqueue_ingress(&replies, answer.len(), (answer.to_vec(), target, source));
             },
         }
@@ -37,6 +39,7 @@ pub async fn forward(
     socket: netstack_smoltcp::UdpSocket,
     client: Arc<Client>,
     hijack_dns: bool,
+    mtu: usize,
 ) -> io::Result<()> {
     let (mut input, mut output) = socket.split();
     let (replies, mut packets) = mpsc::channel::<Reply>(64);
@@ -56,7 +59,8 @@ pub async fn forward(
                     tasks.spawn(async move {
                         let _permit = permit;
                         if let Ok(answer) = dns::resolve_query(client.clone(), data.into(), false).await {
-                            client.enqueue_ingress(&replies, answer.len(), (answer.to_vec(), target, source));
+                            if answer.len() > mtu - if target.is_ipv6() {48} else {28} { client.record_ingress_drop(IngressDrop::PacketMtu, answer.len()); return; }
+                client.enqueue_ingress(&replies, answer.len(), (answer.to_vec(), target, source));
                         }
                     });
                     continue;
@@ -67,8 +71,8 @@ pub async fn forward(
                     if flows.len() >= 32 { client.record_ingress_drop(IngressDrop::FlowLimit, data.len()); continue; }
                     let (tx, rx) = mpsc::channel::<Bytes>(8);
                     flows.insert(key, tx);
-                    let options = FlowOptions::udp(false).packet_size(data.len());
-                    tasks.spawn(association(client.clone(), source, target, options, rx, replies.clone()));
+                    let options = FlowOptions::udp(false).packet_size(data.len()).metadata(passgo_core::route::FlowMetadata::ingress("tun", source));
+                    tasks.spawn(association(client.clone(), source, target, options, rx, replies.clone(), mtu));
                 }
                 if let Some(tx) = flows.get(&key) { client.enqueue_ingress(tx, data.len(), data.into()); }
             }

@@ -17,6 +17,18 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                 queue_closed: u64::MAX,
                 flow_limit: u64::MAX,
                 dns_limit: u64::MAX,
+                packet_rejections: [
+                    "MALFORMED",
+                    "CHECKSUM",
+                    "FRAGMENT_UNSUPPORTED",
+                    "EXTENSION_UNSUPPORTED",
+                    "PROTOCOL_UNSUPPORTED",
+                    "MTU_EXCEEDED",
+                    "CONTROL_UNSUPPORTED",
+                ]
+                .into_iter()
+                .map(|s| (s.into(), u64::MAX))
+                .collect(),
             },
             ..Default::default()
         },
@@ -33,6 +45,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                     send_wait_micros: u64::MAX,
                     application_dropped: u64::MAX,
                 }),
+                negotiated_payload: Some(16000),
                 id: u64::MAX,
                 node: node.clone(),
                 protocol: "Anchor".into(),
@@ -55,6 +68,9 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                 node_family: "IPv6".into(),
                 verified_seconds_ago: Some(u64::MAX),
                 native_udp: Some(false),
+                native_payload: Some(1000),
+                reliable_payload: Some(16000),
+                udp_reason: "PATH_MTU_AND_ENVELOPE_LIMIT".into(),
                 folio_repair: Some(false),
                 anchor_resume: Some(false),
             })

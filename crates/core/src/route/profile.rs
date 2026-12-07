@@ -231,6 +231,17 @@ impl Routing {
     ) -> Option<&'a Rule> {
         self.decide_context(rules, &Context::new(target, Some(network), false))
     }
+    pub fn decide_flow_metadata<'a>(
+        &self,
+        rules: &'a [Rule],
+        target: &Target,
+        network: passgo_protocol::Kind,
+        metadata: &super::FlowMetadata,
+    ) -> Option<&'a Rule> {
+        let mut context = Context::new(target, Some(network), false);
+        context.metadata = Some(metadata);
+        self.decide_context(rules, &context)
+    }
     pub fn decide_dns<'a>(&self, rules: &'a [Rule], target: &Target) -> Option<&'a Rule> {
         self.decide_context(rules, &Context::new(target, None, true))
     }

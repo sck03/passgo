@@ -264,6 +264,21 @@ class Windows:
         journal.apply({'kind': 'dns', 'interface': interface}, {f'IPv{family}': {'servers': [plan[f'dns{family}']], 'automatic': False} for family in (4, 6)})
 
 
+def validate_bootstrap(plan):
+    resolvers = plan.get('bootstrap_resolvers', [None] * len(plan['nodes']))
+    if len(resolvers) != len(plan['nodes']):
+        raise RuntimeError('invalid bootstrap plan')
+    for node, resolver in zip(plan['nodes'], resolvers):
+        try:
+            ipaddress.ip_address(node)
+        except ValueError:
+            if not resolver:
+                raise RuntimeError('domain node requires protected explicit bootstrap DNS')
+            peer = ipaddress.ip_address(resolver)
+            if peer.is_unspecified or peer.is_multicast:
+                raise RuntimeError('invalid bootstrap resolver')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--core', type=Path)
@@ -293,8 +308,7 @@ def main():
         plan = json.loads(command([str(core), 'network-plan', '--config', str(config)]))
         if plan['version'] != 1 or not re.fullmatch(r'[A-Za-z0-9-]{1,32}', plan['name']) or not plan.get('control'):
             raise RuntimeError('managed capture requires a named TUN and local control endpoint')
-        for node in plan['nodes']:
-            ipaddress.ip_address(node)  # Bootstrap never follows redirected system DNS.
+        validate_bootstrap(plan)
         if os.name == 'nt' and args.interface_index <= 0:
             raise RuntimeError('select a physical egress interface with --interface-index')
         environment = os.environ.copy()

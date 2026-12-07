@@ -67,6 +67,9 @@ pub struct Node {
     pub server_name: String,
     pub ca_file: Option<PathBuf>,
     pub token_env: String,
+    /// Explicit numeric DNS peer for node bootstrap; never uses tunneled DNS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_resolver: Option<SocketAddr>,
 }
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -238,12 +241,11 @@ impl ClientConfig {
     /// A managed socket policy cannot protect libc's bootstrap DNS lookups.
     pub fn validate_runtime(&self, managed: bool) -> Result<()> {
         if managed
-            && self
-                .nodes
-                .iter()
-                .any(|node| node.host.parse::<std::net::IpAddr>().is_err())
+            && self.nodes.iter().any(|node| {
+                node.host.parse::<std::net::IpAddr>().is_err() && node.bootstrap_resolver.is_none()
+            })
         {
-            return Err(Error::Config("MANAGED_NUMERIC_NODES_REQUIRED"));
+            return Err(Error::Config("MANAGED_BOOTSTRAP_RESOLVER_REQUIRED"));
         }
         Ok(())
     }
@@ -299,6 +301,24 @@ impl ClientConfig {
                 return Err(Error::Config("invalid/duplicate node"));
             }
             passgo_protocol::Target::new(n.host.clone(), n.port)?;
+            if let Some(peer) = n.bootstrap_resolver {
+                let ip = peer.ip().to_canonical();
+                let synthetic = crate::dns::FakeIp::synthetic(ip);
+                if peer.port() == 0
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || synthetic
+                    || self.tun.as_ref().is_some_and(|tun| match ip {
+                        std::net::IpAddr::V4(ip) => tun.ipv4.contains(&ip),
+                        std::net::IpAddr::V6(ip) => tun.ipv6.is_some_and(|net| net.contains(&ip)),
+                    })
+                {
+                    return Err(Error::ConfigField {
+                        key: format!("nodes.{i}.bootstrap_resolver"),
+                        reason: "引导解析器必须是隧道和 FakeIP 范围外的有效数值 IP:端口",
+                    });
+                }
+            }
         }
         if self.rules.len() > 1024 {
             return Err(Error::Config("too many route rules"));

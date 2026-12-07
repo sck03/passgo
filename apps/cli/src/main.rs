@@ -279,6 +279,7 @@ async fn run(args: Args) -> Result<()> {
                 "ipv4":tun.ipv4.to_string(), "ipv6":ipv6.to_string(),
                 "dns4":peer4.to_string(), "dns6":peer6.to_string(), "control":config.control,
                 "nodes":config.nodes.iter().map(|node|node.host.clone()).collect::<Vec<_>>(),
+                "bootstrap_resolvers":config.nodes.iter().map(|node|node.bootstrap_resolver.map(|p|p.ip().to_string())).collect::<Vec<_>>(),
                 "direct_resolver":config.dns.as_ref().map(|dns|dns.direct_resolver.ip().to_string())})
             );
             Ok(())

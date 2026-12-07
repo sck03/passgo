@@ -37,6 +37,8 @@ pub struct Options {
     pub class: Class,
     /// Local admission requirement; never permits retry after a business OPEN.
     pub min_packet: usize,
+    /// Local-only facts. Missing identity stays unknown; never serialized on the wire.
+    pub metadata: crate::route::FlowMetadata,
 }
 impl Options {
     /// Narrow the wire offer to the selected request, before revealing the target.
@@ -64,6 +66,7 @@ impl Options {
         })
     }
     pub(crate) fn validate(&self) -> Result<()> {
+        self.metadata.validate()?;
         if self.modes.is_empty()
             || self.modes.len() > 2
             || self.modes.iter().enumerate().any(|(i, mode)| {
@@ -96,6 +99,7 @@ impl Options {
             queue_ms: 0,
             class: Class::Normal,
             min_packet: 0,
+            metadata: Default::default(),
         }
     }
     pub fn udp(native_only: bool) -> Self {
@@ -112,7 +116,12 @@ impl Options {
             queue_ms: 0,
             class: Class::Normal,
             min_packet: 0,
+            metadata: Default::default(),
         }
+    }
+    pub fn metadata(mut self, metadata: crate::route::FlowMetadata) -> Self {
+        self.metadata = metadata;
+        self
     }
     pub fn packet_size(mut self, size: usize) -> Self {
         self.min_packet = size;

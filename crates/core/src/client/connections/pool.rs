@@ -56,11 +56,13 @@ impl Client {
             .map_err(|_| Reject::Timeout)?;
         let cached = {
             let mut pool = self.pool.lock().await;
-            pool.retain(|_, (c, _, _)| c.strong_count() > 0);
-            pool.get(key)
-                .and_then(|(c, caps, at)| c.upgrade().map(|c| (c, caps.clone(), *at)))
+            pool.retain(|_, (c, _, _, _)| c.strong_count() > 0);
+            pool.get(key).and_then(|(c, caps, at, created)| {
+                c.upgrade().map(|c| (c, caps.clone(), *at, *created))
+            })
         };
-        if let Some((conn, caps, at)) = cached
+        if let Some((conn, caps, at, created)) = cached
+            && (node.bootstrap_resolver.is_none() || created.elapsed() < Duration::from_secs(60))
             && !conn.is_closed().await
         {
             if !fresh && at.elapsed() < Duration::from_secs(5) {
@@ -72,20 +74,33 @@ impl Client {
                     .map_err(|_| Reject::Timeout)??;
             self.pool.lock().await.insert(
                 key.into(),
-                (Arc::downgrade(&conn), caps.clone(), Instant::now()),
+                (Arc::downgrade(&conn), caps.clone(), Instant::now(), created),
             );
             return Ok((conn, caps));
         }
         let tls = tokio::time::timeout_at(deadline, self.prepared_tls(key, node, carrier))
             .await
             .map_err(|_| Reject::Timeout)??;
-        let addresses = tokio::time::timeout_at(
-            deadline,
-            tokio::net::lookup_host((node.host.as_str(), node.port)),
-        )
+        let addresses = tokio::time::timeout_at(deadline, async {
+            if let Ok(ip) = node.host.parse::<std::net::IpAddr>() {
+                Ok(vec![std::net::SocketAddr::new(ip, node.port)])
+            } else if let Some(peer) = node.bootstrap_resolver {
+                let target =
+                    Target::new(node.host.clone(), node.port).map_err(std::io::Error::other)?;
+                crate::dns::direct::resolve_at(&target, peer).await
+            } else if passgo_socket::managed() {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(tokio::net::lookup_host((node.host.as_str(), node.port))
+                    .await?
+                    .take(8)
+                    .collect())
+            }
+        })
         .await
         .map_err(|_| Reject::Dns)??;
         let mut addresses: Vec<_> = addresses
+            .into_iter()
             .filter(|a| match family {
                 Family::Auto => true,
                 Family::Ipv4Only => a.is_ipv4(),
@@ -132,7 +147,12 @@ impl Client {
         self.address_selector.lock().await.path_reachable(&path);
         self.pool.lock().await.insert(
             key.into(),
-            (Arc::downgrade(&conn), caps.clone(), Instant::now()),
+            (
+                Arc::downgrade(&conn),
+                caps.clone(),
+                Instant::now(),
+                Instant::now(),
+            ),
         );
         self.retain_connection(key, &conn, epoch).await;
         Ok((conn, caps))

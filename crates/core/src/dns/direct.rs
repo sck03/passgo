@@ -57,9 +57,17 @@ pub(crate) async fn resolve(
             .collect());
     }
     let config = config.ok_or(std::io::ErrorKind::InvalidInput)?;
+    resolve_at(target, config.direct_resolver).await
+}
+/// Node bootstrap uses the same bounded answer parser and protected socket factories,
+/// with an explicit peer, independent of DNS rules, FakeIP and proxy selection.
+pub(crate) async fn resolve_at(
+    target: &Target,
+    resolver: SocketAddr,
+) -> std::io::Result<Vec<SocketAddr>> {
     let (v4, v6) = tokio::join!(
-        query(&target.host, 1, config.direct_resolver),
-        query(&target.host, 28, config.direct_resolver)
+        query(&target.host, 1, resolver),
+        query(&target.host, 28, resolver)
     );
     let addresses: Vec<_> = v4
         .into_iter()

@@ -15,6 +15,10 @@ private struct RuleEntry: Identifiable {
 @MainActor private final class RuleModel: ObservableObject {
     @Published var kind = "route"
     @Published var status = ""
+    @Published var draftStatus = ""
+    @Published var recovery: [String:Any]?
+    @Published var recovering = false
+    private var draftTask: Task<Void,Never>?
     @Published var host = "example.invalid"
     @Published var previewType = "tcp"
     @Published var busy = false
@@ -30,7 +34,7 @@ private struct RuleEntry: Identifiable {
     var total: Int { page["total"] as? Int ?? 0 }
     func work(_ block: @escaping () async throws -> Void) {
         guard !busy else { return }; busy = true
-        Task { do { try await block() } catch { status = "未提交：" + error.localizedDescription + "。草稿保留。" }; busy = false }
+        Task { do { try await block() } catch { status = "配置操作：" + error.localizedDescription + "。草稿保留。" }; busy = false }
     }
     private func call(_ action: [String: Any]) async throws -> [String: Any] { try await Task.detached { try ProfileAPI.request(action) }.value }
     func load(_ offset: Int = 0) async throws {
@@ -72,10 +76,28 @@ private struct RuleEntry: Identifiable {
     func save() { work {
         let d = try await self.transform()
         _ = try await self.call(["type": "put_rule", "kind": self.kind, "revision": d["revision"] ?? "", "index": d["index"] ?? NSNull(), "document": d["document"] ?? [:]])
-        try await self.load(); self.status = "规则已保存，下次连接使用。"
+        do { try await self.load(); self.status = "本地规则已保存，核心尚未应用，下次连接生效。"; _ = try await ProfileDraftWriter.shared.request(["type":"clear_rule_draft"]) }
+        catch { self.status="规则保存已确认；读取或草稿清理失败，请只读核对，勿重复保存："+error.localizedDescription }
     } }
     func reorder(_ from: Int, _ to: Int) { work { _ = try await self.call(["type": "move_rule", "kind": self.kind, "revision": self.page["revision"] ?? "", "from": from, "to": to]); try await self.load(self.offset) } }
     func remove(_ index: Int) { work { _ = try await self.call(["type": "remove_rule", "kind": self.kind, "revision": self.page["revision"] ?? "", "index": index]); try await self.load() } }
+    func persist() {
+        draftTask?.cancel(); guard let d=draft, !busy else {return}
+        let rule:[String:Any] = ["kind":kind,"index":d["index"] ?? NSNull(),"document":d["document"] ?? [:],"selection":d["selection"] ?? []]
+        let action:[String:Any] = ["type":"save_rule_draft","revision":d["revision"] ?? "","rule":rule,"values":values]
+        draftTask=Task { do { try await Task.sleep(nanoseconds:600_000_000);try Task.checkCancellation();_ = try await ProfileDraftWriter.shared.request(action);draftStatus="规则草稿已私有保存，24 小时内可恢复" } catch is CancellationError {} catch { draftStatus="规则草稿未落盘："+error.localizedDescription } }
+    }
+    func readDraft() { work { self.recovery=try await ProfileDraftWriter.shared.request(["type":"read_rule_draft"])["explanation"] as? [String:Any];self.recovering=self.recovery?["state"] as? String == "available";if !self.recovering {self.status="没有有效磁盘草稿（最多 24 小时）"} } }
+    func restoreDraft() { work {
+        guard let saved=self.recovery,saved["stale"] as? Bool != true,let rule=saved["rule"] as? [String:Any] else {return}
+        self.kind=rule["kind"] as? String ?? "route"
+        guard var d=try await self.call(["type":"draft","kind":self.kind,"document":rule["document"] ?? [:],"selection":rule["selection"] ?? []])["rule"] as? [String:Any] else {throw ProfileStore.failure("草稿读取失败")}
+        d["revision"]=saved["revision"];d["index"]=rule["index"];self.adopt(d)
+        for (key,value) in saved["values"] as? [String:String] ?? [:] where self.values[key] != nil {self.values[key]=value}
+        self.undo=[];self.redo=[];self.recovery=nil;self.status="已恢复规则草稿，尚未提交"
+    } }
+    func clearDraft() { work { _ = try await ProfileDraftWriter.shared.request(["type":"clear_rule_draft"]); self.draftStatus="磁盘草稿已丢弃" } }
+    func verify() { work { let r=try await self.call(["type":"verify","revision":self.draft?["revision"] ?? self.page["revision"] ?? "absent"]);self.status=(r["explanation"] as? [String:Any])?["note"] as? String ?? "核对未完成" } }
     func explain() { work {
         let response = try await self.call(["type": "explain", "host": self.host, "port": 443, "network": self.previewType == "udp" ? "udp" : "tcp", "query_type": ["A", "AAAA"].contains(self.previewType) ? self.previewType as Any : NSNull()])
         let e = response["explanation"] as? [String: Any] ?? [:]
@@ -96,7 +118,11 @@ struct RuleEditor: View {
     private var editor: some View {
         NavigationStack {
             Form {
-                Section { Text(model.status); if model.busy { ProgressView() } }
+                Section { Text(model.status); Text(model.draftStatus); if model.busy { ProgressView() }
+                    Button("恢复磁盘草稿") { model.readDraft() }.disabled(model.busy)
+                    Button("丢弃磁盘草稿") { model.clearDraft() }.disabled(model.busy || model.draft != nil)
+                    Button("只读核对，保留草稿") { model.verify() }.disabled(model.busy)
+                }
                 if model.draft == nil { list } else { conditions; fieldValues; operations }
                 Section("离线预览已保存配置") {
                     TextField("域名或 IP；连接端口 443", text: $model.host)
@@ -107,6 +133,12 @@ struct RuleEditor: View {
                 if model.draft != nil { Button("保存规则") { model.save() }.disabled(active || model.busy) }
             }
             .navigationTitle("嵌套规则编辑")
+            .onChange(of:model.values) { _ in model.persist() }
+            .onChange(of:model.busy) { busy in if !busy { model.persist() } }
+            .alert("恢复规则草稿",isPresented:$model.recovering) {
+                Button("恢复到表单") { model.restoreDraft() }.disabled(model.recovery?["stale"] as? Bool == true)
+                Button("取消",role:.cancel) {}
+            } message: { Text(model.recovery?["stale"] as? Bool == true ? "文件版本已改变；请先只读核对，草稿保留。" : "恢复不自动提交；撤销历史不恢复。") }
             .toolbar { Button(model.draft == nil ? "关闭" : "返回列表") { if model.draft == nil { visible = false } else { discard = true } }.disabled(model.busy) }
             .frame(minWidth: 320, minHeight: 440)
             .interactiveDismissDisabled(model.busy || model.draft != nil)
@@ -134,7 +166,7 @@ struct RuleEditor: View {
             }
             HStack {
                 Button("上一页") { model.work { try await model.load(max(0, model.offset - 32)) } }.disabled(model.offset == 0)
-                Text("共 \(model.total) 条")
+                Text("当前 \(model.total>0 ? model.offset+1 : 0)–\(model.offset+model.entries.count) / \(model.total) 条；其余见分页")
                 Button("下一页") { model.work { try await model.load(model.offset + 32) } }.disabled(model.offset + 32 >= model.total)
             }
         }.disabled(active || model.busy)

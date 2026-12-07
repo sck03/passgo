@@ -38,6 +38,8 @@ private struct FieldChange: Decodable {
 }
 private struct FieldPreview: Decodable {
     let impact: String
+    let valid: Bool?
+    let error_field: String?
     let changes: [FieldChange]
 }
 
@@ -74,6 +76,12 @@ struct ProfileEditor: View {
     @State private var profile: ProfileView?
     @State private var values: [String: String] = [:]
     @State private var status = ""
+    @State private var errorField = ""
+    @State private var draftStatus = ""
+    @State private var draftTask: Task<Void, Never>?
+    @State private var pendingDraft: [String: Any]?
+    @State private var recovering = false
+    @State private var reloading = false
     @State private var picking = false
     @State private var node = ""
     @State private var certificate: Data?
@@ -97,7 +105,8 @@ struct ProfileEditor: View {
             do {
                 let preview = try await Task.detached { try EditorCore.preview(action) }.value
                 previewText = "来源：当前本地配置 + 字段草稿\n" + preview.impact + "\n" + preview.changes.map { "\($0.label)：\($0.before) → \($0.after)" }.joined(separator: "\n")
-                staged = action; previewing = true
+                errorField = preview.error_field ?? ""
+                staged = preview.valid == false ? nil : action; previewing = true
             } catch { status = "预览失败：" + error.localizedDescription }
             busy = false
         }
@@ -114,12 +123,17 @@ struct ProfileEditor: View {
             Form {
                 Section {
                     Text(status).accessibilityLabel("配置状态：" + status)
-                    Text("保存后下次连接生效。活动配置受核心文件锁保护。")
+                    Text("本地保存、核心应用和系统接管分别确认；保存后下次连接生效。")
+                    Text("字段 1–\(profile?.fields.count ?? 0) / \(profile?.fields.count ?? 0)（完整分页已拼装）")
+                    Text(draftStatus).font(.caption)
+                    Button("只读核对，保留草稿") { verify() }.disabled(busy)
+                    Button("丢弃磁盘草稿") { clearDraft() }.disabled(busy)
                 }
                 ForEach(groups, id: \.self) { group in
                     Section(group) {
                         ForEach(profile?.fields.filter { $0.group == group } ?? []) { field in
                             if field.key == "tun.enabled", let hint = field.hint { Text(hint).font(.caption) }
+                            if errorField == field.key { Text("此字段校验失败，请按约束修正；未提交").foregroundStyle(.red) }
                             if field.boolean {
                                 Toggle(field.label, isOn: Binding(get: { values[field.key] == "true" }, set: { values[field.key] = String($0) }))
                             } else {
@@ -147,15 +161,30 @@ struct ProfileEditor: View {
                 }
                 Button("保存配置") { if sectionsToRemove.isEmpty { save() } else { removingSections = true } }
                     .disabled(active || busy || profile == nil)
-                Button("重新读取") { send(["type": "inspect"]) }.disabled(busy || active)
+                Button("重新读取") { reloading = true }.disabled(busy || active)
             }
             .navigationTitle("高级配置")
             .toolbar { Button("关闭") { visible = false }.disabled(busy) }
             .frame(minWidth: 320, minHeight: 440)
             .task { if profile == nil { send(["type": "inspect"]) } }
             .interactiveDismissDisabled(busy)
+            .onChange(of: values) { _ in persistDraft() }
+            .alert("读取文件将替换表单草稿", isPresented: $reloading) {
+                Button("重新读取") { send(["type":"inspect"]) }
+                Button("取消", role:.cancel) {}
+            } message: { Text("磁盘草稿保留；只读核对不会替换表单。") }
+            .alert("恢复进程退出前的私有草稿", isPresented: $recovering) {
+                Button("恢复到表单") {
+                    if let draft = pendingDraft, draft["stale"] as? Bool != true, let overlay = draft["values"] as? [String:String] {
+                        for (key,value) in overlay where values[key] != nil { values[key] = value }
+                        status="已恢复草稿，尚未提交"
+                    }
+                    pendingDraft=nil
+                }.disabled(pendingDraft?["stale"] as? Bool == true)
+                Button("暂不恢复",role:.cancel) { pendingDraft=nil }
+            } message: { Text(pendingDraft?["stale"] as? Bool == true ? "文件版本已改变；草稿仍保留，请先核对差异。" : "草稿最多 48 KiB、保留 24 小时；恢复不会保存配置或连接。") }
             .alert("确认配置变更", isPresented: $previewing) {
-                Button("确认保存") { if let action = staged { staged = nil; send(action) } }.disabled(active || busy)
+                Button("确认保存") { if let action = staged { staged = nil; send(action) } }.disabled(active || busy || staged == nil)
                 Button("取消", role: .cancel) { staged = nil }
             } message: { Text(previewText) }
             .alert("确认移除配置段", isPresented: $removingSections) {
@@ -191,16 +220,50 @@ struct ProfileEditor: View {
             } message: { Text("TLS 验证继续生效。其他节点及可能仍被引用的证书文件保留。") }
         }
     }
+    private func persistDraft() {
+        draftTask?.cancel()
+        guard let profile = profile, !busy else { return }
+        let overlay = values.filter { key,value in profile.fields.contains { $0.key==key && $0.value != value } }
+        guard !overlay.isEmpty else { return }
+        draftTask = Task {
+            do {
+                try await Task.sleep(nanoseconds:600_000_000)
+                try Task.checkCancellation()
+                _ = try await ProfileDraftWriter.shared.request(["type":"save_draft","revision":profile.revision,"values":overlay])
+                draftStatus="私有草稿已落盘，24 小时内可手动恢复"
+            } catch is CancellationError {} catch { draftStatus="草稿未落盘："+error.localizedDescription }
+        }
+    }
+    private func verify() {
+        guard !busy else { return }; busy=true
+        Task {
+            do { let next=try await Task.detached { try EditorCore.request(["type":"inspect"]) }.value
+                status = next.revision == profile?.revision ? "只读核对：文件版本未改变，草稿保留" : "只读核对：文件已改变，草稿保留；请重新读取后核对，勿重复保存"
+            } catch { status="只读核对失败："+error.localizedDescription }; busy=false
+        }
+    }
+    private func clearDraft() {
+        draftTask?.cancel(); busy=true
+        Task { do { _ = try await ProfileDraftWriter.shared.request(["type":"clear_draft"]); draftStatus="磁盘草稿已丢弃";pendingDraft=nil } catch { draftStatus=error.localizedDescription };busy=false }
+    }
     private func send(_ action: [String: Any]) {
         guard !busy, !active else { return }
         busy = true
+        draftTask?.cancel()
         Task {
             do {
                 let next = try await Task.detached { try EditorCore.request(action) }.value
                 profile = next
                 values = Dictionary(uniqueKeysWithValues: next.fields.map { ($0.key, $0.value) })
-                status = action["type"] as? String == "inspect" ? "读取完成" : "配置已保存，下次连接生效"
-            } catch { status = "配置操作：" + error.localizedDescription + "。版本冲突请重新读取。" }
+                errorField=""
+                if action["type"] as? String == "inspect" {
+                    status="文件已读取；核心应用与系统接管状态请在连接页核对"
+                    if let draft = try await ProfileDraftWriter.shared.request(["type":"read_draft"])["explanation"] as? [String:Any], draft["state"] as? String == "available" { pendingDraft=draft; recovering=true }
+                } else {
+                    status="本地已保存；核心尚未应用；系统接管尚未确认。下次连接生效。"
+                    do { _ = try await ProfileDraftWriter.shared.request(["type":"clear_draft"]); draftStatus="" } catch { draftStatus="已保存；旧草稿未清理，请手动丢弃" }
+                }
+            } catch { errorField=(error as NSError).userInfo["field"] as? String ?? ""; status = error.localizedDescription + "。草稿保留，可只读核对。" }
             busy = false
         }
     }

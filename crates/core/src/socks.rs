@@ -107,7 +107,16 @@ async fn handle(mut socket: TcpStream, client: Arc<Client>) -> Result<()> {
         .map_err(|_| Reject::Timeout)??;
     let bound = socket.local_addr()?;
     match command {
-        1 => match client.open_tcp(target, FlowOptions::tcp()).await {
+        1 => match client
+            .open_tcp(
+                target,
+                FlowOptions::tcp().metadata(crate::route::FlowMetadata::ingress(
+                    "socks",
+                    socket.peer_addr()?,
+                )),
+            )
+            .await
+        {
             Ok(tunnel) => {
                 reply(&mut socket, 0, bound).await?;
                 tunnel.forward(socket).await
@@ -245,7 +254,9 @@ async fn relay_udp(
     peer: SocketAddr,
     cancel: CancellationToken,
 ) {
-    let options = FlowOptions::udp(false).packet_size(first_size);
+    let options = FlowOptions::udp(false)
+        .packet_size(first_size)
+        .metadata(crate::route::FlowMetadata::ingress("socks", peer));
     let opened = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,

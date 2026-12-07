@@ -60,6 +60,11 @@ const CONDITIONS: &[Spec] = &[
     ("port", "目标端口", "numbers"),
     ("port_range", "端口范围（起点-终点）", "lines"),
     ("network", "TCP / UDP", "lines"),
+    ("source_ip_cidr", "来源 CIDR（须入口提供）", "lines"),
+    ("source_port", "来源端口（须入口提供）", "numbers"),
+    ("ingress", "入口名称（如 tun）", "lines"),
+    ("application", "应用标识（平台未提供则未知）", "lines"),
+    ("process", "进程标识（平台未提供则未知）", "lines"),
 ];
 const ROUTE: &[Spec] = &[
     ("name", "规则名称", "text"),

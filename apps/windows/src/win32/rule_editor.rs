@@ -153,7 +153,7 @@ impl Editor {
             set(
                 h,
                 STATUS,
-                &format!("未提交：{error}。草稿保留；冲突请重新读取。"),
+                &format!("配置操作：{error}。草稿保留；结果未知时请核对已保存文件，勿重复提交。"),
             );
         }
     }

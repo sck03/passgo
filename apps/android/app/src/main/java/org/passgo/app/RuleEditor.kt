@@ -12,6 +12,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -25,13 +27,26 @@ internal fun RuleEditor(store: ProfileStore, enabled: Boolean) {
     var host by session.host; var previewType by session.previewType
     val values = session.values
     val undo = session.undo; val redo = session.redo
+    var recovery by remember { mutableStateOf<JSONObject?>(null) }
+    var draftStatus by remember { mutableStateOf("") }
+    LaunchedEffect(Unit) {
+        snapshotFlow { Triple(draft?.toString(), values.toMap(), busy) }.collect {
+            delay(600)
+            val d=draft
+            if(d!=null && !busy) {
+                val rule=JSONObject().put("kind",kind).put("index",d.opt("index") ?: JSONObject.NULL).put("document",d.getJSONObject("document")).put("selection",d.getJSONArray("selection"))
+                try { ProfileApi.request(store,JSONObject().put("type","save_rule_draft").put("revision",d.getString("revision")).put("rule",rule).put("values",JSONObject(values.toMap())));draftStatus="规则草稿已私有保存，24 小时内可恢复" }
+                catch(e:Exception){draftStatus="规则草稿未落盘：${e.message}"}
+            }
+        }
+    }
     fun adopt(d: JSONObject) {
         draft=d; values.clear(); val fields=d.getJSONArray("fields")
         for(i in 0 until fields.length()) {val f=fields.getJSONObject(i);values[f.getString("key")]=f.getString("value")}
     }
     fun work(block: suspend () -> Unit) {
         if(busy || !enabled) return
-        busy=true; scope.launch { try {block()} catch(e:Exception){status="未提交：${e.message ?: "操作失败"}。草稿保留。"} finally{busy=false} }
+        busy=true; scope.launch { try {block()} catch(e:Exception){status="配置操作：${e.message ?: "结果未知待核对"}。草稿保留。"} finally{busy=false} }
     }
     suspend fun load(offset: Int=0) {
         page=ProfileApi.request(store,JSONObject().put("type","rules").put("kind",kind).put("offset",offset)).getJSONObject("rules")
@@ -59,7 +74,12 @@ internal fun RuleEditor(store: ProfileStore, enabled: Boolean) {
     if(visible) Dialog(onDismissRequest={if(!busy){if(draft!=null)discard=true else visible=false}},properties=DialogProperties(usePlatformDefaultWidth=false)) {
         Surface(Modifier.fillMaxSize()) { Column(Modifier.fillMaxSize().padding(16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
             Text("嵌套规则编辑",style=MaterialTheme.typography.titleLarge)
-            Text(status)
+            Text(status);Text(draftStatus)
+            Row {
+                TextButton(onClick={work{recovery=ProfileApi.request(store,JSONObject().put("type","read_rule_draft")).optJSONObject("explanation");if(recovery?.optString("state")!="available"){recovery=null;status="没有有效磁盘草稿（最多 24 小时）"}}},enabled=!busy){Text("恢复磁盘草稿")}
+                TextButton(onClick={work{ProfileApi.request(store,JSONObject().put("type","clear_rule_draft"));draftStatus="磁盘草稿已丢弃"}},enabled=!busy && draft==null){Text("丢弃磁盘草稿")}
+                TextButton(onClick={work{val revision=draft?.optString("revision") ?: page?.optString("revision") ?: "absent";status=ProfileApi.request(store,JSONObject().put("type","verify").put("revision",revision)).getJSONObject("explanation").getString("note")}},enabled=!busy){Text("只读核对")}
+            }
             if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 if(draft==null){
@@ -77,7 +97,7 @@ internal fun RuleEditor(store: ProfileStore, enabled: Boolean) {
                         }
                     }
                     item {Row {TextButton(onClick={work{load((page!!.getInt("offset")-32).coerceAtLeast(0))}},enabled=!busy && page!=null && page!!.getInt("offset")>0){Text("上一页")}
-                        Text("共 ${page?.optInt("total") ?: 0} 条")
+                        Text("${if((page?.optInt("total") ?: 0)>0)(page?.optInt("offset") ?: 0)+1 else 0}–${(page?.optInt("offset") ?: 0)+(page?.optJSONArray("items")?.length() ?: 0)} / ${page?.optInt("total") ?: 0} 条；其余见分页")
                         TextButton(onClick={work{load(page!!.getInt("offset")+32)}},enabled=!busy && page!=null && page!!.getInt("offset")+32<page!!.getInt("total")){Text("下一页")}}}
                 } else {
                     item {Text("选择条件后编辑字段。同字段 OR，不同字段 AND；未知值取反仍未知。最多 8 层、128 条件。")}
@@ -112,17 +132,18 @@ internal fun RuleEditor(store: ProfileStore, enabled: Boolean) {
             }
             Row {
                 if(draft!=null) Button(onClick={work{
-                    val d=transform(); ProfileApi.request(store,JSONObject().put("type","put_rule").put("kind",kind).put("revision",d.getString("revision")).put("index",d.opt("index") ?: JSONObject.NULL).put("document",d.getJSONObject("document")));load();status="规则已保存，下次连接使用。"
+                    val d=transform(); ProfileApi.request(store,JSONObject().put("type","put_rule").put("kind",kind).put("revision",d.getString("revision")).put("index",d.opt("index") ?: JSONObject.NULL).put("document",d.getJSONObject("document")));try { load();status="本地规则已保存，核心尚未应用，下次连接生效。";ProfileApi.request(store,JSONObject().put("type","clear_rule_draft")) } catch(e:Exception){status="规则保存已确认，后续读取或草稿清理失败；只读核对，勿重复保存：${e.message}"}
                 }},enabled=!busy && enabled){Text("保存规则")}
                 TextButton(onClick={if(draft!=null)discard=true else visible=false},enabled=!busy){Text(if(draft!=null)"返回列表" else "关闭")}
             }
         } }
     }
+    recovery?.let { saved -> AlertDialog(onDismissRequest={recovery=null},title={Text("恢复规则草稿")},text={Text(if(saved.optBoolean("stale")) "文件版本已改变，草稿保留，请先只读核对。" else "恢复不会自动保存或连接；撤销历史不恢复。")},confirmButton={TextButton(onClick={recovery=null;work{val rule=saved.getJSONObject("rule");kind=rule.getString("kind");val restored=ProfileApi.request(store,JSONObject().put("type","draft").put("kind",kind).put("document",rule.getJSONObject("document")).put("selection",rule.getJSONArray("selection"))).getJSONObject("rule");restored.put("revision",saved.getString("revision")).put("index",rule.opt("index") ?: JSONObject.NULL);adopt(restored);val fields=saved.getJSONObject("values");fields.keys().forEach { if(values.containsKey(it)) values[it]=fields.getString(it) };undo.clear();redo.clear();status="已恢复规则草稿，尚未提交"}},enabled=!saved.optBoolean("stale")){Text("恢复到表单")}},dismissButton={TextButton(onClick={recovery=null}){Text("取消")}}) }
     if(discard) AlertDialog(onDismissRequest={discard=false},title={Text("放弃未保存的草稿？")},confirmButton={TextButton(onClick={discard=false;work{load()}}){Text("放弃并返回")}},dismissButton={TextButton(onClick={discard=false}){Text("继续编辑")}})
     deletion?.let { index->AlertDialog(onDismissRequest={deletion=null},title={Text("删除第 ${index+1} 条规则？")},confirmButton={TextButton(onClick={deletion=null;work{ProfileApi.request(store,JSONObject().put("type","remove_rule").put("kind",kind).put("revision",page!!.getString("revision")).put("index",index));load()}}){Text("确认删除")}},dismissButton={TextButton(onClick={deletion=null}){Text("取消")}}) }
 }
 
-/** Bounded in-memory drafts survive Activity recreation; nothing is written to SavedState or disk. */
+/** Bounded UI history; core persists only the current inert rule draft, never undo or credentials. */
 internal class RuleEditorState : ViewModel() {
     val visible = mutableStateOf(false)
     val busy = mutableStateOf(false)
