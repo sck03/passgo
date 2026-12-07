@@ -1,6 +1,17 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
+private struct ProfileBackup: FileDocument {
+    static var readableContentTypes: [UTType] { [.data] }
+    var data: Data
+    init(data: Data) { self.data=data }
+    init(configuration: ReadConfiguration) throws {
+        guard let bytes=configuration.file.regularFileContents, bytes.count<=65536 else { throw ProfileStore.failure("备份为空或过大") }
+        data=bytes
+    }
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents:data) }
+}
+
 struct ProfileImport: View {
     let active: Bool
     @State private var history: [[String: Any]] = []
@@ -16,8 +27,12 @@ struct ProfileImport: View {
     @State private var status = ""
     @State private var bytes: Data?
     @State private var preview: [String: Any] = [:]
+    @State private var exporting = false
+    @State private var backup: ProfileBackup?
     var body: some View {
         Group {
+            Button("导出私密配置备份") { exportBackup() }.disabled(busy)
+            Text("备份可能含订阅地址和本机路径；不包含凭据库、证书、规则包和运行数据库。恢复使用下方导入预览。")
             Button("配置历史与恢复（最多 8 份）") { historyAction(["type":"history"]) }.disabled(active || busy)
             ForEach(history.indices, id: \.self) { index in
                 let id = history[index]["revision"] as? String ?? ""
@@ -29,6 +44,14 @@ struct ProfileImport: View {
             Button("二维码图片") { image = true; picking = true }.disabled(active || busy)
             if busy { ProgressView() }
             if !status.isEmpty { Text(status).accessibilityLabel("导入状态：" + status) }
+        }
+        .fileExporter(isPresented: $exporting, document: backup, contentType: .data, defaultFilename: "passgo-backup.toml") { result in
+            if case .success = result { status="配置备份已导出；凭据和外部文件须单独准备。" }
+            else if case .failure(let error) = result { status="备份未完成："+error.localizedDescription }
+            backup=nil;busy=false
+        }
+        .onChange(of: exporting) { presented in
+            if !presented { busy=false }
         }
         .sheet(isPresented: $restoring) {
             Form {
@@ -71,6 +94,16 @@ struct ProfileImport: View {
                 Button("确认替换", role: .destructive) { commit() }.disabled(active || busy)
                 Button("取消") { confirming = false }.disabled(busy)
             }.padding().frame(minWidth: 320, minHeight: 400).interactiveDismissDisabled(busy)
+        }
+    }
+    private func exportBackup() {
+        guard !busy else { return };busy=true
+        Task {
+            do {
+                let result=try await Task.detached { try ProfileAPI.request(["type":"export"]) }.value
+                guard let value=result["explanation"] as? [String:Any], let text=value["text"] as? String else { throw ProfileStore.failure("备份未确认") }
+                backup=ProfileBackup(data:Data(text.utf8));status=value["note"] as? String ?? "";exporting=true
+            } catch { status=error.localizedDescription;busy=false }
         }
     }
     private func historyAction(_ action: [String:Any]) {

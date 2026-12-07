@@ -4,6 +4,14 @@ import org.json.JSONObject
 
 /** Presentation only. Unknown capability values remain unknown. */
 internal object Diagnostics {
+    fun selection(value: String, labels: JSONObject?): String {
+        if(labels==null) return selection(value)
+        return value.split(';').take(2).joinToString("；") { part ->
+            val code=part.substringAfter(':')
+            val prefix=if(part.startsWith("node:")) "节点：" else if(part.startsWith("path:")) "协议：" else ""
+            prefix+labels.optString(code,"选择依据未知")
+        }
+    }
     fun resources(state: JSONObject?): String = state?.optJSONObject("resources")?.let {
         "业务 ${it.optInt("flows_used")}/${it.optInt("flows_limit")}（含建连），测速 ${it.optInt("measurements_used")}/${it.optInt("measurements_limit")}，配置操作 ${it.optInt("commands_used")}/${it.optInt("commands_limit")}"
     } ?: "未知"

@@ -858,7 +858,11 @@ impl App {
             }
             EnableWindow(
                 self.h(TEST_NODE),
-                (ready && running && !self.measuring) as i32,
+                (ready
+                    && running
+                    && !self.measuring
+                    && self.snapshot.as_ref().is_some_and(|s| s.url_test.is_some()))
+                    as i32,
             );
             EnableWindow(
                 self.h(SYSTEM_PROXY),

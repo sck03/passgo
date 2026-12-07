@@ -101,7 +101,14 @@ impl App {
                             .as_ref()
                             .is_some_and(|old| old.network_generation != s.network_generation)
                     {
-                        self.set(PROBE_RESULT, "选择节点和协议后可测试响应延迟");
+                        self.set(
+                            PROBE_RESULT,
+                            if s.url_test.is_some() {
+                                "选择节点和协议后可测试响应延迟"
+                            } else {
+                                "测速不可用：请先启用 URLTest 并配置测试地址"
+                            },
+                        );
                     }
                     if self.visible {
                         chart_dirty = self.traffic.update(std::time::Instant::now(), &s, same);

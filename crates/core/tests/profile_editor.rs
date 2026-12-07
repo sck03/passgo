@@ -66,6 +66,36 @@ fn values(view: &View) -> BTreeMap<String, String> {
 }
 
 #[test]
+fn explicit_backup_round_trips_without_comments_or_sidecar_credentials() {
+    let path = fixture();
+    let old = std::fs::read_to_string(&path).unwrap() + "\n# private-comment-must-not-export\n";
+    std::fs::write(&path, &old).unwrap();
+    std::fs::write(path.with_file_name("secrets.json"), "never-export-sidecar").unwrap();
+    let inspected = call(&path, Action::Inspect {});
+    assert!(inspected.explanation.is_none());
+    let exported = call(&path, Action::Export {});
+    assert!(exported.error.is_none());
+    let value = exported.explanation.unwrap();
+    let text = value["text"].as_str().unwrap();
+    assert!(!text.contains("private-comment-must-not-export"));
+    assert!(!text.contains("never-export-sidecar"));
+    assert!(text.contains("PRIVATE_NAME")); // Reference only; credentials are provisioned separately.
+    let current = ClientConfig::load(&path).unwrap();
+    let backup = path.with_file_name("backup.toml");
+    std::fs::write(&backup, text).unwrap();
+    let restored = ClientConfig::load(&backup).unwrap();
+    assert_eq!(
+        serde_json::to_value(current).unwrap(),
+        serde_json::to_value(restored).unwrap()
+    );
+    assert!(passgo_core::config::import::preview(&path, text.as_bytes()).is_ok());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+    assert_eq!(value["revision"], inspect(&path).revision);
+    let missing = call(&path.with_file_name("absent.toml"), Action::Export {});
+    assert_eq!(missing.error.as_deref(), Some("PROFILE_NOT_FOUND"));
+}
+
+#[test]
 fn structured_preview_shares_validation_is_bounded_and_does_not_write() {
     let path = fixture();
     let old = std::fs::read(&path).unwrap();

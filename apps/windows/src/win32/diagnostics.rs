@@ -46,7 +46,7 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let measurements = s.url_test.as_ref().map_or_else(
-        || "URLTest 未配置".into(),
+        || "测速不可用：请先在节点与网络配置中启用 URLTest 并设置测试地址".into(),
         |v| {
             format!(
                 "按需测量：间隔 {} 秒，容差 {} ms；仅影响新连接，空闲不测量。显示 {}/{}。\n{}",
@@ -81,12 +81,18 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .map(|f| {
             format!(
                 "#{} {} / {} · {}",
-                f.id, f.node, f.protocol, f.selection_reason
+                f.id,
+                f.node,
+                f.protocol,
+                passgo_control::selection_explanation(&f.selection_reason)
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let paths = format!("{resources}\n\n{paths}\n\n活动流选择依据（只影响新流）：\n{choices}");
+    let paths = format!(
+        "{resources}\n\n{}\n\n{paths}\n\n活动流选择依据（只影响新流）：\n{choices}",
+        s.selection_policy
+    );
     let fake = s.fake_ip.as_ref().map_or_else(
         || "未启用".into(),
         |v| format!("{:?}/{} · {}", v.used, v.capacity, v.state),

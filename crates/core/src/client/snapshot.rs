@@ -55,6 +55,12 @@ impl Client {
                 .map(|p| format!("{p:?}").to_ascii_lowercase())
                 .collect(),
             node_strategy: config.node_strategy.key().into(),
+            selection_reasons: passgo_control::selection_reasons(),
+            selection_policy: format!(
+                "节点：{}。协议：{}。排名和策略调整只影响新连接；已有连接保持原路径。",
+                config.node_strategy.description(),
+                config.protocol_strategy.description()
+            ),
             protocol_strategy: config.protocol_strategy.key().into(),
             node_family: match config.family {
                 Family::Auto => "auto",

@@ -4,8 +4,13 @@ pub mod ipc;
 pub mod profile;
 mod strategy;
 use serde::{Deserialize, Serialize};
-pub use strategy::Strategy;
+pub use strategy::{
+    AUTO_COST_RATIO, AUTO_HOLD_SECS, AUTO_MIN_SAMPLES, AUTO_SAMPLE_TTL_SECS, Strategy,
+    selection_explanation, selection_reasons,
+};
 pub const VERSION: u16 = 2;
+/// Snapshot summary only. The measurement cache and individual results are independent.
+pub const URL_TEST_VIEW_LIMIT: usize = 24;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FakeIpView {
     pub capacity: usize,
@@ -111,6 +116,10 @@ pub struct ResourceView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub selection_reasons: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub selection_policy: String,
     #[serde(default)]
     pub resources: ResourceView,
     #[serde(default)]

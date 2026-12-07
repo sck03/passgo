@@ -7,8 +7,8 @@ use std::{
 };
 
 const LIMIT: usize = 512;
-const MIN_SAMPLES: usize = 5;
-const SAMPLE_TTL: Duration = Duration::from_secs(300);
+const MIN_SAMPLES: usize = passgo_control::AUTO_MIN_SAMPLES;
+const SAMPLE_TTL: Duration = Duration::from_secs(passgo_control::AUTO_SAMPLE_TTL_SECS);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Objective {
     Open,
@@ -189,8 +189,9 @@ impl Selector {
         candidates.sort_by(|a, b| costs[&a.0].total_cmp(&costs[&b.0]));
         if let Some((current, since)) = self.choices.get(scope)
             && let Some(i) = candidates.iter().position(|(k, _)| k == current)
-            && (now.saturating_duration_since(*since) < Duration::from_secs(30)
-                || costs[&candidates[0].0] >= costs[current] * 0.8)
+            && (now.saturating_duration_since(*since)
+                < Duration::from_secs(passgo_control::AUTO_HOLD_SECS)
+                || costs[&candidates[0].0] >= costs[current] * passgo_control::AUTO_COST_RATIO)
         {
             candidates[..=i].rotate_right(1);
             return "STABILITY_HOLD";

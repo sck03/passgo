@@ -31,7 +31,7 @@ targetTemplates:
         com.apple.developer.networking.networkextension: [packet-tunnel-provider]
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
-        com.apple.security.files.user-selected.read-only: true
+        com.apple.security.files.user-selected.read-write: true
     info:
       path: build/App-${target_name}.plist
       properties:

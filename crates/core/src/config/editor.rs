@@ -539,6 +539,22 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
             return Err(Error::Config("VERSION"));
         }
         match request.action {
+            Action::Export {} => {
+                let (config, revision) = load(path)?;
+                if revision == "absent" {
+                    return Err(Error::Config("PROFILE_NOT_FOUND"));
+                }
+                // Serialize validated fields, not comments or unrelated secret files.
+                let text = toml::to_string_pretty(&config).map_err(|_| invalid())?;
+                Ok(Response {
+                    explanation: Some(serde_json::json!({
+                        "revision": revision,
+                        "text": text,
+                        "note": "私密配置备份；可能含订阅地址和本机路径，请妥善保管。凭据库、CA、规则包和运行数据库不包含在内，跨设备恢复须单独准备。导入先预览并校验，不会自动连接。接口上限 64 KiB，超限请使用本地配置文件。"
+                    })),
+                    ..Response::empty()
+                })
+            }
             Action::Preview {
                 revision,
                 values,

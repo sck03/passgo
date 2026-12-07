@@ -12,6 +12,18 @@ return view.extend({
             pg.button('刷新订阅节点',function(){return pg.mutate('update_subscription',[],[],data.core).then(function(next){data.core=next;ui.addNotification(null,E('p',{},'更新已提交，请在状态页查看结果。'));});}),
             E('h3',{},'节点凭据'),secrets,pg.button('保存凭据',function(){return pg.call('credentials',[secrets.value],['text']).then(function(){secrets.value='';pg.confirmed();});}),
             E('h3',{},'TOML 配置'),upload,profile,E('div',{'class':'cbi-page-actions'},[
+                pg.button('导出私密配置备份',function(){
+                    return pg.call('profile_editor',[JSON.stringify({version:1,action:{type:'export'}})],['text']).then(function(result){
+                        if(result.error) throw new Error(result.error);
+                        var value=result.explanation;
+                        if(!value || typeof value.text!=='string') throw new Error('备份未确认');
+                        if(!window.confirm(value.note)) return;
+                        var url=URL.createObjectURL(new Blob([value.text],{type:'application/toml;charset=utf-8'}));
+                        var link=E('a',{href:url,download:'passgo-backup.toml'});
+                        document.body.appendChild(link);link.click();link.remove();
+                        setTimeout(function(){URL.revokeObjectURL(url);},1000);
+                    });
+                }), ' ',
                 pg.button('预览并保存配置',function(){
                     var candidate=profile.value;
                     if(new TextEncoder().encode(JSON.stringify({text:candidate})).length>65000) throw new Error('配置超过 ubus 消息上限；请使用 CLI 导入较大文件');

@@ -155,13 +155,16 @@ class MainActivity : ComponentActivity() {
                         item { Text("测量与诊断", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
                         item { Text("资源占用："+Diagnostics.resources(state)) }
                         item { MeasurementSelection(state, testNode, testProtocol, { testNode = it }, { testProtocol = it }) }
-                        item { OutlinedButton(onClick={send("test_node",mapOf("name" to testNode,"protocol" to testProtocol))},enabled=state!=null && !pending && !measuring && Diagnostics.containsNode(state, testNode) && testProtocol in Diagnostics.protocols(state)){Text(if(measuring) "正在测量，仍可断开或修改设置" else "测试所选节点与协议")}}
+                        item { OutlinedButton(onClick={send("test_node",mapOf("name" to testNode,"protocol" to testProtocol))},enabled=state?.optJSONObject("url_test")!=null && !pending && !measuring && Diagnostics.containsNode(state, testNode) && testProtocol in Diagnostics.protocols(state)){Text(if(measuring) "正在测量，仍可断开或修改设置" else "测试所选节点与协议")}}
+                        if(state?.optJSONObject("url_test")==null) item { Text("测速不可用：请先在配置编辑器启用 URLTest 并设置测试地址。") }
+                        item { Text(state?.optString("selection_policy") ?: "请连接核心查看选路说明") }
                         item { Text("测量不修改策略；活动连接的实际路径在连接详情中显示。") }
                         item { Text("最近测量："+Diagnostics.probe(state?.optJSONObject("last_probe"))) }
                         val measurements = state?.optJSONObject("url_test")
                         if (measurements != null) {
                             item { Text("按需测量有效期 ${measurements.optLong("interval_secs")} 秒，容差 ${measurements.optLong("tolerance_ms")} ms。仅影响新连接；空闲时不探测，已有连接保持原路径。") }
                             val samples = measurements.optJSONArray("samples")
+                            item { Text("测量摘要显示 ${samples?.length() ?: 0}/${measurements.optInt("total")}；其余节点可单独测量。") }
                             items(samples?.length() ?: 0) { index -> val sample = samples!!.getJSONObject(index)
                                 Text("${sample.optString("node")} / ${sample.optString("protocol")} / ${sample.optString("carrier")} · ${sample.optString("delay_ms", "未知")} ms · ${sample.optString("age_ms", "未知")} ms 前 · ${if(sample.optBoolean("fresh")) "有效" else "已过期或未测量"} · ${sample.optString("reason")}")
                             }
@@ -176,7 +179,7 @@ class MainActivity : ComponentActivity() {
                             if (connectionFilter.isNotBlank() && listOf("node", "protocol", "carrier").none { flow.optString(it).contains(connectionFilter, ignoreCase = true) }) return@items
                             Text(flow.optString("node")+" / "+flow.optString("protocol")+" / "+flow.optString("carrier"))
                             Text(flow.optString("node_family")+" → "+flow.optString("target_family"))
-                            Text("选择依据："+Diagnostics.selection(flow.optString("selection_reason")))
+                            Text("选择依据："+Diagnostics.selection(flow.optString("selection_reason"),state?.optJSONObject("selection_reasons")))
                             Text(Diagnostics.datagrams(flow.optJSONObject("datagrams")))
                             TextButton(onClick = { send("close_flow", mapOf("flow_id" to flow.getLong("id"))) }, enabled = !pending,
                                 modifier = Modifier.semantics { contentDescription = "关闭 ${flow.optString("node")} 的 ${flow.optString("protocol")} 连接 ${flow.optLong("id")}" }) { Text("关闭连接") }

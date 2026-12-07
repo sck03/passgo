@@ -23,6 +23,7 @@ const PREV: usize = 3004;
 const NEXT: usize = 3005;
 const PAGE: usize = 3006;
 const HISTORY: usize = 3007;
+const BACKUP: usize = 3008;
 pub(super) const HISTORY_DONE: u32 = WM_APP + 37;
 
 struct Editor {
@@ -169,7 +170,8 @@ impl Editor {
             let place = |id: usize, x, y, w, hh| {
                 MoveWindow(GetDlgItem(h, id as i32), s(x), s(y), s(w), s(hh), 1);
             };
-            place(GROUP, 20, 12, width - 160, 150);
+            place(GROUP, 20, 12, width - 280, 150);
+            place(BACKUP, width - 250, 12, 110, 28);
             place(HISTORY, width - 130, 12, 110, 28);
             place(STATUS, 20, 50, width - 40, 54);
             let multiline = self.view.as_ref().is_some_and(|v| {
@@ -342,6 +344,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                 app.add(h, NEXT, "BUTTON", "下一页", WS_TABSTOP);
                 app.add(h, PAGE, "STATIC", "", 0);
                 app.add(h, HISTORY, "BUTTON", "历史恢复…", WS_TABSTOP);
+                app.add(h, BACKUP, "BUTTON", "导出备份…", WS_TABSTOP);
                 EnableWindow(GetDlgItem(h, SAVE as i32), 0);
                 SetTimer(h, 1, 100, None);
                 app.request(Action::Inspect {});
@@ -354,10 +357,14 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             }
             WM_COMMAND => {
                 let id = w & 0xffff;
-                if id == HISTORY && !app.pending {
+                if (id == HISTORY || id == BACKUP) && !app.pending {
                     app.pending = true;
                     EnableWindow(h, 0);
-                    super::history::show(h, app.path.clone());
+                    if id == BACKUP {
+                        super::profiles::backup(h, app.path.clone());
+                    } else {
+                        super::history::show(h, app.path.clone());
+                    }
                     return 0;
                 }
                 if id == PREV || id == NEXT {

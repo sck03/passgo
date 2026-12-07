@@ -41,6 +41,12 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(walk(overviewPage,n=>n.tagName==='TD' && n.textContent==='运行中'),undefined);
   failStatus=false;await poll.tick();assert.equal(running.textContent,'运行中','retain cell identity after recovery');
   assert.ok(walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点'));
+  const unavailable=walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点');
+  assert.equal(unavailable.disabled,true,'unconfigured measurement must stay disabled');
+  const beforeMeasurement=calls.length;
+  await unavailable.attrs.click({currentTarget:unavailable});
+  assert.equal(calls.length,beforeMeasurement,'unavailable measurement must not send RPC');
+  assert.equal(unavailable.disabled,true,'completion must preserve capability gating');
   assert.equal(pg.selection('node:PINNED;path:UDP_SEQUENCE_COVERAGE'),'节点 手动固定；协议 UDP 序列覆盖率');
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"test_node":{"node":"","protocol":"","instance":"","generation":""}'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));

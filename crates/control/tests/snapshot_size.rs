@@ -6,6 +6,12 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
     let node = "\"".repeat(64);
     let snapshot = Snapshot {
         instance: "f".repeat(32),
+        selection_policy: format!(
+            "节点：{}。协议：{}。排名和策略调整只影响新连接；已有连接保持原路径。",
+            Strategy::Auto.description(),
+            Strategy::Auto.description()
+        ),
+        selection_reasons: selection_reasons(),
         nodes: vec![node.clone(); 16],
         flows: (0..32)
             .map(|_| FlowView {
@@ -40,7 +46,9 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                 carrier: "H3".into(),
                 node_family: "IPv6".into(),
                 verified_seconds_ago: Some(u64::MAX),
-                ..Default::default()
+                native_udp: Some(false),
+                folio_repair: Some(false),
+                anchor_resume: Some(false),
             })
             .collect(),
         events: (0..64)
@@ -50,8 +58,17 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                 reason: "A".repeat(64),
             })
             .collect(),
+        cooldowns: (0..3)
+            .map(|_| CooldownView {
+                layer: "protocol".into(),
+                reason: "SCOPED_REPEATED_FAILURES".into(),
+                cooling_scopes: 512,
+                awaiting_confirmation_scopes: 512,
+                max_retry_after_ms: u64::MAX,
+            })
+            .collect(),
         url_test: Some(UrlTestView {
-            samples: (0..32)
+            samples: (0..URL_TEST_VIEW_LIMIT)
                 .map(|_| ProbeSampleView {
                     node: node.clone(),
                     protocol: "Anchor".into(),

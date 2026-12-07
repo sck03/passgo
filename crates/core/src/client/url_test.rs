@@ -42,8 +42,24 @@ impl Measurements {
         };
         view.total = samples.len();
         let mut entries: Vec<_> = samples.iter().collect();
-        entries.sort_by_key(|((node, p, c), _)| (node.as_str(), format!("{p:?}{c:?}")));
-        for ((node, protocol, carrier), entry) in entries.into_iter().take(32) {
+        entries.sort_unstable_by_key(|((node, p, c), _)| {
+            (
+                node.as_str(),
+                match p {
+                    Protocol::Anchor => 0,
+                    Protocol::Folio => 1,
+                    Protocol::Quota => 2,
+                },
+                match c {
+                    Carrier::H2 => 0,
+                    Carrier::H3 => 1,
+                },
+            )
+        });
+        for ((node, protocol, carrier), entry) in entries
+            .into_iter()
+            .take(passgo_control::URL_TEST_VIEW_LIMIT)
+        {
             let mut row = passgo_control::ProbeSampleView {
                 node: node.clone(),
                 protocol: format!("{protocol:?}"),
@@ -380,3 +396,7 @@ impl Client {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "url_test_tests.rs"]
+mod telemetry_tests;

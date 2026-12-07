@@ -74,7 +74,7 @@ import NetworkExtension
         let observedSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
         do {
             var command = values; command["type"] = type
-            if type != "snapshot" { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
+            if !read { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
             let data = try JSONSerialization.data(withJSONObject: ["version": 2, "command": command])
             let response = try await CoreControl.request(session, data: data)
             guard connected, revision == connectionRevision else { return }
@@ -86,7 +86,7 @@ import NetworkExtension
                     guard let a = health[$0] as? NSObject, let b = snapshot[$0] as? NSObject else { return false }
                     return a == b
                 }
-                if !unchanged { reading = false; await command("snapshot") }
+                if !unchanged { reading = false; await self.command("snapshot") }
                 return
             }
 

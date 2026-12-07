@@ -94,6 +94,14 @@ private struct ToolsView: View {
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
     private var protocols: [String] { (model.snapshot["protocol_order"] as? [String] ?? []).map { $0.lowercased() } }
     private var flows: [[String: Any]] { model.snapshot["flows"] as? [[String: Any]] ?? [] }
+    private func selection(_ flow: [String:Any]) -> String {
+        let labels=model.snapshot["selection_reasons"] as? [String:String] ?? [:]
+        return (flow["selection_reason"] as? String ?? "").split(separator:";").prefix(2).map { part in
+            let code=String(part.split(separator:":").last ?? part)
+            let prefix=part.hasPrefix("node:") ? "节点：" : part.hasPrefix("path:") ? "协议：" : ""
+            return prefix+(labels[code] ?? "选择依据未知")
+        }.joined(separator:"；")
+    }
     private func description(_ flow: [String: Any]) -> String {
         let protocolName = flow["protocol"] as? String ?? ""
         let node = flow["node_family"] as? String ?? ""
@@ -126,7 +134,9 @@ private struct ToolsView: View {
             }
             Button(model.measuring ? "正在测量，仍可断开" : "测试所选节点与协议") {
                 Task { await model.command("test_node", values:["name":testNode, "protocol":testProtocol]) }
-            }.disabled(model.measuring || !nodes.contains(testNode) || !protocols.contains(testProtocol))
+            }.disabled(model.measuring || model.snapshot["url_test"] as? [String: Any] == nil || !nodes.contains(testNode) || !protocols.contains(testProtocol))
+            if model.snapshot["url_test"] as? [String: Any] == nil { Text("测速不可用：请先在配置编辑器启用 URLTest 并设置测试地址。") }
+            Text(model.snapshot["selection_policy"] as? String ?? "请刷新核心以查看选路说明")
             Text("测量不修改策略；活动连接的实际路径在连接详情中显示。")
             Text(model.probe)
             if let r = model.snapshot["resources"] as? [String: Any] {
@@ -135,6 +145,7 @@ private struct ToolsView: View {
             if let measurements = model.snapshot["url_test"] as? [String: Any] {
                 Text("按需测量有效期 \(measurements["interval_secs"] ?? 0) 秒，容差 \(measurements["tolerance_ms"] ?? 0) ms。仅影响新连接；空闲时不探测，已有连接保持原路径。")
                 let samples = measurements["samples"] as? [[String: Any]] ?? []
+                Text("测量摘要显示 \(samples.count)/\(measurements["total"] ?? 0)；其余节点可单独测量。")
                 ForEach(samples.indices, id: \.self) { index in
                     let sample = samples[index]
                     Text("\(sample["node"] ?? "") / \(sample["protocol"] ?? "") / \(sample["carrier"] ?? "") · \(sample["delay_ms"] ?? "未知") ms · \(sample["age_ms"] ?? "未知") ms 前 · \(sample["fresh"] as? Bool == true ? "有效" : "已过期或未测量") · \(sample["reason"] ?? "")")
@@ -153,6 +164,7 @@ private struct ToolsView: View {
             }
             ForEach(flows.indices, id: \.self) { index in
                 Text(description(flows[index]))
+                Text(selection(flows[index]))
                 Button("关闭连接") { Task { await model.command("close_flow", values: ["flow_id": flows[index]["id"] ?? 0]) } }
                     .accessibilityLabel("关闭连接 \(flows[index]["id"] ?? 0)：" + description(flows[index]))
             }

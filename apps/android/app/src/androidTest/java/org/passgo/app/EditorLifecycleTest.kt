@@ -22,6 +22,7 @@ class EditorLifecycleTest {
                 }
                 models[NetworkEditorState::class.java].values["tun.mtu"] = "1400"
                 models[ImportEditorState::class.java].url.value = "https://example.invalid/profile"
+                models[ImportEditorState::class.java].backup.value = "pending backup".toByteArray()
             }
             scenario.recreate()
             scenario.onActivity { activity ->
@@ -36,6 +37,7 @@ class EditorLifecycleTest {
                 }
                 assertEquals("1400", models[NetworkEditorState::class.java].values["tun.mtu"])
                 assertEquals("https://example.invalid/profile", models[ImportEditorState::class.java].url.value)
+                assertEquals("pending backup", models[ImportEditorState::class.java].backup.value!!.toString(Charsets.UTF_8))
             }
         }
     }

@@ -38,6 +38,64 @@ pub(super) unsafe fn choose_file(owner: HWND, filter: &str, save: bool) -> Optio
         })
     }
 }
+
+pub(super) unsafe fn backup(owner: HWND, source: PathBuf) {
+    let window = owner as usize;
+    std::thread::spawn(move || unsafe {
+        let owner = window as HWND;
+        let result = (|| -> Result<Option<()>, String> {
+            let response =
+                network_editor::exchange(source, passgo_control::profile::Action::Export {})?;
+            if let Some(error) = response.error {
+                return Err(error);
+            }
+            let value = response.explanation.ok_or("未返回备份")?;
+            let text = value["text"].as_str().ok_or("未返回配置内容")?;
+            let note = value["note"].as_str().unwrap_or("私密配置备份");
+            if MessageBoxW(
+                owner,
+                wide(note).as_ptr(),
+                wide("导出私密配置备份").as_ptr(),
+                MB_OKCANCEL | MB_ICONWARNING,
+            ) != IDOK
+            {
+                return Ok(None);
+            }
+            let Some(output) = choose_file(owner, "TOML 配置\0*.toml\0\0", true) else {
+                return Ok(None);
+            };
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output)
+                .map_err(|_| "无法创建文件；请选择新的备份文件名")?;
+            if file
+                .write_all(text.as_bytes())
+                .and_then(|_| file.sync_all())
+                .is_err()
+            {
+                drop(file);
+                let _ = std::fs::remove_file(output);
+                return Err("备份写入失败".into());
+            }
+            Ok(Some(()))
+        })();
+        let message = match result {
+            Ok(None) => None,
+            Ok(Some(())) => Some("配置备份已保存；未改变当前配置或运行状态。".into()),
+            Err(e) => Some(format!("备份未完成：{e}")),
+        };
+        if let Some(message) = message {
+            MessageBoxW(
+                owner,
+                wide(&message).as_ptr(),
+                wide("配置备份").as_ptr(),
+                MB_OK,
+            );
+        }
+        PostMessageW(owner, network_editor::HISTORY_DONE, 0, 0);
+    });
+}
 pub(super) fn download(
     url: &str,
     path: &Path,

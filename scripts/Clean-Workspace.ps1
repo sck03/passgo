@@ -75,6 +75,9 @@ if ($PruneOldArtifacts -or $PruneDownloadedArchives) {
     }
 }
 if ($PruneOldArtifacts) {
+    if ($verifiedPackages.Contains('linux-x86_64')) {
+        $relativeTargets += 'target/x86_64-unknown-linux-gnu/release/passgo'
+    }
     $ci = SafeTarget 'dist/ci'
     foreach ($directory in (Get-ChildItem -LiteralPath $ci -Directory -Force)) {
         if ($directory.Name -match '^[0-9a-f]{12}$' -and $directory.Name -ne $head) {

@@ -22,6 +22,20 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
     var url by session.url; var urlDialog by session.urlDialog; var camera by session.camera
     var history by session.history
     var restoring by session.restoring
+    val backup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/toml")) { uri ->
+        val bytes=session.backup.value
+        session.backup.value=null
+        if(uri==null || bytes==null) { busy=false }
+        else scope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    requireNotNull(context.contentResolver.openOutputStream(uri,"wt")) { "无法创建备份文件" }.use { it.write(bytes) }
+                }
+                status="配置备份已导出；恢复时使用导入预览，凭据与外部文件须单独准备。"
+            } catch(e:Exception) { status="备份未完成：${e.message ?: "写入失败"}" }
+            finally { busy=false }
+        }
+    }
     fun prepare(read: suspend () -> ByteArray) {
         if(busy || !enabled) return
         busy=true
@@ -44,6 +58,15 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
         if(granted && enabled) camera=true else status="未获得摄像头权限；可使用图片或粘贴 URL。"
     }
     Column {
+        OutlinedButton(onClick={busy=true;scope.launch {
+            try {
+                val exported=ProfileApi.request(store,JSONObject().put("type","export")).getJSONObject("explanation")
+                session.backup.value=exported.getString("text").toByteArray(Charsets.UTF_8)
+                status=exported.getString("note")
+                backup.launch("passgo-backup.toml")
+            } catch(e:Exception) { session.backup.value=null;busy=false;status=e.message ?: "备份读取失败" }
+        }},enabled=!busy){Text("导出私密配置备份")}
+        Text("备份可能含订阅地址和本机路径；不包含凭据库、证书、规则包和运行数据库。恢复使用下方导入预览。")
         OutlinedButton(onClick={busy=true;scope.launch {try{history=ProfileApi.request(store,JSONObject().put("type","history")).getJSONArray("explanation")}catch(e:Exception){status=e.message ?: "历史读取失败"}finally{busy=false}}},enabled=enabled && !busy){Text("配置历史与恢复（最多 8 份）")}
         history?.let { entries -> for(i in 0 until entries.length()) {
             val id=entries.getJSONObject(i).getString("revision")
@@ -74,6 +97,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
 
 /** Bounded in-memory drafts survive Activity recreation; nothing is written to SavedState or disk. */
 internal class ImportEditorState : ViewModel() {
+    val backup = mutableStateOf<ByteArray?>(null)
     val history = mutableStateOf<org.json.JSONArray?>(null)
     val restoring = mutableStateOf<JSONObject?>(null)
     val busy = mutableStateOf(false)

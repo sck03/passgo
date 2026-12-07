@@ -17,6 +17,8 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Inspect {},
+    /// Explicit private configuration backup. Never includes credential-store contents.
+    Export {},
     /// Validate a bounded field overlay without writing or changing live state.
     Preview {
         revision: String,
