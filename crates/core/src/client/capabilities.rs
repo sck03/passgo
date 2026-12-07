@@ -33,14 +33,18 @@ impl Client {
         conn: &ClientConnection,
         caps: &Capabilities,
     ) {
-        let native = conn.native_limit().await > 256;
+        let native = caps.udp && conn.native_limit().await > 256;
         let view = PathView {
             node: node.name.clone(),
             carrier: format!("{:?}", conn.carrier).to_ascii_lowercase(),
             node_family: if conn.peer.is_ipv4() { "ipv4" } else { "ipv6" }.into(),
             native_udp: Some(native),
-            folio_repair: Some(native && caps.folio_repair),
-            anchor_resume: Some(caps.anchor_attach),
+            folio_repair: Some(
+                native && caps.protocols.contains(&Protocol::Folio) && caps.folio_repair,
+            ),
+            anchor_resume: Some(
+                caps.tcp && caps.protocols.contains(&Protocol::Anchor) && caps.anchor_attach,
+            ),
             protocols: caps
                 .protocols
                 .iter()
@@ -89,14 +93,7 @@ impl Client {
                             o.generation == state.path_generation
                                 && o.network == state.network_generation
                         })
-                        .map(|o| {
-                            let mut view = o.view.clone();
-                            view.verified_seconds_ago = Some(o.at.elapsed().as_secs());
-                            if o.at.elapsed() > Duration::from_secs(5) {
-                                view.reason = "STALE_CAPABILITIES".into();
-                            }
-                            view
-                        })
+                        .map(|o| o.snapshot(Instant::now()))
                         .unwrap_or_else(|| PathView {
                             node: node.name.clone(),
                             carrier,
@@ -107,5 +104,57 @@ impl Client {
                 })
             })
             .collect()
+    }
+}
+
+impl Observation {
+    fn snapshot(&self, now: Instant) -> PathView {
+        let mut view = self.view.clone();
+        let age = now.saturating_duration_since(self.at);
+        view.verified_seconds_ago = Some(age.as_secs());
+        if age >= Duration::from_secs(5) {
+            view.reason = "STALE_CAPABILITIES".into();
+            view.native_udp = None;
+            view.folio_repair = None;
+            view.anchor_resume = None;
+            view.protocols.clear();
+        }
+        view
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stale_capabilities_never_advertise_current_support() {
+        let at = Instant::now();
+        let observation = Observation {
+            generation: 1,
+            network: 1,
+            at,
+            view: PathView {
+                native_udp: Some(true),
+                folio_repair: Some(true),
+                anchor_resume: Some(true),
+                protocols: vec!["anchor".into()],
+                reason: "VERIFIED_CAPABILITIES".into(),
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            observation
+                .snapshot(at + Duration::from_millis(4999))
+                .native_udp,
+            Some(true)
+        );
+        let stale = observation.snapshot(at + Duration::from_secs(5));
+        assert_eq!(stale.reason, "STALE_CAPABILITIES");
+        assert!(
+            stale.native_udp.is_none()
+                && stale.folio_repair.is_none()
+                && stale.anchor_resume.is_none()
+        );
+        assert!(stale.protocols.is_empty());
+        assert_eq!(observation.snapshot(at).protocols, vec!["anchor"]);
     }
 }

@@ -39,7 +39,9 @@ fn failure_code(error: &(dyn std::error::Error + 'static)) -> String {
             passgo_core::Error::Transport(passgo_transport::Error::Io(io))
             | passgo_core::Error::Io(io) => format!("IO_{:?}", io.kind()),
             passgo_core::Error::Transport(reason) => format!("TRANSPORT_{reason}"),
-            passgo_core::Error::Config(_) => "CONFIGURATION".into(),
+            passgo_core::Error::Config(_) | passgo_core::Error::ConfigField { .. } => {
+                "CONFIGURATION".into()
+            }
             passgo_core::Error::Rules(_) => "RULES".into(),
             passgo_core::Error::Cancelled => "CANCELLED".into(),
         };

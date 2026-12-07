@@ -76,6 +76,24 @@ sync() {{ step; }}
                 self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
                 self.assertFalse((self.root / 'etc/passgo/restore.pending').exists())
 
+    def test_power_loss_or_upgrade_discards_unconfirmed_generation(self):
+        self.candidate('candidate')
+        (self.root / 'etc/passgo/activation.pending').touch()
+        # Volatile owner/confirmation state does not survive a power cycle.
+        for file in (self.root / 'var/run/passgo-owned').iterdir():
+            file.unlink()
+        self.run_shell('resume_pending')
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
+        self.assertFalse((self.root / 'etc/passgo/activation.pending').exists())
+
+    def test_confirmation_clears_activation_marker_after_durable_commit(self):
+        self.candidate('new')
+        (self.root / 'etc/passgo/activation.pending').touch()
+        self.run_shell('commit_confirmed')
+        self.assertFalse((self.root / 'etc/passgo/activation.pending').exists())
+        self.run_shell('resume_pending')
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'new-toml')
+
     def test_corrupt_confirmed_pair_is_never_restored(self):
         (self.root / 'etc/passgo/confirmed-0.toml').write_text('corrupt')
         self.candidate('candidate')

@@ -23,14 +23,17 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{} / {}：{} · UDP {} · 修复 {} · {}",
+                "{} / {}：{} · 对端协议 [{}] · 原生 UDP {} · 修复 {} · 续接 {} · {}",
                 p.node,
                 p.carrier,
                 p.reason,
+                p.protocols.join(" / "),
                 p.native_udp
                     .map_or("未验证", |v| if v { "可用" } else { "不支持" }),
                 p.folio_repair
                     .map_or("未验证", |v| if v { "可用" } else { "不支持" }),
+                p.anchor_resume
+                    .map_or("未验证", |v| if v { "支持" } else { "不支持" }),
                 p.verified_seconds_ago
                     .map_or_else(|| "尚未测量".into(), |age| format!("{age} 秒前"))
             )
@@ -64,7 +67,7 @@ pub(super) fn describe(s: &Snapshot) -> String {
                 v.samples
                     .iter()
                     .map(|p| format!(
-                        "{} / {} / {}：{:?} ms · {:?} ms 前 · {} · {}",
+                        "{} / {} / {}：{:?} ms · {:?} ms 前 · {} · {} · 来源：{}",
                         p.node,
                         p.protocol,
                         p.carrier,
@@ -75,7 +78,8 @@ pub(super) fn describe(s: &Snapshot) -> String {
                         } else {
                             "过期/未完成"
                         },
-                        p.reason
+                        p.reason,
+                        p.source
                     ))
                     .collect::<Vec<_>>()
                     .join("\n")

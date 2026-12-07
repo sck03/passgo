@@ -403,6 +403,17 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                         app.group = group as usize;
                         app.page = 0;
                         app.layout(h);
+                        let hint = app
+                            .view
+                            .as_ref()
+                            .and_then(|v| {
+                                v.fields.iter().find(|f| {
+                                    f.group == app.groups[app.group] && f.key.ends_with(".enabled")
+                                })
+                            })
+                            .map(|f| f.hint.as_str())
+                            .unwrap_or("保存为新文件后可在配置页应用；此处不修改系统路由。");
+                        SetWindowTextW(GetDlgItem(h, STATUS as i32), wide(hint).as_ptr());
                     }
                 } else if id == CANCEL || id == IDCANCEL as usize {
                     if !app.pending {
@@ -535,7 +546,9 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                             let text = format!(
                                 "来源：当前本地配置 + 字段草稿\n{}\n共 {} 项变更，以下最多显示前 4 项摘要；完整值见表单。\n\n{}",
                                 preview["impact"].as_str().unwrap_or(""),
-                                preview["changes"].as_array().map_or(0, Vec::len),
+                                preview["change_count"].as_u64().unwrap_or_else(|| {
+                                    preview["changes"].as_array().map_or(0, Vec::len) as u64
+                                }),
                                 changes
                             );
                             if MessageBoxW(

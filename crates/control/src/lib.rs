@@ -6,11 +6,11 @@ mod strategy;
 use serde::{Deserialize, Serialize};
 pub use strategy::{
     AUTO_COST_RATIO, AUTO_HOLD_SECS, AUTO_MIN_SAMPLES, AUTO_SAMPLE_TTL_SECS, Strategy,
-    selection_explanation, selection_reasons,
+    selection_explanation, selection_policy, selection_reasons,
 };
 pub const VERSION: u16 = 2;
 /// Snapshot summary only. The measurement cache and individual results are independent.
-pub const URL_TEST_VIEW_LIMIT: usize = 24;
+pub const URL_TEST_VIEW_LIMIT: usize = 20;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FakeIpView {
     pub capacity: usize,
@@ -19,6 +19,8 @@ pub struct FakeIpView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ProbeSampleView {
+    #[serde(default)]
+    pub source: String,
     pub node: String,
     pub protocol: String,
     pub carrier: String,
@@ -399,6 +401,8 @@ pub struct HealthView {
 }
 #[derive(Serialize, Deserialize)]
 pub struct ProbeView {
+    #[serde(default)]
+    pub source: String,
     pub node: String,
     pub protocol: String,
     pub carrier: String,

@@ -24,6 +24,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("configuration: {0}")]
     Config(&'static str),
+    #[error("字段 {key}：{reason}")]
+    ConfigField { key: String, reason: &'static str },
     #[error("cancelled")]
     Cancelled,
 }

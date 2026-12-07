@@ -13,6 +13,7 @@ private struct ProfileField: Decodable, Identifiable {
     let group: String
     let value: String
     let boolean: Bool
+    let hint: String?
 }
 private struct ProfileNode: Decodable, Identifiable {
     var id: String { name }
@@ -118,6 +119,7 @@ struct ProfileEditor: View {
                 ForEach(groups, id: \.self) { group in
                     Section(group) {
                         ForEach(profile?.fields.filter { $0.group == group } ?? []) { field in
+                            if field.key == "tun.enabled", let hint = field.hint { Text(hint).font(.caption) }
                             if field.boolean {
                                 Toggle(field.label, isOn: Binding(get: { values[field.key] == "true" }, set: { values[field.key] = String($0) }))
                             } else {

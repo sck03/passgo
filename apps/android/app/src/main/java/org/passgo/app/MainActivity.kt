@@ -166,7 +166,7 @@ class MainActivity : ComponentActivity() {
                             val samples = measurements.optJSONArray("samples")
                             item { Text("测量摘要显示 ${samples?.length() ?: 0}/${measurements.optInt("total")}；其余节点可单独测量。") }
                             items(samples?.length() ?: 0) { index -> val sample = samples!!.getJSONObject(index)
-                                Text("${sample.optString("node")} / ${sample.optString("protocol")} / ${sample.optString("carrier")} · ${sample.optString("delay_ms", "未知")} ms · ${sample.optString("age_ms", "未知")} ms 前 · ${if(sample.optBoolean("fresh")) "有效" else "已过期或未测量"} · ${sample.optString("reason")}")
+                                Text("${sample.optString("node")} / ${sample.optString("protocol")} / ${sample.optString("carrier")} · ${sample.optString("delay_ms", "未知")} ms · ${sample.optString("age_ms", "未知")} ms 前 · ${if(sample.optBoolean("fresh")) "有效" else "已过期或未测量"} · ${sample.optString("reason")} · 来源：${sample.optString("source", "未知")}")
                             }
                         }
                         item { Text("路径能力（仅按需测量）："+Diagnostics.paths(state)) }

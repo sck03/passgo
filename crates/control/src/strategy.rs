@@ -128,6 +128,14 @@ impl FromStr for Strategy {
     }
 }
 
+pub fn selection_policy(node: Strategy, protocol: Strategy) -> String {
+    format!(
+        "节点：{}。协议：{}。排名和策略调整只影响新连接；已有连接保持原路径。能力来自认证握手，5 秒后显示未知；对端未公布的协议不合格，原生 UDP 还需 H3 数据报，补页需 Folio，续接需 Anchor。规则硬要求和业务冷却仍须分别满足。HTTP 延迟不代表 UDP 质量；Auto 只使用业务样本。当前未采集进程身份。",
+        node.description(),
+        protocol.description()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

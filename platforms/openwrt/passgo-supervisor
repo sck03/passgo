@@ -58,6 +58,8 @@ commit_confirmed() {
     mv /etc/passgo/confirmed.slot.new /etc/passgo/confirmed.slot || return 1
     sync || return 1
     : > "$STATE/confirmed"
+    rm -f /etc/passgo/activation.pending || return 1
+    sync || return 1
 }
 secrets() { [ ! -f /etc/passgo/environment ] || { set -a; . /etc/passgo/environment; set +a; }; }
 owner() {
@@ -88,6 +90,29 @@ capture_batch() {
         printf 'delete table inet passgo_capture\n'
     fi
     cat "$1"
+}
+link_indices() {
+    for device in "$tun" $interfaces; do
+        case "$device" in ''|*[!A-Za-z0-9-]*) return 1 ;; esac
+        [ -r "/sys/class/net/$device/ifindex" ] || return 1
+        read -r index < "/sys/class/net/$device/ifindex" || return 1
+        case "$index" in ''|*[!0-9]*) return 1 ;; esac
+        printf '%s %s\n' "$device" "$index"
+    done
+}
+network_intact() {
+    failure_reason=INTERFACE_CHANGED
+    current_links=$(link_indices) || return 1
+    [ "$current_links" = "$expected_links" ] || return 1
+    failure_reason=FW4_RULES_CHANGED
+    [ "$(nft list chain inet fw4 forward 2>/dev/null | grep -Fc "comment \"$tag\"" || true)" = 2 ] || return 1
+    failure_reason=CAPTURE_OWNERSHIP_CHANGED
+    owned_table || return 1
+    failure_reason=TUN_ROUTE_MISSING
+    for family in 4 6; do
+        ip -"$family" route show table "$TABLE" proto 242 2>/dev/null | grep -Eq "^default dev $tun( |$)" || return 1
+    done
+    failure_reason=
 }
 stop_child() {
     [ -f "$STATE/child" ] || return 0
@@ -156,8 +181,16 @@ restore_confirmed() {
         uci commit passgo
         [ ! -f /etc/passgo/restore.pending ] || return 1
     fi
+    rm -f /etc/passgo/activation.pending || return 1
+    sync || return 1
     flock -u 7
     exec 7>&-
+}
+resume_pending() {
+    if [ -f /etc/passgo/restore.pending ] || [ -f /etc/passgo/activation.pending ]; then
+        [ ! -L /etc/passgo/activation.pending ] || return 1
+        restore_confirmed
+    fi
 }
 rollback_unconfirmed() {
     # Serialize the final confirmation decision with timeout rollback. Recheck
@@ -210,7 +243,7 @@ exec 9>/var/run/passgo-supervisor.lock
 if [ "$1" = watch ]; then flock 9; else flock -n 9 || exit 1; fi
 recover
 [ "$1" = run ] || exit 0
-[ ! -f /etc/passgo/restore.pending ] || restore_confirmed
+resume_pending
 # A procd respawn after rollback must respect the restored enable flag.
 [ "$(uci -q get passgo.main.enabled || echo 0)" = 1 ] || exit 0
 rm -f "$STATE/stop" "$STATE/confirmed"
@@ -219,6 +252,13 @@ startup_pending=1
 [ "$(digest)" != "$(confirmed_digest || true)" ] || startup_pending=0
 trap finish_run EXIT
 trap 'exit 0' INT TERM
+if [ "$startup_pending" = 1 ]; then
+    # Survives /var/run loss and an interrupted package upgrade or reboot.
+    # The previous confirmed pair is restored before the next capture attempt.
+    [ ! -L /etc/passgo/activation.pending ] || exit 1
+    : > /etc/passgo/activation.pending
+    sync || exit 1
+fi
 if [ "$(cat "$STATE/phase" 2>/dev/null || true)" = blocked ]; then
     owner || exit 1
 else
@@ -226,6 +266,7 @@ else
 fi
 prepare "$STATE" "$tag"
 tun=$(jsonfilter -i "$STATE/plan.json" -e '@.tun')
+interfaces=$(jsonfilter -i "$STATE/plan.json" -e '@.interfaces[*]')
 for family in 4 6; do
     [ -z "$(ip -"$family" route show table "$TABLE" 2>/dev/null || true)" ] || exit 1
     [ -z "$(ip -"$family" rule show priority "$PREF")" ] || exit 1
@@ -255,6 +296,7 @@ for i in $(seq 1 60); do
     sleep 1
 done
 [ "$ready" = 1 ] || exit 1
+expected_links=$(link_indices) || exit 1
 capture_batch "$STATE/active.nft" > "$STATE/transition.nft"
 nft -c -f "$STATE/transition.nft"
 for family in 4 6; do
@@ -284,9 +326,13 @@ while kill -0 "$child" 2>/dev/null; do
         exit 0
     fi
     kill -0 "$monitor_pid" 2>/dev/null || exit 1
-    # fw4 reload can remove our tagged forwarding exceptions: recover and let procd restart.
-    [ "$(nft list chain inet fw4 forward | grep -Fc "comment \"$tag\"" || true)" = 2 ] || exit 1
-    owned_table || exit 1
+    # A recreated device can have the same name but lose its routes. Recover
+    # only owned state and let procd revalidate the complete capture plan.
+    if ! network_intact; then
+        printf '%s\n' "$failure_reason" > "$STATE/last_failure"
+        logger -t passgo "Gateway recovery: $failure_reason"
+        exit 1
+    fi
     sleep 2
 done
 wait "$child"

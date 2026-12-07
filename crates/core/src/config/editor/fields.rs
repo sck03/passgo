@@ -101,7 +101,9 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                     "text"
                 }
                 .into(),
-                hint: if name == "enabled" {
+                hint: if key == "tun.enabled" {
+                    "保存不代表系统接管成功；Windows/Linux 须另行明确接管范围，Android/Apple 由系统 VPN 管理，OpenWrt 由网关设置选择 LAN 接口及设备。停用须确认。"
+                } else if name == "enabled" {
                     "停用会移除此配置节，保存前须确认；DNS 条件及例外也会移除"
                 } else {
                     "保存仅修改配置；监听或接管变更须重新启动核心"
@@ -227,6 +229,12 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
             .collect(),
     })
 }
+fn field_error(key: &str, reason: &'static str) -> Error {
+    Error::ConfigField {
+        key: key.into(),
+        reason,
+    }
+}
 pub(super) fn edit(
     config: &ClientConfig,
     values: BTreeMap<String, String>,
@@ -239,12 +247,14 @@ pub(super) fn edit(
         .iter()
         .map(|f| (f.key.clone(), f.value.clone()))
         .collect();
-    if values.keys().any(|key| !merged.contains_key(key))
-        || values
-            .iter()
-            .any(|(key, text)| text.len() > 8192 && merged.get(key) != Some(text))
-    {
+    if values.keys().any(|key| !merged.contains_key(key)) {
         return Err(invalid());
+    }
+    if let Some((key, _)) = values
+        .iter()
+        .find(|(key, text)| text.len() > 8192 && merged.get(*key) != Some(*text))
+    {
+        return Err(field_error(key, "修改值最多 8192 字节；长列表请分段编辑"));
     }
     merged.extend(values);
     let values = merged;
@@ -266,7 +276,12 @@ pub(super) fn edit(
                     json[section] = serde_json::json!({});
                 }
             }
-            _ => return Err(invalid()),
+            _ => {
+                return Err(field_error(
+                    &format!("{section}.enabled"),
+                    "应为 true 或 false",
+                ));
+            }
         }
         for &(key, _, _, boolean) in FIELDS
             .iter()
@@ -278,12 +293,18 @@ pub(super) fn edit(
             }
             let text = values.get(key).ok_or_else(invalid)?.trim();
             let value = if boolean {
-                serde_json::Value::Bool(text.parse().map_err(|_| invalid())?)
+                serde_json::Value::Bool(
+                    text.parse()
+                        .map_err(|_| field_error(key, "应为 true 或 false"))?,
+                )
             } else if matches!(
                 name,
                 "mtu" | "cache_capacity" | "interval_secs" | "tolerance_ms"
             ) {
-                serde_json::Value::from(text.parse::<u64>().map_err(|_| invalid())?)
+                serde_json::Value::from(
+                    text.parse::<u64>()
+                        .map_err(|_| field_error(key, "应为非负整数"))?,
+                )
             } else if matches!(name, "real_ip_domains" | "real_ip_suffixes") {
                 serde_json::json!(
                     schema
@@ -295,6 +316,11 @@ pub(super) fn edit(
                         .filter(|s| !s.is_empty())
                         .collect::<Vec<_>>()
                 )
+            } else if matches!(name, "listen" | "direct_resolver" | "proxy_resolver") {
+                let address: std::net::SocketAddr = text
+                    .parse()
+                    .map_err(|_| field_error(key, "应为 IP:端口，IPv6 使用 [地址]:端口"))?;
+                serde_json::Value::String(address.to_string())
             } else if text.is_empty() && matches!(name, "ipv6" | "fake_ip_store" | "wintun_dll") {
                 serde_json::Value::Null
             } else {
@@ -316,7 +342,12 @@ pub(super) fn edit(
             match field("remove")? {
                 "true" => continue,
                 "false" => {}
-                _ => return Err(invalid()),
+                _ => {
+                    return Err(field_error(
+                        &format!("nodes.{index}.remove"),
+                        "应为 true 或 false",
+                    ));
+                }
             }
             let position = field("move_to")?;
             if !position.is_empty() {
@@ -325,7 +356,9 @@ pub(super) fn edit(
                 }
                 movement = Some((
                     nodes.len(),
-                    position.parse::<usize>().map_err(|_| invalid())?,
+                    position.parse::<usize>().map_err(|_| {
+                        field_error(&format!("nodes.{index}.move_to"), "应为从 1 开始的位置整数")
+                    })?,
                 ));
             }
         }
@@ -338,7 +371,11 @@ pub(super) fn edit(
         nodes.push(crate::config::Node {
             name: field("name")?.into(),
             host: field("host")?.into(),
-            port: field("port")?.parse().map_err(|_| invalid())?,
+            port: field("port")?
+                .parse()
+                .ok()
+                .filter(|port: &u16| *port > 0)
+                .ok_or_else(|| field_error(&format!("nodes.{index}.port"), "端口应为 1–65535"))?,
             server_name: field("server_name")?.into(),
             token_env: field("token_env")?.into(),
             ca_file: if field("ca_file")?.is_empty() {

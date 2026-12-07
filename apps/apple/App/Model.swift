@@ -104,7 +104,7 @@ import NetworkExtension
             status = next.isEmpty ? "核心状态未知" : (next["running"] as? Bool == true ? "运行中" : "已停止")
             if let measured = object["probe"] as? [String: Any] {
                 let source = measured["cached"] as? Bool == true ? "缓存结果" : "本次测量"
-                probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "") / \(measured["carrier"] ?? "")：\(measured["delay_ms"] ?? 0) ms（\(source)，返回时样本年龄 \(measured["age_ms"] ?? 0) ms；HTTP 响应，UDP 质量另计）"
+                probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "") / \(measured["carrier"] ?? "")：\(measured["delay_ms"] ?? 0) ms（\(source)，来源：\(measured["source"] ?? "未知")，返回时样本年龄 \(measured["age_ms"] ?? 0) ms；HTTP 响应，UDP 质量另计）"
             }
             if type != "snapshot" { error = "" }
         } catch {

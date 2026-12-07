@@ -16,7 +16,7 @@ impl App {
                                         == current.network_generation =>
                             {
                                 format!(
-                                    "{} · {} / {}　{} ms（{}，返回时样本年龄 {} ms；HTTP 响应，UDP 质量另计）",
+                                    "{} · {} / {}　{} ms（{}，来源：{}，返回时样本年龄 {} ms；HTTP 响应，UDP 质量另计）",
                                     probe.node,
                                     probe.protocol,
                                     probe.carrier,
@@ -26,6 +26,7 @@ impl App {
                                     } else {
                                         "本次测量"
                                     },
+                                    probe.source,
                                     probe.age_ms
                                 )
                             }

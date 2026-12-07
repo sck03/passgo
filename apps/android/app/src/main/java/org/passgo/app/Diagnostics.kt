@@ -46,14 +46,14 @@ internal object Diagnostics {
         if (value.isNull(key) || !value.has(key)) "未验证" else if (value.optBoolean(key)) "支持" else "不支持"
     fun probe(value: JSONObject?) = value?.let {
         val source = if (it.optBoolean("cached")) "缓存结果" else "本次测量"
-        "${it.optString("node")} / ${it.optString("protocol")} / ${it.optString("carrier")}：${it.optLong("delay_ms")} ms（$source，返回时样本年龄 ${it.optLong("age_ms")} ms；HTTP 响应，UDP 质量另计）"
+        "${it.optString("node")} / ${it.optString("protocol")} / ${it.optString("carrier")}：${it.optLong("delay_ms")} ms（$source，来源：${it.optString("source", "未知")}，返回时样本年龄 ${it.optLong("age_ms")} ms；HTTP 响应，UDP 质量另计）"
     } ?: "未测量"
     fun paths(state: JSONObject?): String {
         val paths = state?.optJSONArray("paths") ?: return "未知"
         return (0 until paths.length()).joinToString("\n") { i ->
             val p = paths.getJSONObject(i)
             val age = if (p.isNull("verified_seconds_ago")) "尚未测量" else "${p.optLong("verified_seconds_ago")} 秒前"
-            "${p.optString("node")} / ${p.optString("carrier")}：原生 UDP ${capability(p, "native_udp")}，修复 ${capability(p, "folio_repair")}；$age · ${p.optString("reason") }"
+            "${p.optString("node")} / ${p.optString("carrier")}：对端协议 ${p.optJSONArray("protocols") ?: "未知"}；原生 UDP ${capability(p, "native_udp")}，修复 ${capability(p, "folio_repair")}，续接 ${capability(p, "anchor_resume")}；$age · ${p.optString("reason") }"
         }.ifEmpty { "尚未测量" }
     }
     fun cooldowns(state: JSONObject?): String {

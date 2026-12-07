@@ -358,6 +358,7 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
         Err(error) => Response {
             error: Some(match error {
                 Error::Config(code) => code.to_string(),
+                error @ Error::ConfigField { .. } => error.to_string(),
                 _ => "PROFILE_IO_OR_CERTIFICATE".into(),
             }),
             ..Response::empty()

@@ -855,3 +855,31 @@ fn four_hundred_domains_can_be_saved_without_changes() {
         domains
     );
 }
+
+#[test]
+fn invalid_field_points_to_schema_key_without_echoing_input_or_mutating_file() {
+    let path = fixture();
+    let before = std::fs::read(&path).unwrap();
+    let revision = call(&path, Action::Inspect {}).profile.unwrap().revision;
+    for key in [
+        "nodes.1.port",
+        "dns.direct_resolver",
+        "tun.mtu",
+        "tun.enabled",
+    ] {
+        let response = call(
+            &path,
+            Action::Save {
+                revision: revision.clone(),
+                values: BTreeMap::from([(key.into(), "SECRET-INVALID-INPUT".into())]),
+                output: None,
+                confirm_remove: vec![],
+            },
+        );
+        let error = response.error.unwrap();
+        assert!(error.contains(key), "{error}");
+        assert!(!error.contains("SECRET-INVALID-INPUT"));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}

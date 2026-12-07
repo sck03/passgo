@@ -177,6 +177,31 @@ async fn node_urltest_selects_fast_peer_and_coalesces_across_flows() {
             .all(|flow| flow.node == "fast")
     );
     assert_eq!(probe.count.load(SeqCst), 2);
+    assert!(
+        client
+            .snapshot()
+            .url_test
+            .unwrap()
+            .samples
+            .iter()
+            .all(|s| s.source == "新业务按需测量")
+    );
+    let snapshot = client.snapshot();
+    let cached = client
+        .command(Command::TestNode {
+            expected_instance: snapshot.instance,
+            expected_generation: snapshot.generation,
+            name: "fast".into(),
+            protocol: "quota".into(),
+        })
+        .await
+        .probe
+        .unwrap();
+    assert!(cached.cached);
+    assert_eq!(
+        cached.source, "新业务按需测量",
+        "reading a cached probe must not relabel its origin"
+    );
     expect_connections(&a, 1).await;
     expect_connections(&b, 1).await;
     let _cached = client
@@ -236,6 +261,7 @@ async fn explicit_node_test_uses_one_path_and_keeps_group_selection() {
             .await;
         let result = response.probe.unwrap();
         assert_eq!(result.cached, attempt > 0);
+        assert_eq!(result.source, "显式测量");
         if attempt == 0 {
             assert_eq!(result.age_ms, 0);
         }

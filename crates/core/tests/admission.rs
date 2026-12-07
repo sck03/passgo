@@ -141,3 +141,48 @@ async fn full_business_capacity_preserves_control_admission_and_revocation_recla
     drop(streams);
     f.server.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn device_limit_is_terminal_and_never_marks_the_node_unhealthy() {
+    use passgo_core::{Error, client::FlowOptions};
+    let f = support::Fixture::new(false).await;
+    let client = f.client(Protocol::Quota, Carrier::H2);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+    let mut tunnels = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..8 {
+        tunnels.push(
+            client
+                .open_tcp(target.clone(), FlowOptions::tcp())
+                .await
+                .unwrap(),
+        );
+        peers.push(listener.accept().await.unwrap().0);
+    }
+    for _ in 0..3 {
+        assert!(matches!(
+            client.open_tcp(target.clone(), FlowOptions::tcp()).await,
+            Err(Error::Protocol(passgo_protocol::Error::Limit))
+        ));
+    }
+    let snapshot = client.snapshot();
+    assert_eq!(snapshot.resources.flows_limit, 32);
+    assert_eq!(snapshot.resources.flows_used, 8);
+    assert_eq!(snapshot.flows.len(), 8);
+    assert!(snapshot.events.iter().any(|e| e.reason == "OPEN_LIMIT"));
+    assert!(
+        snapshot
+            .cooldowns
+            .iter()
+            .all(|c| c.cooling_scopes == 0 && c.awaiting_confirmation_scopes == 0)
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    drop(tunnels);
+    drop(peers);
+    f.server.shutdown().await;
+}

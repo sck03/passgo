@@ -16,11 +16,32 @@ enum Outcome {
     Unavailable(&'static str),
     Terminal(Reject),
 }
-type Sample = Option<(tokio::time::Instant, Outcome)>;
+#[derive(Clone, Copy, Default)]
+enum Source {
+    #[default]
+    Unknown,
+    Explicit,
+    Demand,
+}
+impl Source {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Unknown => "未知",
+            Self::Explicit => "显式测量",
+            Self::Demand => "新业务按需测量",
+        }
+    }
+}
+#[derive(Default)]
+struct Sample {
+    value: Option<(tokio::time::Instant, Outcome)>,
+    source: Source,
+}
 struct Measurement {
     delay: Duration,
     age_ms: u64,
     cached: bool,
+    source: Source,
 }
 type Entry = Arc<Mutex<Sample>>;
 #[derive(Default)]
@@ -68,8 +89,9 @@ impl Measurements {
                 ..Default::default()
             };
             if let Ok(sample) = entry.try_lock()
-                && let Some((at, outcome)) = *sample
+                && let Some((at, outcome)) = sample.value
             {
+                row.source = sample.source.label().into();
                 row.age_ms = Some(at.elapsed().as_millis().min(u64::MAX as u128) as u64);
                 row.fresh = at.elapsed() < Duration::from_secs(config.interval_secs);
                 row.reason = match outcome {
@@ -126,11 +148,12 @@ impl Client {
         let measure = async {
             for &carrier in &state.config.carriers {
                 match self
-                    .measure_path(&state, config, node, protocol, carrier)
+                    .measure_path(&state, config, node, protocol, carrier, Source::Explicit)
                     .await
                 {
                     Ok(Some(measured)) => {
                         return Ok(passgo_control::ProbeView {
+                            source: measured.source.label().into(),
                             node: name.into(),
                             protocol: format!("{protocol:?}"),
                             carrier: format!("{carrier:?}"),
@@ -212,7 +235,7 @@ impl Client {
             // Preserve the protocol group's full ordering for business traffic.
             for (_, (protocol, carrier)) in &plan.paths {
                 if let Some(delay) = self
-                    .measure_path(state, config, node, *protocol, *carrier)
+                    .measure_path(state, config, node, *protocol, *carrier, Source::Demand)
                     .await?
                 {
                     return Ok(Some(delay.delay));
@@ -225,7 +248,7 @@ impl Client {
             pending.push(async move {
                 let (protocol, carrier) = path.1;
                 let delay = self
-                    .measure_path(state, config, node, protocol, carrier)
+                    .measure_path(state, config, node, protocol, carrier, Source::Demand)
                     .await?;
                 Ok::<_, Error>(delay.map(|d| (d.delay, path)))
             });
@@ -249,6 +272,7 @@ impl Client {
         node: &Node,
         protocol: Protocol,
         carrier: Carrier,
+        source: Source,
     ) -> Result<Option<Measurement>> {
         let entry = {
             let mut map = state.url_tests.samples.lock().await;
@@ -257,7 +281,7 @@ impl Client {
                 .clone()
         };
         let mut sample = entry.lock().await;
-        let (outcome, age_ms, cached) = match *sample {
+        let (outcome, age_ms, cached) = match sample.value {
             Some((at, outcome)) if at.elapsed() < Duration::from_secs(config.interval_secs) => {
                 (outcome, at.elapsed().as_millis() as u64, true)
             }
@@ -268,10 +292,12 @@ impl Client {
                     .await
                     .expect("probe slots never close");
                 // Allocate the TCP/TLS driver's buffers only once a path obtains a probe slot.
+                sample.value = None;
+                sample.source = source;
                 let outcome =
                     Box::pin(self.probe_url(state, config, node, protocol, carrier, &mut sample))
                         .await;
-                *sample = Some((tokio::time::Instant::now(), outcome));
+                sample.value = Some((tokio::time::Instant::now(), outcome));
                 (outcome, 0, false)
             }
         };
@@ -280,6 +306,7 @@ impl Client {
                 delay,
                 age_ms,
                 cached,
+                source: sample.source,
             })),
             Outcome::Unavailable(_) => Ok(None),
             Outcome::Terminal(reason) => Err(reason.into()),
@@ -321,6 +348,7 @@ impl Client {
             let (conn, caps) = self
                 .connection(&key, node, &token, carrier, state.config.family, false)
                 .await?;
+            self.observe_capabilities(state, node, &conn, &caps).await;
             if !caps.supports(protocol, &options) {
                 return Err(Reject::ModeUnavailable.into());
             }
@@ -344,7 +372,7 @@ impl Client {
             _ => return Outcome::Unavailable("PREPARE_FAILED"),
         };
         // On cancellation another waiter must see that this OPEN may have reached the target.
-        *sample = Some((
+        sample.value = Some((
             tokio::time::Instant::now(),
             Outcome::Terminal(Reject::Timeout),
         ));

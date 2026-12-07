@@ -6,11 +6,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
     let node = "\"".repeat(64);
     let snapshot = Snapshot {
         instance: "f".repeat(32),
-        selection_policy: format!(
-            "节点：{}。协议：{}。排名和策略调整只影响新连接；已有连接保持原路径。",
-            Strategy::Auto.description(),
-            Strategy::Auto.description()
-        ),
+        selection_policy: selection_policy(Strategy::Auto, Strategy::Auto),
         selection_reasons: selection_reasons(),
         resources: ResourceView {
             limits: "L".repeat(512),
@@ -82,6 +78,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         url_test: Some(UrlTestView {
             samples: (0..URL_TEST_VIEW_LIMIT)
                 .map(|_| ProbeSampleView {
+                    source: "新业务按需测量".into(),
                     node: node.clone(),
                     protocol: "Anchor".into(),
                     carrier: "H3".into(),

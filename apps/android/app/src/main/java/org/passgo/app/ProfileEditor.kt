@@ -100,6 +100,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                         } else OutlinedTextField(value = values[key] ?: "", onValueChange = { if (it.length <= 8192) values[key] = it },
                             label = { Text(label) }, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(),
                             singleLine = !key.contains("real_ip_"), maxLines = if (key.contains("real_ip_")) 5 else 1)
+                        if (key == "tun.enabled") Text(f.optString("hint"), style = MaterialTheme.typography.bodySmall)
                     }
                     item { Text("节点私有 CA", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
                     item { Text("证书仅供所选节点验证 TLS；不会安装到系统信任库。请先保存字段草稿，再导入证书。") }

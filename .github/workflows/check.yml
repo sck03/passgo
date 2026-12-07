@@ -36,6 +36,7 @@ jobs:
       - run: python -B scripts/test_network_supervisor.py
       - run: python -B scripts/test_openwrt_startup.py
       - run: python -B scripts/test_openwrt_confirmation.py
+      - run: python -B scripts/test_openwrt_recovery.py
       - run: python -B scripts/test_openwrt_rpc.py
       - run: python -B scripts/test_network_acceptance.py
       - name: Validate workspace cleanup guards

@@ -152,12 +152,13 @@ private struct ToolsView: View {
                 Text("测量摘要显示 \(samples.count)/\(measurements["total"] ?? 0)；其余节点可单独测量。")
                 ForEach(samples.indices, id: \.self) { index in
                     let sample = samples[index]
-                    Text("\(sample["node"] ?? "") / \(sample["protocol"] ?? "") / \(sample["carrier"] ?? "") · \(sample["delay_ms"] ?? "未知") ms · \(sample["age_ms"] ?? "未知") ms 前 · \(sample["fresh"] as? Bool == true ? "有效" : "已过期或未测量") · \(sample["reason"] ?? "")")
+                    Text("\(sample["node"] ?? "") / \(sample["protocol"] ?? "") / \(sample["carrier"] ?? "") · \(sample["delay_ms"] ?? "未知") ms · \(sample["age_ms"] ?? "未知") ms 前 · \(sample["fresh"] as? Bool == true ? "有效" : "已过期或未测量") · \(sample["reason"] ?? "") · 来源：\(sample["source"] ?? "未知")")
                 }
             }
             ForEach((model.snapshot["paths"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
                 let path = (model.snapshot["paths"] as? [[String: Any]] ?? [])[index]
                 Text("\(path["node"] ?? "") / \(path["carrier"] ?? "")：\(path["reason"] ?? "未知")")
+                Text("对端协议 \((path["protocols"] as? [String] ?? []).joined(separator: " / "))；原生 UDP \((path["native_udp"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，修复 \((path["folio_repair"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，续接 \((path["anchor_resume"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")")
             }
             ForEach((model.snapshot["cooldowns"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
                 let item = (model.snapshot["cooldowns"] as? [[String: Any]] ?? [])[index]

@@ -7,7 +7,10 @@ async fn summary_is_bounded_without_eviction_or_sampling() {
         for n in 0..16 {
             for p in [Protocol::Anchor, Protocol::Quota, Protocol::Folio] {
                 for c in [Carrier::H2, Carrier::H3] {
-                    samples.insert((format!("node-{n:02}"), p, c), Arc::new(Mutex::new(None)));
+                    samples.insert(
+                        (format!("node-{n:02}"), p, c),
+                        Arc::new(Mutex::new(Sample::default())),
+                    );
                 }
             }
         }
@@ -35,6 +38,6 @@ async fn summary_is_bounded_without_eviction_or_sampling() {
     assert!(
         samples
             .values()
-            .all(|sample| sample.try_lock().expect("unlocked").is_none())
+            .all(|sample| sample.try_lock().expect("unlocked").value.is_none())
     );
 }

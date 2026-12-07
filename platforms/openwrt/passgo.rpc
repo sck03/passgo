@@ -56,6 +56,9 @@ call)
         json_add_string phase "$(cat "$STATE/phase" 2>/dev/null || echo stopped)"
         json_add_boolean rollback_pending "$([ -f "$STATE/deadline" ] && [ ! -f "$STATE/confirmed" ] && echo 1 || echo 0)"
         json_add_boolean journal_present "$([ -d "$STATE" ] && echo 1 || echo 0)"
+        reason=$(cat "$STATE/last_failure" 2>/dev/null || true)
+        case "$reason" in INTERFACE_CHANGED|FW4_RULES_CHANGED|CAPTURE_OWNERSHIP_CHANGED|TUN_ROUTE_MISSING) ;; *) reason=NONE ;; esac
+        json_add_string last_recovery_reason "$reason"
         json_add_string capture_scope '仅接管选定接口及设备；不替换现有 SQM，不据配置推断双栈接管成功'
         json_dump ;;
     gateway)
