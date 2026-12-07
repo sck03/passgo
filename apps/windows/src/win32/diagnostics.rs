@@ -2,14 +2,21 @@ use passgo_control::Snapshot;
 pub(super) fn describe(s: &Snapshot) -> String {
     let r = &s.resources;
     let resources = format!(
-        "资源占用：业务 {}/{}（含建连），测速 {}/{}，配置操作 {}/{}；上行排队 {} 项",
+        "资源占用：业务 {}/{}（含建连），测速 {}/{}，配置操作 {}/{}；上行排队 {} 项\n{}\n本机 UDP 入口丢弃 {} 包 / {} B（队列满 {}，队列关闭 {}，关联上限 {}，DNS 名额 {}）",
         r.flows_used,
         r.flows_limit,
         r.measurements_used,
         r.measurements_limit,
         r.commands_used,
         r.commands_limit,
-        s.budget.pending_jobs
+        s.budget.pending_jobs,
+        r.limits,
+        r.udp_ingress.packets,
+        r.udp_ingress.bytes,
+        r.udp_ingress.queue_full,
+        r.udp_ingress.queue_closed,
+        r.udp_ingress.flow_limit,
+        r.udp_ingress.dns_limit
     );
     let paths = s
         .paths

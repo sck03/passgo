@@ -6,7 +6,7 @@ private struct ProfileBackup: FileDocument {
     var data: Data
     init(data: Data) { self.data=data }
     init(configuration: ReadConfiguration) throws {
-        guard let bytes=configuration.file.regularFileContents, bytes.count<=65536 else { throw ProfileStore.failure("备份为空或过大") }
+        guard let bytes=configuration.file.regularFileContents, (1...1048576).contains(bytes.count) else { throw ProfileStore.failure("备份为空或过大") }
         data=bytes
     }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents:data) }

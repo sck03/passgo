@@ -106,7 +106,20 @@ pub struct CooldownView {
     pub max_retry_after_ms: u64,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
+pub struct IngressView {
+    pub packets: u64,
+    pub bytes: u64,
+    pub queue_full: u64,
+    pub queue_closed: u64,
+    pub flow_limit: u64,
+    pub dns_limit: u64,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ResourceView {
+    #[serde(default)]
+    pub limits: String,
+    #[serde(default)]
+    pub udp_ingress: IngressView,
     pub flows_used: usize,
     pub flows_limit: usize,
     pub measurements_used: usize,

@@ -12,6 +12,18 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
             Strategy::Auto.description()
         ),
         selection_reasons: selection_reasons(),
+        resources: ResourceView {
+            limits: "L".repeat(512),
+            udp_ingress: IngressView {
+                packets: u64::MAX,
+                bytes: u64::MAX,
+                queue_full: u64::MAX,
+                queue_closed: u64::MAX,
+                flow_limit: u64::MAX,
+                dns_limit: u64::MAX,
+            },
+            ..Default::default()
+        },
         nodes: vec![node.clone(); 16],
         flows: (0..32)
             .map(|_| FlowView {

@@ -27,35 +27,60 @@ fn documents(config: &ClientConfig, kind: Kind) -> Result<Vec<Value>> {
     Ok(value.as_array().ok_or_else(invalid)?.clone())
 }
 fn page(config: &ClientConfig, revision: String, kind: Kind, offset: usize) -> Result<Response> {
-    let docs = documents(config, kind)?;
-    if offset > docs.len() {
+    let (total, items) = match kind {
+        Kind::Route => (
+            config.rules.len(),
+            config
+                .rules
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(32)
+                .map(|(index, r)| Summary {
+                    index,
+                    name: r.name.clone(),
+                })
+                .collect(),
+        ),
+        Kind::Dns => {
+            use crate::dns::rules::ResolverPath;
+            let rules = &config
+                .dns
+                .as_ref()
+                .ok_or(Error::Config("DNS_DISABLED"))?
+                .rules;
+            (
+                rules.len(),
+                rules
+                    .iter()
+                    .enumerate()
+                    .skip(offset)
+                    .take(32)
+                    .map(|(index, r)| Summary {
+                        index,
+                        name: format!(
+                            "DNS {} · {}",
+                            index + 1,
+                            match r.resolver {
+                                ResolverPath::Route => "route",
+                                ResolverPath::Direct => "direct",
+                                ResolverPath::Proxy => "proxy",
+                                ResolverPath::Reject => "reject",
+                            }
+                        ),
+                    })
+                    .collect(),
+            )
+        }
+    };
+    if offset > total {
         return Err(invalid());
     }
-    let items = docs
-        .iter()
-        .enumerate()
-        .skip(offset)
-        .take(32)
-        .map(|(index, v)| Summary {
-            index,
-            name: v
-                .get("name")
-                .and_then(Value::as_str)
-                .map(String::from)
-                .unwrap_or_else(|| {
-                    format!(
-                        "DNS {} · {}",
-                        index + 1,
-                        v.get("resolver").and_then(Value::as_str).unwrap_or("route")
-                    )
-                }),
-        })
-        .collect();
     Ok(Response {
         rules: Some(Page {
             revision,
             offset,
-            total: docs.len(),
+            total,
             items,
         }),
         ..Response::empty()
@@ -92,23 +117,26 @@ fn commit(
     }
     let path = path.canonicalize()?;
     config.resolve(path.parent().ok_or_else(invalid)?)?;
-    let revision = if let Some(output) = output {
-        let text = toml::to_string_pretty(&config).map_err(|_| invalid())?;
-        if text.len() > super::MAX_CONFIG {
-            return Err(invalid());
-        }
-        // Recheck the source after validation, before creating the new copy.
+    let text = toml::to_string_pretty(&config).map_err(|_| invalid())?;
+    if text.len() > super::MAX_CONFIG {
+        return Err(invalid());
+    }
+    let revision = hex::encode(Sha256::digest(text.as_bytes()));
+    let response = page(&config, revision, kind, 0)?;
+    if serde_json::to_vec(&response).map_err(|_| invalid())?.len()
+        > passgo_control::profile::MAX_MESSAGE
+    {
+        return Err(invalid());
+    }
+    if let Some(output) = output {
         if editor::load(&path)?.1 != current {
             return Err(Error::Config("PROFILE_CONFLICT"));
         }
         editor::create_file(Path::new(&output), text.as_bytes())?;
-        hex::encode(Sha256::digest(text.as_bytes()))
     } else {
-        let store = store.ok_or_else(invalid)?;
-        store.save(&config, None)?;
-        store.revision()
-    };
-    page(&config, revision, kind, 0)
+        store.ok_or_else(invalid)?.save(&config, None)?;
+    }
+    Ok(response)
 }
 pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
     match action {

@@ -2,7 +2,7 @@
 'require view';
 'require ui';
 'require passgo as pg';
-function request(action){return pg.call('profile_editor',[JSON.stringify({version:1,action:action})],['text']);}
+function request(action){return pg.profile(action);}
 return view.extend({
     load:function(){return request({type:'inspect'});},
     render:function(data){
@@ -27,7 +27,7 @@ return view.extend({
         draw(profile);
         return E('div',{},[E('h2',{},'节点与网络配置'),E('p',{},'停止后台核心后保存；节点、凭据引用、TLS 信任与测试 URL 由核心校验。最多保留八份私有历史，恢复不包含凭据。'),message,output,
             pg.button('保存配置',function(){
-                var values={},removed=[];profile.fields.forEach(function(f){values[f.key]=f.boolean?String(inputs[f.key].checked):inputs[f.key].value;if(f.key.endsWith('.enabled') && f.value==='true' && values[f.key]==='false')removed.push(f.key.split('.')[0]);});
+                var values={},removed=[];profile.fields.forEach(function(f){var value=f.boolean?String(inputs[f.key].checked):inputs[f.key].value;if(value!==f.value)values[f.key]=value;if(f.key.endsWith('.enabled') && f.value==='true' && values[f.key]==='false')removed.push(f.key.split('.')[0]);});
                 if(removed.length && !window.confirm('停用将删除配置段 '+removed.join(', ')+'。确认？'))return;
                 var action={type:'save',revision:profile.revision,values:values,confirm_remove:removed};
                 return request(Object.assign({},action,{type:'preview'})).then(function(r){

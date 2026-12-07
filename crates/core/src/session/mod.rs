@@ -14,10 +14,13 @@ use passgo_protocol::{
 use passgo_transport::Stream;
 use std::sync::Arc;
 
+pub(crate) const NATIVE_PACKET: usize = 1000;
+pub(crate) const STREAM_PACKET: usize = 16_000;
+
 // Reserve space for the largest supported wire envelope on an H3 request datagram.
 pub(crate) fn native_payload(limit: usize) -> usize {
     if limit > 256 {
-        (limit - 160).min(1000)
+        (limit - 160).min(NATIVE_PACKET)
     } else {
         0
     }
@@ -57,7 +60,7 @@ impl Options {
         } else if self.modes.contains(&Mode::NativeDgram) {
             payload
         } else {
-            16_000
+            STREAM_PACKET
         })
     }
     pub(crate) fn validate(&self) -> Result<()> {
@@ -68,7 +71,7 @@ impl Options {
                     || self.modes[..i].contains(mode)
             })
             || self.queue_ms > 10_000
-            || self.min_packet > 16_000
+            || self.min_packet > STREAM_PACKET
             || self.kind == Kind::Tcp && self.min_packet != 0
             || self.kind == Kind::Tcp && self.queue_ms != 0
             || (self.repair || self.require_repair) && self.queue_ms != 0
@@ -365,7 +368,7 @@ pub(crate) fn negotiate(frame: &Frame, stream: &Stream) -> Result<(Target, Negot
         let cap = if mode == Mode::NativeDgram {
             native_payload(stream.native_limit())
         } else {
-            16_000.min(max_record.saturating_sub(128))
+            STREAM_PACKET.min(max_record.saturating_sub(128))
         };
         let n = limits[1].u()?.min(cap as u64) as usize;
         if n == 0 {
@@ -491,7 +494,7 @@ pub(crate) fn read_ok(f: &Frame, p: Protocol, options: &Options) -> Result<Negot
     let window = lim[2].u()? as usize;
     let max_packet = usize::try_from(lim[1].u()?).map_err(|_| passgo_protocol::Error::TooLarge)?;
     if max_packet < options.min_packet
-        || max_packet > 16_000
+        || max_packet > STREAM_PACKET
         || max_packet > window
         || (options.kind == Kind::Tcp && max_packet != 0)
         || (options.kind == Kind::Udp && max_packet == 0)

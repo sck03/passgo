@@ -222,12 +222,12 @@ async fn associate(mut control: TcpStream, request: Target, client: Arc<Client>)
                 let payload = Bytes::copy_from_slice(&data[3 + used..n]);
                 flows.retain(|_, tx| !tx.is_closed());
                 if !flows.contains_key(&target) {
-                    if flows.len() >= 8 { continue; }
+                    if flows.len() >= 8 { client.record_ingress_drop(crate::client::IngressDrop::FlowLimit, payload.len()); continue; }
                     let (tx, rx) = mpsc::channel(8);
                     flows.insert(target.clone(), tx);
                     tasks.spawn(relay_udp(client.clone(), target.clone(), payload.len(), rx, udp.clone(), peer, children.child_token()));
                 }
-                if let Some(tx) = flows.get(&target) { let _ = tx.try_send(payload); }
+                if let Some(tx) = flows.get(&target) { client.enqueue_ingress(tx, payload.len(), payload); }
             }
         }
     }

@@ -44,13 +44,13 @@ private enum EditorCore {
     static func preview(_ action: [String: Any]) throws -> FieldPreview {
         var action = action
         action["type"] = "preview"
-        let response = try JSONDecoder().decode(ProfileResponse.self, from: ProfileAPI.data(action))
+        let response = try JSONDecoder().decode(ProfileResponse.self, from: ProfileAPI.assembledData(action))
         guard response.version == 1, response.error == nil, let preview = response.explanation
         else { throw ProfileStore.failure(response.error ?? "配置预览失败") }
         return preview
     }
     static func request(_ action: [String: Any]) throws -> ProfileView {
-        let response = try JSONDecoder().decode(ProfileResponse.self, from: ProfileAPI.data(action))
+        let response = try JSONDecoder().decode(ProfileResponse.self, from: ProfileAPI.assembledData(action))
         guard response.version == 1, response.error == nil, let profile = response.profile
         else { throw ProfileStore.failure(response.error ?? "配置接口版本不兼容") }
         return profile
@@ -90,7 +90,7 @@ struct ProfileEditor: View {
     }
     private func save() {
         guard !busy, !active else { return }
-        let action: [String: Any] = ["type": "save", "revision": profile?.revision ?? "", "values": values, "confirm_remove": sectionsToRemove]
+        let action: [String: Any] = ["type": "save", "revision": profile?.revision ?? "", "values": values.filter { key, value in profile?.fields.contains(where: { $0.key == key && $0.value != value }) == true }, "confirm_remove": sectionsToRemove]
         busy = true
         Task {
             do {

@@ -214,7 +214,7 @@ async fn resolve(
             .expect("DNS cache")
             .get(key, std::time::Instant::now())
     {
-        let mut bytes = reply.to_vec();
+        let mut bytes = reply;
         bytes[..2].copy_from_slice(&query[..2]);
         return Ok(answer_size(bytes, &query, &q, tcp));
     }

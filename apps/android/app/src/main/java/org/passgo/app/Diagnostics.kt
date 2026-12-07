@@ -13,7 +13,9 @@ internal object Diagnostics {
         }
     }
     fun resources(state: JSONObject?): String = state?.optJSONObject("resources")?.let {
-        "业务 ${it.optInt("flows_used")}/${it.optInt("flows_limit")}（含建连），测速 ${it.optInt("measurements_used")}/${it.optInt("measurements_limit")}，配置操作 ${it.optInt("commands_used")}/${it.optInt("commands_limit")}"
+        "业务 ${it.optInt("flows_used")}/${it.optInt("flows_limit")}（含建连），测速 ${it.optInt("measurements_used")}/${it.optInt("measurements_limit")}，配置操作 ${it.optInt("commands_used")}/${it.optInt("commands_limit")}" +
+        "\n" + it.optString("limits", "") + "\n本机 UDP 入口丢弃：" + (it.optJSONObject("udp_ingress")?.let { d ->
+            "${d.optLong("packets")} 包 / ${d.optLong("bytes")} B；队列满 ${d.optLong("queue_full")}，队列关闭 ${d.optLong("queue_closed")}，关联上限 ${d.optLong("flow_limit")}，DNS 名额 ${d.optLong("dns_limit")}" } ?: "未知")
     } ?: "未知"
     fun nodes(state: JSONObject?): List<String> {
         val nodes = state?.optJSONArray("nodes") ?: return emptyList()

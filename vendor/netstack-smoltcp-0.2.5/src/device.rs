@@ -125,7 +125,7 @@ mod tests {
         out_tx.try_send(vec![0u8; 4]).unwrap();
 
         // Queue an in_buf packet and mark it available, as handle_packet would.
-        ingress_tx.send(b"payload".to_vec()).unwrap();
+        ingress_tx.try_send(b"payload".to_vec()).unwrap();
         in_buf_avail.store(true, Ordering::Release);
 
         // out_buf is full: receive() must yield nothing this poll...

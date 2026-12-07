@@ -1,6 +1,8 @@
 //! Explicit direct DNS for managed host capture; never recurse through system DNS.
 use super::*;
+#[cfg(test)]
 use std::net::{Ipv4Addr, Ipv6Addr};
+mod answer;
 
 pub(crate) async fn connect(
     target: &Target,
@@ -134,55 +136,7 @@ fn parse(response: &[u8], request: &[u8], kind: u16) -> std::io::Result<Vec<IpAd
     {
         return Err(invalid());
     }
-    let count = u16::from_be_bytes([response[6], response[7]]) as usize;
-    if count > 64 {
-        return Err(invalid());
-    }
-    let mut at = request.len();
-    let mut ips = Vec::new();
-    for _ in 0..count {
-        skip_name(response, &mut at)?;
-        let header = response.get(at..at + 10).ok_or_else(invalid)?;
-        let typ = u16::from_be_bytes([header[0], header[1]]);
-        let class = u16::from_be_bytes([header[2], header[3]]);
-        let len = u16::from_be_bytes([header[8], header[9]]) as usize;
-        at += 10;
-        let data = response.get(at..at + len).ok_or_else(invalid)?;
-        at += len;
-        if class == 1 && typ == kind {
-            match (typ, data.len()) {
-                (1, 4) => ips.push(Ipv4Addr::new(data[0], data[1], data[2], data[3]).into()),
-                (28, 16) => ips.push(
-                    Ipv6Addr::from(<[u8; 16]>::try_from(data).map_err(|_| invalid())?).into(),
-                ),
-                _ => return Err(invalid()),
-            }
-        }
-    }
-    Ok(ips)
-}
-fn skip_name(data: &[u8], at: &mut usize) -> std::io::Result<()> {
-    for _ in 0..128 {
-        let n = *data.get(*at).ok_or(std::io::ErrorKind::InvalidData)? as usize;
-        *at += 1;
-        if n == 0 {
-            return Ok(());
-        }
-        if n & 0xc0 == 0xc0 {
-            let low = *data.get(*at).ok_or(std::io::ErrorKind::InvalidData)? as usize;
-            let pointer = ((n & 0x3f) << 8) | low;
-            if pointer >= *at - 1 {
-                return Err(std::io::ErrorKind::InvalidData.into());
-            }
-            *at += 1;
-            return Ok(());
-        }
-        if n > 63 || *at + n > data.len() {
-            break;
-        }
-        *at += n;
-    }
-    Err(std::io::ErrorKind::InvalidData.into())
+    answer::addresses(response, request.len(), kind)
 }
 #[cfg(test)]
 mod tests {
@@ -205,6 +159,25 @@ mod tests {
             }
         }
         reply
+    }
+    #[tokio::test]
+    async fn unrelated_answer_never_becomes_an_egress_address() {
+        let dns = UdpSocket::bind("127.0.0.1:0").await.expect("resolver");
+        let resolver = dns.local_addr().expect("address");
+        let peer = tokio::spawn(async move {
+            let mut bytes = [0; 4096];
+            let (n, from) = dns.recv_from(&mut bytes).await.expect("query");
+            let mut response = answer(&bytes[..n], Ipv4Addr::LOCALHOST.into());
+            response.splice(n..n + 2, b"\x09unrelated\x04test\x00".iter().copied());
+            dns.send_to(&response, from).await.expect("answer");
+        });
+        assert!(
+            query("query.test", 1, resolver)
+                .await
+                .expect("valid answer")
+                .is_empty()
+        );
+        peer.await.expect("peer");
     }
     #[tokio::test]
     async fn truncated_udp_uses_same_resolver_tcp_and_bounds_reply_before_allocation() {

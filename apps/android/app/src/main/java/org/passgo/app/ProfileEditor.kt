@@ -54,7 +54,10 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     fun save(confirmed: List<String> = emptyList()) {
         if (busy || !enabled) return
         val action = JSONObject().put("type", "save").put("revision", profile!!.getString("revision"))
-            .put("values", JSONObject(values.toMap())).put("confirm_remove", org.json.JSONArray(confirmed))
+            .put("values", JSONObject(values.filter { (key, value) ->
+                val fields = profile!!.getJSONArray("fields")
+                (0 until fields.length()).any { val field = fields.getJSONObject(it); field.getString("key") == key && field.getString("value") != value }
+            })).put("confirm_remove", org.json.JSONArray(confirmed))
         busy = true
         scope.launch {
             try {

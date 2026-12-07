@@ -1,4 +1,5 @@
 use super::*;
+use passgo_core::client::IngressDrop;
 use std::{collections::HashMap, net::SocketAddr};
 type Flow = (SocketAddr, SocketAddr);
 type Reply = (Vec<u8>, SocketAddr, SocketAddr);
@@ -25,7 +26,7 @@ async fn association(
             },
             answer = tunnel.recv() => {
                 let Ok(answer) = answer else { break };
-                let _ = replies.try_send((answer.to_vec(), target, source));
+                client.enqueue_ingress(&replies, answer.len(), (answer.to_vec(), target, source));
             },
         }
     }
@@ -49,13 +50,13 @@ pub async fn forward(
             packet = input.next() => {
                 let Some((data, source, target)) = packet else { return Ok(()) };
                 if hijack_dns && target.port() == 53 {
-                    let Ok(permit) = dns_slots.clone().try_acquire_owned() else { continue };
+                    let Ok(permit) = dns_slots.clone().try_acquire_owned() else { client.record_ingress_drop(IngressDrop::DnsLimit, data.len()); continue };
                     let client = client.clone();
                     let replies = replies.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
-                        if let Ok(answer) = dns::resolve_query(client, data.into(), false).await {
-                            let _ = replies.try_send((answer.to_vec(), target, source));
+                        if let Ok(answer) = dns::resolve_query(client.clone(), data.into(), false).await {
+                            client.enqueue_ingress(&replies, answer.len(), (answer.to_vec(), target, source));
                         }
                     });
                     continue;
@@ -63,13 +64,13 @@ pub async fn forward(
                 flows.retain(|_, sender| !sender.is_closed());
                 let key = (source, target);
                 if !flows.contains_key(&key) {
-                    if flows.len() >= 32 { continue; }
+                    if flows.len() >= 32 { client.record_ingress_drop(IngressDrop::FlowLimit, data.len()); continue; }
                     let (tx, rx) = mpsc::channel::<Bytes>(8);
                     flows.insert(key, tx);
                     let options = FlowOptions::udp(false).packet_size(data.len());
                     tasks.spawn(association(client.clone(), source, target, options, rx, replies.clone()));
                 }
-                if let Some(tx) = flows.get(&key) { let _ = tx.try_send(data.into()); }
+                if let Some(tx) = flows.get(&key) { client.enqueue_ingress(tx, data.len(), data.into()); }
             }
         }
     }

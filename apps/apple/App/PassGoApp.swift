@@ -140,6 +140,10 @@ private struct ToolsView: View {
             Text("测量不修改策略；活动连接的实际路径在连接详情中显示。")
             Text(model.probe)
             if let r = model.snapshot["resources"] as? [String: Any] {
+                Text(r["limits"] as? String ?? "")
+                if let d = r["udp_ingress"] as? [String: Any] {
+                    Text("本机 UDP 入口丢弃 \(d["packets"] ?? 0) 包 / \(d["bytes"] ?? 0) B；队列满 \(d["queue_full"] ?? 0)，队列关闭 \(d["queue_closed"] ?? 0)，关联上限 \(d["flow_limit"] ?? 0)，DNS 名额 \(d["dns_limit"] ?? 0)")
+                }
                 Text("资源占用：业务 \(r["flows_used"] ?? 0)/\(r["flows_limit"] ?? 0)（含建连），测速 \(r["measurements_used"] ?? 0)/\(r["measurements_limit"] ?? 0)，配置操作 \(r["commands_used"] ?? 0)/\(r["commands_limit"] ?? 0)")
             }
             if let measurements = model.snapshot["url_test"] as? [String: Any] {

@@ -5,11 +5,53 @@
 var status = rpc.declare({ object: 'passgo', method: 'status', expect: {} });
 var statusRequest;
 function method(name, params) { return rpc.declare({ object: 'passgo', method: name, params: params || [], expect: {} }); }
+function profileRequest(action) {
+    var deadline=Date.now()+60000;
+    function read(a) {
+        if(Date.now()>deadline)return Promise.reject(new Error('配置读取超时'));
+        var input=JSON.stringify({version:1,action:a});
+        if(new TextEncoder().encode(input).length>65536)return Promise.reject(new Error('配置改动超过 64 KiB，请分批保存'));
+        return method('profile_editor',['text'])(input).then(checked).then(function(r){if(r.version!==1)throw new Error('配置接口版本不兼容');return r;});
+    }
+    if(action.type==='export') {
+        var text='',size=0,revision=null,digest=null,total=null,pages=0;
+        function chunk() {return read({type:'export_chunk',revision:revision,offset:size}).then(function(r){
+            var p=r.explanation,end=size+new TextEncoder().encode(p.text).length;
+            if(++pages>256 || p.total<1 || p.total>1048576 || (total!==null && total!==p.total) || p.offset!==size || p.next!==end || end<=size || end>p.total || (revision!==null && revision!==p.revision) || (digest!==null && digest!==p.sha256))throw new Error('配置分块无效');
+            revision=p.revision;digest=p.sha256;total=p.total;size=end;text+=p.text;
+            if(size<total)return chunk();
+            p.text=text;
+            if(typeof crypto!=='undefined' && crypto.subtle)return crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)).then(function(hash){
+                var actual=Array.from(new Uint8Array(hash)).map(function(b){return b.toString(16).padStart(2,'0');}).join('');
+                if(actual!==digest)throw new Error('配置备份摘要不匹配');return r;
+            });
+            return r;
+        });}
+        return chunk();
+    }
+    return read(action).then(function(r){
+        var p=r.profile;if(!p)return r;
+        var total=p.total==null?p.fields.length:p.total;
+        function page(){
+            if(total<p.fields.length || total>1024)throw new Error('配置分页无效');
+            if(p.fields.length===total)return r;
+            return read({type:'inspect_page',revision:p.revision,offset:p.fields.length}).then(function(n){
+                var v=n.profile;if(!v || v.revision!==p.revision || v.total!==total || v.offset!==p.fields.length || !v.fields.length || v.fields.length>total-p.fields.length)throw new Error('配置分页无效');
+                p.fields=p.fields.concat(v.fields);return page();
+            });
+        }
+        return Promise.resolve().then(page).catch(function(e){
+            if(['save','import_ca','clear_ca'].indexOf(action.type)>=0)throw new Error('保存已确认，但读取新配置未完成；请重新读取，勿重复保存：'+e.message);
+            throw e;
+        });
+    });
+}
 function checked(result) {
     if (result.ok === false || result.error) throw new Error(result.code || result.error);
     return result;
 }
 return baseclass.extend({
+    profile: profileRequest,
     status: function() {
         if (!statusRequest) statusRequest = status().then(checked).finally(function() { statusRequest = null; });
         return statusRequest;

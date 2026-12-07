@@ -44,6 +44,8 @@ jobs:
         run: ./scripts/test_cleanup.ps1
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Verify vendored packet queue and socket bounds
+        run: cargo test --locked --manifest-path vendor/netstack-smoltcp-0.2.5/Cargo.toml --lib
       - name: Record Windows port allocation diagnostics after failure
         if: failure() && runner.os == 'Windows'
         shell: pwsh

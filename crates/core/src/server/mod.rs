@@ -1,3 +1,4 @@
+pub(crate) const DEVICE_FLOWS: usize = 8;
 mod flows;
 mod opening;
 mod rules;
@@ -87,7 +88,7 @@ fn device(d: &config::Device) -> Result<Arc<DeviceState>> {
             id: d.id.clone(),
             cancel: CancellationToken::new(),
         },
-        slots: Arc::new(Semaphore::new(8)),
+        slots: Arc::new(Semaphore::new(DEVICE_FLOWS)),
     }))
 }
 impl Server {

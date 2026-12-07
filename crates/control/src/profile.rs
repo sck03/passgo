@@ -2,6 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub mod rules;
+pub mod transfer;
 
 pub const VERSION: u16 = 1;
 pub const MAX_MESSAGE: usize = 65536;
@@ -17,6 +18,16 @@ pub struct Request {
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
     Inspect {},
+    /// Continue a field snapshot at the same file revision.
+    InspectPage {
+        revision: String,
+        offset: usize,
+    },
+    /// Bounded UTF-8 backup chunks, bound to the source revision and export digest.
+    ExportChunk {
+        revision: Option<String>,
+        offset: usize,
+    },
     /// Explicit private configuration backup. Never includes credential-store contents.
     Export {},
     /// Validate a bounded field overlay without writing or changing live state.
@@ -115,6 +126,10 @@ pub struct View {
     pub revision: String,
     pub fields: Vec<Field>,
     pub nodes: Vec<Node>,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub total: usize,
 }
 #[derive(Deserialize, Serialize)]
 pub struct Response {

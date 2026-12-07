@@ -58,10 +58,22 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(walk(table,n=>n.tagName==='BUTTON' && n.textContent==='关闭连接 1'),button,'refresh must retain focused controls');
   current={...current,instance:'b'.repeat(32)};await poll.tick();
   assert.notEqual(walk(table,n=>n.tagName==='BUTTON' && n.textContent==='关闭连接 1'),button,'restart must discard old flow identity');
+  const transferCalls=[];
+  let wrong=false;
+  const transport={declare:()=>async(input)=>{
+    const a=JSON.parse(input).action;transferCalls.push(a.type);
+    if(a.type==='export_chunk')return {version:1,explanation:{revision:'same',sha256:require('node:crypto').createHash('sha256').update('abcd').digest('hex'),offset:a.offset,next:a.offset+2,total:4,text:a.offset===0?'ab':'cd'}};
+    return {version:1,profile:{revision:wrong && a.type==='inspect_page'?'changed':'same',offset:a.offset||0,total:2,fields:[{key:a.offset?'b':'a'}],nodes:[]}};
+  }};
+  const transfer=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(transport,ui,{extend:x=>x},E);
+  assert.equal((await transfer.profile({type:'inspect'})).profile.fields.length,2);
+  assert.equal((await transfer.profile({type:'export'})).explanation.text,'abcd');
+  wrong=true;await assert.rejects(transfer.profile({type:'save'}),/保存已确认/);
+  assert.equal(transferCalls.filter(t=>t==='save').length,1);
   const edits=[];
   const profile={revision:'original',fields:[{key:'dns.cache_capacity',label:'缓存',group:'DNS',value:'0',boolean:false}],nodes:[]};
-  const editorPg={...pg,call:async(method,args)=>{
-    assert.equal(method,'profile_editor');const action=JSON.parse(args[0]).action;edits.push(action);
+  const editorPg={...pg,profile:async(action)=>{
+    edits.push(action);
     return action.type==='preview'?{explanation:{impact:'下次启动生效',changes:[{label:'缓存',before:'0',after:'42'}]}}:{profile};
   }};
   const editor=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/editor.js','utf8'))(view,editorPg,E);
@@ -71,7 +83,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.deepEqual(edits.map(e=>e.type),['preview'],'cancelled preview must not save');
   global.window.confirm=()=>true;await save.attrs.click({currentTarget:save});
   assert.deepEqual(edits.map(e=>e.type),['preview','preview','save']);
-  assert.equal(edits[2].revision,'original');assert.equal(edits[2].values['dns.cache_capacity'],'42');
+  assert.equal(Object.keys(edits[2].values).length,1);assert.equal(edits[2].revision,'original');assert.equal(edits[2].values['dns.cache_capacity'],'42');
   for(const file of fs.readdirSync('platforms/openwrt/resources/view/passgo'))new Function(fs.readFileSync('platforms/openwrt/resources/view/passgo/'+file,'utf8'));
   console.log('LuCI mappings, observed revisions, stable rows, restart identities and syntax passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

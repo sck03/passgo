@@ -43,6 +43,27 @@ struct Editor {
 }
 
 pub(super) fn exchange(path: PathBuf, action: Action) -> Result<Response, String> {
+    let next_path = match &action {
+        Action::Save {
+            output: Some(output),
+            ..
+        } => PathBuf::from(output),
+        _ => path.clone(),
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    passgo_control::profile::transfer::exchange(action, |action| {
+        if Instant::now() >= deadline {
+            return Err("配置读取超时".into());
+        }
+        let target = if matches!(action, Action::InspectPage { .. }) {
+            next_path.clone()
+        } else {
+            path.clone()
+        };
+        exchange_one(target, action)
+    })
+}
+fn exchange_one(path: PathBuf, action: Action) -> Result<Response, String> {
     if let Action::Draft {
         kind,
         document,
@@ -402,11 +423,20 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                                 (SendMessageW(c, BM_GETCHECK, 0, 0) == BST_CHECKED as isize)
                                     .to_string()
                             } else {
-                                let mut b = vec![0u16; 8193];
+                                let mut b = vec![
+                                    0u16;
+                                    GetWindowTextLengthW(c).clamp(0, 65536) as usize
+                                        + 1
+                                ];
                                 let n = GetWindowTextW(c, b.as_mut_ptr(), b.len() as i32);
                                 String::from_utf16_lossy(&b[..n as usize])
                             };
                             (f.key.clone(), value)
+                        })
+                        .filter(|(key, value)| {
+                            view.fields
+                                .iter()
+                                .any(|f| &f.key == key && &f.value != value)
                         })
                         .collect();
                     let revision = view.revision.clone();

@@ -24,7 +24,7 @@ pub(crate) struct Cache {
     entries: HashMap<Key, Entry>,
 }
 impl Cache {
-    pub fn get(&mut self, key: &Key, now: Instant) -> Option<Bytes> {
+    pub fn get(&mut self, key: &Key, now: Instant) -> Option<Vec<u8>> {
         self.entries.retain(|_, e| e.expires > now);
         let e = self.entries.get(key)?;
         let age = now
@@ -35,7 +35,7 @@ impl Cache {
         for &(at, ttl) in &e.ttl {
             bytes[at..at + 4].copy_from_slice(&ttl.saturating_sub(age).to_be_bytes());
         }
-        Some(bytes.into())
+        Some(bytes)
     }
     pub fn insert(&mut self, key: Key, bytes: Bytes, capacity: usize, now: Instant) {
         let Some(ttl) = positive_ttls(&bytes) else {

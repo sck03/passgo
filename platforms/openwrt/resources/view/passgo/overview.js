@@ -16,6 +16,8 @@ return view.extend({
                 ['核心配置 / 凭据', (g.configured ? '已导入' : '未导入') + ' / ' + (g.credentials ? '已保存' : '未保存')],
                 ['出站模式', c.outbound_mode], ['节点 / 协议策略', (c.node_strategy || '—') + ' / ' + (c.protocol_strategy || '—')],
                 ['到节点地址族', c.node_family], ['活动连接', (c.flows || []).length],
+                ['协商上限', c.resources ? c.resources.limits : '未知'],
+                ['本机 UDP 入口丢弃', c.resources && c.resources.udp_ingress ? c.resources.udp_ingress.packets+' 包 / '+c.resources.udp_ingress.bytes+' B；队列满 '+c.resources.udp_ingress.queue_full+'，队列关闭 '+c.resources.udp_ingress.queue_closed+'，关联上限 '+c.resources.udp_ingress.flow_limit+'，DNS 名额 '+c.resources.udp_ingress.dns_limit : '未知'],
                 ['资源占用', c.resources ? '业务 '+c.resources.flows_used+'/'+c.resources.flows_limit+'（含建连），测速 '+c.resources.measurements_used+'/'+c.resources.measurements_limit+'，配置操作 '+c.resources.commands_used+'/'+c.resources.commands_limit : '未知'],
                 ['订阅更新', c.subscription_configured ? (c.subscription_update_status || '已配置') : '未配置'],
                 ['应用上传 / 下载', (c.application_upload_bytes || 0) + ' / ' + (c.application_download_bytes || 0) + ' B'],

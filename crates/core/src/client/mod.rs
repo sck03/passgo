@@ -2,6 +2,8 @@ mod capabilities;
 mod connections;
 mod control;
 mod flows;
+mod ingress;
+pub use ingress::IngressDrop;
 mod quality;
 mod rules;
 mod snapshot;
@@ -78,6 +80,7 @@ pub struct Client {
     network_monitor: std::sync::atomic::AtomicBool,
     flows: RwLock<BTreeMap<u64, telemetry::FlowRecord>>,
     traffic: Arc<telemetry::Counters>,
+    ingress: ingress::Counters,
     rates: std::sync::Mutex<telemetry::RateMeter>,
     diagnostics: RwLock<telemetry::Diagnostics>,
     capabilities: RwLock<BTreeMap<(String, String), capabilities::Observation>>,
@@ -229,6 +232,7 @@ impl Client {
             flows: RwLock::new(BTreeMap::new()),
             traffic: Arc::new(telemetry::Counters::default()),
             rates: Default::default(),
+            ingress: Default::default(),
             diagnostics: RwLock::new(telemetry::Diagnostics::default()),
             capabilities: RwLock::new(BTreeMap::new()),
             dns_cache: std::sync::Mutex::new(crate::dns::cache::Cache::default()),

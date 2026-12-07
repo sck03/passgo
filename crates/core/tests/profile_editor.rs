@@ -633,3 +633,225 @@ fn structured_nodes_urltest_first_profile_and_history_restore_are_transactional(
     assert!(passgo_core::config::history::restore(&fresh, id, None).is_err());
     drop(client);
 }
+
+#[test]
+fn large_lists_pages_sparse_save_and_chunked_backup_round_trip() {
+    let path = fixture();
+    let mut config = ClientConfig::load(&path).unwrap();
+    let label = "a".repeat(60);
+    config.dns.as_mut().unwrap().real_ip_domains = (0..400)
+        .map(|i| format!("{i}.{label}.{label}.{label}.invalid"))
+        .collect();
+    std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let complete = |action| {
+        passgo_control::profile::transfer::exchange(action, |a| Ok(call(&path, a))).unwrap()
+    };
+    let first = inspect(&path);
+    assert!(first.total > first.fields.len());
+    let view = complete(Action::Inspect {}).profile.unwrap();
+    assert_eq!(view.total, view.fields.len());
+    assert!(
+        view.fields
+            .iter()
+            .filter(|f| f.input == "lines")
+            .all(|f| f.value.len() <= 4096)
+    );
+    let overlay = BTreeMap::from([("dns.cache_capacity".into(), "42".into())]);
+    let saved = complete(Action::Save {
+        revision: view.revision.clone(),
+        values: overlay,
+        output: None,
+        confirm_remove: vec![],
+    });
+    assert!(saved.error.is_none());
+    let current = saved.profile.unwrap();
+    assert_ne!(current.revision, view.revision);
+    let loaded = ClientConfig::load(&path).unwrap();
+    assert_eq!(
+        loaded.dns.as_ref().unwrap().real_ip_domains,
+        config.dns.unwrap().real_ip_domains
+    );
+    assert_eq!(loaded.dns.as_ref().unwrap().cache_capacity, 42);
+    // Whole-form requests exceeding the wire bound remain rejected; UIs submit overlays.
+    let response = complete(Action::Save {
+        revision: current.revision.clone(),
+        values: values(&current),
+        output: None,
+        confirm_remove: vec![],
+    });
+    // A large whole-form request is deliberately rejected at the wire limit.
+    assert!(response.error.is_some());
+    let backup = complete(Action::Export {}).explanation.unwrap();
+    let bytes = backup["text"].as_str().unwrap().as_bytes();
+    assert!(bytes.len() > 65536);
+    use sha2::{Digest, Sha256};
+    assert_eq!(backup["sha256"], hex::encode(Sha256::digest(bytes)));
+    assert!(passgo_core::config::import::preview(&path, bytes).is_ok());
+    assert_eq!(
+        call(
+            &path,
+            Action::InspectPage {
+                revision: view.revision,
+                offset: first.fields.len()
+            }
+        )
+        .error
+        .as_deref(),
+        Some("PROFILE_CONFLICT")
+    );
+    assert_eq!(
+        call(
+            &path,
+            Action::ExportChunk {
+                revision: Some("stale".into()),
+                offset: 8192
+            }
+        )
+        .error
+        .as_deref(),
+        Some("PROFILE_CONFLICT")
+    );
+}
+
+#[test]
+fn save_response_is_bounded_before_mutating_large_node_forms() {
+    let path = fixture();
+    let mut config = ClientConfig::load(&path).unwrap();
+    let template = config.nodes[0].clone();
+    config.nodes = (0..14)
+        .map(|i| {
+            let mut n = template.clone();
+            n.name = format!("node{i}");
+            n.ca_file = Some(format!("{}.pem", "trust".repeat(580)).into());
+            n
+        })
+        .collect();
+    std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let view =
+        passgo_control::profile::transfer::exchange(Action::Inspect {}, |a| Ok(call(&path, a)))
+            .unwrap()
+            .profile
+            .unwrap();
+    let values = BTreeMap::from([
+        ("nodes.14.name".into(), "added".into()),
+        ("nodes.14.host".into(), "127.0.0.3".into()),
+        ("nodes.14.server_name".into(), "localhost".into()),
+        ("nodes.14.token_env".into(), "ADDED_TOKEN".into()),
+    ]);
+    for output in [Some(path.with_file_name("copy.toml")), None] {
+        let response = call(
+            &path,
+            Action::Save {
+                revision: view.revision.clone(),
+                values: values.clone(),
+                output: output.as_ref().map(|p| p.to_string_lossy().into_owned()),
+                confirm_remove: vec![],
+            },
+        );
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let saved = response.profile.unwrap();
+        let target = output.as_deref().unwrap_or(&path);
+        assert_eq!(saved.revision, inspect(target).revision);
+        assert_eq!(ClientConfig::load(target).unwrap().nodes.len(), 15);
+        assert!(saved.total > saved.fields.len());
+    }
+}
+
+#[test]
+fn node_removal_and_reordering_validate_references_transactionally() {
+    let path = fixture();
+    let move_node = call(
+        &path,
+        Action::Save {
+            revision: inspect(&path).revision,
+            values: BTreeMap::from([("nodes.1.move_to".into(), "1".into())]),
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert!(move_node.error.is_none());
+    assert_eq!(ClientConfig::load(&path).unwrap().nodes[0].name, "two");
+    let rule = call(
+        &path,
+        Action::PutRule {
+            revision: inspect(&path).revision,
+            kind: passgo_control::profile::rules::Kind::Route,
+            index: None,
+            document: serde_json::json!({"name":"pin","action":"proxy","node":"two","domains":["example.invalid"]}),
+            output: None,
+        },
+    );
+    assert!(rule.error.is_none());
+    let before = std::fs::read(&path).unwrap();
+    let removal = |index| {
+        call(
+            &path,
+            Action::Save {
+                revision: inspect(&path).revision,
+                values: BTreeMap::from([(format!("nodes.{index}.remove"), "true".into())]),
+                output: None,
+                confirm_remove: vec![],
+            },
+        )
+    };
+    assert!(removal(0).error.is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(removal(1).error.is_none());
+    assert_eq!(ClientConfig::load(&path).unwrap().nodes.len(), 1);
+}
+
+#[test]
+fn oversized_readback_rejects_save_without_changing_source_or_creating_copy() {
+    let path = fixture();
+    let mut config = ClientConfig::load(&path).unwrap();
+    config.nodes[0].ca_file = Some(format!("{}.pem", "a".repeat(50000)).into());
+    let bytes = toml::to_string_pretty(&config).unwrap().into_bytes();
+    std::fs::write(&path, &bytes).unwrap();
+    use sha2::{Digest, Sha256};
+    let revision = hex::encode(Sha256::digest(&bytes));
+    let copy = path.with_file_name("copy.toml");
+    for output in [None, Some(copy.to_string_lossy().into_owned())] {
+        let response = call(
+            &path,
+            Action::Save {
+                revision: revision.clone(),
+                values: BTreeMap::from([("dns.cache_capacity".into(), "42".into())]),
+                output,
+                confirm_remove: vec![],
+            },
+        );
+        assert_eq!(response.error.as_deref(), Some("PROFILE_TOO_LARGE"));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert!(!copy.exists());
+    }
+}
+
+#[test]
+fn four_hundred_domains_can_be_saved_without_changes() {
+    let path = fixture();
+    let mut config = ClientConfig::load(&path).unwrap();
+    let domains: Vec<_> = (0..400)
+        .map(|i| format!("host-{i:04}.example.invalid"))
+        .collect();
+    config.dns.as_mut().unwrap().real_ip_domains = domains.clone();
+    std::fs::write(&path, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let view = inspect(&path);
+    let response = call(
+        &path,
+        Action::Save {
+            revision: view.revision.clone(),
+            values: values(&view),
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert!(response.error.is_none());
+    assert_eq!(
+        ClientConfig::load(&path)
+            .unwrap()
+            .dns
+            .unwrap()
+            .real_ip_domains,
+        domains
+    );
+}

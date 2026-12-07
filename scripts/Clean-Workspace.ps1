@@ -28,7 +28,7 @@ function SafeTarget([string]$relative) {
 # Fixed allowlist: never remove configurations, credentials, source backups,
 # persistent FakeIP journals, current rules, licenses or the data publisher repo.
 $relativeTargets = @(
-    'target/debug', 'target/tooling', 'target/tmp',
+    'target/debug', 'target/tooling', 'target/tmp', 'target/vendor',
     'target/release/deps', 'target/release/build', 'target/release/incremental',
     'target/release/.fingerprint', 'target/release/examples',
     'target/x86_64-unknown-linux-gnu/release/deps',

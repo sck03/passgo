@@ -1,0 +1,367 @@
+//! Shared form schema and sparse field validation. No platform UI or network operations.
+use super::*;
+
+const FIELDS: &[(&str, &str, &str, bool)] = &[
+    ("dns.enabled", "启用 DNS", "DNS", true),
+    ("dns.listen", "监听地址（本机 IP:端口）", "DNS", false),
+    ("dns.direct_resolver", "直连解析器（IP:端口）", "DNS", false),
+    ("dns.proxy_resolver", "代理解析器（IP:端口）", "DNS", false),
+    ("dns.fake_ip", "启用 FakeIP", "DNS", true),
+    ("dns.cache_capacity", "正回答缓存（0–512 条）", "DNS", false),
+    (
+        "dns.fake_ip_store",
+        "FakeIP 持久文件（可空）",
+        "DNS 例外",
+        false,
+    ),
+    (
+        "dns.real_ip_domains",
+        "真实 IP 域名（每行一个）",
+        "DNS 例外",
+        false,
+    ),
+    (
+        "dns.real_ip_suffixes",
+        "真实 IP 后缀（每行一个）",
+        "DNS 例外",
+        false,
+    ),
+    ("url_test.enabled", "启用 URLTest 配置", "URLTest", true),
+    ("url_test.url", "测试 HTTP(S) URL", "URLTest", false),
+    (
+        "url_test.interval_secs",
+        "按需样本有效期（秒）",
+        "URLTest",
+        false,
+    ),
+    (
+        "url_test.tolerance_ms",
+        "切换容差（毫秒）",
+        "URLTest",
+        false,
+    ),
+    ("tun.enabled", "启用 TUN", "TUN", true),
+    ("tun.name", "接口名称", "TUN", false),
+    ("tun.ipv4", "IPv4 地址/前缀", "TUN", false),
+    ("tun.ipv6", "IPv6 地址/前缀（可空）", "TUN", false),
+    ("tun.mtu", "MTU（1280–9000）", "TUN", false),
+    ("tun.dns_hijack", "接管 TUN 内 DNS", "TUN", true),
+    (
+        "tun.wintun_dll",
+        "Wintun DLL（仅 Windows，可空）",
+        "TUN",
+        false,
+    ),
+];
+
+fn document(config: &ClientConfig) -> Result<serde_json::Value> {
+    serde_json::to_value(config).map_err(|_| invalid())
+}
+pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
+    let json =
+        serde_json::json!({"dns": config.dns, "tun": config.tun, "url_test": config.url_test});
+    let fields: Vec<Field> = FIELDS
+        .iter()
+        .map(|&(key, label, group, boolean)| {
+            let (section, name) = key.split_once('.').expect("field key");
+            let value = if name == "enabled" {
+                (!json[section].is_null()).to_string()
+            } else {
+                match &json[section][name] {
+                    serde_json::Value::Null => match key {
+                        "url_test.interval_secs" => "180".into(),
+                        "url_test.tolerance_ms" => "50".into(),
+                        "tun.mtu" => "1500".into(),
+                        "dns.cache_capacity" => "0".into(),
+                        _ if boolean => "false".into(),
+                        _ => String::new(),
+                    },
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Array(a) => a
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    v => v.to_string(),
+                }
+            };
+            Field {
+                key: key.into(),
+                label: label.into(),
+                group: group.into(),
+                value,
+                boolean,
+                input: if boolean {
+                    "boolean"
+                } else if key.contains("real_ip_") {
+                    "lines"
+                } else if matches!(key, "tun.mtu" | "dns.cache_capacity") {
+                    "number"
+                } else {
+                    "text"
+                }
+                .into(),
+                hint: if name == "enabled" {
+                    "停用会移除此配置节，保存前须确认；DNS 条件及例外也会移除"
+                } else {
+                    "保存仅修改配置；监听或接管变更须重新启动核心"
+                }
+                .into(),
+            }
+        })
+        .collect();
+    let mut expanded = Vec::new();
+    for field in fields {
+        if field.input != "lines" {
+            expanded.push(field);
+            continue;
+        }
+        let mut chunks = vec![String::new()];
+        for line in field.value.lines() {
+            let chunk = chunks.last_mut().expect("initial chunk");
+            if chunk.len() + line.len() + 1 > 4096 && !chunk.is_empty() {
+                chunks.push(String::new());
+            }
+            let chunk = chunks.last_mut().expect("chunk");
+            if !chunk.is_empty() {
+                chunk.push('\n');
+            }
+            chunk.push_str(line);
+        }
+        if !chunks.last().expect("chunk").is_empty() {
+            chunks.push(String::new());
+        }
+        for (index, value) in chunks.into_iter().enumerate() {
+            let mut part = field.clone();
+            if index != 0 {
+                part.key = format!("{}.{}", field.key, index);
+            }
+            part.label = format!("{} · {}", field.label, index + 1);
+            part.value = value;
+            expanded.push(part);
+        }
+    }
+    let mut fields = expanded;
+    for index in 0..config.nodes.len().saturating_add(1).min(16) {
+        let node = config.nodes.get(index);
+        let group = format!("节点 {}", index + 1);
+        if node.is_some() {
+            for (name, label, value, boolean) in [
+                (
+                    "remove",
+                    "删除此节点（规则引用须先移除）",
+                    "false".to_string(),
+                    true,
+                ),
+                (
+                    "move_to",
+                    "移动到第几位（留空保持；一次移动一个）",
+                    String::new(),
+                    false,
+                ),
+            ] {
+                fields.push(Field {
+                    key: format!("nodes.{index}.{name}"),
+                    label: label.into(),
+                    group: group.clone(),
+                    value,
+                    boolean,
+                    input: if boolean { "boolean" } else { "number" }.into(),
+                    hint: "保存预览后生效；删除节点不会删除凭据或证书文件".into(),
+                });
+            }
+        }
+        for (name, label, value) in [
+            (
+                "name",
+                "节点名称（新节点留空则忽略）",
+                node.map(|n| n.name.clone()).unwrap_or_default(),
+            ),
+            (
+                "host",
+                "节点 IP 或域名",
+                node.map(|n| n.host.clone()).unwrap_or_default(),
+            ),
+            ("port", "端口", node.map_or(443, |n| n.port).to_string()),
+            (
+                "server_name",
+                "TLS 服务器名称",
+                node.map(|n| n.server_name.clone()).unwrap_or_default(),
+            ),
+            (
+                "token_env",
+                "凭据引用（环境变量名，非令牌）",
+                node.map(|n| n.token_env.clone()).unwrap_or_default(),
+            ),
+            (
+                "ca_file",
+                "私有 CA 路径（空为公共根）",
+                node.and_then(|n| n.ca_file.as_ref())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            ),
+        ] {
+            fields.push(Field {
+                key: format!("nodes.{index}.{name}"),
+                label: label.into(),
+                group: group.clone(),
+                value,
+                boolean: false,
+                input: if name == "port" { "number" } else { "text" }.into(),
+                hint: "由核心校验；修改影响新连接，凭据仍须单独保存".into(),
+            });
+        }
+    }
+    Ok(View {
+        offset: 0,
+        total: fields.len(),
+        revision,
+        fields,
+        nodes: config
+            .nodes
+            .iter()
+            .map(|n| Node {
+                name: n.name.clone(),
+                private_ca: n.ca_file.is_some(),
+            })
+            .collect(),
+    })
+}
+pub(super) fn edit(
+    config: &ClientConfig,
+    values: BTreeMap<String, String>,
+    root: &Path,
+    confirm_remove: &[String],
+) -> Result<ClientConfig> {
+    let schema = view(config, String::new())?;
+    let mut merged: BTreeMap<_, _> = schema
+        .fields
+        .iter()
+        .map(|f| (f.key.clone(), f.value.clone()))
+        .collect();
+    if values.keys().any(|key| !merged.contains_key(key))
+        || values
+            .iter()
+            .any(|(key, text)| text.len() > 8192 && merged.get(key) != Some(text))
+    {
+        return Err(invalid());
+    }
+    merged.extend(values);
+    let values = merged;
+    let mut json = document(config)?;
+    for section in ["dns", "tun", "url_test"] {
+        let enabled = values
+            .get(&format!("{section}.enabled"))
+            .ok_or_else(invalid)?;
+        match enabled.as_str() {
+            "false" => {
+                if !json[section].is_null() && !confirm_remove.iter().any(|s| s == section) {
+                    return Err(Error::Config("PROFILE_REMOVE_CONFIRM_REQUIRED"));
+                }
+                json[section] = serde_json::Value::Null;
+                continue;
+            }
+            "true" => {
+                if json[section].is_null() {
+                    json[section] = serde_json::json!({});
+                }
+            }
+            _ => return Err(invalid()),
+        }
+        for &(key, _, _, boolean) in FIELDS
+            .iter()
+            .filter(|(key, ..)| key.starts_with(&format!("{section}.")))
+        {
+            let name = key.split_once('.').expect("field key").1;
+            if name == "enabled" {
+                continue;
+            }
+            let text = values.get(key).ok_or_else(invalid)?.trim();
+            let value = if boolean {
+                serde_json::Value::Bool(text.parse().map_err(|_| invalid())?)
+            } else if matches!(
+                name,
+                "mtu" | "cache_capacity" | "interval_secs" | "tolerance_ms"
+            ) {
+                serde_json::Value::from(text.parse::<u64>().map_err(|_| invalid())?)
+            } else if matches!(name, "real_ip_domains" | "real_ip_suffixes") {
+                serde_json::json!(
+                    schema
+                        .fields
+                        .iter()
+                        .filter(|f| f.key == key || f.key.starts_with(&format!("{key}.")))
+                        .flat_map(|f| values[&f.key].lines())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                )
+            } else if text.is_empty() && matches!(name, "ipv6" | "fake_ip_store" | "wintun_dll") {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::String(text.into())
+            };
+            json[section][name] = value;
+        }
+    }
+    let mut nodes = Vec::new();
+    let mut movement = None;
+    for index in 0..config.nodes.len().saturating_add(1).min(16) {
+        let field = |name| {
+            values
+                .get(&format!("nodes.{index}.{name}"))
+                .map(|s| s.trim())
+                .ok_or_else(invalid)
+        };
+        if index < config.nodes.len() {
+            match field("remove")? {
+                "true" => continue,
+                "false" => {}
+                _ => return Err(invalid()),
+            }
+            let position = field("move_to")?;
+            if !position.is_empty() {
+                if movement.is_some() {
+                    return Err(Error::Config("NODE_MOVE_ONE_AT_A_TIME"));
+                }
+                movement = Some((
+                    nodes.len(),
+                    position.parse::<usize>().map_err(|_| invalid())?,
+                ));
+            }
+        }
+        if field("name")?.is_empty() {
+            if index < config.nodes.len() {
+                return Err(Error::Config("NODE_NAME_REQUIRED"));
+            }
+            continue;
+        }
+        nodes.push(crate::config::Node {
+            name: field("name")?.into(),
+            host: field("host")?.into(),
+            port: field("port")?.parse().map_err(|_| invalid())?,
+            server_name: field("server_name")?.into(),
+            token_env: field("token_env")?.into(),
+            ca_file: if field("ca_file")?.is_empty() {
+                None
+            } else {
+                Some(field("ca_file")?.into())
+            },
+        });
+    }
+    if let Some((from, to)) = movement {
+        if to == 0 || to > nodes.len() {
+            return Err(invalid());
+        }
+        let node = nodes.remove(from);
+        nodes.insert(to - 1, node);
+    }
+    json["nodes"] = serde_json::to_value(nodes).map_err(|_| invalid())?;
+    let mut next: ClientConfig = serde_json::from_value(json).map_err(|_| invalid())?;
+    next.resolve(root)?;
+    if let Some(tun) = &next.tun
+        && tun.dns_hijack
+    {
+        tun.dns_peers()?;
+    }
+    Ok(next)
+}
