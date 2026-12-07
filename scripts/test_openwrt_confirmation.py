@@ -97,6 +97,14 @@ sync() {{ step; }}
             (self.root / marker).unlink()
             self.assertEqual((self.root / 'etc/passgo/confirmed.slot').read_text().strip(), '0')
 
+    def test_timeout_rechecks_confirmation_before_owning_rollback(self):
+        self.run_shell('rollback_unconfirmed', 1)
+        self.assertFalse((self.root / 'var/run/passgo-owned/stop').exists())
+        self.candidate('new')
+        self.run_shell('rollback_unconfirmed')
+        self.assertTrue((self.root / 'var/run/passgo-owned/stop').exists())
+        self.run_shell('commit_confirmed', 1)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -33,7 +33,7 @@ confirmed_pair() {
 confirmed_digest() { confirmed_pair && printf '%s\n' "$expected"; }
 commit_confirmed() {
     exec 7>/var/run/passgo-confirmation.lock
-    flock -n 7 || return 1
+    flock -w 2 7 || return 1
     [ ! -f "$STATE/stop" ] && [ ! -f /etc/passgo/restore.pending ] || return 1
     owner && [ "$(cat "$STATE/phase")" = active ] || return 1
     confirmation_owner=$tag
@@ -159,6 +159,18 @@ restore_confirmed() {
     flock -u 7
     exec 7>&-
 }
+rollback_unconfirmed() {
+    # Serialize the final confirmation decision with timeout rollback. Recheck
+    # after acquiring the lock: a confirmation may have just committed.
+    exec 7>/var/run/passgo-confirmation.lock
+    flock -w 2 7 || return 1
+    if [ -f "$STATE/confirmed" ]; then
+        flock -u 7; exec 7>&-
+        return 1
+    fi
+    : > "$STATE/stop"
+    flock -u 7; exec 7>&-
+}
 finish_run() {
     result=$?
     trap - EXIT
@@ -260,8 +272,7 @@ if [ "$(confirmed_digest || true)" = "$(cat "$STATE/digest")" ]; then : > "$STAT
 "$CORE" control --endpoint "$ENDPOINT" monitor >/dev/null 2>&1 9>&- &
 monitor_pid=$!
 while kill -0 "$child" 2>/dev/null; do
-    if [ ! -f "$STATE/confirmed" ] && [ "$(date +%s)" -ge "$(cat "$STATE/deadline")" ]; then
-        : > "$STATE/stop"
+    if [ ! -f "$STATE/confirmed" ] && [ "$(date +%s)" -ge "$(cat "$STATE/deadline")" ] && rollback_unconfirmed; then
         clear_network
         stop_child
         wait "$child" 2>/dev/null || true
