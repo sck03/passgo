@@ -30,7 +30,7 @@ return view.extend({
         var probeResult=E('p',{},'仅在手动测量时发出请求，需要配置 URLTest 地址。');
         rows.push(E('div',{},[probeNode,' ',probeProtocol,' ',pg.button('测量节点',function(){
             return pg.mutate('test_node',[probeNode.value,probeProtocol.value],['node','protocol'],c).then(function(r){
-                var p=r.probe || r;probeResult.textContent=p.delay_ms!=null ? p.node+' / '+p.protocol+' / '+p.carrier+' · '+p.delay_ms+' ms（HTTP 响应，不代表 UDP 交付质量）' : '未返回测量结果';
+                var p=r.probe || r;probeResult.textContent=p.delay_ms!=null ? p.node+' / '+p.protocol+' / '+p.carrier+' · '+p.delay_ms+' ms（'+(p.cached?'缓存结果':'本次测量')+'，返回时样本年龄 '+(p.age_ms||0)+' ms；HTTP 响应，UDP 质量另计）' : '未返回测量结果';
             });
         }),probeResult]));
         var limitRevision=c, limit=E('input',{type:'number',min:1024,max:1000000000,value:c.upload_bytes_per_second || 2500000});

@@ -49,9 +49,16 @@ impl Client {
             verified_seconds_ago: Some(0),
             reason: "VERIFIED_CAPABILITIES".into(),
         };
+        // An old in-flight handshake must not evict observations of a newer path.
+        let current = self.state.read().expect("state lock");
+        if current.path_generation != state.path_generation
+            || current.network_generation != state.network_generation
+        {
+            return;
+        }
         let mut observations = self.capabilities.write().expect("capabilities");
         observations.retain(|_, o| {
-            o.generation == state.generation && o.network == state.network_generation
+            o.generation == state.path_generation && o.network == state.network_generation
         });
         if observations.len() < 32
             || observations.contains_key(&(view.node.clone(), view.carrier.clone()))
@@ -59,7 +66,7 @@ impl Client {
             observations.insert(
                 (view.node.clone(), view.carrier.clone()),
                 Observation {
-                    generation: state.generation,
+                    generation: state.path_generation,
                     network: state.network_generation,
                     at: Instant::now(),
                     view,
@@ -79,7 +86,7 @@ impl Client {
                     observations
                         .get(&(node.name.clone(), carrier.clone()))
                         .filter(|o| {
-                            o.generation == state.generation
+                            o.generation == state.path_generation
                                 && o.network == state.network_generation
                         })
                         .map(|o| {

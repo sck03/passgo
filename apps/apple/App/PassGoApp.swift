@@ -22,7 +22,7 @@ private struct ContentView: View {
         .task { await model.load() }
         .task(id: scene) {
             while !Task.isCancelled && scene == .active {
-                await model.command("snapshot")
+                await model.poll()
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
@@ -129,6 +129,9 @@ private struct ToolsView: View {
             }.disabled(model.measuring || !nodes.contains(testNode) || !protocols.contains(testProtocol))
             Text("测量不修改策略；活动连接的实际路径在连接详情中显示。")
             Text(model.probe)
+            if let r = model.snapshot["resources"] as? [String: Any] {
+                Text("资源占用：业务 \(r["flows_used"] ?? 0)/\(r["flows_limit"] ?? 0)（含建连），测速 \(r["measurements_used"] ?? 0)/\(r["measurements_limit"] ?? 0)，配置操作 \(r["commands_used"] ?? 0)/\(r["commands_limit"] ?? 0)")
+            }
             if let measurements = model.snapshot["url_test"] as? [String: Any] {
                 Text("按需测量有效期 \(measurements["interval_secs"] ?? 0) 秒，容差 \(measurements["tolerance_ms"] ?? 0) ms。仅影响新连接；空闲时不探测，已有连接保持原路径。")
                 let samples = measurements["samples"] as? [[String: Any]] ?? []

@@ -11,7 +11,54 @@ MARK=0x39000000/0xff000000
 ENDPOINT=/var/run/passgo/control.sock
 . /usr/share/libubox/jshn.sh
 
-digest() { sha256sum "$CONFIG" /etc/config/passgo | sha256sum | cut -d ' ' -f 1; }
+pair_digest() {
+    [ -f "$1" ] && [ -f "$2" ] && [ ! -L "$1" ] && [ ! -L "$2" ] || return 1
+    # Stable names allow the same digest to validate active and staged files.
+    a=$(sha256sum "$1") || return 1
+    b=$(sha256sum "$2") || return 1
+    printf '%s  %s\n%s  %s\n' "${a%% *}" "$CONFIG" "${b%% *}" /etc/config/passgo | sha256sum | cut -d ' ' -f 1
+}
+digest() { pair_digest "$CONFIG" /etc/config/passgo; }
+confirmed_pair() {
+    slot=$(cat /etc/passgo/confirmed.slot 2>/dev/null || true)
+    case "$slot" in
+        0|1) confirmed_base=/etc/passgo/confirmed-$slot ;;
+        '') confirmed_base=/etc/passgo/confirmed ;;
+        *) return 1 ;;
+    esac
+    [ ! -L /etc/passgo/confirmed.slot ] || return 1
+    expected=$(cat "$confirmed_base" 2>/dev/null) || return 1
+    [ "${#expected}" = 64 ] && [ "$expected" = "$(pair_digest "$confirmed_base.toml" "$confirmed_base.uci")" ]
+}
+confirmed_digest() { confirmed_pair && printf '%s\n' "$expected"; }
+commit_confirmed() {
+    exec 7>/var/run/passgo-confirmation.lock
+    flock -n 7 || return 1
+    [ ! -f "$STATE/stop" ] && [ ! -f /etc/passgo/restore.pending ] || return 1
+    owner && [ "$(cat "$STATE/phase")" = active ] || return 1
+    confirmation_owner=$tag
+    current=$(cat /etc/passgo/confirmed.slot 2>/dev/null || true)
+    case "$current" in 0) next=1 ;; 1|'') next=0 ;; *) return 1 ;; esac
+    base=/etc/passgo/confirmed-$next
+    for file in "$base" "$base.uci" "$base.toml" /etc/passgo/confirmed.slot.new; do
+        [ ! -L "$file" ] || return 1
+    done
+    cp /etc/config/passgo "$base.uci" || return 1
+    cp "$CONFIG" "$base.toml" || return 1
+    staged=$(pair_digest "$base.toml" "$base.uci") || return 1
+    [ "$staged" = "$(cat "$STATE/digest")" ] && [ "$staged" = "$(digest)" ] || return 1
+    printf '%s\n' "$staged" > "$base" || return 1
+    # Flush the entire inactive generation before publishing its pointer.
+    sync || return 1
+    printf '%s\n' "$next" > /etc/passgo/confirmed.slot.new || return 1
+    sync || return 1
+    owner && [ "$tag" = "$confirmation_owner" ] && [ "$(cat "$STATE/phase")" = active ] || return 1
+    [ ! -f "$STATE/stop" ] && [ "$staged" = "$(digest)" ] || return 1
+    [ "$(date +%s)" -lt "$(cat "$STATE/deadline")" ] || [ -f "$STATE/confirmed" ] || return 1
+    mv /etc/passgo/confirmed.slot.new /etc/passgo/confirmed.slot || return 1
+    sync || return 1
+    : > "$STATE/confirmed"
+}
 secrets() { [ ! -f /etc/passgo/environment ] || { set -a; . /etc/passgo/environment; set +a; }; }
 owner() {
     [ -f "$STATE/owner" ] || return 1
@@ -87,13 +134,30 @@ prepare() {
     for lan in $(jsonfilter -i "$1/plan.json" -e '@.interfaces[*]'); do ip link show dev "$lan" >/dev/null; done
 }
 restore_confirmed() {
-    if [ -f /etc/passgo/confirmed.uci ] && [ -f /etc/passgo/confirmed.toml ]; then
-        cp /etc/passgo/confirmed.uci /etc/config/passgo
-        cp /etc/passgo/confirmed.toml "$CONFIG"
+    exec 7>/var/run/passgo-confirmation.lock
+    flock 7 || return 1
+    if confirmed_pair; then
+        for file in /etc/passgo/restore.pending /etc/config/passgo.new "$CONFIG.new"; do
+            [ ! -L "$file" ] || return 1
+        done
+        # A persistent intent makes an interrupted two-file restoration resumable.
+        : > /etc/passgo/restore.pending || return 1
+        sync || return 1
+        cp "$confirmed_base.uci" /etc/config/passgo.new || return 1
+        cp "$confirmed_base.toml" "$CONFIG.new" || return 1
+        mv /etc/config/passgo.new /etc/config/passgo || return 1
+        mv "$CONFIG.new" "$CONFIG" || return 1
+        sync || return 1
+        rm -f /etc/passgo/restore.pending || return 1
+        sync || return 1
     else
+        # Never restore an unverified or mixed legacy pair.
         uci set passgo.main.enabled=0
         uci commit passgo
+        [ ! -f /etc/passgo/restore.pending ] || return 1
     fi
+    flock -u 7
+    exec 7>&-
 }
 finish_run() {
     result=$?
@@ -122,13 +186,7 @@ confirm)
     owner && [ "$(cat "$STATE/phase")" = active ] || exit 1
     [ "$(digest)" = "$(cat "$STATE/digest")" ] || exit 1
     [ "$(date +%s)" -lt "$(cat "$STATE/deadline")" ] || [ -f "$STATE/confirmed" ] || exit 1
-    cp /etc/config/passgo /etc/passgo/confirmed.uci.new
-    cp "$CONFIG" /etc/passgo/confirmed.toml.new
-    cp "$STATE/digest" /etc/passgo/confirmed.new
-    mv /etc/passgo/confirmed.uci.new /etc/passgo/confirmed.uci
-    mv /etc/passgo/confirmed.toml.new /etc/passgo/confirmed.toml
-    mv /etc/passgo/confirmed.new /etc/passgo/confirmed
-    : > "$STATE/confirmed"
+    commit_confirmed
     exit 0 ;;
 run|watch|recover) ;;
 *) exit 2 ;;
@@ -140,12 +198,13 @@ exec 9>/var/run/passgo-supervisor.lock
 if [ "$1" = watch ]; then flock 9; else flock -n 9 || exit 1; fi
 recover
 [ "$1" = run ] || exit 0
+[ ! -f /etc/passgo/restore.pending ] || restore_confirmed
 # A procd respawn after rollback must respect the restored enable flag.
 [ "$(uci -q get passgo.main.enabled || echo 0)" = 1 ] || exit 0
 rm -f "$STATE/stop" "$STATE/confirmed"
 monitor_pid=
 startup_pending=1
-[ "$(digest)" != "$(cat /etc/passgo/confirmed 2>/dev/null || true)" ] || startup_pending=0
+[ "$(digest)" != "$(confirmed_digest || true)" ] || startup_pending=0
 trap finish_run EXIT
 trap 'exit 0' INT TERM
 if [ "$(cat "$STATE/phase" 2>/dev/null || true)" = blocked ]; then
@@ -195,7 +254,7 @@ nft insert rule inet fw4 forward iifname "$tun" ct state established,related acc
 nft -f "$STATE/transition.nft"
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
-if [ "$(cat /etc/passgo/confirmed 2>/dev/null || true)" = "$(cat "$STATE/digest")" ]; then : > "$STATE/confirmed"; fi
+if [ "$(confirmed_digest || true)" = "$(cat "$STATE/digest")" ]; then : > "$STATE/confirmed"; fi
 # One persistent local IPC monitor replaces repeated CLI startup/full snapshots.
 # Ownership checks keep their original two-second bound and never generate WAN traffic.
 "$CORE" control --endpoint "$ENDPOINT" monitor >/dev/null 2>&1 9>&- &

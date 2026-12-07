@@ -40,6 +40,9 @@ use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 pub use udp::UdpTunnel;
 type Pool = HashMap<String, (Weak<ClientConnection>, Capabilities, Instant)>;
+const FLOW_SLOTS: usize = 32;
+const PROBE_SLOTS: usize = 4;
+const CONTROL_SLOTS: usize = 16;
 /// Frontends may read credentials from an OS vault; the core never exposes them in snapshots.
 pub type TokenProvider = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// One immutable configuration and cancellation domain per admitted flow.
@@ -47,6 +50,8 @@ pub type TokenProvider = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub(crate) struct ClientState {
     pub(crate) config: Arc<ClientConfig>,
     pub(crate) generation: u64,
+    /// Changes only when path/observation semantics change; CAS uses generation.
+    pub(crate) path_generation: u64,
     pub(crate) running: bool,
     pub(crate) cancel: CancellationToken,
     pub(crate) network_generation: u64,
@@ -200,6 +205,7 @@ impl Client {
             state: RwLock::new(ClientState {
                 config: Arc::new(config),
                 generation: 1,
+                path_generation: 1,
                 running: true,
                 cancel: CancellationToken::new(),
                 network_generation: 1,
@@ -215,7 +221,7 @@ impl Client {
             node_selector: Mutex::new(Selector::default()),
             address_selector: Arc::new(Mutex::new(Selector::default())),
             control_lock: Mutex::new(()),
-            control_slots: Arc::new(Semaphore::new(16)),
+            control_slots: Arc::new(Semaphore::new(CONTROL_SLOTS)),
             store,
             instance: hex::encode(rand::random::<[u8; 16]>()),
             next_flow: AtomicU64::new(1),
@@ -226,8 +232,8 @@ impl Client {
             diagnostics: RwLock::new(telemetry::Diagnostics::default()),
             capabilities: RwLock::new(BTreeMap::new()),
             dns_cache: std::sync::Mutex::new(crate::dns::cache::Cache::default()),
-            slots: Arc::new(Semaphore::new(32)),
-            probe_slots: Semaphore::new(4),
+            slots: Arc::new(Semaphore::new(FLOW_SLOTS)),
+            probe_slots: Semaphore::new(PROBE_SLOTS),
             tls_configs: Mutex::new(HashMap::new()),
             fake_ip,
             rule_updates: rules::UpdateState::default(),

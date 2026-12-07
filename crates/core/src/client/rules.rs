@@ -60,6 +60,7 @@ impl Client {
                     let mut state = client.state.write().expect("state lock");
                     Arc::make_mut(&mut state.config).routing=routing;
                     state.generation += 1;
+                    state.path_generation = state.generation;
                     state.url_tests = Default::default();
                     Ok(())
                 } => result,

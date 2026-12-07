@@ -1,6 +1,15 @@
 //! Redacted effects, shared by import previews and configuration editors.
 use super::ClientConfig;
 use serde_json::{Value, json};
+/// Full imports still invalidate trust loaded from external files. Only explicit
+/// scheduler controls preserve path observations; new commands default to reset.
+pub(crate) fn preserves_paths(command: &passgo_control::Command) -> bool {
+    matches!(
+        command,
+        passgo_control::Command::UploadLimit { .. }
+            | passgo_control::Command::AdaptiveUpload { .. }
+    )
+}
 pub fn compare(old: Option<&ClientConfig>, next: &ClientConfig) -> Value {
     let restart = old.is_none_or(|old| {
         old.listen != next.listen

@@ -78,9 +78,11 @@ class MainActivity : ComponentActivity() {
         }
         LaunchedEffect(owner) {
             owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                var ticks = 0
                 while (isActive) {
                     if (TunnelService.handle > 0) {
-                        try { publish(control.request(JSONObject().put("type", "snapshot"))) }
+                        try { control.poll(state, ticks++ % 5 == 0)?.let { publish(it) } }
+                        catch (e: CancellationException) { throw e }
                         catch (_: Exception) { state = null }
                     } else state = null
                     delay(1000)
@@ -151,6 +153,7 @@ class MainActivity : ComponentActivity() {
                         item { OutlinedButton(onClick={send("update_rules")},enabled=state!=null && !pending && state?.optBoolean("rule_update_running")!=true){Text("更新规则")}}
                         item { Text("规则更新："+(state?.optString("rule_update_status") ?: "未知")) }
                         item { Text("测量与诊断", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
+                        item { Text("资源占用："+Diagnostics.resources(state)) }
                         item { MeasurementSelection(state, testNode, testProtocol, { testNode = it }, { testProtocol = it }) }
                         item { OutlinedButton(onClick={send("test_node",mapOf("name" to testNode,"protocol" to testProtocol))},enabled=state!=null && !pending && !measuring && Diagnostics.containsNode(state, testNode) && testProtocol in Diagnostics.protocols(state)){Text(if(measuring) "正在测量，仍可断开或修改设置" else "测试所选节点与协议")}}
                         item { Text("测量不修改策略；活动连接的实际路径在连接详情中显示。") }

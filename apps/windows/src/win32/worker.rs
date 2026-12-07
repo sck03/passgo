@@ -76,6 +76,8 @@ pub fn start(
             let mut busy = [false; 3];
             let mut revision = 0u64;
             let mut refresh = true;
+            let mut idle_stamp: Option<(String, u64, u64, u64, bool)> = None;
+            let mut last_full = std::time::Instant::now();
             let mut interval = tokio::time::interval(Duration::from_secs(2));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -83,7 +85,8 @@ pub fn start(
                     refresh = false;
                     busy[Kind::Read as usize] = true;
                     let endpoint = endpoint.clone();
-                    jobs.spawn(async move { (Kind::Read, revision, request(&endpoint, Command::Snapshot).await) });
+                    let command = if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot };
+                    jobs.spawn(async move { (Kind::Read, revision, request(&endpoint, command).await) });
                 }
                 let work = tokio::select! {
                     work = rx.recv() => match work { Some(work) => work, None => break },
@@ -96,11 +99,23 @@ pub fn start(
                             busy[kind as usize] = false;
                             if kind == Kind::Operation {
                                 revision = revision.wrapping_add(1);
+                                idle_stamp = None;
                                 refresh = true;
                             }
                             // A read begun before a completed mutation may describe
                             // the old daemon instance. Reconcile instead of publishing it.
                             if kind != Kind::Read || observed == revision {
+                                if let Ok(response) = &result {
+                                    if let Some(health) = &response.health {
+                                        let stamp = (health.instance.clone(), health.generation, health.network_generation, health.sequence, health.running);
+                                        if idle_stamp.as_ref() != Some(&stamp) { idle_stamp = None; refresh = true; }
+                                        continue;
+                                    }
+                                    if let Some(snapshot) = &response.snapshot {
+                                        last_full = std::time::Instant::now();
+                                        idle_stamp = (snapshot.resources.flows_limit > 0 && snapshot.resources.flows_used == 0).then(|| (snapshot.instance.clone(), snapshot.generation, snapshot.network_generation, snapshot.sequence, snapshot.running));
+                                    } else { idle_stamp = None; }
+                                } else { idle_stamp = None; }
                                 publish(window, &tx, result, kind);
                             } else { refresh = true; }
                         } else {
@@ -124,7 +139,7 @@ pub fn start(
                         if files.try_send(FileWork::Scan(path)).is_err() { notify(window, &tx, Event::Scan(None)); }
                         continue;
                     }
-                    Work::Wake => { refresh = visibility.load(std::sync::atomic::Ordering::Acquire); continue; }
+                    Work::Wake => { idle_stamp = None; refresh = visibility.load(std::sync::atomic::Ordering::Acquire); continue; }
                     Work::Launch(path) => {
                         if busy[Kind::Operation as usize] { publish(window, &tx, Err("控制任务繁忙".into()), Kind::Operation); continue; }
                         busy[Kind::Operation as usize] = true;

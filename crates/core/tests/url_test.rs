@@ -226,7 +226,7 @@ async fn explicit_node_test_uses_one_path_and_keeps_group_selection() {
         );
     }
     assert_eq!(probe.count.load(SeqCst), 0);
-    for _ in 0..2 {
+    for attempt in 0..2 {
         let response = client
             .command(request(
                 initial.generation,
@@ -235,6 +235,10 @@ async fn explicit_node_test_uses_one_path_and_keeps_group_selection() {
             ))
             .await;
         let result = response.probe.unwrap();
+        assert_eq!(result.cached, attempt > 0);
+        if attempt == 0 {
+            assert_eq!(result.age_ms, 0);
+        }
         assert_eq!(result.node, initial.nodes[0]);
         assert_eq!(
             (result.protocol.as_str(), result.carrier.as_str()),
@@ -246,6 +250,30 @@ async fn explicit_node_test_uses_one_path_and_keeps_group_selection() {
         assert!(snapshot.flows.is_empty());
     }
     assert_eq!(probe.count.load(SeqCst), 1);
+    let changed = client
+        .command(Command::UploadLimit {
+            expected_instance: initial.instance.clone(),
+            expected_generation: initial.generation,
+            bytes_per_second: 1_000_000,
+        })
+        .await
+        .snapshot
+        .expect("budget changed");
+    let cached = client
+        .command(request(
+            changed.generation,
+            initial.nodes[0].clone(),
+            "quota",
+        ))
+        .await
+        .probe
+        .expect("cached measurement");
+    assert!(cached.cached);
+    assert_eq!(
+        probe.count.load(SeqCst),
+        1,
+        "budget changes must not trigger a new probe"
+    );
     f.server.shutdown().await;
 }
 

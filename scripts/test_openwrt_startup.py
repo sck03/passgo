@@ -1,5 +1,6 @@
 """Execute the real supervisor with isolated paths and mocked OS commands."""
 import os
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -26,7 +27,11 @@ class StartupRollback(unittest.TestCase):
             if confirmed:
                 (local / 'etc/passgo/confirmed.uci').write_text('working-uci')
                 (local / 'etc/passgo/confirmed.toml').write_text('working-toml')
-                (local / 'etc/passgo/confirmed').write_text('previous-digest')
+                digest = hashlib.sha256((
+                    hashlib.sha256(b'working-toml').hexdigest() + '  ' + path + '/etc/passgo/client.toml\n' +
+                    hashlib.sha256(b'working-uci').hexdigest() + '  ' + path + '/etc/config/passgo\n'
+                ).encode()).hexdigest()
+                (local / 'etc/passgo/confirmed').write_text(digest)
             script = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text()
             script = script.replace('. /usr/share/libubox/jshn.sh', ':')
             script = script.replace('/etc/init.d/passgo reload', 'mock_reload')

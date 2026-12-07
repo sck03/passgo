@@ -1,0 +1,102 @@
+"""Fault injection against the real confirmation and restoration shell functions."""
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+BASH = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
+
+
+class Confirmation(unittest.TestCase):
+    def setUp(self):
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        self.temp = tempfile.TemporaryDirectory(prefix='router-confirm-', dir=base)
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.path = self.root.as_posix()
+        if os.name == 'nt':
+            self.path = '/' + self.path[0].lower() + self.path[2:]
+        for directory in ['etc/config', 'etc/passgo', 'var/run/passgo-owned']:
+            (self.root / directory).mkdir(parents=True)
+        text = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text()
+        self.script = text.split('case "${1:-}" in')[0].replace('. /usr/share/libubox/jshn.sh', ':')
+        for prefix in ['/etc/passgo', '/etc/config/passgo', '/var/run']:
+            self.script = self.script.replace(prefix, self.path + prefix)
+        # No privileged networking or host filesystem changes are possible here.
+        self.script += '\nflock() { :; }\nsync() { :; }\nuci() { echo disabled > "$STATE/disabled"; }\n'
+        self.run_shell('echo passgo-00000000000000000000000000000000 > "$STATE/owner"; echo active > "$STATE/phase"; echo 9999999999 > "$STATE/deadline"')
+        self.candidate('old')
+        self.run_shell('commit_confirmed')
+
+    def candidate(self, value):
+        (self.root / 'etc/config/passgo').write_text(value + '-uci')
+        (self.root / 'etc/passgo/client.toml').write_text(value + '-toml')
+        self.run_shell('digest > "$STATE/digest"; rm -f "$STATE/confirmed"')
+
+    def run_shell(self, command, expected=0):
+        result = subprocess.run([BASH, '--noprofile', '--norc', '-s'],
+                                input=self.script + command + '\n', text=True, capture_output=True)
+        self.assertEqual(result.returncode, expected, result.stderr)
+        return result.stdout.strip()
+
+    @staticmethod
+    def interruption(step):
+        return f'''
+steps=0
+step() {{ steps=$((steps + 1)); [ "$steps" -ne {step} ] || exit 97; }}
+cp() {{ step; command cp "$@"; }}
+mv() {{ step; command mv "$@"; }}
+sync() {{ step; }}
+'''
+
+    def test_confirmation_interrupted_at_every_io_boundary(self):
+        # Two copies, two flushes, atomic pointer rename, final flush.
+        for step in range(1, 7):
+            with self.subTest(step=step):
+                self.candidate('old')
+                self.run_shell('commit_confirmed')
+                self.candidate('new')
+                self.run_shell(self.interruption(step) + 'commit_confirmed', 97)
+                self.run_shell('restore_confirmed')
+                expected = 'new' if step == 6 else 'old'
+                self.assertEqual((self.root / 'etc/config/passgo').read_text(), expected + '-uci')
+                self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), expected + '-toml')
+
+    def test_interrupted_restore_resumes_the_same_verified_generation(self):
+        for step in range(1, 7):
+            with self.subTest(step=step):
+                self.candidate('candidate')
+                self.run_shell(self.interruption(step) + 'restore_confirmed', 97)
+                self.run_shell('restore_confirmed')
+                self.assertEqual((self.root / 'etc/config/passgo').read_text(), 'old-uci')
+                self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
+                self.assertFalse((self.root / 'etc/passgo/restore.pending').exists())
+
+    def test_corrupt_confirmed_pair_is_never_restored(self):
+        (self.root / 'etc/passgo/confirmed-0.toml').write_text('corrupt')
+        self.candidate('candidate')
+        self.run_shell('restore_confirmed')
+        self.assertTrue((self.root / 'var/run/passgo-owned/disabled').exists())
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'candidate-toml')
+
+    def test_partial_copy_failure_does_not_publish_a_generation(self):
+        self.candidate('new')
+        self.run_shell('cp() { return 28; }; commit_confirmed', 1)
+        self.run_shell('restore_confirmed')
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
+
+    def test_stop_and_restore_intent_reject_late_confirmation(self):
+        for marker in ['var/run/passgo-owned/stop', 'etc/passgo/restore.pending']:
+            self.candidate('new')
+            (self.root / marker).touch()
+            self.run_shell('commit_confirmed', 1)
+            (self.root / marker).unlink()
+            self.assertEqual((self.root / 'etc/passgo/confirmed.slot').read_text().strip(), '0')
+
+
+if __name__ == '__main__':
+    unittest.main()

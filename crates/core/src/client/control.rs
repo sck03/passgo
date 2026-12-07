@@ -54,6 +54,8 @@ impl Client {
                     instance: self.instance.clone(),
                     generation: state.generation,
                     running: state.running,
+                    sequence: *self.sequence.borrow(),
+                    network_generation: state.network_generation,
                 }),
             };
         }
@@ -255,6 +257,7 @@ impl Client {
             command
         };
         let persistent = !matches!(command, Command::Start { .. } | Command::Stop { .. });
+        let preserve_paths = crate::config::impact::preserves_paths(&command);
         let mut clear_pool = false;
         match command {
             Command::AdaptiveUpload { enabled, .. } => {
@@ -392,12 +395,15 @@ impl Client {
                 _ => return Response::error("CONFIG_SAVE_FAILED"),
             }
         }
-        if clear_pool {
+        if clear_pool && !preserve_paths {
             self.clear_connections().await;
         }
-        self.clear_health().await;
+        if !preserve_paths {
+            self.clear_health().await;
+            next.path_generation = generation;
+            next.url_tests = Default::default();
+        }
         next.generation = generation;
-        next.url_tests = Default::default();
         let old = self.state();
         if !next.running {
             old.cancel.cancel();
@@ -420,6 +426,63 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn budget_edits_preserve_paths_but_imports_invalidate_external_trust() {
+        let config: ClientConfig = toml::from_str(
+            r#"
+listen=["127.0.0.1:0"]
+[[nodes]]
+name="fixture"
+host="127.0.0.1"
+port=443
+server_name="localhost"
+token_env="TOKEN"
+"#,
+        )
+        .expect("config");
+        let client = Client::with_credentials(config.clone(), Arc::new(|_| Some("11".repeat(32))))
+            .expect("client");
+        let old = client.state();
+        let response = client
+            .command(Command::UploadLimit {
+                expected_instance: client.instance.clone(),
+                expected_generation: 1,
+                bytes_per_second: 1_000_000,
+            })
+            .await;
+        assert!(response.error.is_none());
+        let changed = client.state();
+        assert_eq!(changed.generation, 2);
+        assert_eq!(changed.path_generation, old.path_generation);
+        assert!(Arc::ptr_eq(&changed.url_tests, &old.url_tests));
+        assert_eq!(
+            connections::pool_key(&old, &config.nodes[0], Carrier::H2),
+            connections::pool_key(&changed, &config.nodes[0], Carrier::H2)
+        );
+        assert!(
+            client
+                .command(Command::AdaptiveUpload {
+                    expected_instance: client.instance.clone(),
+                    expected_generation: 1,
+                    enabled: true
+                })
+                .await
+                .error
+                .is_some()
+        );
+        let response = client
+            .command(Command::Apply {
+                expected_instance: client.instance.clone(),
+                expected_generation: 2,
+                configuration: toml::to_string(&*changed.config).expect("config"),
+            })
+            .await;
+        assert!(response.error.is_none());
+        let imported = client.state();
+        assert_ne!(imported.path_generation, changed.path_generation);
+        assert!(!Arc::ptr_eq(&imported.url_tests, &changed.url_tests));
+    }
 
     #[tokio::test]
     async fn direct_udp_uses_accepted_dns_snapshot_after_configuration_change() {

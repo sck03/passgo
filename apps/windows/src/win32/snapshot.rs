@@ -16,8 +16,17 @@ impl App {
                                         == current.network_generation =>
                             {
                                 format!(
-                                    "{} · {} / {}　{} ms（HTTP 响应；UDP 交付质量另计）",
-                                    probe.node, probe.protocol, probe.carrier, probe.delay_ms
+                                    "{} · {} / {}　{} ms（{}，返回时样本年龄 {} ms；HTTP 响应，UDP 质量另计）",
+                                    probe.node,
+                                    probe.protocol,
+                                    probe.carrier,
+                                    probe.delay_ms,
+                                    if probe.cached {
+                                        "缓存结果"
+                                    } else {
+                                        "本次测量"
+                                    },
+                                    probe.age_ms
                                 )
                             }
                             _ => "测量期间配置或网络已变化，请重新测试".into(),

@@ -1,4 +1,5 @@
-//! Bounded target dialing. Dropping the future drops every losing attempt.
+//! Bounded socket scheduling. Callers own authorization, TLS and address policy.
+//! Dropping the future drops every losing attempt.
 use crate::{Error, Result};
 use futures_util::{StreamExt, stream::FuturesUnordered};
 use passgo_protocol::Error as Reject;
@@ -64,6 +65,7 @@ where
             result = attempts.next(), if !attempts.is_empty() => match result {
                 Some(Ok(socket)) => return Ok(socket),
                 Some(Err(Error::Protocol(Reject::Denied))) => return Err(Reject::Denied.into()),
+                Some(Err(e @ Error::Transport(passgo_transport::Error::Tls | passgo_transport::Error::Auth))) => return Err(e),
                 Some(Err(e)) => { last = e; launch = Instant::now(); },
                 None => {},
             },
@@ -134,6 +136,29 @@ mod tests {
         .await;
         assert!(matches!(result, Err(Error::Protocol(Reject::Denied))));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for reason in [passgo_transport::Error::Tls, passgo_transport::Error::Auth] {
+            let calls = AtomicUsize::new(0);
+            let denied = std::cell::RefCell::new(Some(reason));
+            let result: Result<()> = connect(
+                vec![
+                    "127.0.0.1:1".parse().expect("address"),
+                    "[::1]:1".parse().expect("address"),
+                ],
+                Instant::now() + OPEN_TIMEOUT,
+                2,
+                |_| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let error = denied
+                        .borrow_mut()
+                        .take()
+                        .expect("identity failure is terminal");
+                    async move { Err(error.into()) }
+                },
+            )
+            .await;
+            assert!(matches!(result, Err(Error::Transport(_))));
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+        }
     }
     #[tokio::test(start_paused = true)]
     async fn many_candidates_share_one_deadline_and_at_most_two_sockets() {

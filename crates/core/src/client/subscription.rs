@@ -105,6 +105,7 @@ impl Client {
         *self.dns_cache.lock().expect("DNS cache") = Default::default();
         next.config = config;
         next.generation = generation;
+        next.path_generation = generation;
         next.url_tests = Default::default();
         *self.state.write().expect("state lock") = next;
         self.event(None, "SUBSCRIPTION_APPLIED");

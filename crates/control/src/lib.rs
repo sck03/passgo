@@ -101,7 +101,18 @@ pub struct CooldownView {
     pub max_retry_after_ms: u64,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
+pub struct ResourceView {
+    pub flows_used: usize,
+    pub flows_limit: usize,
+    pub measurements_used: usize,
+    pub measurements_limit: usize,
+    pub commands_used: usize,
+    pub commands_limit: usize,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub resources: ResourceView,
     #[serde(default)]
     pub url_test: Option<UrlTestView>,
     /// None on unsupported platforms or while ownership is unconfirmed.
@@ -359,6 +370,10 @@ pub struct HealthView {
     pub instance: String,
     pub generation: u64,
     pub running: bool,
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub network_generation: u64,
 }
 #[derive(Serialize, Deserialize)]
 pub struct ProbeView {
@@ -366,6 +381,10 @@ pub struct ProbeView {
     pub protocol: String,
     pub carrier: String,
     pub delay_ms: u64,
+    #[serde(default)]
+    pub cached: bool,
+    #[serde(default)]
+    pub age_ms: u64,
 }
 impl Response {
     pub fn ok(snapshot: Snapshot) -> Self {

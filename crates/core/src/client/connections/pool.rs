@@ -38,6 +38,7 @@ impl Client {
         family: Family,
         fresh: bool,
     ) -> Result<(Arc<ClientConnection>, Capabilities)> {
+        let deadline = tokio::time::Instant::now() + crate::dial::OPEN_TIMEOUT;
         let epoch = self.pool_epoch.load(Ordering::Acquire);
         let creation = {
             let mut pending = self.connecting.lock().await;
@@ -50,7 +51,9 @@ impl Client {
                 lock
             }
         };
-        let _creating = creation.lock().await;
+        let _creating = tokio::time::timeout_at(deadline, creation.lock())
+            .await
+            .map_err(|_| Reject::Timeout)?;
         let cached = {
             let mut pool = self.pool.lock().await;
             pool.retain(|_, (c, _, _)| c.strong_count() > 0);
@@ -63,16 +66,21 @@ impl Client {
             if !fresh && at.elapsed() < Duration::from_secs(5) {
                 return Ok((conn, caps));
             }
-            let caps = self.read_capabilities(&conn, node, token).await?;
+            let caps =
+                tokio::time::timeout_at(deadline, self.read_capabilities(&conn, node, token))
+                    .await
+                    .map_err(|_| Reject::Timeout)??;
             self.pool.lock().await.insert(
                 key.into(),
                 (Arc::downgrade(&conn), caps.clone(), Instant::now()),
             );
             return Ok((conn, caps));
         }
-        let tls = self.prepared_tls(key, node, carrier).await?;
-        let addresses = tokio::time::timeout(
-            Duration::from_secs(5),
+        let tls = tokio::time::timeout_at(deadline, self.prepared_tls(key, node, carrier))
+            .await
+            .map_err(|_| Reject::Timeout)??;
+        let addresses = tokio::time::timeout_at(
+            deadline,
             tokio::net::lookup_host((node.host.as_str(), node.port)),
         )
         .await
@@ -97,14 +105,12 @@ impl Client {
                 .order(&keys, Strategy::Fallback, Instant::now());
         addresses.retain(|a| order.contains(&path_key(a)));
         addresses.sort_by_key(|a| order.iter().position(|k| *k == path_key(a)));
-        let mut attempts = tokio::task::JoinSet::new();
-        for (i, addr) in addresses.into_iter().enumerate() {
+        let (conn, path) = crate::dial::connect(addresses, deadline, 2, |addr| {
             let name = node.server_name.clone();
             let tls = tls.clone();
             let key = path_key(&addr);
             let health = self.address_selector.clone();
-            attempts.spawn(async move {
-                tokio::time::sleep(Duration::from_millis(i as u64 * 250)).await;
+            async move {
                 match ClientConnection::connect_prepared(addr, &name, tls).await {
                     Ok(conn) => Ok((conn, key)),
                     Err(e) => {
@@ -114,28 +120,15 @@ impl Client {
                         ) {
                             health.lock().await.failure(key, Instant::now());
                         }
-                        Err(e)
+                        Err(e.into())
                     }
                 }
-            });
-        }
-        let mut winner = None;
-        while let Some(result) = attempts.join_next().await {
-            match result {
-                Ok(Ok(conn)) => {
-                    winner = Some(conn);
-                    break;
-                }
-                Ok(Err(passgo_transport::Error::Tls)) => {
-                    attempts.abort_all();
-                    return Err(passgo_transport::Error::Tls.into());
-                }
-                _ => {}
             }
-        }
-        attempts.abort_all();
-        let (conn, path) = winner.ok_or(passgo_transport::Error::Connect)?;
-        let caps = self.read_capabilities(&conn, node, token).await?;
+        })
+        .await?;
+        let caps = tokio::time::timeout_at(deadline, self.read_capabilities(&conn, node, token))
+            .await
+            .map_err(|_| Reject::Timeout)??;
         self.address_selector.lock().await.path_reachable(&path);
         self.pool.lock().await.insert(
             key.into(),

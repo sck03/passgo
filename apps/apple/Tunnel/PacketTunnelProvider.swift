@@ -20,9 +20,13 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         lifecycle.async {
+            guard self.current() == nil else {
+                completionHandler(ProfileStore.failure("隧道已运行")); return
+            }
+            var started: Core?
             do {
-                guard self.current() == nil else { throw ProfileStore.failure("隧道已运行") }
                 let core = try Core()
+                started = core
                 self.setCore(core)
                 let values = try core.settings()
                 guard let ipv4 = values["ipv4"] as? String, let ipv6 = values["ipv6"] as? String,
@@ -41,8 +45,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 settings.mtu = NSNumber(value: mtu)
                 self.setTunnelNetworkSettings(settings) { error in
                     self.lifecycle.async {
-                        if let error { self.stopCore(); completionHandler(error); return }
                         guard self.current() === core else { completionHandler(ProfileStore.failure("连接已取消")); return }
+                        if let error { self.stopCore(ownedBy: core); completionHandler(error); return }
                         self.readPackets(core)
                         self.output.async { self.writePackets(core) }
                         let monitor = NWPathMonitor()
@@ -59,14 +63,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         completionHandler(nil)
                     }
                 }
-            } catch { self.stopCore(); completionHandler(error) }
+            } catch {
+                if let started { self.stopCore(ownedBy: started) }
+                completionHandler(error)
+            }
         }
     }
     private func readPackets(_ core: Core) {
         packetFlow.readPackets { packets, _ in
             guard self.current() === core else { return }
             for packet in packets where core.input(packet) == -1 {
-                self.cancelTunnelWithError(ProfileStore.failure("核心包入口已关闭")); return
+                self.fail(core, ProfileStore.failure("核心包入口已关闭")); return
             }
             self.readPackets(core)
         }
@@ -81,9 +88,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     guard packetFlow.writePackets([packet], withProtocols: [family]) else { throw ProfileStore.failure("系统包出口失败") }
                 }
             }
-        } catch { if current() === core { cancelTunnelWithError(error) } }
+        } catch { fail(core, error) }
     }
-    private func stopCore() {
+    private func fail(_ core: Core, _ error: Error) {
+        lifecycle.async {
+            guard self.current() === core else { return }
+            self.cancelTunnelWithError(error)
+        }
+    }
+    private func stopCore(ownedBy expected: Core? = nil) {
+        if let expected, current() !== expected { return }
         monitor?.cancel(); monitor = nil
         pathWork?.cancel(); pathWork = nil
         let old = current(); setCore(nil); old?.stop()

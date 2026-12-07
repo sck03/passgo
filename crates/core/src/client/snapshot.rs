@@ -14,6 +14,14 @@ impl Client {
             state.running,
         );
         Snapshot {
+            resources: passgo_control::ResourceView {
+                flows_used: FLOW_SLOTS.saturating_sub(self.slots.available_permits()),
+                flows_limit: FLOW_SLOTS,
+                measurements_used: PROBE_SLOTS.saturating_sub(self.probe_slots.available_permits()),
+                measurements_limit: PROBE_SLOTS,
+                commands_used: CONTROL_SLOTS.saturating_sub(self.control_slots.available_permits()),
+                commands_limit: CONTROL_SLOTS,
+            },
             url_test: config
                 .url_test
                 .as_ref()

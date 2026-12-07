@@ -56,6 +56,11 @@ import NetworkExtension
             error = ""
         } catch { self.error = "连接失败：请检查配置、签名和 VPN 授权" }
     }
+    private var lastSnapshot = Date.distantPast
+    func poll() async {
+        let used = (snapshot["resources"] as? [String: Any])?["flows_used"] as? Int ?? 0
+        await command(snapshot.isEmpty || used > 0 || Date().timeIntervalSince(lastSnapshot) >= 5 ? "snapshot" : "health")
+    }
     func command(_ type: String, values: [String: Any] = [:]) async {
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
         let measurement = type == "test_node"
@@ -76,6 +81,15 @@ import NetworkExtension
             guard let response, let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
             if let message = object["error"] as? String { throw ProfileStore.failure(message) }
 
+            if type == "health", let health = object["health"] as? [String: Any] {
+                let unchanged = ["instance", "generation", "network_generation", "sequence", "running"].allSatisfy {
+                    guard let a = health[$0] as? NSObject, let b = snapshot[$0] as? NSObject else { return false }
+                    return a == b
+                }
+                if !unchanged { reading = false; await command("snapshot") }
+                return
+            }
+
             let next = object["snapshot"] as? [String: Any] ?? [:]
             let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value ?? 0
             let previousSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
@@ -86,9 +100,11 @@ import NetworkExtension
                 probe = "未测量（配置或网络已变化）"
             }
             snapshot = next
-            status = next.isEmpty ? "核心状态未知" : "运行中"
+            lastSnapshot = Date()
+            status = next.isEmpty ? "核心状态未知" : (next["running"] as? Bool == true ? "运行中" : "已停止")
             if let measured = object["probe"] as? [String: Any] {
-                probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "") / \(measured["carrier"] ?? "")：\(measured["delay_ms"] ?? 0) ms（HTTP 响应）"
+                let source = measured["cached"] as? Bool == true ? "缓存结果" : "本次测量"
+                probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "") / \(measured["carrier"] ?? "")：\(measured["delay_ms"] ?? 0) ms（\(source)，返回时样本年龄 \(measured["age_ms"] ?? 0) ms；HTTP 响应，UDP 质量另计）"
             }
             if type != "snapshot" { error = "" }
         } catch {

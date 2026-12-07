@@ -17,6 +17,11 @@ enum Outcome {
     Terminal(Reject),
 }
 type Sample = Option<(tokio::time::Instant, Outcome)>;
+struct Measurement {
+    delay: Duration,
+    age_ms: u64,
+    cached: bool,
+}
 type Entry = Arc<Mutex<Sample>>;
 #[derive(Default)]
 pub(super) struct Measurements {
@@ -108,12 +113,14 @@ impl Client {
                     .measure_path(&state, config, node, protocol, carrier)
                     .await
                 {
-                    Ok(Some(delay)) => {
+                    Ok(Some(measured)) => {
                         return Ok(passgo_control::ProbeView {
                             node: name.into(),
                             protocol: format!("{protocol:?}"),
                             carrier: format!("{carrier:?}"),
-                            delay_ms: delay.as_millis() as u64,
+                            delay_ms: measured.delay.as_millis() as u64,
+                            cached: measured.cached,
+                            age_ms: measured.age_ms,
                         });
                     }
                     Ok(None) => continue,
@@ -192,7 +199,7 @@ impl Client {
                     .measure_path(state, config, node, *protocol, *carrier)
                     .await?
                 {
-                    return Ok(Some(delay));
+                    return Ok(Some(delay.delay));
                 }
             }
             return Ok(None);
@@ -204,7 +211,7 @@ impl Client {
                 let delay = self
                     .measure_path(state, config, node, protocol, carrier)
                     .await?;
-                Ok::<_, Error>(delay.map(|d| (d, path)))
+                Ok::<_, Error>(delay.map(|d| (d.delay, path)))
             });
         }
         let mut scored: Vec<_> = try_join_all(pending).await?.into_iter().flatten().collect();
@@ -226,7 +233,7 @@ impl Client {
         node: &Node,
         protocol: Protocol,
         carrier: Carrier,
-    ) -> Result<Option<Duration>> {
+    ) -> Result<Option<Measurement>> {
         let entry = {
             let mut map = state.url_tests.samples.lock().await;
             map.entry((node.name.clone(), protocol, carrier))
@@ -234,9 +241,9 @@ impl Client {
                 .clone()
         };
         let mut sample = entry.lock().await;
-        let outcome = match *sample {
+        let (outcome, age_ms, cached) = match *sample {
             Some((at, outcome)) if at.elapsed() < Duration::from_secs(config.interval_secs) => {
-                outcome
+                (outcome, at.elapsed().as_millis() as u64, true)
             }
             _ => {
                 let _permit = self
@@ -249,11 +256,15 @@ impl Client {
                     Box::pin(self.probe_url(state, config, node, protocol, carrier, &mut sample))
                         .await;
                 *sample = Some((tokio::time::Instant::now(), outcome));
-                outcome
+                (outcome, 0, false)
             }
         };
         match outcome {
-            Outcome::Measured(delay) => Ok(Some(delay)),
+            Outcome::Measured(delay) => Ok(Some(Measurement {
+                delay,
+                age_ms,
+                cached,
+            })),
             Outcome::Unavailable(_) => Ok(None),
             Outcome::Terminal(reason) => Err(reason.into()),
         }

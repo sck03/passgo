@@ -5,7 +5,7 @@ pub(super) mod retention;
 pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> String {
     format!(
         "{}:{carrier:?}:{:?}:{}:{}",
-        node.name, state.config.family, state.generation, state.network_generation
+        node.name, state.config.family, state.path_generation, state.network_generation
     )
 }
 use crate::selector::{Objective, Sample};
@@ -356,7 +356,7 @@ impl Client {
 fn flow_scope(state: &ClientState, o: &FlowOptions) -> String {
     format!(
         "{}/{}/{:?}/{:?}/{:?}/{}/{}/{}/{}/{:?}/{}",
-        state.generation,
+        state.path_generation,
         state.network_generation,
         state.config.family,
         o.kind,

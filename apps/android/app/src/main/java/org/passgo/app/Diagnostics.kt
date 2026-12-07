@@ -4,6 +4,9 @@ import org.json.JSONObject
 
 /** Presentation only. Unknown capability values remain unknown. */
 internal object Diagnostics {
+    fun resources(state: JSONObject?): String = state?.optJSONObject("resources")?.let {
+        "业务 ${it.optInt("flows_used")}/${it.optInt("flows_limit")}（含建连），测速 ${it.optInt("measurements_used")}/${it.optInt("measurements_limit")}，配置操作 ${it.optInt("commands_used")}/${it.optInt("commands_limit")}"
+    } ?: "未知"
     fun nodes(state: JSONObject?): List<String> {
         val nodes = state?.optJSONArray("nodes") ?: return emptyList()
         return (0 until nodes.length()).map { nodes.optString(it) }
@@ -16,6 +19,7 @@ internal object Diagnostics {
     fun selection(value: String) = value.replace("node:", "节点 ").replace("path:", "协议 ").replace(";", "；")
         .replace("DIRECT_RULE", "规则直连").replace("RULE_PIN", "规则指定").replace("PINNED", "手动固定")
         .replace("ELIGIBLE_ORDER", "合格候选顺序").replace("INSUFFICIENT_SAMPLES", "样本不足，保留顺序")
+        .replace("PASSIVE_BOOTSTRAP", "新业务补齐样本，空闲不探测")
         .replace("STABILITY_HOLD", "容差或冷却期内保持").replace("HTTP_DELAY_TOLERANCE", "HTTP 延迟及容差")
         .replace("OPEN_LATENCY", "开流延迟").replace("FIRST_BYTE_P95", "首响应 p95")
         .replace("APPLICATION_GOODPUT", "应用有效速率").replace("UDP_SEQUENCE_COVERAGE", "UDP 序列覆盖率")
@@ -30,7 +34,10 @@ internal object Diagnostics {
     fun datagrams(value: JSONObject?) = value?.let { "本路径原生数据报：提交 ${it.optLong("sent")}，收包 ${it.optLong("received")}，队列丢弃 ${it.optLong("queue_dropped")}，超限 ${it.optLong("too_large")}。未测量链路丢包率。" } ?: "此连接无原生数据报观测"
     private fun capability(value: JSONObject, key: String) =
         if (value.isNull(key) || !value.has(key)) "未验证" else if (value.optBoolean(key)) "支持" else "不支持"
-    fun probe(value: JSONObject?) = value?.let { "${it.optString("node")} / ${it.optString("protocol")} / ${it.optString("carrier")}：${it.optLong("delay_ms")} ms（HTTP 响应；不代表 UDP 交付质量）" } ?: "未测量"
+    fun probe(value: JSONObject?) = value?.let {
+        val source = if (it.optBoolean("cached")) "缓存结果" else "本次测量"
+        "${it.optString("node")} / ${it.optString("protocol")} / ${it.optString("carrier")}：${it.optLong("delay_ms")} ms（$source，返回时样本年龄 ${it.optLong("age_ms")} ms；HTTP 响应，UDP 质量另计）"
+    } ?: "未测量"
     fun paths(state: JSONObject?): String {
         val paths = state?.optJSONArray("paths") ?: return "未知"
         return (0 until paths.length()).joinToString("\n") { i ->

@@ -8,6 +8,7 @@ use std::{
 
 const LIMIT: usize = 512;
 const MIN_SAMPLES: usize = 5;
+const SAMPLE_TTL: Duration = Duration::from_secs(300);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Objective {
     Open,
@@ -25,26 +26,39 @@ pub(crate) enum Sample {
 #[derive(Default)]
 struct Samples {
     values: [f64; 16],
-    count: usize,
+    times: [Option<Instant>; 16],
     next: usize,
 }
 impl Samples {
-    fn push(&mut self, value: f64) {
+    fn len(&self, now: Instant) -> usize {
+        self.times
+            .iter()
+            .filter(|at| at.is_some_and(|at| now.saturating_duration_since(at) < SAMPLE_TTL))
+            .count()
+    }
+    fn push(&mut self, value: f64, now: Instant) {
+        self.times[self.next] = Some(now);
         self.values[self.next] = value;
         self.next = (self.next + 1) % self.values.len();
-        self.count = (self.count + 1).min(self.values.len());
     }
-    fn score(&self, tail: bool) -> Option<f64> {
-        if self.count < MIN_SAMPLES {
+    fn score(&self, tail: bool, now: Instant) -> Option<f64> {
+        let mut data = [0.; 16];
+        let mut count = 0;
+        for (value, at) in self.values.iter().zip(self.times) {
+            if at.is_some_and(|at| now.saturating_duration_since(at) < SAMPLE_TTL) {
+                data[count] = *value;
+                count += 1;
+            }
+        }
+        if count < MIN_SAMPLES {
             return None;
         }
-        let mut data = self.values;
-        let values = &mut data[..self.count];
+        let values = &mut data[..count];
         values.sort_unstable_by(f64::total_cmp);
         Some(if tail {
-            values[(self.count * 95).div_ceil(100) - 1]
+            values[(count * 95).div_ceil(100) - 1]
         } else {
-            values[self.count / 2]
+            values[count / 2]
         })
     }
 }
@@ -70,12 +84,15 @@ impl Probe {
 }
 impl Health {
     // All scores are costs. For throughput and delivery, lower is still better.
-    fn score(&self, objective: Objective) -> Option<f64> {
+    fn score(&self, objective: Objective, now: Instant) -> Option<f64> {
         match objective {
-            Objective::Open => self.open.score(true),
-            Objective::FirstByte => self.first_byte.score(true),
-            Objective::Goodput => self.goodput.score(false).map(|rate| 1.0 / rate.max(1.0)),
-            Objective::DatagramCoverage => self.coverage.score(false).map(|ratio| 1.0 - ratio),
+            Objective::Open => self.open.score(true, now),
+            Objective::FirstByte => self.first_byte.score(true, now),
+            Objective::Goodput => self
+                .goodput
+                .score(false, now)
+                .map(|rate| 1.0 / rate.max(1.0)),
+            Objective::DatagramCoverage => self.coverage.score(false, now).map(|ratio| 1.0 - ratio),
         }
     }
 }
@@ -150,12 +167,18 @@ impl Selector {
         if strategy != Strategy::Auto || candidates.len() < 2 {
             return "ELIGIBLE_ORDER";
         }
-        let score = |key: &String, goal| self.health.get(key).and_then(|h| h.score(goal));
+        let score = |key: &String, goal| self.health.get(key).and_then(|h| h.score(goal, now));
         let goal = if candidates.iter().all(|(key, _)| score(key, goal).is_some()) {
             goal
         } else {
             Objective::Open
         };
+        if candidates.iter().any(|(key, _)| score(key, goal).is_none()) {
+            // Bootstrap using new application flows only, before any target OPEN.
+            // Stable ordering preserves configured order among equally unknown paths.
+            candidates.sort_by_key(|(key, _)| self.health.get(key).map_or(0, |h| h.open.len(now)));
+            return "PASSIVE_BOOTSTRAP";
+        }
         let mut costs = HashMap::with_capacity(candidates.len());
         for (key, _) in candidates.iter() {
             let Some(cost) = score(key, goal) else {
@@ -189,7 +212,7 @@ impl Selector {
             return;
         }
         h.failures = 0;
-        h.open.push(elapsed.as_secs_f64());
+        h.open.push(elapsed.as_secs_f64(), now);
         if self
             .choices
             .get(scope)
@@ -213,10 +236,11 @@ impl Selector {
         let Some(h) = self.health.get_mut(key) else {
             return;
         };
+        let now = Instant::now();
         match sample {
-            Sample::FirstByte(t) => h.first_byte.push(t.as_secs_f64()),
-            Sample::Goodput(rate) => h.goodput.push(rate),
-            Sample::DatagramCoverage(ratio) => h.coverage.push(ratio),
+            Sample::FirstByte(t) => h.first_byte.push(t.as_secs_f64(), now),
+            Sample::Goodput(rate) => h.goodput.push(rate, now),
+            Sample::DatagramCoverage(ratio) => h.coverage.push(ratio, now),
         }
     }
     pub fn failure(&mut self, key: String, now: Instant) {
@@ -290,6 +314,24 @@ impl Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn passive_bootstrap_samples_each_candidate_and_expires_stale_results() {
+        let mut selector = Selector::default();
+        let now = Instant::now();
+        let keys = vec!["a".into(), "b".into(), "c".into()];
+        for _ in 0..MIN_SAMPLES {
+            for expected in &keys {
+                let ordered = selector.order(&keys, Strategy::Auto, now);
+                assert_eq!(&ordered[0], expected);
+                selector.success(expected.clone(), Duration::from_millis(10), now);
+            }
+        }
+        let later = now + SAMPLE_TTL;
+        selector.success("a".into(), Duration::from_millis(10), later);
+        assert_eq!(selector.order(&keys, Strategy::Auto, later)[0], "b");
+        assert_eq!(selector.order(&keys, Strategy::Manual, later), vec!["a"]);
+        assert_eq!(selector.order(&keys, Strategy::Fallback, later), keys);
+    }
     #[test]
     fn cooldown_diagnostics_do_not_expose_keys_or_change_probe_state() {
         let mut selector = Selector::default();

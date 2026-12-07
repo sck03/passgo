@@ -16,6 +16,7 @@ return view.extend({
                 ['核心配置 / 凭据', (g.configured ? '已导入' : '未导入') + ' / ' + (g.credentials ? '已保存' : '未保存')],
                 ['出站模式', c.outbound_mode], ['节点 / 协议策略', (c.node_strategy || '—') + ' / ' + (c.protocol_strategy || '—')],
                 ['到节点地址族', c.node_family], ['活动连接', (c.flows || []).length],
+                ['资源占用', c.resources ? '业务 '+c.resources.flows_used+'/'+c.resources.flows_limit+'（含建连），测速 '+c.resources.measurements_used+'/'+c.resources.measurements_limit+'，配置操作 '+c.resources.commands_used+'/'+c.resources.commands_limit : '未知'],
                 ['订阅更新', c.subscription_configured ? (c.subscription_update_status || '已配置') : '未配置'],
                 ['应用上传 / 下载', (c.application_upload_bytes || 0) + ' / ' + (c.application_download_bytes || 0) + ' B'],
                 ['共享上行限额', c.upload_bytes_per_second == null ? '—' : c.upload_bytes_per_second + ' B/s'],

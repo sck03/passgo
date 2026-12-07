@@ -1,5 +1,16 @@
 use passgo_control::Snapshot;
 pub(super) fn describe(s: &Snapshot) -> String {
+    let r = &s.resources;
+    let resources = format!(
+        "资源占用：业务 {}/{}（含建连），测速 {}/{}，配置操作 {}/{}；上行排队 {} 项",
+        r.flows_used,
+        r.flows_limit,
+        r.measurements_used,
+        r.measurements_limit,
+        r.commands_used,
+        r.commands_limit,
+        s.budget.pending_jobs
+    );
     let paths = s
         .paths
         .iter()
@@ -75,7 +86,7 @@ pub(super) fn describe(s: &Snapshot) -> String {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let paths = format!("{paths}\n\n活动流选择依据（只影响新流）：\n{choices}");
+    let paths = format!("{resources}\n\n{paths}\n\n活动流选择依据（只影响新流）：\n{choices}");
     let fake = s.fake_ip.as_ref().map_or_else(
         || "未启用".into(),
         |v| format!("{:?}/{} · {}", v.used, v.capacity, v.state),
