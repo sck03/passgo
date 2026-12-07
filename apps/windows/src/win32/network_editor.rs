@@ -580,7 +580,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                             SetWindowTextW(
                                 GetDlgItem(h, STATUS as i32),
                                 wide(&format!(
-                                    "未保存：{error}。可修改后重试；版本冲突请关闭并重新读取。"
+                                    "配置操作：{error}。版本冲突或结果未确认时，请关闭并重新读取。"
                                 ))
                                 .as_ptr(),
                             );

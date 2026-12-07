@@ -198,7 +198,7 @@ struct ProfileEditor: View {
                 profile = next
                 values = Dictionary(uniqueKeysWithValues: next.fields.map { ($0.key, $0.value) })
                 status = action["type"] as? String == "inspect" ? "读取完成" : "配置已保存，下次连接生效"
-            } catch { status = "未保存：" + error.localizedDescription + "。版本冲突请重新读取。" }
+            } catch { status = "配置操作：" + error.localizedDescription + "。版本冲突请重新读取。" }
             busy = false
         }
     }

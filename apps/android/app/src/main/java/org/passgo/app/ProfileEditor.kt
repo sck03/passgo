@@ -47,7 +47,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                 for (i in 0 until fields.length()) { val f = fields.getJSONObject(i); values[f.getString("key")] = f.getString("value") }
                 status = if (action.getString("type") == "inspect") "读取完成。保存后下次连接生效。" else "配置已保存，下次连接生效。"
             } catch (e: Exception) {
-                status = "未保存：${e.message ?: "配置操作失败"}。版本冲突时请重新读取。"
+                status = "配置操作：${e.message ?: "未确认，请重新读取"}。版本冲突时请重新读取。"
             } finally { busy = false }
         }
     }

@@ -10,7 +10,7 @@ function profileRequest(action) {
     function read(a) {
         if(Date.now()>deadline)return Promise.reject(new Error('配置读取超时'));
         var input=JSON.stringify({version:1,action:a});
-        if(new TextEncoder().encode(input).length>65536)return Promise.reject(new Error('配置改动超过 64 KiB，请分批保存'));
+        if(new TextEncoder().encode(JSON.stringify({text:input})).length>65536)return Promise.reject(new Error('配置改动超过 64 KiB，请分批保存'));
         return method('profile_editor',['text'])(input).then(checked).then(function(r){if(r.version!==1)throw new Error('配置接口版本不兼容');return r;});
     }
     if(action.type==='export') {
