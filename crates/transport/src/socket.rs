@@ -58,11 +58,24 @@ impl BoundAddress for tokio::net::TcpListener {
         self.local_addr()
     }
 }
+impl BoundAddress for std::net::UdpSocket {
+    fn bound_address(&self) -> io::Result<SocketAddr> {
+        self.local_addr()
+    }
+}
 
 fn paired<T: BoundAddress>(
     addr: SocketAddr,
-    mut tcp: impl FnMut(SocketAddr) -> io::Result<T>,
+    tcp: impl FnMut(SocketAddr) -> io::Result<T>,
 ) -> io::Result<(T, std::net::UdpSocket, SocketAddr)> {
+    paired_with(addr, tcp, udp_socket)
+}
+
+fn paired_with<T: BoundAddress, U: BoundAddress>(
+    addr: SocketAddr,
+    mut tcp: impl FnMut(SocketAddr) -> io::Result<T>,
+    mut udp: impl FnMut(SocketAddr) -> io::Result<U>,
+) -> io::Result<(T, U, SocketAddr)> {
     // The two allocators have independent exclusions. Alternate after a conflict
     // so a sequential UDP allocator cannot spend every attempt in a TCP-only
     // excluded range. Retain partial reservations; never close and rebind a
@@ -73,7 +86,7 @@ fn paired<T: BoundAddress>(
         if addr.port() == 0 && attempt % 2 == 0 {
             let listener = tcp(addr)?;
             let actual = listener.bound_address()?;
-            match udp_socket(actual) {
+            match udp(actual) {
                 Ok(udp) => return Ok((listener, udp, actual)),
                 Err(error) if attempt < MAX_PORT_ATTEMPTS && port_conflict(&error) => {
                     rejected_tcp.push(listener);
@@ -82,8 +95,8 @@ fn paired<T: BoundAddress>(
                 Err(error) => return Err(error),
             }
         }
-        let udp = udp_socket(addr)?;
-        let actual = udp.local_addr()?;
+        let udp = udp(addr)?;
+        let actual = udp.bound_address()?;
         match tcp(actual) {
             Ok(tcp) => return Ok((tcp, udp, actual)),
             Err(error)
@@ -135,28 +148,43 @@ mod tests {
     #[tokio::test]
     async fn paired_ephemeral_retry_releases_udp_and_preserves_tcp_owner() {
         for bind in ["127.0.0.1:0", "[::1]:0"] {
-            let mut occupied = None;
-            let mut first = None;
+            let bind = bind.parse().expect("address");
+            let (occupied, udp, first) = tcp_udp_listeners(bind).expect("foreign TCP/UDP pair");
+            let udp = Arc::new(udp);
+            let reservation = Arc::downgrade(&udp);
+            let mut first_udp = Some(udp);
             let mut attempts = 0;
-            let (tcp, udp, actual) = paired(bind.parse().expect("address"), |actual| {
-                attempts += 1;
-                if occupied.is_none() {
-                    occupied = Some(tcp_listener(actual)?);
-                    first = Some(actual);
-                }
-                tcp_listener(actual)
-            })
+            let (tcp, udp, actual) = paired_with(
+                bind,
+                |address| {
+                    attempts += 1;
+                    tcp_listener(address)
+                },
+                |address| match first_udp.take() {
+                    Some(udp) => Ok(udp),
+                    None => udp_socket(address).map(Arc::new),
+                },
+            )
             .expect("choose another TCP/UDP port");
             assert!(attempts > 1);
-            assert_ne!(first, Some(actual));
+            assert_ne!(first, actual);
             assert_eq!(udp.local_addr().expect("UDP address"), actual);
             assert_eq!(tcp.local_addr().expect("TCP address"), actual);
-            let first = first.expect("first attempt");
-            let _released = udp_socket(first).expect("failed attempt released UDP");
+            assert!(
+                reservation.upgrade().is_none(),
+                "failed UDP reservation released"
+            );
             assert!(
                 tcp_listener(first).is_err(),
                 "other TCP owner remains bound"
             );
+            let _client = tokio::net::TcpStream::connect(first)
+                .await
+                .expect("original TCP owner");
+            occupied
+                .accept()
+                .await
+                .expect("original owner still accepts");
         }
     }
 
@@ -169,34 +197,45 @@ mod tests {
             let mut candidates = Vec::new();
             let mut occupied_udp = Vec::new();
             let mut tcp_owners = Vec::new();
-            let result = paired("127.0.0.1:0".parse().expect("address"), |actual| {
-                if actual.port() == 0 {
-                    let (tcp, udp, actual) = tcp_udp_listeners(actual)?;
-                    assert!(!candidates.contains(&actual));
+            let mut udp_owners = Vec::new();
+            let result = paired_with(
+                "127.0.0.1:0".parse().expect("address"),
+                |actual| {
+                    if actual.port() == 0 {
+                        let (tcp, udp, actual) = tcp_udp_listeners(actual)?;
+                        assert!(!candidates.contains(&actual));
+                        candidates.push(actual);
+                        occupied_udp.push(udp);
+                        let tcp = Arc::new(tcp);
+                        tcp_owners.push(Arc::downgrade(&tcp));
+                        return Ok(tcp);
+                    }
+                    assert!(
+                        !candidates.contains(&actual),
+                        "do not repeat failed candidates"
+                    );
                     candidates.push(actual);
-                    occupied_udp.push(udp);
-                    let tcp = Arc::new(tcp);
-                    tcp_owners.push(Arc::downgrade(&tcp));
-                    return Ok(tcp);
-                }
-                assert!(
-                    !candidates.contains(&actual),
-                    "do not repeat failed candidates"
-                );
-                candidates.push(actual);
-                assert!(udp_socket(actual).is_err(), "candidate is reserved");
-                Err(match error.raw_os_error() {
-                    Some(code) => io::Error::from_raw_os_error(code),
-                    None => error.kind().into(),
-                })
-            });
+                    assert!(udp_socket(actual).is_err(), "candidate is reserved");
+                    Err(match error.raw_os_error() {
+                        Some(code) => io::Error::from_raw_os_error(code),
+                        None => error.kind().into(),
+                    })
+                },
+                |address| {
+                    let udp = Arc::new(udp_socket(address)?);
+                    udp_owners.push(Arc::downgrade(&udp));
+                    Ok(udp)
+                },
+            );
             assert_eq!(result.expect_err("bounded retry").kind(), error.kind());
             assert_eq!(candidates.len(), MAX_PORT_ATTEMPTS);
             assert_eq!(occupied_udp.len(), MAX_PORT_ATTEMPTS / 2);
             assert_eq!(tcp_owners.len(), MAX_PORT_ATTEMPTS / 2);
+            assert_eq!(udp_owners.len(), MAX_PORT_ATTEMPTS.div_ceil(2));
             // Observe the actual owned handles. UDP-only candidates need not be
             // TCP-free, and rebinding a released port races unrelated listeners.
             assert!(tcp_owners.iter().all(|owner| owner.upgrade().is_none()));
+            assert!(udp_owners.iter().all(|owner| owner.upgrade().is_none()));
             assert!(
                 occupied_udp
                     .iter()
