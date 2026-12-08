@@ -23,6 +23,10 @@ pub enum Rollback {
 }
 #[derive(Subcommand)]
 pub enum Action {
+    VerifyPackage {
+        #[arg(long)]
+        package: PathBuf,
+    },
     Install {
         #[arg(long)]
         package: PathBuf,
@@ -207,6 +211,13 @@ fn update(manager: &Manager) -> Result<()> {
 }
 async fn execute(manager: &Manager, action: Action) -> Result<()> {
     match action {
+        Action::VerifyPackage { package } => {
+            println!(
+                "VPS package verified: {}",
+                Manager::verify_package(&package)?.revision
+            );
+            Ok(())
+        }
         Action::Install { package } => manager.install(&package),
         Action::Status => status(manager),
         Action::Check => {
@@ -278,6 +289,13 @@ async fn menu(manager: &Manager) -> Result<()> {
     }
 }
 pub async fn run(action: Option<Action>) -> Result<()> {
+    if matches!(action, Some(Action::VerifyPackage { .. })) {
+        return execute(
+            &Manager::new(Path::new("/")),
+            action.expect("matched action"),
+        )
+        .await;
+    }
     let uid = service::run(Command::new("id").arg("-u"), 5)?;
     if !uid.status.success()
         || String::from_utf8(uid.stdout)?.trim() != "0"

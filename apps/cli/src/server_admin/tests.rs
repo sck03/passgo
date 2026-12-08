@@ -120,6 +120,9 @@ impl Fixture {
             service::UNIT_BODY,
         )
         .unwrap();
+        let license = package.join("licenses/third-party/toml-0.9.12+spec-1.1.0");
+        fs::create_dir_all(&license).unwrap();
+        fs::write(license.join("LICENSE-APACHE"), b"fixture license").unwrap();
         files::manifest(&package).unwrap();
         package
     }
@@ -150,6 +153,11 @@ fn reject_checksum_tampering_traversal_duplicate_and_symlink() {
     let fixture = Fixture::new();
     let package = fixture.package('a');
     files::verify(&package).unwrap();
+    assert_eq!(
+        Manager::verify_package(&package).unwrap().revision,
+        "a".repeat(40)
+    );
+    assert!(fixture.events.lock().unwrap().is_empty());
     fs::write(package.join("extra"), b"extra").unwrap();
     assert!(files::verify(&package).is_err());
     fs::remove_file(package.join("extra")).unwrap();

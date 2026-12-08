@@ -2,7 +2,7 @@ use super::{files, service};
 use crate::Result;
 use passgo_core::config::ServerConfig;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -23,6 +23,11 @@ const PROFILE_FILES: &[&str] = &[
 ];
 const LAUNCHER: &[u8] = include_bytes!("../../../../scripts/vps/launcher.sh");
 const SERVER: &[u8] = include_bytes!("../../../../scripts/vps/server.sh");
+
+pub struct Package {
+    pub revision: String,
+    entries: BTreeMap<String, String>,
+}
 
 pub struct Manager {
     pub platform: service::Platform,
@@ -155,9 +160,8 @@ impl Manager {
             30,
         )
     }
-    pub fn install(&self, package: &Path) -> Result<()> {
-        let package = package.canonicalize()?;
-        let entries = files::verify(&package)?;
+    pub fn verify_package(package: &Path) -> Result<Package> {
+        let entries = files::verify(package)?;
         for required in [
             "passgo",
             "BUILD.json",
@@ -186,6 +190,14 @@ impl Manager {
         {
             return Err("package assets differ from this executable".into());
         }
+        Ok(Package {
+            revision: revision.to_string(),
+            entries,
+        })
+    }
+    pub fn install(&self, package: &Path) -> Result<()> {
+        let package = package.canonicalize()?;
+        let Package { revision, entries } = Self::verify_package(&package)?;
         let installed = self.installed()?;
         let state = self.platform.info()?;
         service::ownership(&self.unit, installed, &state)?;
@@ -239,7 +251,7 @@ impl Manager {
         )?;
         self.profile_permissions(&self.config)?;
         files::atomic(&self.base.join(".owner"), OWNER, 0o600)?;
-        let release = self.base.join("releases").join(revision);
+        let release = self.base.join("releases").join(&revision);
         if !release.try_exists()? {
             files::copy(&package, &release)?;
         }

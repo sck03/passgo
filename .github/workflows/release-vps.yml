@@ -47,6 +47,10 @@ jobs:
           env "$linker=musl-gcc" CC=musl-gcc cargo build --locked --release -p passgo --target "$target"
           python3 scripts/package-vps.py "target/$target/release/passgo" '${{ matrix.arch }}' dist/vps
           "target/$target/release/passgo" --version
+      - name: Validate the complete published archive through the installer
+        run: bash scripts/install-vps.sh --verify-archive "dist/vps/passgo-vps-${{ matrix.arch }}.tar.gz" --version "vps-${GITHUB_SHA:0:12}"
+        env:
+          TMPDIR: ${{ github.workspace }}/.local/tmp
       - name: Verify actual static core and local sustained traffic
         run: python3 -B scripts/soak-loopback.py --core target/${{ matrix.arch }}-unknown-linux-musl/release/passgo --seconds 180
         env:

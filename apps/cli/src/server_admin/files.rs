@@ -116,7 +116,7 @@ fn valid_name(name: &str) -> Result<()> {
         || name.split('/').any(|p| matches!(p, "." | ".."))
         || !name
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+            .all(|b| b.is_ascii_alphanumeric() || b"._/+-".contains(&b))
         || Path::new(name)
             .components()
             .any(|c| !matches!(c, Component::Normal(_)))
