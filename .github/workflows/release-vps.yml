@@ -1,0 +1,78 @@
+name: Publish VPS preview
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: publish-vps
+  cancel-in-progress: false
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.98.1
+        with:
+          components: rustfmt, clippy
+          targets: ${{ matrix.arch }}-unknown-linux-musl
+      - run: mkdir -p .local/tmp .local/tests .local/logs
+      - run: python3 -B scripts/check_publish.py
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --locked --workspace
+        env:
+          TMPDIR: ${{ github.workspace }}/.local/tmp
+      - run: bash -n scripts/install-vps.sh scripts/vps/launcher.sh scripts/vps/server.sh
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build static VPS binary
+        shell: bash
+        run: |
+          target='${{ matrix.arch }}-unknown-linux-musl'
+          linker="CARGO_TARGET_${target^^}_LINKER"
+          linker="${linker//-/_}"
+          env "$linker=musl-gcc" CC=musl-gcc cargo build --locked --release -p passgo --target "$target"
+          python3 scripts/package-vps.py "target/$target/release/passgo" '${{ matrix.arch }}' dist/vps
+          "target/$target/release/passgo" --version
+      - name: Verify actual static core and local sustained traffic
+        run: python3 -B scripts/soak-loopback.py --core target/${{ matrix.arch }}-unknown-linux-musl/release/passgo --seconds 180
+        env:
+          TMPDIR: ${{ github.workspace }}/.local/tmp
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vps-${{ matrix.arch }}
+          path: |
+            dist/vps/*.tar.gz
+            dist/vps/*.sha256
+          if-no-files-found: error
+          retention-days: 7
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vps-*
+          path: dist/vps
+          merge-multiple: true
+      - name: Publish immutable preview assets only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          cd dist/vps
+          sha256sum -c ./*.sha256
+          tag="vps-${GITHUB_SHA:0:12}"
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "PassGo VPS preview ${GITHUB_SHA:0:12}" --notes '' ./*.tar.gz ./*.sha256

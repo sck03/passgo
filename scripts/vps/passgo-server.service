@@ -1,0 +1,31 @@
+# PassGo VPS manager v1
+[Unit]
+Description=PassGo shared Rust server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=passgo-server
+Group=passgo-server
+ExecStart=/opt/passgo-vps/server
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ReadWritePaths=/var/lib/passgo-server
+UMask=0077
+TasksMax=256
+LimitNOFILE=4096
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

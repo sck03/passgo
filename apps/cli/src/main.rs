@@ -5,6 +5,8 @@ mod profile;
 mod restart;
 mod router;
 mod rules;
+#[cfg(target_os = "linux")]
+mod server_admin;
 mod soak;
 mod system_proxy;
 mod tools;
@@ -27,6 +29,12 @@ enum Role {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Manage the owned Linux VPS service; no action opens the numeric menu.
+    #[cfg(target_os = "linux")]
+    ServerAdmin {
+        #[command(subcommand)]
+        action: Option<server_admin::Action>,
+    },
     /// Restore an abandoned per-user system-proxy lease without enabling it.
     ProxyRecover,
     #[command(hide = true)]
@@ -317,6 +325,8 @@ async fn run(args: Args) -> Result<()> {
             Ok(())
         }
         Command::Rules { action } => rules::run(action).await,
+        #[cfg(target_os = "linux")]
+        Command::ServerAdmin { action } => server_admin::run(action).await,
         Command::Client { config, reload } => daemon::client(config, reload).await,
         Command::Server { config, reload } => daemon::server(config, reload).await,
         Command::Check { role, config } => {
