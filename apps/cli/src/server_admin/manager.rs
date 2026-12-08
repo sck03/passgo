@@ -207,7 +207,19 @@ impl Manager {
                 return Err("another pg command exists on PATH".into());
             }
         }
-        self.account(installed)?;
+        if !installed {
+            let existing = self
+                .platform
+                .run(Command::new("getent").args(["passwd", "passgo-server"]), 10)?;
+            if existing.status.code() != Some(2) {
+                return Err("existing/unknown service account requires inspection".into());
+            }
+            fs::create_dir_all(&self.base)?;
+            files::mode(&self.base, 0o755)?;
+            // Establish recoverable ownership before useradd or subsequent writes.
+            files::atomic(&self.base.join(".owner"), OWNER, 0o600)?;
+        }
+        self.account(true)?;
         for path in [
             self.base.join("releases"),
             self.config.join("profiles"),

@@ -74,5 +74,10 @@ jobs:
         run: |
           cd dist/vps
           sha256sum -c ./*.sha256
+          current=$(gh api repos/$GITHUB_REPOSITORY/git/ref/heads/main --jq .object.sha)
+          if [[ "$current" != "$GITHUB_SHA" ]]; then
+            echo 'Build verified; a newer main exists, so this revision is not published.'
+            exit 0
+          fi
           tag="vps-${GITHUB_SHA:0:12}"
           gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "PassGo VPS preview ${GITHUB_SHA:0:12}" --notes '' ./*.tar.gz ./*.sha256

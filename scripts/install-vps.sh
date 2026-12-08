@@ -14,7 +14,7 @@ done
 [[ $(uname -s) == Linux && $EUID == 0 && -d /run/systemd/system ]] || {
     echo 'Requires Linux VPS, root and systemd (OpenWrt has a separate installer).' >&2; exit 1;
 }
-for command in curl tar sha256sum awk sed sort uniq grep getent runuser useradd chown systemctl; do command -v "$command" >/dev/null || { echo "Missing: $command" >&2; exit 1; }; done
+for command in curl tar sha256sum awk sed sort uniq grep getent runuser useradd chown systemctl timeout; do command -v "$command" >/dev/null || { echo "Missing: $command" >&2; exit 1; }; done
 arch=$(uname -m)
 case "$arch" in x86_64|aarch64) ;; *) echo 'Supported architectures: x86_64/aarch64' >&2; exit 1;; esac
 work=$(mktemp -d /var/tmp/passgo-install.XXXXXXXX)
@@ -35,12 +35,12 @@ expected_hash=${checksum%% *}
 [[ $expected_hash =~ ^[a-f0-9]{64}$ && $checksum == "$expected_hash  $asset" ]] || { echo 'Invalid archive checksum manifest' >&2; exit 1; }
 (cd "$work" && sha256sum --check "$asset.sha256")
 # Validate names, entry types, count and expanded bytes before extraction.
-tar -tzf "$work/$asset" > "$work/entries"
-awk 'BEGIN {ok=1} !/^[A-Za-z0-9._\/-]+$/ || /^\// || /\/\// || /(^|\/)\.\.?($|\/)/ || /\/$/ {ok=0} END {exit !(ok && NR>0 && NR<=2048)}' "$work/entries"
+timeout 30 tar -tzf "$work/$asset" | awk 'NR>2048 || !/^[A-Za-z0-9._\/-]+$/ || /^\// || /\/\// || /(^|\/)\.\.?($|\/)/ || /\/$/ {exit 1} {print}' > "$work/entries"
+[[ -s $work/entries ]] || exit 1
 [[ -z $(sort "$work/entries" | uniq -d) ]] || { echo 'Duplicate archive entry' >&2; exit 1; }
-tar --numeric-owner -tvzf "$work/$asset" | awk 'BEGIN {ok=1;total=0} substr($1,1,1)!="-" || $3!~/^[0-9]+$/ {ok=0} {total+=$3} END {exit !(ok && total<=268435456)}'
+timeout 30 tar --numeric-owner -tvzf "$work/$asset" | awk 'substr($1,1,1)!="-" || $3!~/^[0-9]+$/ {exit 1} {total+=$3; if(total>268435456 || NR>2048) exit 1}'
 mkdir "$work/package"
-tar -xzf "$work/$asset" --no-same-owner --no-same-permissions -C "$work/package"
+timeout 30 tar -xzf "$work/$asset" --no-same-owner --no-same-permissions -C "$work/package"
 grep -Eq '"commit": "'"${tag#vps-}"'[a-f0-9]{28}"' "$work/package/BUILD.json" || { echo 'Release source revision mismatch' >&2; exit 1; }
 chmod 755 "$work/package/passgo"
 "$work/package/passgo" server-admin install --package "$work/package"
