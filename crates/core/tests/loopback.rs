@@ -52,15 +52,20 @@ async fn tcp_roundtrip(
         .is_err()
     {
         let snapshot = client.snapshot();
+        let flow_finished = flow.is_finished();
         flow.abort();
         send.abort();
         echo.abort();
+        // Drop the current wait guard before reading diagnostics, so a pending
+        // window, budget or transport wait is included in the failure evidence.
+        let _ = flow.await;
+        let pressure = serde_json::to_string(&client.budget.backpressure()).unwrap();
         panic!(
-            "TCP receive stalled {p:?}/{carrier:?}: received={} upload={} download={} flow_finished={} budget={}",
+            "TCP receive stalled {p:?}/{carrier:?}: received={} upload={} download={} flow_finished={} budget={} backpressure={pressure}",
             received.len(),
             snapshot.application_upload_bytes,
             snapshot.application_download_bytes,
-            flow.is_finished(),
+            flow_finished,
             snapshot.upload_bytes
         );
     }

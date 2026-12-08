@@ -106,6 +106,13 @@ fn port_conflict(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+
+    impl<T: BoundAddress> BoundAddress for Arc<T> {
+        fn bound_address(&self) -> io::Result<SocketAddr> {
+            (**self).bound_address()
+        }
+    }
 
     impl BoundAddress for () {
         fn bound_address(&self) -> io::Result<SocketAddr> {
@@ -161,12 +168,15 @@ mod tests {
         for error in codes.drain(..) {
             let mut candidates = Vec::new();
             let mut occupied_udp = Vec::new();
+            let mut tcp_owners = Vec::new();
             let result = paired("127.0.0.1:0".parse().expect("address"), |actual| {
                 if actual.port() == 0 {
                     let (tcp, udp, actual) = tcp_udp_listeners(actual)?;
                     assert!(!candidates.contains(&actual));
                     candidates.push(actual);
                     occupied_udp.push(udp);
+                    let tcp = Arc::new(tcp);
+                    tcp_owners.push(Arc::downgrade(&tcp));
                     return Ok(tcp);
                 }
                 assert!(
@@ -183,11 +193,15 @@ mod tests {
             assert_eq!(result.expect_err("bounded retry").kind(), error.kind());
             assert_eq!(candidates.len(), MAX_PORT_ATTEMPTS);
             assert_eq!(occupied_udp.len(), MAX_PORT_ATTEMPTS / 2);
-            drop(occupied_udp);
-            for actual in candidates {
-                let _released = udp_socket(actual).expect("exhaustion releases every reservation");
-                let _released_tcp = tcp_listener(actual).expect("exhaustion releases TCP too");
-            }
+            assert_eq!(tcp_owners.len(), MAX_PORT_ATTEMPTS / 2);
+            // Observe the actual owned handles. UDP-only candidates need not be
+            // TCP-free, and rebinding a released port races unrelated listeners.
+            assert!(tcp_owners.iter().all(|owner| owner.upgrade().is_none()));
+            assert!(
+                occupied_udp
+                    .iter()
+                    .all(|udp| { udp_socket(udp.local_addr().expect("other UDP owner")).is_err() })
+            );
         }
         let (tcp, udp, fixed) = paired("127.0.0.1:0".parse().expect("address"), tcp_listener)
             .expect("reserve fixed address");
