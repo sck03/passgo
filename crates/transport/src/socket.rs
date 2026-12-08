@@ -28,13 +28,20 @@ pub(crate) fn udp_socket(addr: SocketAddr) -> io::Result<std::net::UdpSocket> {
     Ok(bound(addr, Type::DGRAM, Protocol::UDP)?.into())
 }
 
+/// Reserve one address for TCP and UDP without a close/rebind race.
+pub fn tcp_udp_listeners(
+    addr: SocketAddr,
+) -> io::Result<(tokio::net::TcpListener, std::net::UdpSocket, SocketAddr)> {
+    paired(addr, tcp_listener)
+}
+
 /// Reserve the same explicit address for HTTP/2 and HTTP/3. Only a caller
 /// requesting an ephemeral port permits choosing another port on a collision.
 pub fn server_listeners(
     addr: SocketAddr,
     tls: std::sync::Arc<rustls::ServerConfig>,
 ) -> crate::Result<(tokio::net::TcpListener, quinn::Endpoint, SocketAddr)> {
-    let (tcp, udp, actual) = paired(addr, tcp_listener)?;
+    let (tcp, udp, actual) = tcp_udp_listeners(addr)?;
     // Construct QUIC only after both reservations succeed. Passing the bound
     // socket preserves ownership without a close/rebind race or repeated TLS setup.
     let endpoint = crate::h3_transport::endpoint_from_socket(udp, tls)?;
@@ -43,17 +50,38 @@ pub fn server_listeners(
 
 const MAX_PORT_ATTEMPTS: usize = 17;
 
-fn paired<T>(
+trait BoundAddress {
+    fn bound_address(&self) -> io::Result<SocketAddr>;
+}
+impl BoundAddress for tokio::net::TcpListener {
+    fn bound_address(&self) -> io::Result<SocketAddr> {
+        self.local_addr()
+    }
+}
+
+fn paired<T: BoundAddress>(
     addr: SocketAddr,
     mut tcp: impl FnMut(SocketAddr) -> io::Result<T>,
 ) -> io::Result<(T, std::net::UdpSocket, SocketAddr)> {
-    // TCP's ephemeral allocator cannot account for UDP-only exclusions. Let
-    // UDP reserve its own permitted port, then reserve the same address for TCP.
-    // Retain failed UDP candidates until this operation ends, so the allocator
-    // cannot immediately return an already rejected port. At most 17 UDP
-    // reservations exist; the common successful path does not allocate a vector.
-    let mut rejected = Vec::new();
+    // The two allocators have independent exclusions. Alternate after a conflict
+    // so a sequential UDP allocator cannot spend every attempt in a TCP-only
+    // excluded range. Retain partial reservations; never close and rebind a
+    // successful candidate. At most 17 partial reservations exist in total.
+    let mut rejected_udp = Vec::new();
+    let mut rejected_tcp = Vec::new();
     for attempt in 1..=MAX_PORT_ATTEMPTS {
+        if addr.port() == 0 && attempt % 2 == 0 {
+            let listener = tcp(addr)?;
+            let actual = listener.bound_address()?;
+            match udp_socket(actual) {
+                Ok(udp) => return Ok((listener, udp, actual)),
+                Err(error) if attempt < MAX_PORT_ATTEMPTS && port_conflict(&error) => {
+                    rejected_tcp.push(listener);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
         let udp = udp_socket(addr)?;
         let actual = udp.local_addr()?;
         match tcp(actual) {
@@ -61,7 +89,7 @@ fn paired<T>(
             Err(error)
                 if addr.port() == 0 && attempt < MAX_PORT_ATTEMPTS && port_conflict(&error) =>
             {
-                rejected.push(udp);
+                rejected_udp.push(udp);
             }
             Err(error) => return Err(error),
         }
@@ -78,6 +106,24 @@ fn port_conflict(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl BoundAddress for () {
+        fn bound_address(&self) -> io::Result<SocketAddr> {
+            unreachable!("error injection never yields a listener")
+        }
+    }
+
+    impl BoundAddress
+        for (
+            tokio::net::TcpListener,
+            tokio::net::TcpListener,
+            std::net::UdpSocket,
+        )
+    {
+        fn bound_address(&self) -> io::Result<SocketAddr> {
+            self.0.local_addr()
+        }
+    }
 
     #[tokio::test]
     async fn paired_ephemeral_retry_releases_udp_and_preserves_tcp_owner() {
@@ -114,7 +160,15 @@ mod tests {
         codes.push(io::Error::from_raw_os_error(10013));
         for error in codes.drain(..) {
             let mut candidates = Vec::new();
-            let result = paired::<()>("127.0.0.1:0".parse().expect("address"), |actual| {
+            let mut occupied_udp = Vec::new();
+            let result = paired("127.0.0.1:0".parse().expect("address"), |actual| {
+                if actual.port() == 0 {
+                    let (tcp, udp, actual) = tcp_udp_listeners(actual)?;
+                    assert!(!candidates.contains(&actual));
+                    candidates.push(actual);
+                    occupied_udp.push(udp);
+                    return Ok(tcp);
+                }
                 assert!(
                     !candidates.contains(&actual),
                     "do not repeat failed candidates"
@@ -128,8 +182,11 @@ mod tests {
             });
             assert_eq!(result.expect_err("bounded retry").kind(), error.kind());
             assert_eq!(candidates.len(), MAX_PORT_ATTEMPTS);
+            assert_eq!(occupied_udp.len(), MAX_PORT_ATTEMPTS / 2);
+            drop(occupied_udp);
             for actual in candidates {
                 let _released = udp_socket(actual).expect("exhaustion releases every reservation");
+                let _released_tcp = tcp_listener(actual).expect("exhaustion releases TCP too");
             }
         }
         let (tcp, udp, fixed) = paired("127.0.0.1:0".parse().expect("address"), tcp_listener)
@@ -263,6 +320,7 @@ mod tests {
         let ((v4, v6, udp6), udp4, addr) =
             paired("0.0.0.0:0".parse().expect("address"), |actual| {
                 let v4 = tcp_listener(actual)?;
+                let actual = v4.local_addr()?;
                 let v6 = tcp_listener(SocketAddr::from(([0u16; 8], actual.port())))?;
                 let udp6 = udp_socket(v6.local_addr()?)?;
                 Ok((v4, v6, udp6))
