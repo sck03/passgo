@@ -175,9 +175,8 @@ async fn h3_datagrams_are_isolated_across_nonzero_request_ids() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn blocked_udp_falls_back_to_h2_but_native_only_fails() {
     let f = support::Fixture::new(false).await;
-    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (relay, _udp_blackhole) = support::tcp_udp_pair().await;
     let addr = relay.local_addr().unwrap();
-    let _udp_blackhole = UdpSocket::bind(addr).await.unwrap();
     let server_addr = f.server.addresses[0];
     let relay_task = tokio::spawn(async move {
         let mut sessions = tokio::task::JoinSet::new();

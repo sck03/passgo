@@ -9,6 +9,28 @@ use passgo_transport::Carrier;
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, sync::Arc};
 
+/// TCP and UDP have separate ephemeral exclusions (notably on Windows CI).
+/// Hold rejected UDP reservations so each bounded attempt selects a new port.
+pub async fn tcp_udp_pair() -> (tokio::net::TcpListener, tokio::net::UdpSocket) {
+    let mut rejected = Vec::new();
+    for attempt in 0..17 {
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = udp.local_addr().unwrap();
+        match tokio::net::TcpListener::bind(address).await {
+            Ok(tcp) => return (tcp, udp),
+            Err(error)
+                if attempt < 16
+                    && (error.kind() == std::io::ErrorKind::AddrInUse
+                        || cfg!(windows) && error.raw_os_error() == Some(10013)) =>
+            {
+                rejected.push(udp)
+            }
+            Err(error) => panic!("reserve loopback TCP/UDP fixture: {error}"),
+        }
+    }
+    unreachable!("last attempt reports the bind error")
+}
+
 pub struct Fixture {
     pub server: RunningServer,
     pub server_config: ServerConfig,

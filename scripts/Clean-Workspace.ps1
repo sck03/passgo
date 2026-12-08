@@ -29,6 +29,7 @@ function SafeTarget([string]$relative) {
 # persistent FakeIP journals, current rules, licenses or the data publisher repo.
 $relativeTargets = @(
     'target/debug', 'target/tooling', 'target/tmp', 'target/vendor',
+    'vendor/netstack-smoltcp-0.2.5/target',
     'target/release/deps', 'target/release/build', 'target/release/incremental',
     'target/release/.fingerprint', 'target/release/examples',
     'target/x86_64-unknown-linux-gnu/release/deps',
@@ -130,7 +131,7 @@ foreach ($directory in @('target/release','target/x86_64-unknown-linux-gnu/relea
 }
 $guardFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $guardParents = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($buildRoot in @('target', '.local/pgr-public/target')) {
+foreach ($buildRoot in @('target', '.local/pgr-public/target', 'vendor/netstack-smoltcp-0.2.5/target')) {
     $dir = SafeTarget $buildRoot
     if (!$dir) { continue }
     foreach ($file in (Get-ChildItem -LiteralPath $dir -Recurse -Force -File -Filter '.cargo*lock' |

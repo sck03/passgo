@@ -7,10 +7,7 @@ use passgo_core::{
 use passgo_protocol::{Protocol, Target};
 use passgo_transport::Carrier;
 use std::{sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, UdpSocket},
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 #[tokio::test]
 async fn logical_network_rules_control_real_tcp_and_udp_for_every_protocol() {
@@ -18,9 +15,8 @@ async fn logical_network_rules_control_real_tcp_and_udp_for_every_protocol() {
         let fixture = support::Fixture::new(false).await;
         for protocol in Protocol::ALL {
             for carrier in [Carrier::H2, Carrier::H3] {
-                let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let (tcp, udp) = support::tcp_udp_pair().await;
                 let addr = tcp.local_addr().unwrap();
-                let udp = UdpSocket::bind(addr).await.unwrap();
                 let target = Target::new("127.0.0.1", addr.port()).unwrap();
                 for rejected in ["tcp", "udp"] {
                     let mut config = fixture.config(protocol, carrier);

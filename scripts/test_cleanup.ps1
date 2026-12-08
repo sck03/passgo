@@ -44,6 +44,8 @@ Put 'target/x86_64-unknown-linux-gnu/release/passgo' 'obsolete local Linux build
 Put $evidence 'failure evidence'
 Put '.local/state/fakeip.journal' 'persistent'
 Put '.local/private/client.toml' 'private'
+Put 'vendor/netstack-smoltcp-0.2.5/src/lib.rs' 'retained source'
+Put 'vendor/netstack-smoltcp-0.2.5/target/debug/deps/cache' 'compilation cache'
 Archive $archive 'passgo.exe' 'current'
 & $cleaner -KeepTools -PruneOldArtifacts -PruneDownloadedArchives | Out-Null
 Require (Test-Path -LiteralPath $archive) 'Preview removed an archive.'
@@ -51,6 +53,8 @@ Require (Test-Path -LiteralPath (Join-Path $fixture $old)) 'Preview removed an o
 & $cleaner -Apply -KeepTools -PruneOldArtifacts -PruneDownloadedArchives | Out-Null
 Require (!(Test-Path -LiteralPath $archive)) 'Identical archive was not removed.'
 Require (!(Test-Path -LiteralPath (Join-Path $fixture $old))) 'Old package was not removed.'
+Require (!(Test-Path -LiteralPath (Join-Path $fixture 'vendor/netstack-smoltcp-0.2.5/target/debug/deps/cache'))) 'Vendored compilation cache was not removed.'
+Require (Test-Path -LiteralPath (Join-Path $fixture 'vendor/netstack-smoltcp-0.2.5/src/lib.rs')) 'Vendored source was removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/linux-x86_64/passgo')) 'A platform without a verified replacement was removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/linux-release-acceptance/target/release/passgo')) 'An unreplaced historical executable was removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture 'target/x86_64-unknown-linux-gnu/release/passgo')) 'Unreplaced local Linux executable was removed.'
