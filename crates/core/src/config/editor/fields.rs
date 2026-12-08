@@ -102,7 +102,7 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                 }
                 .into(),
                 hint: if key == "tun.enabled" {
-                    "保存不代表系统接管成功；Windows/Linux 须另行明确接管范围，Android/Apple 由系统 VPN 管理，OpenWrt 由网关设置选择 LAN 接口及设备。停用须确认。"
+                    "支持单播 TCP/UDP；基础头分片有界重组（全局 16 组、每来源 4 组、15 秒），扩展头仅纯填充 HBH/Destination；无通用远端 ICMP、AH/ESP/路由头或输出分片。保存不代表系统接管成功；接管范围由平台单独确认。停用须确认。"
                 } else if name == "enabled" {
                     "停用会移除此配置节，保存前须确认；DNS 条件及例外也会移除"
                 } else {

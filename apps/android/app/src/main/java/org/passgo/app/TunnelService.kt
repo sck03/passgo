@@ -67,7 +67,7 @@ class TunnelService : VpnService() {
                     .setBlocking(false)
                 // Exclude the service UID before establishing the tunnel. This covers
                 // core TCP, QUIC, direct DNS, bootstrap and rule-update sockets alike.
-                builder.addDisallowedApplication(packageName)
+                AppRoutingStore(this).configure(builder)
                 check(generation.get() == request && owner === this)
                 tunnel = builder.establish() ?: error("VPN permission revoked")
                 check(generation.get() == request && owner === this)

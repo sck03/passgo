@@ -33,6 +33,7 @@ class MainActivity : ComponentActivity() {
     @Composable private fun App() {
         var tab by rememberSaveable { mutableIntStateOf(0) }
         var state by remember { mutableStateOf<JSONObject?>(null) }
+        var fresh by remember { mutableStateOf(false) }
         var error by remember { mutableStateOf("") }
         var credentials by remember { mutableStateOf("") }
         var uploadLimit by rememberSaveable { mutableStateOf("") }
@@ -46,19 +47,26 @@ class MainActivity : ComponentActivity() {
         val owner = LocalLifecycleOwner.current
         val store = remember { ProfileStore(applicationContext) }
         val control = remember { CoreControl() }
+        val revision = remember { ControlRevision() }
         fun publish(next: JSONObject) {
             val previous = state
             if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("last_probe") && previous.has("last_probe"))
                 next.put("last_probe", previous.getJSONObject("last_probe"))
             if (previous == null || previous.optString("instance") != next.optString("instance") ||
-                next.optLong("sequence") >= previous.optLong("sequence")) state = next
+                next.optLong("sequence") >= previous.optLong("sequence")) {
+                state = next
+                fresh = true
+                revision.advance()
+            }
         }
         fun send(type: String, values: Map<String, Any> = emptyMap()) {
+            if (!fresh) { error="核心状态未知待核对；保留当前表单，请先只读刷新"; return }
             val probe = type == "test_node"
             if (if (probe) measuring || pending else pending) return
             if (probe) measuring = true else pending = true
             val instance = state?.optString("instance") ?: ""
             val generation = state?.optLong("generation") ?: 0
+            val ticket = revision.capture(TunnelService.handle)
             scope.launch {
                 try {
                     val command = JSONObject().put("type", type).put("expected_instance", instance).put("expected_generation", generation)
@@ -69,9 +77,14 @@ class MainActivity : ComponentActivity() {
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    error = e.message ?: "操作未确认，请核对当前状态"
-                    state = null
-                    try { publish(control.request(JSONObject().put("type", "snapshot"))) } catch (_: Exception) { }
+                    if (revision.isCurrent(ticket, TunnelService.handle)) {
+                        error = e.message ?: "操作未确认，请核对当前状态"
+                        fresh = false
+                        revision.advance()
+                        try { publish(control.request(JSONObject().put("type", "snapshot"))) }
+                        catch (cancelled: CancellationException) { throw cancelled }
+                        catch (_: Exception) { }
+                    }
                 }
                 finally { if (probe) measuring = false else pending = false }
             }
@@ -81,10 +94,16 @@ class MainActivity : ComponentActivity() {
                 var ticks = 0
                 while (isActive) {
                     if (TunnelService.handle > 0) {
-                        try { control.poll(state, ticks++ % 5 == 0)?.let { publish(it) } }
+                        val ticket = revision.capture(TunnelService.handle)
+                        try { control.poll(if(fresh) state else null, ticks++ % 5 == 0)?.let { if(revision.isCurrent(ticket, TunnelService.handle)) publish(it) } }
                         catch (e: CancellationException) { throw e }
-                        catch (_: Exception) { state = null }
-                    } else state = null
+                        catch (_: Exception) {
+                            if (revision.isCurrent(ticket, TunnelService.handle)) {
+                                fresh = false
+                                revision.advance()
+                            }
+                        }
+                    } else if (state != null) { state = null; fresh=false; revision.advance() }
                     delay(1000)
                 }
             }
@@ -100,6 +119,10 @@ class MainActivity : ComponentActivity() {
         }) { padding ->
             LazyColumn(Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 item { Text(service, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() }) }
+                if(!fresh && TunnelService.handle > 0) item {
+                    Text("核心状态未知待核对；保留上次确认的数据与草稿。",modifier=Modifier.semantics { liveRegion=LiveRegionMode.Polite })
+                    TextButton(onClick={scope.launch {try {publish(control.request(JSONObject().put("type","snapshot")))} catch(e:CancellationException){throw e} catch(_:Exception){error="只读核对失败，草稿保留"} }}) {Text("只读核对")}
+                }
                 if (error.isNotEmpty()) item { Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 when (tab) {
                     0 -> {
@@ -111,7 +134,7 @@ class MainActivity : ComponentActivity() {
                             if (TunnelService.handle > 0 || service == "正在连接") startService(Intent(this@MainActivity, TunnelService::class.java).setAction("stop"))
                             else { val intent = VpnService.prepare(this@MainActivity); if (intent != null) permission.launch(intent) else startForegroundService(Intent(this@MainActivity, TunnelService::class.java)) }
                         }, enabled = service != "正在断开") { Text(if (service == "正在连接") "取消连接" else if (TunnelService.handle > 0) "断开" else "连接") } }
-                        item { Text("配置：${if (store.profile.exists()) "已保存到本机" else "尚未导入"}；核心：${if (state != null) "已确认配置代数 ${state?.optLong("generation")}" else "尚未确认"}；VPN：$service。保存文件后需连接并确认生效。") }
+                        item { Text("配置：${if (store.profile.exists()) "已保存到本机" else "尚未导入"}；核心：${if (fresh && state != null) "已确认配置代数 ${state?.optLong("generation")}" else "尚未确认"}；VPN：$service。保存文件后需连接并确认生效。") }
                     }
                     1 -> {
                         item { Text("协议策略："+(state?.optString("protocol_strategy") ?: "未连接")) }
@@ -136,6 +159,7 @@ class MainActivity : ComponentActivity() {
                         item { ProfileImport(store, enabled = TunnelService.handle == 0L && service != "正在连接") }
                         item { ProfileEditor(store, enabled = TunnelService.handle == 0L && service != "正在连接") }
                         item { RuleEditor(store, enabled = TunnelService.handle == 0L && service != "正在连接") }
+                        item { AppRoutingEditor(enabled = TunnelService.handle == 0L && service !in setOf("正在连接", "正在断开")) }
                         item { Text("凭据格式：JSON 对象，键与配置中的 token_env 对应。保存在系统密钥库加密文件中。") }
                         item { OutlinedTextField(value = credentials, onValueChange = { if (it.length <= 16384) credentials = it }, label = { Text("凭据 JSON") }, visualTransformation = PasswordVisualTransformation(), modifier = Modifier.fillMaxWidth()) }
                         item { Button(onClick = { scope.launch { try { withContext(Dispatchers.IO) { store.saveSecrets(credentials) }; credentials = ""; error = "凭据已保存" } catch (_: Exception) { error = "凭据格式无效" } } }, enabled = TunnelService.handle == 0L) { Text("保存凭据") } }

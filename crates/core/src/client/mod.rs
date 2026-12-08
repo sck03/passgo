@@ -252,6 +252,16 @@ impl Client {
             .as_ref()
             .clone()
     }
+    pub fn needs_process_identity(&self) -> bool {
+        self.state
+            .read()
+            .expect("state lock")
+            .config
+            .rules
+            .iter()
+            .filter_map(|rule| rule.condition.as_ref())
+            .any(|condition| condition.needs_process())
+    }
     pub fn configuration_changed(&self) -> Result<bool> {
         self.store
             .as_ref()

@@ -45,6 +45,87 @@ async fn receive(port: &mut PacketPort) -> Vec<u8> {
         .unwrap()
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn out_of_order_fragments_reach_one_udp_socket_after_complete_validation() {
+    for v6 in [false, true] {
+        let socket = UdpSocket::bind(if v6 { "[::1]:0" } else { "127.0.0.1:0" })
+            .await
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let core = client();
+        let (mut port, runner) = packet_port();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(runner.run(core.clone(), 1500, false, cancel.clone()));
+        let mut whole = Vec::new();
+        if v6 {
+            PacketBuilder::ipv6(
+                "fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+                std::net::Ipv6Addr::LOCALHOST.octets(),
+                64,
+            )
+            .udp(42000, address.port())
+            .write(&mut whole, &[9; 2000])
+            .unwrap();
+        } else {
+            PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+                .udp(42000, address.port())
+                .write(&mut whole, &[9; 2000])
+                .unwrap();
+        }
+        let h = if v6 { 40 } else { 20 };
+        let fragment = |offset: usize, stop: usize, more: bool| {
+            let mut out = whole[..h].to_vec();
+            if v6 {
+                out[6] = 44;
+                out[4..6].copy_from_slice(&((stop - offset + 8) as u16).to_be_bytes());
+                out.extend_from_slice(&[17, 0]);
+                out.extend_from_slice(&((offset as u16) | u16::from(more)).to_be_bytes());
+                out.extend_from_slice(&17u32.to_be_bytes());
+            } else {
+                out[2..4].copy_from_slice(&((h + stop - offset) as u16).to_be_bytes());
+                out[6..8].copy_from_slice(
+                    &((offset as u16 / 8) | if more { 0x2000 } else { 0 }).to_be_bytes(),
+                );
+                out[10..12].fill(0);
+                let mut sum: u32 = out
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|b| u16::from_be_bytes([b[0], b[1]]) as u32)
+                    .sum();
+                while sum > 0xffff {
+                    sum = (sum & 0xffff) + (sum >> 16);
+                }
+                out[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+            }
+            out.extend_from_slice(&whole[h + offset..h + stop]);
+            out
+        };
+        let last = fragment(1000, 2008, false);
+        port.input.send(last.clone()).await.unwrap();
+        tokio::task::yield_now().await;
+        assert_eq!(core.snapshot().resources.flows_used, 0);
+        port.input.send(fragment(0, 1000, true)).await.unwrap();
+        let mut data = [0; 2048];
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data[..n], &[9; 2000]);
+        socket.send_to(b"ok", peer).await.unwrap();
+        assert_eq!(&receive(&mut port).await[if v6 { 48 } else { 28 }..], b"ok");
+        port.input.send(last).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), socket.recv_from(&mut data))
+                .await
+                .is_err()
+        );
+        assert_eq!(core.snapshot().flows.len(), 1);
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        core.cancellation().cancel();
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn udp_ipv4_ipv6_dns_and_bad_checksum() {
     for v6 in [false, true] {
         let socket = UdpSocket::bind(if v6 { "[::1]:0" } else { "127.0.0.1:0" })

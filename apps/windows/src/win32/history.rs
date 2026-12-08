@@ -72,6 +72,20 @@ unsafe fn workflow(owner: HWND, path: std::path::PathBuf) {
                     return;
                 }
             };
+            if preview["valid"] == false {
+                MessageBoxW(
+                    owner,
+                    wide(
+                        preview["impact"]["note"]
+                            .as_str()
+                            .unwrap_or("恢复依赖缺失，不能提交"),
+                    )
+                    .as_ptr(),
+                    wide("恢复依赖").as_ptr(),
+                    MB_OK | MB_ICONWARNING,
+                );
+                return;
+            }
             if MessageBoxW(
                 owner,
                 wide(&format!(

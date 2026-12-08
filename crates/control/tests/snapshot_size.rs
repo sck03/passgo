@@ -9,6 +9,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         selection_policy: selection_policy(Strategy::Auto, Strategy::Auto),
         selection_reasons: selection_reasons(),
         resources: ResourceView {
+            capabilities: ingress_capabilities(),
             limits: "L".repeat(512),
             udp_ingress: IngressView {
                 packets: u64::MAX,
@@ -25,6 +26,9 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                     "PROTOCOL_UNSUPPORTED",
                     "MTU_EXCEEDED",
                     "CONTROL_UNSUPPORTED",
+                    "UDP_PAYLOAD_EXCEEDED",
+                    "FRAGMENT_LIMIT",
+                    "FRAGMENT_TIMEOUT",
                 ]
                 .into_iter()
                 .map(|s| (s.into(), u64::MAX))
@@ -111,7 +115,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
     };
     let bytes = serde_json::to_vec(&Response::ok(snapshot)).expect("valid telemetry");
     assert!(
-        bytes.len() < 60000,
+        bytes.len() < 63 * 1024,
         "{} bytes must leave room below 64 KiB",
         bytes.len()
     );

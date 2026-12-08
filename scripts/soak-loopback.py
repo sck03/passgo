@@ -175,7 +175,10 @@ async def main():
         report['soak'] = result
         report['completed'] = (result['exit_code'] == 0 and all(r['passed'] for r in report['matrix'])
                                and report['resource_samples'] > 0 and not report['resource_limit_exceeded'])
-        report['business_24h_completed'] = args.seconds >= 86400 and report['completed']
+        report['local_business_24h_completed'] = args.seconds >= 86400 and report['completed']
+        report['release_24h_acceptance_completed'] = False
+        report['unverified'] = ['physical network recovery', 'platform power/background lifecycle',
+                                'WAN PMTU and switching', 'long-term resource slope review']
         server.terminate()
         await asyncio.wait_for(server.wait(), 10)
         await stderr_task

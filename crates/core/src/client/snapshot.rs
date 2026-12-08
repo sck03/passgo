@@ -15,6 +15,7 @@ impl Client {
         );
         Snapshot {
             resources: passgo_control::ResourceView {
+                capabilities: passgo_control::ingress_capabilities(),
                 limits: format!(
                     "本版服务端每设备最多 {} 条业务；原生 UDP 单包至多 {} B，可靠载包至多 {} B；实际以协商值为准。原生上限不足以承载内层 QUIC 的 1200 B Initial。",
                     crate::server::DEVICE_FLOWS,

@@ -136,6 +136,9 @@ pub fn restore(path: &Path, id: &str, expected: Option<&str>) -> Result<Value> {
     }
     let preview = import::preview(path, &bytes)?;
     if let Some(expected) = expected {
+        if preview["valid"] != true {
+            return Err(Error::Config("PROFILE_DEPENDENCIES_MISSING"));
+        }
         if preview["revision"].as_str() != Some(expected) {
             return Err(Error::Config("PROFILE_CONFLICT"));
         }

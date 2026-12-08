@@ -23,7 +23,7 @@ async fn association(
         tokio::select! {
             packet = packets.recv() => {
                 let Some(packet) = packet else { break };
-                if tunnel.send(packet).await.is_err() { break; }
+                if client.send_ingress_udp(&tunnel, packet).await.is_err() { break; }
             },
             answer = tunnel.recv() => {
                 let Ok(answer) = answer else { break };

@@ -58,7 +58,7 @@ struct ProfileImport: View {
                 Text("确认恢复历史配置").font(.headline)
                 Text((historyPreview["impact"] as? [String:Any])?["note"] as? String ?? "恢复后下次连接生效")
                 Text("凭据不随历史恢复。文件版本冲突或被核心使用时拒绝。")
-                Button("恢复") { historyAction(["type":"restore","revision":historyPreview["candidate_sha256"] ?? "","expected_revision":historyPreview["revision"] ?? ""]) }.disabled(active || busy)
+                Button("恢复") { historyAction(["type":"restore","revision":historyPreview["candidate_sha256"] ?? "","expected_revision":historyPreview["revision"] ?? ""]) }.disabled(active || busy || historyPreview["valid"] as? Bool == false)
                 Button("取消") { restoring=false }.disabled(busy)
             }.padding().frame(minWidth:320,minHeight:300).interactiveDismissDisabled(busy)
         }
@@ -91,7 +91,7 @@ struct ProfileImport: View {
                 Text((preview["impact"] as? [String:Any])?["note"] as? String ?? "确认后替换旧配置")
                 Text("凭据和 CA 文件需单独准备；保存成功不表示已连接。")
                 Text(status)
-                Button("确认替换", role: .destructive) { commit() }.disabled(active || busy)
+                Button("确认替换", role: .destructive) { commit() }.disabled(active || busy || preview["valid"] as? Bool == false)
                 Button("取消") { confirming = false }.disabled(busy)
             }.padding().frame(minWidth: 320, minHeight: 400).interactiveDismissDisabled(busy)
         }

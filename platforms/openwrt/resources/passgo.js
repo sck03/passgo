@@ -50,7 +50,30 @@ function checked(result) {
     if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.code || result.error));error.field=result.error_field;error.outcome=result.outcome;throw error; }
     return result;
 }
+async function stageImport(text) {
+    var encoder=new TextEncoder(),total=encoder.encode(text).length,offset=0,position=0,upload=null;
+    if(total===0 || total>1048576)throw new Error('配置必须在 1 MiB 以内');
+    try {
+        while(position<text.length) {
+            var end=Math.min(position+2048,text.length);
+            if(end<text.length && text.charCodeAt(end-1)>=0xd800 && text.charCodeAt(end-1)<=0xdbff)end--;
+            var chunk=text.slice(position,end),next=offset+encoder.encode(chunk).length;
+            var reply=await profileRequest({type:'import_chunk',upload:upload,offset:offset,total:total,text:chunk});
+            var result=reply.explanation;
+            if(!result || typeof result.upload!=='string' || !/^[a-f0-9]{32}$/.test(result.upload) || (upload && upload!==result.upload) || result.next!==next || result.total!==total)throw new Error('上传确认无效，请重新读取状态');
+            upload=result.upload; offset=next; position=end;
+            if(offset===total) {
+                if(!result.preview || !result.preview.candidate_sha256 || !result.preview.revision)throw new Error('缺少完整配置预览');
+                return {upload:upload,preview:result.preview};
+            }
+        }
+    } catch(error) {
+        if(upload)await profileRequest({type:'abort_import',upload:upload}).catch(function(){});
+        throw error;
+    }
+}
 return baseclass.extend({
+    stageImport: stageImport,
     profile: profileRequest,
     status: function() {
         if (!statusRequest) statusRequest = status().then(checked).finally(function() { statusRequest = null; });
@@ -81,5 +104,6 @@ return baseclass.extend({
         if (!snapshot || !snapshot.instance || !snapshot.generation) return Promise.reject(new Error('核心状态未知，请刷新后重试。'));
         return this.call(name, (args || []).concat([snapshot.instance, String(snapshot.generation)]), (params || []).concat(['instance','generation']));
     },
-    confirmed: function() { ui.addNotification(null, E('p', {}, '核心已确认此操作。')); }
+    confirmed: function() { ui.addNotification(null, E('p', {'role':'status'}, '核心已应用；系统接管状态请在概览中单独核对。')); },
+    notice: function(text) { ui.addNotification(null, E('p', {'role':'status','aria-live':'polite'}, text)); }
 });

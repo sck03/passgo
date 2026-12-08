@@ -71,7 +71,8 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         busy = true
         scope.launch {
             try {
-                val next = ProfileApi.request(store, action).getJSONObject("profile")
+                val response = ProfileApi.request(store, action)
+                val next = response.getJSONObject("profile")
                 profile = next; values.clear()
                 val fields = next.getJSONArray("fields")
                 for (i in 0 until fields.length()) { val f = fields.getJSONObject(i); values[f.getString("key")] = f.getString("value") }
@@ -80,7 +81,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                     status="读取完成；本地文件已核对，核心应用与系统接管状态请在连接页查看"
                     pendingDraft=ProfileApi.request(store,JSONObject().put("type","read_draft")).optJSONObject("explanation")?.takeIf { it.optString("state")=="available" }
                 } else {
-                    status="本地已保存；核心尚未应用；系统接管尚未确认。下次连接生效。"
+                    status=response.optString("notice", "文件已保存；核心尚未应用；系统接管须另行确认。下次连接生效。")
                     try { ProfileApi.request(store,JSONObject().put("type","clear_draft")); draftStatus="" } catch(_:Exception) { draftStatus="保存成功；旧草稿未清理，请手动丢弃" }
                 }
             } catch (e: Exception) {

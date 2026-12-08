@@ -1,4 +1,5 @@
 //! Outbound socket ownership belongs to the platform, not wire protocols.
+pub mod identity;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{io, net::SocketAddr, sync::OnceLock};
 static POLICY: OnceLock<u32> = OnceLock::new();

@@ -19,8 +19,13 @@ pub(super) fn describe(s: &Snapshot) -> String {
         r.udp_ingress.dns_limit
     );
     let resources = format!(
-        "{resources}\n包入口拒绝分类：{:?}",
-        r.udp_ingress.packet_rejections
+        "{resources}\n包入口拒绝分类：{:?}\n{}",
+        r.udp_ingress.packet_rejections,
+        r.capabilities
+            .values()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
     );
     let paths = s
         .paths

@@ -3,6 +3,7 @@ import NetworkExtension
 
 @MainActor final class Model: ObservableObject {
     @Published var snapshot: [String: Any] = [:]
+    @Published var confirmed = false
     @Published var status = "未连接"
     @Published var error = ""
     @Published var busy = false
@@ -33,8 +34,9 @@ import NetworkExtension
     }
     private func refreshStatus() {
         connectionRevision &+= 1
+        confirmed = false
         switch manager?.connection.status {
-        case .connected: status = snapshot.isEmpty ? "VPN 已连接，核心状态待确认" : "运行中"
+        case .connected: status = "VPN 已连接，核心状态待确认"
         case .connecting, .reasserting: status = "正在连接"
         case .disconnecting: status = "正在断开"
         default: status = "已断开"; snapshot = [:]; probe = "未测量"
@@ -59,7 +61,7 @@ import NetworkExtension
     private var lastSnapshot = Date.distantPast
     func poll() async {
         let used = (snapshot["resources"] as? [String: Any])?["flows_used"] as? Int ?? 0
-        await command(snapshot.isEmpty || used > 0 || Date().timeIntervalSince(lastSnapshot) >= 5 ? "snapshot" : "health")
+        await command(!confirmed || snapshot.isEmpty || used > 0 || Date().timeIntervalSince(lastSnapshot) >= 5 ? "snapshot" : "health")
     }
     func command(_ type: String, values: [String: Any] = [:]) async {
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
@@ -67,7 +69,7 @@ import NetworkExtension
         let read = ["snapshot", "watch", "health"].contains(type)
         let mutation = !measurement && !read
         guard !(mutation && busy), !(measurement && measuring), !(read && reading) else { return }
-        if !read && snapshot.isEmpty { error = "核心状态未知，请先刷新"; return }
+        if !read && (!confirmed || snapshot.isEmpty) { error = "核心状态未知待核对；表单保留，请先只读刷新"; return }
         if mutation { busy = true }; if measurement { measuring = true }; if read { reading = true }
         defer { if mutation { busy = false }; if measurement { measuring = false }; if read { reading = false } }
         let revision = connectionRevision
@@ -100,6 +102,7 @@ import NetworkExtension
                 probe = "未测量（配置或网络已变化）"
             }
             snapshot = next
+            confirmed = !next.isEmpty
             lastSnapshot = Date()
             status = next.isEmpty ? "核心状态未知" : (next["running"] as? Bool == true ? "运行中" : "已停止")
             if let measured = object["probe"] as? [String: Any] {
@@ -109,10 +112,9 @@ import NetworkExtension
             if type != "snapshot" { error = "" }
         } catch {
             guard connected, revision == connectionRevision else { return }
+            guard ((snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0) <= observedSequence else { return }
             self.error = error.localizedDescription
-            if ((snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0) <= observedSequence {
-                snapshot = [:]; status = "VPN 已连接，核心状态未知"; probe = "未测量"
-            }
+            confirmed = false; status = "VPN 已连接，核心状态未知待核对；保留上次确认数据与草稿"
             if !read {
                 // Read-only reconciliation after a missing reply or a stale precondition.
                 await command("snapshot")

@@ -27,8 +27,8 @@ return view.extend({
         function fields(items) {
             inputs={};return (items||[]).map(function(f){
                 var input=f.boolean?E('input',{type:'checkbox',checked:f.value==='true'?'':null}):E('textarea',{'class':'cbi-input-textarea',rows:['lines','numbers'].indexOf(f.input)>=0?3:1,maxlength:8192,style:'width:100%'},f.value);
-                inputs[f.key]=input;
-                return E('div',{'class':'cbi-value'},[E('label',{'class':'cbi-value-title'},f.label),E('div',{'class':'cbi-value-field'},input)]);
+                input.id='pg-rule-'+f.key;inputs[f.key]=input;
+                return E('div',{'class':'cbi-value'},[E('label',{'for':input.id,'class':'cbi-value-title'},f.label),E('div',{'class':'cbi-value-field'},[input,E('small',{},f.hint || '')])]);
             });
         }
         function transform(edit,selection) {

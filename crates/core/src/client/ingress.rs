@@ -13,12 +13,15 @@ pub enum IngressDrop {
     PacketProtocol,
     PacketMtu,
     PacketControl,
+    UdpPayload,
+    FragmentLimit,
+    FragmentTimeout,
 }
 #[derive(Default)]
 pub(super) struct Counters {
     packets: AtomicU64,
     bytes: AtomicU64,
-    reasons: [AtomicU64; 11],
+    reasons: [AtomicU64; 14],
 }
 impl Counters {
     fn record(&self, reason: IngressDrop, bytes: usize) {
@@ -43,6 +46,9 @@ impl Counters {
                 "PROTOCOL_UNSUPPORTED",
                 "MTU_EXCEEDED",
                 "CONTROL_UNSUPPORTED",
+                "UDP_PAYLOAD_EXCEEDED",
+                "FRAGMENT_LIMIT",
+                "FRAGMENT_TIMEOUT",
             ]
             .into_iter()
             .enumerate()
@@ -66,6 +72,17 @@ impl Counters {
     }
 }
 impl Client {
+    /// A locally rejected datagram never invalidates or reopens its association.
+    pub async fn send_ingress_udp(&self, tunnel: &UdpTunnel, packet: bytes::Bytes) -> Result<()> {
+        let bytes = packet.len();
+        match tunnel.send(packet).await {
+            Err(Error::Protocol(Reject::TooLarge)) => {
+                self.record_ingress_drop(IngressDrop::UdpPayload, bytes);
+                Ok(())
+            }
+            result => result,
+        }
+    }
     pub fn record_ingress_drop(&self, reason: IngressDrop, bytes: usize) {
         self.ingress.record(reason, bytes);
     }

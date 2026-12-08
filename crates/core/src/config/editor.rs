@@ -15,6 +15,7 @@ mod drafts;
 mod fields;
 mod impact;
 mod paging;
+mod upload;
 use fields::{edit, view};
 
 fn invalid() -> Error {
@@ -63,8 +64,7 @@ pub(super) fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 fn execute(path: &Path, action: Action) -> Result<View> {
     if matches!(action, Action::Inspect {}) {
-        let (c, r) = load(path)?;
-        return paging::page(view(&c, r)?, 0);
+        return paging::inspect(path, None, 0);
     }
     if let Action::Save {
         revision,
@@ -311,14 +311,21 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
         mutation = matches!(
             &request.action,
             Action::Save { .. }
+                | Action::CommitImport { .. }
                 | Action::ImportCa { .. }
                 | Action::ClearCa { .. }
-                | Action::Restore { .. }
+                | Action::Restore {
+                    expected_revision: Some(_),
+                    ..
+                }
                 | Action::PutRule { .. }
                 | Action::MoveRule { .. }
                 | Action::RemoveRule { .. }
         );
         match request.action {
+            action @ (Action::ImportChunk { .. }
+            | Action::CommitImport { .. }
+            | Action::AbortImport { .. }) => upload::execute(path, action),
             Action::Verify { revision } => {
                 let (_, current) = load(path)?;
                 Ok(Response {
@@ -334,16 +341,10 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
             | Action::SaveRuleDraft { .. }
             | Action::ReadRuleDraft {}
             | Action::ClearRuleDraft {}) => drafts::execute(path, action),
-            Action::InspectPage { revision, offset } => {
-                let (config, current) = load(path)?;
-                if revision != current {
-                    return Err(Error::Config("PROFILE_CONFLICT"));
-                }
-                Ok(Response {
-                    profile: Some(paging::page(view(&config, current)?, offset)?),
-                    ..Response::empty()
-                })
-            }
+            Action::InspectPage { revision, offset } => Ok(Response {
+                profile: Some(paging::inspect(path, Some(&revision), offset)?),
+                ..Response::empty()
+            }),
             Action::ExportChunk { revision, offset } => {
                 paging::export(path, revision.as_deref(), offset)
             }
@@ -399,7 +400,7 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
             action => super::rule_editor::execute(path, action),
         }
     })();
-    let response = match result {
+    let mut response = match result {
         Ok(mut response) => {
             if mutation {
                 response.outcome = "saved".into();
@@ -434,6 +435,7 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
             ..Response::empty()
         },
     };
+    response.notice = passgo_control::profile::outcome_notice(&response.outcome).into();
     let bytes = serde_json::to_vec(&response).expect("profile response");
     if bytes.len() <= MAX_MESSAGE {
         bytes

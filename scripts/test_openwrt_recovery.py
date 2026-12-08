@@ -31,6 +31,8 @@ class NetworkRecovery(unittest.TestCase):
         self.script += r'''rules=2
 capture=1
 route=1
+policy4='12010: from all fwmark 0x39000000/0xff000000 lookup 20391 proto 242'
+policy6=$policy4
 nft() {
     case "$*" in
         'list chain inet fw4 forward')
@@ -45,6 +47,8 @@ ip() {
     case "$*" in
         '-4 route show table 20391 proto 242'|'-6 route show table 20391 proto 242')
             [ "$route" = 1 ] && echo 'default dev pgtest proto 242 scope link' ;;
+        '-4 -o -N -d rule show priority 12010') printf '%s\n' "$policy4" ;;
+        '-6 -o -N -d rule show priority 12010') printf '%s\n' "$policy6" ;;
         *) echo 'unexpected network mutation' >&2; exit 90 ;;
     esac
 }
@@ -76,6 +80,23 @@ ip() {
 
     def test_route_loss_is_not_a_healthy_core(self):
         self.check('route=0', 'TUN_ROUTE_MISSING')
+
+    def test_policy_loss_mutation_and_duplicates_require_recovery(self):
+        for family in [4, 6]:
+            for value in ['', '12010: from all lookup main proto 242',
+                          '12010: from all fwmark 0x39000000/0xff000000 lookup 20391 proto 241',
+                          '12010: from all fwmark 0x39000000/0xff000000 lookup 20391 proto 242\n12010: from all lookup main']:
+                with self.subTest(family=family, value=value):
+                    self.check(f"policy{family}='{value}'", 'POLICY_RULE_CHANGED')
+
+    def test_vlan_and_underscore_devices_match_the_planner(self):
+        for name in ['br_guest', 'br-lan.20']:
+            directory = self.root / name
+            directory.mkdir()
+            (directory / 'ifindex').write_text('19\n', newline='\n')
+            self.check(f'interfaces={name}; expected_links=$(link_indices)', 'OK')
+        for name in ['../escape', '.', '..', 'too-long-interface', 'br;lan']:
+            self.check(f"interfaces='{name}'", 'INTERFACE_CHANGED')
 
 
 if __name__ == '__main__':

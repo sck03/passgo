@@ -87,10 +87,7 @@ impl App {
                         && let Some(saved) = network_editor::show(h, path)
                     {
                         self.set(PATH, &saved.to_string_lossy());
-                        self.set(
-                            DETAIL,
-                            "新配置已保存。应用时由核心校验；TUN 或监听变化需重启核心。",
-                        );
+                        self.set(DETAIL, passgo_control::profile::outcome_notice("saved"));
                     }
                     return;
                 }

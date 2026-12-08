@@ -47,6 +47,20 @@ pub enum Action {
     },
     /// Explicit private configuration backup. Never includes credential-store contents.
     Export {},
+    ImportChunk {
+        upload: Option<String>,
+        offset: usize,
+        total: usize,
+        text: String,
+    },
+    CommitImport {
+        upload: String,
+        revision: String,
+        candidate: String,
+    },
+    AbortImport {
+        upload: String,
+    },
     /// Validate a bounded field overlay without writing or changing live state.
     Preview {
         revision: String,
@@ -163,6 +177,9 @@ pub struct Response {
     pub error: Option<String>,
     #[serde(default)]
     pub outcome: String,
+    /// Human-readable confirmation scope; never implies live application or OS capture.
+    #[serde(default)]
+    pub notice: String,
     #[serde(default)]
     pub error_field: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -180,10 +197,23 @@ impl Response {
             profile: None,
             error: None,
             outcome: "read_only".into(),
+            notice: String::new(),
             error_field: None,
             rules: None,
             rule: None,
             explanation: None,
         }
+    }
+}
+
+pub fn outcome_notice(outcome: &str) -> &'static str {
+    match outcome {
+        "saved" => {
+            "文件已保存；核心尚未应用。下次启动生效，需要重启的监听或接管变更由后台管理器执行；系统接管须另行确认。"
+        }
+        "not_committed" | "validation_failed" => "未提交；草稿保留，请修正提示后重新预览。",
+        "read_failed" => "读取失败；不改变已确认状态与草稿，可再次只读核对。",
+        "read_only" => "只读结果；未改变文件、核心或系统接管。",
+        _ => "结果未知待核对；保留草稿，使用只读核对或状态刷新，勿重复提交。",
     }
 }

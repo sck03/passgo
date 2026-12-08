@@ -5,7 +5,7 @@ private struct RuleRow: Identifiable {
     var id: String { path.joined(separator: "/") }
 }
 private struct RuleField: Identifiable {
-    let key: String, label: String, input: String, boolean: Bool
+    let key: String, label: String, input: String, boolean: Bool, hint: String
     var id: String { key }
 }
 private struct RuleEntry: Identifiable {
@@ -29,7 +29,7 @@ private struct RuleEntry: Identifiable {
     @Published var redo: [Data] = []
     var entries: [RuleEntry] { (page["items"] as? [[String: Any]] ?? []).compactMap { i in guard let index = i["index"] as? Int, let name = i["name"] as? String else { return nil }; return RuleEntry(index: index, name: name) } }
     var rows: [RuleRow] { (draft?["rows"] as? [[String: Any]] ?? []).map { RuleRow(path: $0["path"] as? [String] ?? [], label: $0["label"] as? String ?? "", depth: $0["depth"] as? Int ?? 0) } }
-    var fields: [RuleField] { (draft?["fields"] as? [[String: Any]] ?? []).map { RuleField(key: $0["key"] as? String ?? "", label: $0["label"] as? String ?? "", input: $0["input"] as? String ?? "", boolean: $0["boolean"] as? Bool ?? false) } }
+    var fields: [RuleField] { (draft?["fields"] as? [[String: Any]] ?? []).map { RuleField(key: $0["key"] as? String ?? "", label: $0["label"] as? String ?? "", input: $0["input"] as? String ?? "", boolean: $0["boolean"] as? Bool ?? false, hint: $0["hint"] as? String ?? "") } }
     var offset: Int { page["offset"] as? Int ?? 0 }
     var total: Int { page["total"] as? Int ?? 0 }
     func work(_ block: @escaping () async throws -> Void) {
@@ -184,6 +184,7 @@ struct RuleEditor: View {
             ForEach(model.fields) { f in
                 if f.boolean { Toggle(f.label, isOn: Binding(get: { model.values[f.key] == "true" }, set: { model.values[f.key] = String($0) })) }
                 else { TextField(f.label, text: Binding(get: { model.values[f.key] ?? "" }, set: { if $0.utf8.count <= 8192 { model.values[f.key] = $0 } }), axis: ["lines", "numbers"].contains(f.input) ? .vertical : .horizontal).lineLimit(1...5) }
+                if !f.hint.isEmpty { Text(f.hint).font(.caption).foregroundStyle(.secondary) }
             }
             Button("写入字段草稿") { model.edit() }
         }.disabled(active || model.busy)

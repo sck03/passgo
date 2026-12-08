@@ -245,6 +245,7 @@ impl Budget {
         if n == 0 {
             return;
         }
+        let _wait = self.wait_for_budget();
         let _slot = self.slots.acquire().await.expect("budget stays open");
         let (done, wait) = oneshot::channel();
         if self

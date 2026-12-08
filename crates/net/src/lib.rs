@@ -1,5 +1,6 @@
 //! Bounded IP-packet ingress; route, DNS and protocol decisions remain in passgo-core.
 mod control;
+mod fragments;
 mod packet;
 mod udp;
 use bytes::Bytes;
@@ -66,8 +67,26 @@ impl PacketRunner {
         let ingress = client.clone();
         tasks.spawn(async move {
             let mut limiter = control::Limiter::default();
-            while let Some(mut p) = self.input.recv().await {
-                match packet::prepare(&mut p, mtu) {
+            let mut fragments = fragments::Reassembler::default();
+            let mut cleanup = tokio::time::interval(Duration::from_secs(1));
+            cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                let packet = tokio::select! {
+                    _ = cleanup.tick(), if fragments.has_pending() => None,
+                    packet = self.input.recv() => match packet { Some(p) => Some(p), None => break },
+                };
+                let now = std::time::Instant::now();
+                for _ in 0..fragments.expire(now) {
+                    ingress.record_ingress_drop(passgo_core::client::IngressDrop::FragmentTimeout, 0);
+                }
+                let Some(packet) = packet else { continue };
+                let bytes = packet.len();
+                let (mut p, reassembled) = match fragments.push(packet, now, mtu) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => continue,
+                    Err(reason) => { ingress.record_ingress_drop(reason, bytes); continue; }
+                };
+                match packet::prepare(&mut p, if reassembled { 9000 } else { mtu }) {
                     Ok(()) => stack_tx.send(p).await?,
                     Err(reason) => {
                         ingress.record_ingress_drop(reason, p.len());
@@ -105,10 +124,14 @@ impl PacketRunner {
                         let client = c.clone();
                         flows.spawn(async move {
                             let _permit = permit;
+                            let mut metadata = passgo_core::route::FlowMetadata::ingress("tun", source);
+                            if (!hijack_dns || target.port() != 53) && client.needs_process_identity() {
+                                metadata.process = passgo_socket::identity::tcp(source, target).await;
+                            }
                             if hijack_dns && target.port() == 53 {
                                 let _ = tokio::time::timeout(Duration::from_secs(30), dns_stream(stream, client)).await;
                             } else if let Ok(target) = Target::new(target.ip().to_string(), target.port())
-                                && let Ok(flow) = client.open_tcp(target, FlowOptions::tcp().metadata(passgo_core::route::FlowMetadata::ingress("tun", source))).await {
+                                && let Ok(flow) = client.open_tcp(target, FlowOptions::tcp().metadata(metadata)).await {
                                 let _ = flow.forward_io(Box::new(stream)).await;
                             }
                         });

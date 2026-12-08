@@ -70,6 +70,19 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal((await transfer.profile({type:'export'})).explanation.text,'abcd');
   wrong=true;await assert.rejects(transfer.profile({type:'save'}),/保存已确认/);
   assert.equal(transferCalls.filter(t=>t==='save').length,1);
+  let received='',uploadCalls=0;
+  const uploader={declare:()=>async(input)=>{
+    assert.ok(new TextEncoder().encode(JSON.stringify({text:input})).length<=65536);
+    const a=JSON.parse(input).action;assert.equal(a.type,'import_chunk');
+    assert.equal(a.offset,new TextEncoder().encode(received).length);received+=a.text;uploadCalls++;
+    const next=new TextEncoder().encode(received).length;
+    return {version:1,explanation:{upload:'c'.repeat(32),next,total:a.total,preview:next===a.total?{revision:'old',candidate_sha256:'d'.repeat(64)}:null}};
+  }};
+  const uploadApi=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(uploader,ui,{extend:x=>x},E);
+  const large='界🧭'.repeat(20000);
+  const staged=await uploadApi.stageImport(large);
+  assert.equal(received,large);assert.ok(uploadCalls>1);assert.equal(staged.preview.revision,'old');
+  await assert.rejects(uploadApi.stageImport('a'.repeat(1048577)),/1 MiB/);
   const edits=[];
   const profile={revision:'original',fields:[{key:'dns.cache_capacity',label:'缓存',group:'DNS',value:'0',boolean:false}],nodes:[]};
   const editorPg={...pg,profile:async(action)=>{
@@ -84,6 +97,18 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   global.window.confirm=()=>true;await save.attrs.click({currentTarget:save});
   assert.deepEqual(edits.map(e=>e.type),['preview','preview','save']);
   assert.equal(Object.keys(edits[2].values).length,1);assert.equal(edits[2].revision,'original');assert.equal(edits[2].values['dns.cache_capacity'],'42');
+  let completeSave;
+  const lateEditor=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/editor.js','utf8'))(view,{...editorPg,profile:async(a)=>{
+    if(a.type==='save')return new Promise(resolve=>{completeSave=()=>resolve({profile});});
+    return editorPg.profile(a);
+  }},E);
+  const lateForm=lateEditor.render({profile});const editing=walk(lateForm,n=>n.tagName==='INPUT');editing.value='42';
+  const lateSave=walk(lateForm,n=>n.tagName==='BUTTON' && n.textContent==='保存配置');
+  const inFlight=lateSave.attrs.click({currentTarget:lateSave});
+  for(let i=0;i<10 && !completeSave;i++)await Promise.resolve();
+  assert.ok(completeSave);editing.value='99';completeSave();await inFlight;
+  assert.equal(walk(lateForm,n=>n.tagName==='INPUT'),editing,'late confirmation must preserve the focused control');
+  assert.equal(editing.value,'99','late confirmation must preserve the newer draft');
   for(const file of fs.readdirSync('platforms/openwrt/resources/view/passgo'))new Function(fs.readFileSync('platforms/openwrt/resources/view/passgo/'+file,'utf8'));
   console.log('LuCI mappings, observed revisions, stable rows, restart identities and syntax passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

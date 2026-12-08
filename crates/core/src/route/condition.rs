@@ -149,6 +149,11 @@ pub(crate) struct Validation {
     regexes: usize,
 }
 impl Condition {
+    pub(crate) fn needs_process(&self) -> bool {
+        !self.process.is_empty()
+            || self.all.iter().chain(&self.any).any(Self::needs_process)
+            || self.not.as_ref().is_some_and(|node| node.needs_process())
+    }
     pub(crate) fn validate(&self, budget: &mut Validation, dns: bool) -> Result<()> {
         let sizes = [
             self.domain.len(),
@@ -384,6 +389,22 @@ impl Condition {
         if let Some(child) = &self.not {
             child.trace(context, routing, &format!("{path}/not"), rows);
         }
+    }
+}
+
+#[cfg(test)]
+mod identity_demand_tests {
+    use super::*;
+    #[test]
+    fn only_process_conditions_trigger_platform_queries_including_nested_negation() {
+        let parsed = |value| serde_json::from_value::<Condition>(value).expect("condition");
+        assert!(
+            parsed(serde_json::json!({"not":{"any":[{"process":["test.exe"]}]}})).needs_process()
+        );
+        assert!(
+            !parsed(serde_json::json!({"application":["package.name"],"port":[443]}))
+                .needs_process()
+        );
     }
 }
 

@@ -142,6 +142,9 @@ private struct ToolsView: View {
             Text(model.probe)
             if let r = model.snapshot["resources"] as? [String: Any] {
                 Text(r["limits"] as? String ?? "")
+                if let capabilities = r["capabilities"] as? [String: String] {
+                    ForEach(capabilities.keys.sorted(), id: \.self) { key in Text(capabilities[key] ?? "") }
+                }
                 if let d = r["udp_ingress"] as? [String: Any] {
                     Text("包入口拒绝分类：\(String(describing: d["packet_rejections"] ?? "无"))")
                     Text("本机 UDP 入口丢弃 \(d["packets"] ?? 0) 包 / \(d["bytes"] ?? 0) B；队列满 \(d["queue_full"] ?? 0)，队列关闭 \(d["queue_closed"] ?? 0)，关联上限 \(d["flow_limit"] ?? 0)，DNS 名额 \(d["dns_limit"] ?? 0)")

@@ -66,6 +66,202 @@ fn values(view: &View) -> BTreeMap<String, String> {
 }
 
 #[test]
+fn restore_dependencies_are_read_only_and_missing_rules_cannot_commit() {
+    use passgo_core::config::import;
+    let path = fixture();
+    let original = std::fs::read(&path).unwrap();
+    let mut config: ClientConfig = toml::from_str(std::str::from_utf8(&original).unwrap()).unwrap();
+    config.nodes[0].ca_file = Some("missing-private-ca.pem".into());
+    config.dns.as_mut().unwrap().fake_ip_store = Some("missing-fake-ip.db".into());
+    let bytes = toml::to_string(&config).unwrap().into_bytes();
+    let p = import::preview(&path, &bytes).unwrap();
+    assert_eq!(p["valid"], true);
+    assert!(
+        p["dependencies"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "ca" && e["state"] == "missing")
+    );
+    assert!(
+        p["dependencies"]["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["kind"] == "credentials" && e["state"] == "not_checked")
+    );
+    assert!(
+        !p["dependencies"]
+            .to_string()
+            .contains("missing-private-ca.pem")
+    );
+    config.routing.rule_sets.push(
+        serde_json::from_value(serde_json::json!({
+            "name":"fixture", "path":"missing.rules", "sha256":"0".repeat(64)
+        }))
+        .unwrap(),
+    );
+    let bytes = toml::to_string(&config).unwrap().into_bytes();
+    let p = import::preview(&path, &bytes).unwrap();
+    assert_eq!(p["valid"], false);
+    assert!(
+        import::commit(
+            &path,
+            &bytes,
+            p["revision"].as_str().unwrap(),
+            p["candidate_sha256"].as_str().unwrap()
+        )
+        .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn chunked_import_is_inert_bounded_and_requires_one_confirmed_commit() {
+    let path = fixture();
+    let original = std::fs::read_to_string(&path).unwrap();
+    let candidate = original.clone() + &"\n# upload fixture".repeat(6000);
+    let mut upload = None;
+    let mut preview = None;
+    for (index, part) in candidate.as_bytes().chunks(4096).enumerate() {
+        let request = || Action::ImportChunk {
+            upload: upload.clone(),
+            offset: index * 4096,
+            total: candidate.len(),
+            text: String::from_utf8(part.to_vec()).unwrap(),
+        };
+        let response = call(&path, request());
+        assert!(response.error.is_none(), "{:?}", response.error);
+        let value = response.explanation.unwrap();
+        upload = Some(value["upload"].as_str().unwrap().to_owned());
+        if index == 0 {
+            assert!(
+                call(
+                    &path,
+                    Action::ImportChunk {
+                        upload: upload.clone(),
+                        offset: 0,
+                        total: candidate.len(),
+                        text: "duplicate".into()
+                    }
+                )
+                .error
+                .is_some()
+            );
+            assert!(
+                call(
+                    &path,
+                    Action::AbortImport {
+                        upload: "wrong".into()
+                    }
+                )
+                .error
+                .is_some()
+            );
+        }
+        if !value["preview"].is_null() {
+            preview = Some(value["preview"].clone());
+        }
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+    let preview = preview.unwrap();
+    let commit = || Action::CommitImport {
+        upload: upload.clone().unwrap(),
+        revision: preview["revision"].as_str().unwrap().into(),
+        candidate: preview["candidate_sha256"].as_str().unwrap().into(),
+    };
+    let result = call(&path, commit());
+    assert!(result.error.is_none(), "{:?}", result.error);
+    assert_eq!(result.outcome, "saved");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), candidate);
+    assert!(call(&path, commit()).error.is_some());
+    assert!(!path.with_extension("passgo-upload").exists());
+}
+
+#[test]
+fn chunked_import_rejects_expiry_conflict_oversize_and_invalid_toml() {
+    let path = fixture();
+    let original = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        call(
+            &path,
+            Action::ImportChunk {
+                upload: None,
+                offset: 0,
+                total: 1048577,
+                text: "x".into()
+            }
+        )
+        .error
+        .is_some()
+    );
+    assert!(
+        call(
+            &path,
+            Action::ImportChunk {
+                upload: None,
+                offset: 0,
+                total: 1,
+                text: "!".into()
+            }
+        )
+        .error
+        .is_some()
+    );
+    assert!(!path.with_extension("passgo-upload").exists());
+    let stage = call(
+        &path,
+        Action::ImportChunk {
+            upload: None,
+            offset: 0,
+            total: original.len(),
+            text: original.clone(),
+        },
+    )
+    .explanation
+    .unwrap();
+    let upload = stage["upload"].as_str().unwrap().to_owned();
+    let preview = &stage["preview"];
+    std::fs::write(&path, original.clone() + "\n# changed").unwrap();
+    assert!(
+        call(
+            &path,
+            Action::CommitImport {
+                upload: upload.clone(),
+                revision: preview["revision"].as_str().unwrap().into(),
+                candidate: preview["candidate_sha256"].as_str().unwrap().into()
+            }
+        )
+        .error
+        .is_some()
+    );
+    let staged = path.with_extension("passgo-upload");
+    let text = std::fs::read_to_string(&staged).unwrap();
+    let (header, body) = text.split_once('\n').unwrap();
+    let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
+    header["started"] = serde_json::json!(0);
+    std::fs::write(&staged, format!("{header}\n{body}")).unwrap();
+    assert!(
+        call(
+            &path,
+            Action::CommitImport {
+                upload: upload.clone(),
+                revision: preview["revision"].as_str().unwrap().into(),
+                candidate: preview["candidate_sha256"].as_str().unwrap().into()
+            }
+        )
+        .error
+        .is_some()
+    );
+    assert!(call(&path, Action::AbortImport { upload }).error.is_none());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        original + "\n# changed"
+    );
+}
+
+#[test]
 fn explicit_backup_round_trips_without_comments_or_sidecar_credentials() {
     let path = fixture();
     let old = std::fs::read_to_string(&path).unwrap() + "\n# private-comment-must-not-export\n";
@@ -622,6 +818,15 @@ fn structured_nodes_urltest_first_profile_and_history_restore_are_transactional(
     assert_eq!(history.as_array().unwrap().len(), 8);
     let id = history[0]["revision"].as_str().unwrap();
     let preview = passgo_core::config::history::restore(&fresh, id, None).unwrap();
+    let read_only = call(
+        &fresh,
+        Action::Restore {
+            revision: id.into(),
+            expected_revision: None,
+        },
+    );
+    assert_eq!(read_only.outcome, "read_only");
+    assert!(read_only.notice.contains("只读"));
     let before = std::fs::read(&fresh).unwrap();
     assert!(passgo_core::config::history::restore(&fresh, id, Some("stale")).is_err());
     assert_eq!(std::fs::read(&fresh).unwrap(), before);

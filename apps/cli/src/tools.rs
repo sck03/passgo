@@ -128,7 +128,8 @@ pub async fn bench(b: Bench) -> Result<()> {
         "parallel":b.parallel,"application_bytes_each_direction":b.bytes*b.parallel,"elapsed_seconds":seconds,
         "application_mbps_each_direction":(b.bytes*b.parallel) as f64*8.0/seconds/1e6,
         "encoded_upload_bytes":client.budget.charged.load(std::sync::atomic::Ordering::Relaxed),
-        "wan_bytes_measured":false,"samples":samples});
+        "wan_bytes_measured":false,"samples":samples,"local_backpressure":client.budget.backpressure(),
+        "backpressure_scope":"client-local cumulative overlapping waits; transport wait is H2/H3 submission, not isolated flow-control time; peer target writes and TUN queues not measured"});
     let text = serde_json::to_string_pretty(&report)?;
     if let Some(path) = b.output {
         if let Some(parent) = path.parent() {

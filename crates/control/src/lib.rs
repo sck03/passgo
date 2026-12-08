@@ -1,8 +1,10 @@
 //! Versioned local control contract. Never carries credentials or proxy payloads.
+mod capabilities;
 #[cfg(feature = "ipc")]
 pub mod ipc;
 pub mod profile;
 mod strategy;
+pub use capabilities::ingress_capabilities;
 use serde::{Deserialize, Serialize};
 pub use strategy::{
     AUTO_COST_RATIO, AUTO_HOLD_SECS, AUTO_MIN_SAMPLES, AUTO_SAMPLE_TTL_SECS, Strategy,
@@ -96,6 +98,22 @@ pub struct PathView {
     pub reason: String,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
+pub struct BackpressureView {
+    /// Cumulative local waits, including cancellation; concurrent waits overlap.
+    #[serde(default)]
+    pub budget_wait_micros: u64,
+    #[serde(default)]
+    pub transport_send_wait_micros: u64,
+    #[serde(default)]
+    pub tcp_window_blocked_micros: u64,
+    #[serde(default)]
+    pub tcp_write_pending_micros: u64,
+    #[serde(default)]
+    pub tcp_socket_written_bytes: u64,
+    #[serde(default)]
+    pub tcp_pending_peak_bytes: u64,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct BudgetView {
     pub encoded_data_bytes: u64,
     pub control_bytes: u64,
@@ -128,6 +146,8 @@ pub struct IngressView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ResourceView {
+    #[serde(default)]
+    pub capabilities: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub limits: String,
     #[serde(default)]

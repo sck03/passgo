@@ -279,7 +279,7 @@ async fn relay_udp(
                 tokio::select! {
                     packet = rx.recv() => {
                         let Some(packet) = packet else { break; };
-                        if tunnel.send(packet).await.is_err() { break; }
+                        if client.send_ingress_udp(&tunnel, packet).await.is_err() { break; }
                     }
                     packet = tunnel.recv() => {
                         let Ok(packet) = packet else { break; };

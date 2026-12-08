@@ -1,4 +1,5 @@
 use crate::Result;
+mod persistent;
 use passgo_control::Command;
 use passgo_core::{
     client::Client,
@@ -91,28 +92,38 @@ pub async fn run(
     let mut case_counts = [[0u64; 3]; 2];
     let mut last_report = start;
     let mut cancelled = false;
+    let mut persistent = persistent::Persistent::start(&client, &mut cfg, &tcp).await?;
+    let mut cancelled_flows = 0u64;
+    let mut last_cancellation = Instant::now();
     let stop = tokio::signal::ctrl_c();
     tokio::pin!(stop);
     writeln!(
         log,
         "{}",
-        json!({"schema":1,"kind":"start","requested_seconds":seconds,"shared_budget_bps":cfg.upload_bytes_per_second,"bytes":bytes,"wan_bytes_measured":false})
+        json!({"schema":2,"kind":"start","requested_seconds":seconds,"shared_budget_bps":cfg.upload_bytes_per_second,"bytes":bytes,"wan_bytes_measured":false,"persistent_protocols":3,"slow_reader":true,"injected_failures":"local flow cancellation only; physical WAN failure remains unverified"})
     )?;
     'run: while Instant::now() < deadline {
         for (carrier_index, carrier) in [Carrier::H2, Carrier::H3].into_iter().enumerate() {
             for (protocol_index, protocol) in Protocol::ALL.into_iter().enumerate() {
+                persistent.check()?;
                 cfg.protocols = vec![protocol];
                 cfg.carriers = vec![carrier];
                 cfg.protocol_strategy = Strategy::Manual;
-                let response = client
-                    .command(Command::Apply {
-                        expected_instance: client.snapshot().instance,
-                        expected_generation: client.snapshot().generation,
-                        configuration: toml::to_string(&cfg)?,
-                    })
-                    .await;
-                if let Some(error) = response.error {
-                    return Err(error.into());
+                persistent::apply(&client, &cfg).await?;
+                // Anchor deliberately retains a detached lease for 15 seconds.
+                // Keep at most one abandoned lease alongside the mixed load;
+                // repeatedly cancelling every cycle would test admission LIMIT,
+                // not steady-state recovery under the existing eight-flow budget.
+                if (cancelled_flows == 0 || last_cancellation.elapsed() >= Duration::from_secs(20))
+                    && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(20)
+                {
+                    tokio::time::timeout(
+                        Duration::from_secs(15),
+                        persistent::cancel_flow(&client, &tcp),
+                    )
+                    .await??;
+                    cancelled_flows += 1;
+                    last_cancellation = Instant::now();
                 }
                 let case = async {
                     tokio::try_join!(
@@ -168,14 +179,19 @@ pub async fn run(
         }
         tokio::select! { _=&mut stop=>{cancelled=true;break;}, _=tokio::time::sleep(Duration::from_secs(1))=>{} }
     }
+    let persistent_cycles = persistent.finish().await?;
     // Allow close records to drain, then verify the shared encoded budget remains idle.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let before = client.budget.charged.load(Ordering::Relaxed);
     tokio::time::sleep(Duration::from_secs(3)).await;
+    let final_state = client.snapshot();
     let idle = client.budget.charged.load(Ordering::Relaxed) == before
-        && client.snapshot().flows.is_empty();
-    let completed = !cancelled && Instant::now() >= deadline && failed == 0 && idle;
-    let summary = json!({"kind":"summary","completed":completed,"cancelled":cancelled,"requested_seconds":seconds,"elapsed_seconds":start.elapsed().as_secs_f64(),"iterations":iterations,"failed":failed,"case_counts_h2_h3_anchor_quota_folio":case_counts,"idle_after_drain":idle,"resource":resource()});
+        && final_state.flows.is_empty()
+        && final_state.resources.flows_used == 0
+        && final_state.budget.pending_jobs == 0;
+    let coverage = case_counts.iter().flatten().all(|count| *count > 0) && cancelled_flows > 0;
+    let completed = !cancelled && Instant::now() >= deadline && failed == 0 && idle && coverage;
+    let summary = json!({"kind":"summary","completed":completed,"cancelled":cancelled,"requested_seconds":seconds,"elapsed_seconds":start.elapsed().as_secs_f64(),"iterations":iterations,"failed":failed,"case_counts_h2_h3_anchor_quota_folio":case_counts,"persistent_cycles":persistent_cycles,"cancelled_flows":cancelled_flows,"idle_after_drain":idle,"resource":resource(),"backpressure":client.budget.backpressure()});
     writeln!(log, "{summary}")?;
     log.sync_all()?;
     println!("{summary}");

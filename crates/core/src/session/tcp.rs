@@ -130,6 +130,9 @@ impl TcpState {
         }
         let has_parity = self.pages.values().any(|p| p.parity.is_some());
         let pending = self.pending.as_slices().0;
+        let _wait = link
+            .budget
+            .wait_for_tcp(cap == 0 && self.tx.fin.is_none(), self.pending.len());
         let deadline = self.repairs.deadline().map(tokio::time::Instant::from_std);
         tokio::select! {biased;
          _=tokio::time::sleep_until(deadline.unwrap_or(self.write_progress+Duration::from_secs(30))),if link.n.repair&&deadline.is_some()=>Ok(Input::Tick),
@@ -151,6 +154,7 @@ impl TcpState {
                     return Err(Error::Protocol.into());
                 }
                 self.pending.drain(..n);
+                link.budget.socket_written(n);
                 self.rx.advance(n)?;
                 self.write_progress = tokio::time::Instant::now();
                 // Coalesce consecutive short writes into the latest actual

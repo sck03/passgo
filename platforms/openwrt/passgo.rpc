@@ -31,7 +31,7 @@ call)
         phase=$(cat "$STATE/phase" 2>/dev/null || echo stopped)
         pending=0
         if [ "$phase" = active ] && [ ! -f "$STATE/confirmed" ]; then
-            pending=$(( $(cat "$STATE/deadline") - $(date +%s) )); [ "$pending" -ge 0 ] || pending=0
+            pending=$(/usr/libexec/passgo-supervisor remaining)
         fi
         json_init; json_add_string phase "$phase"; json_add_int pending "$pending"
         json_add_boolean configured "$([ -f /etc/passgo/client.toml ] && echo 1 || echo 0)"
@@ -53,11 +53,12 @@ call)
         fi
         json_add_int owned_forward_rules "$owned_rules"
         json_add_boolean capture_owned "$capture_owned"
+        json_add_boolean policy_rules_intact "$(/usr/libexec/passgo-supervisor rules-intact >/dev/null 2>&1 && echo 1 || echo 0)"
         json_add_string phase "$(cat "$STATE/phase" 2>/dev/null || echo stopped)"
         json_add_boolean rollback_pending "$([ -f "$STATE/deadline" ] && [ ! -f "$STATE/confirmed" ] && echo 1 || echo 0)"
         json_add_boolean journal_present "$([ -d "$STATE" ] && echo 1 || echo 0)"
         reason=$(cat "$STATE/last_failure" 2>/dev/null || true)
-        case "$reason" in INTERFACE_CHANGED|FW4_RULES_CHANGED|CAPTURE_OWNERSHIP_CHANGED|TUN_ROUTE_MISSING) ;; *) reason=NONE ;; esac
+        case "$reason" in INTERFACE_CHANGED|FW4_RULES_CHANGED|CAPTURE_OWNERSHIP_CHANGED|TUN_ROUTE_MISSING|POLICY_RULE_CHANGED) ;; *) reason=NONE ;; esac
         json_add_string last_recovery_reason "$reason"
         json_add_string capture_scope '仅接管选定接口及设备；不替换现有 SQM，不据配置推断双栈接管成功'
         json_dump ;;

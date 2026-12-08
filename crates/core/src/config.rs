@@ -8,6 +8,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
 };
+mod dependencies;
 pub mod editor;
 pub mod explain;
 pub mod history;

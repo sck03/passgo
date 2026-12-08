@@ -111,6 +111,7 @@ internal fun RuleEditor(store: ProfileStore, enabled: Boolean) {
                     items(fields.length()){i->val f=fields.getJSONObject(i);val key=f.getString("key")
                         if(f.getBoolean("boolean")) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween){Text(f.getString("label"),Modifier.weight(1f));Switch(values[key]=="true",{values[key]=it.toString()},enabled=!busy && enabled)}
                         else OutlinedTextField(values[key] ?: "",{if(it.toByteArray().size<=8192)values[key]=it},label={Text(f.getString("label"))},enabled=!busy && enabled,modifier=Modifier.fillMaxWidth(),singleLine=f.optString("input") !in listOf("lines","numbers"),maxLines=5)
+                        if(f.optString("hint").isNotEmpty()) Text(f.getString("hint"),style=MaterialTheme.typography.bodySmall)
                     }
                     item {TextButton(onClick={mutate()},enabled=!busy && enabled){Text("写入字段草稿")}}
                     item {Row {listOf("all" to "AND","any" to "OR","not" to "NOT").forEach{(branch,label)->TextButton(onClick={mutate(JSONObject().put("type","add").put("branch",branch))},enabled=!busy && enabled){Text("添加 $label")}}}}

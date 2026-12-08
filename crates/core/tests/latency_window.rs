@@ -178,10 +178,23 @@ async fn delayed_single_flows_and_three_protocol_competition() {
             Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
         let budget = client.budget.clone();
         for (p, target) in Protocol::ALL.iter().zip(&targets) {
+            let before = client.budget.backpressure();
             record(
                 rtt,
                 &format!("single_{p:?}"),
                 proxied(client.clone(), target.address).await,
+            );
+            let after = client.budget.backpressure();
+            println!(
+                "{}",
+                serde_json::json!({"kind":"backpressure_delta","protocol":format!("{p:?}"),
+                "configured_rtt_ms":rtt,"budget_wait_us":after.budget_wait_micros-before.budget_wait_micros,
+                "transport_submission_wait_us":after.transport_send_wait_micros-before.transport_send_wait_micros,
+                "window_blocked_us":after.tcp_window_blocked_micros-before.tcp_window_blocked_micros,
+                "socket_write_pending_us":after.tcp_write_pending_micros-before.tcp_write_pending_micros,
+                "socket_written_bytes":after.tcp_socket_written_bytes-before.tcp_socket_written_bytes,
+                "pending_peak_bytes":after.tcp_pending_peak_bytes,
+                "scope":"client only; overlapping cumulative waits; H2 submission is not isolated H2 flow control; TUN and remote target writer not measured"})
             );
         }
         let mut tasks = JoinSet::new();

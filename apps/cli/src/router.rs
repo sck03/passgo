@@ -59,6 +59,7 @@ fn list(data: &Value, key: &str) -> crate::Result<Vec<String>> {
 }
 fn device(name: &str) -> bool {
     !name.is_empty()
+        && ![".", ".."].contains(&name)
         && name.len() <= 15
         && name
             .bytes()
@@ -222,6 +223,13 @@ fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> 
                 "    chain dns {{\n        type nat hook prerouting priority -101; policy accept;\n        meta mark & {MASK} == {MARK} meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 dnat ip to {dns4}\n        meta mark & {MASK} == {MARK} meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport 53 dnat ip6 to {dns6}\n    }}\n"
             );
         }
+        if !blocked && failure == "block" {
+            // A lost policy rule must not send marked clients through WAN while
+            // the supervisor is waiting. Management and exclusions are unmarked.
+            s += &format!(
+                "    chain guard {{\n        type filter hook forward priority -1; policy accept;\n        iifname {{ {interfaces_nft} }} meta mark & {MASK} == {MARK} oifname != \"{tun}\" drop\n    }}\n"
+            );
+        }
         s + "}\n"
     };
     Ok(
@@ -239,6 +247,36 @@ mod tests {
         )
     }
     const OWNER: &str = "passgo-00000000000000000000000000000001";
+    #[test]
+    fn fail_closed_guard_covers_both_families_and_preserves_selection() {
+        let (n, mut s) = input();
+        s["values"]["main"]["failure"] = json!("block");
+        s["values"]["main"]["interfaces"] = json!(["br_guest", "br-lan.20"]);
+        let p = plan(&n, &s, OWNER).expect("plan");
+        let nft = p["nft"].as_str().expect("nft");
+        assert!(nft.contains("hook forward priority -1"));
+        assert!(
+            nft.contains("meta mark & 0xff000000 == 0x39000000 oifname != \"passgo-tun\" drop")
+        );
+        assert!(nft.contains("iifname { \"br-lan.20\", \"br_guest\" }"));
+        assert!(
+            !p["blocked_nft"]
+                .as_str()
+                .expect("blocked")
+                .contains("chain guard")
+        );
+        s["values"]["main"]["failure"] = json!("bypass");
+        assert!(
+            !plan(&n, &s, OWNER).expect("bypass")["nft"]
+                .as_str()
+                .expect("nft")
+                .contains("chain guard")
+        );
+        for name in [".", "..", "br;lan", "../escape", "too-long-interface"] {
+            s["values"]["main"]["interfaces"] = json!([name]);
+            assert!(plan(&n, &s, OWNER).is_err());
+        }
+    }
     #[test]
     fn selected_clients_preserve_management_and_exclusions_precede_capture() {
         let (n, s) = input();

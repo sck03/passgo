@@ -81,7 +81,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
         if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if(status.isNotEmpty()) Text(status)
     }
-    restoring?.let { p -> AlertDialog(onDismissRequest={if(!busy)restoring=null},title={Text("确认恢复历史配置")},text={Text("恢复仍校验文件版本与所有权。凭据不随历史恢复。\n"+p.getJSONObject("impact").getString("note"))},confirmButton={TextButton(onClick={busy=true;scope.launch {try{ProfileApi.request(store,JSONObject().put("type","restore").put("revision",p.getString("history_revision")).put("expected_revision",p.getString("revision")));restoring=null;history=null;status="历史配置已恢复，下次连接生效"}catch(e:Exception){status=e.message ?: "恢复失败"}finally{busy=false}}},enabled=enabled && !busy){Text("恢复")}},dismissButton={TextButton(onClick={restoring=null}){Text("取消")}}) }
+    restoring?.let { p -> AlertDialog(onDismissRequest={if(!busy)restoring=null},title={Text("确认恢复历史配置")},text={Text("恢复仍校验文件版本与所有权。凭据不随历史恢复。\n"+p.getJSONObject("impact").getString("note"))},confirmButton={TextButton(onClick={busy=true;scope.launch {try{ProfileApi.request(store,JSONObject().put("type","restore").put("revision",p.getString("history_revision")).put("expected_revision",p.getString("revision")));restoring=null;history=null;status="历史配置已恢复，下次连接生效"}catch(e:Exception){status=e.message ?: "恢复失败"}finally{busy=false}}},enabled=enabled && !busy && p.optBoolean("valid",true)){Text("恢复")}},dismissButton={TextButton(onClick={restoring=null}){Text("取消")}}) }
     if(camera && enabled) QrScanner(onResult={url=it;camera=false;urlDialog=true},onClose={camera=false})
     if(urlDialog) AlertDialog(onDismissRequest={urlDialog=false},title={Text("确认下载来源")},text={Column {
         Text("使用系统网络下载完整 PassGo TOML，最多 1 MiB、15 秒；不跟随跳转。下载后先预览，不会自动连接。订阅地址可能包含令牌，请勿分享。")
@@ -92,7 +92,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
     )},confirmButton={TextButton(onClick={
         val bytes=data ?: return@TextButton; busy=true
         scope.launch {try{ProfileApi.importProfile(store,bytes,p);preview=null;data=null;status="配置已保存；下次连接使用。"}catch(e:Exception){status="未替换：${e.message}"}finally{busy=false}}
-    },enabled=enabled && !busy){Text("确认替换")}},dismissButton={TextButton(onClick={preview=null;data=null},enabled=!busy){Text("取消")}}) }
+    },enabled=enabled && !busy && p.optBoolean("valid",true)){Text("确认替换")}},dismissButton={TextButton(onClick={preview=null;data=null},enabled=!busy){Text("取消")}}) }
 }
 
 /** Bounded in-memory drafts survive Activity recreation; nothing is written to SavedState or disk. */

@@ -14,8 +14,14 @@ futures-util = { workspace = true, features = ["sink"] }
 netstack-smoltcp.workspace = true
 tun-rs.workspace = true
 serde.workspace = true
+passgo-socket.workspace = true
 [lints]
 workspace = true
 [dev-dependencies]
 etherparse = "0.16"
 toml.workspace = true
+passgo-transport.workspace = true
+sha2.workspace = true
+rand.workspace = true
+hex.workspace = true
+rcgen.workspace = true

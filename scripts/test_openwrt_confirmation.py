@@ -20,15 +20,17 @@ class Confirmation(unittest.TestCase):
         self.path = self.root.as_posix()
         if os.name == 'nt':
             self.path = '/' + self.path[0].lower() + self.path[2:]
-        for directory in ['etc/config', 'etc/passgo', 'var/run/passgo-owned']:
+        for directory in ['etc/config', 'etc/passgo', 'var/run/passgo-owned', 'proc/sys/kernel/random']:
             (self.root / directory).mkdir(parents=True)
         text = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text()
         self.script = text.split('case "${1:-}" in')[0].replace('. /usr/share/libubox/jshn.sh', ':')
-        for prefix in ['/etc/passgo', '/etc/config/passgo', '/var/run']:
+        for prefix in ['/etc/passgo', '/etc/config/passgo', '/var/run', '/proc']:
             self.script = self.script.replace(prefix, self.path + prefix)
         # No privileged networking or host filesystem changes are possible here.
         self.script += '\nflock() { :; }\nsync() { :; }\nuci() { echo disabled > "$STATE/disabled"; }\n'
-        self.run_shell('echo passgo-00000000000000000000000000000000 > "$STATE/owner"; echo active > "$STATE/phase"; echo 9999999999 > "$STATE/deadline"')
+        (self.root / 'proc/uptime').write_text('1000.00 0.00\n', newline='\n')
+        (self.root / 'proc/sys/kernel/random/boot_id').write_text('test-boot\n', newline='\n')
+        self.run_shell('echo passgo-00000000000000000000000000000000 > "$STATE/owner"; echo active > "$STATE/phase"; start_confirmation')
         self.candidate('old')
         self.run_shell('commit_confirmed')
 
@@ -122,6 +124,22 @@ sync() {{ step; }}
         self.run_shell('rollback_unconfirmed')
         self.assertTrue((self.root / 'var/run/passgo-owned/stop').exists())
         self.run_shell('commit_confirmed', 1)
+
+    def test_wall_clock_changes_do_not_extend_or_expire_confirmation(self):
+        self.candidate('new')
+        for wall in [1, 9999999999]:
+            self.assertEqual(self.run_shell(f'date() {{ echo {wall}; }}; confirmation_remaining'), '90')
+            self.run_shell(f'date() {{ echo {wall}; }}; confirmation_open')
+        (self.root / 'proc/uptime').write_text('1090.00 0.00\n', newline='\n')
+        self.assertEqual(self.run_shell('confirmation_remaining'), '0')
+        self.run_shell('commit_confirmed', 1)
+
+    def test_boot_change_corruption_and_future_deadline_fail_closed(self):
+        self.candidate('new')
+        for deadline in ['other-boot 1090', 'test-boot 999999999999999999999',
+                         'test-boot 1090 extra', 'test-boot nope', 'test-boot 1091']:
+            (self.root / 'var/run/passgo-owned/deadline').write_text(deadline + '\n', newline='\n')
+            self.run_shell('commit_confirmed', 1)
 
 
 if __name__ == '__main__':

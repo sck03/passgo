@@ -202,7 +202,10 @@ impl Link {
             .await;
         let started = std::time::Instant::now();
         self.budget.submitted(&f.op, record.len());
-        let result = self.stream.send_encoded(record).await;
+        let result = {
+            let _wait = self.budget.wait_for_transport();
+            self.stream.send_encoded(record).await
+        };
         if result.is_ok() && !matches!(self.traffic(f), Traffic::Control) {
             self.budget.observe_transport(started.elapsed());
         }

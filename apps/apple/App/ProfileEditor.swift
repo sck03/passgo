@@ -29,6 +29,7 @@ private struct ProfileResponse: Decodable {
     let version: Int
     let profile: ProfileView?
     let error: String?
+    let notice: String?
     let explanation: FieldPreview?
 }
 private struct FieldChange: Decodable {
@@ -52,11 +53,11 @@ private enum EditorCore {
         else { throw ProfileStore.failure(response.error ?? "配置预览失败") }
         return preview
     }
-    static func request(_ action: [String: Any]) throws -> ProfileView {
+    static func request(_ action: [String: Any]) throws -> (ProfileView, String) {
         let response = try JSONDecoder().decode(ProfileResponse.self, from: ProfileAPI.assembledData(action))
         guard response.version == 1, response.error == nil, let profile = response.profile
         else { throw ProfileStore.failure(response.error ?? "配置接口版本不兼容") }
-        return profile
+        return (profile, response.notice ?? "文件已保存；核心尚未应用；系统接管须另行确认。下次连接生效。")
     }
     static func readCertificate(_ url: URL) throws -> Data {
         let access = url.startAccessingSecurityScopedResource()
@@ -237,7 +238,7 @@ struct ProfileEditor: View {
     private func verify() {
         guard !busy else { return }; busy=true
         Task {
-            do { let next=try await Task.detached { try EditorCore.request(["type":"inspect"]) }.value
+            do { let (next, _)=try await Task.detached { try EditorCore.request(["type":"inspect"]) }.value
                 status = next.revision == profile?.revision ? "只读核对：文件版本未改变，草稿保留" : "只读核对：文件已改变，草稿保留；请重新读取后核对，勿重复保存"
             } catch { status="只读核对失败："+error.localizedDescription }; busy=false
         }
@@ -252,7 +253,7 @@ struct ProfileEditor: View {
         draftTask?.cancel()
         Task {
             do {
-                let next = try await Task.detached { try EditorCore.request(action) }.value
+                let (next, notice) = try await Task.detached { try EditorCore.request(action) }.value
                 profile = next
                 values = Dictionary(uniqueKeysWithValues: next.fields.map { ($0.key, $0.value) })
                 errorField=""
@@ -260,7 +261,7 @@ struct ProfileEditor: View {
                     status="文件已读取；核心应用与系统接管状态请在连接页核对"
                     if let draft = try await ProfileDraftWriter.shared.request(["type":"read_draft"])["explanation"] as? [String:Any], draft["state"] as? String == "available" { pendingDraft=draft; recovering=true }
                 } else {
-                    status="本地已保存；核心尚未应用；系统接管尚未确认。下次连接生效。"
+                    status=notice
                     do { _ = try await ProfileDraftWriter.shared.request(["type":"clear_draft"]); draftStatus="" } catch { draftStatus="已保存；旧草稿未清理，请手动丢弃" }
                 }
             } catch { errorField=(error as NSError).userInfo["field"] as? String ?? ""; status = error.localizedDescription + "。草稿保留，可只读核对。" }
