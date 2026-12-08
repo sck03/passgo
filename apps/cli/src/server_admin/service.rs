@@ -170,7 +170,7 @@ pub fn listeners(pid: u32) -> Result<BTreeSet<(bool, SocketAddr)>> {
             let (address, port) = fields[1].split_once(':').ok_or("invalid proc address")?;
             let mut address = hex::decode(address)?;
             if cfg!(target_endian = "little") {
-                for word in address.chunks_exact_mut(4) {
+                for word in address.as_chunks_mut::<4>().0 {
                     word.reverse();
                 }
             }
