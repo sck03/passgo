@@ -1,6 +1,11 @@
-name: Publish VPS preview
+name: Build VPS preview
 on:
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish after verification (requires repository release permission)
+        type: boolean
+        default: false
 permissions:
   contents: read
 concurrency:
@@ -56,7 +61,7 @@ jobs:
           retention-days: 7
   publish:
     needs: build
-    if: github.ref == 'refs/heads/main'
+    if: inputs.publish && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
