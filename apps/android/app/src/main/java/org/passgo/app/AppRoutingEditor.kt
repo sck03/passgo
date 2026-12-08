@@ -77,6 +77,19 @@ import androidx.lifecycle.viewmodel.compose.viewModel
                     finally { busy = false }
                 }
             }, enabled = enabled && loaded && !busy && (mode != "include" || selected.isNotEmpty())) { Text("保存应用范围") }
+            TextButton(onClick = {
+                busy = true
+                val candidate = AppRouting(mode, selected)
+                scope.launch {
+                    try {
+                        val saved = withContext(Dispatchers.IO) { store.load() }
+                        notice = if (saved == candidate) "只读核对：文件与当前草稿一致；下次连接生效，系统接管另行确认"
+                            else "只读核对：文件与草稿不同；草稿和焦点保留，勿重复提交"
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { notice = "只读核对失败；草稿与已确认状态保留" }
+                    finally { busy = false }
+                }
+            }, enabled = loaded && !busy) { Text("只读核对应用范围") }
             Text(notice, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
         }
     }

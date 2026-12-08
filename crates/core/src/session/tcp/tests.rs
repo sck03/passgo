@@ -1,79 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
-use crate::{budget::Budget, session};
-use passgo_transport::{Carrier, ClientConnection, Gateway, Identity, Stream};
-use std::sync::Arc;
-use tokio::{net::TcpListener, sync::mpsc};
-use tokio_util::sync::CancellationToken;
-
-struct Harness {
-    link: Link,
-    remote: Stream,
-    serving: tokio::task::JoinHandle<passgo_transport::Result<()>>,
-}
-impl Drop for Harness {
-    fn drop(&mut self) {
-        self.serving.abort();
-    }
-}
-async fn harness(protocol: Protocol) -> Harness {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let ca = cert.cert.pem();
-    let tls = passgo_transport::tls::server(
-        ca.as_bytes(),
-        cert.signing_key.serialize_pem().as_bytes(),
-        b"h2",
-    )
-    .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let (incoming, mut requests) = mpsc::channel(1);
-    let gateway = Gateway {
-        authenticate: Arc::new(|_| {
-            Some(Identity {
-                id: "test".into(),
-                cancel: CancellationToken::new(),
-            })
-        }),
-        capabilities: Arc::new(|_| Bytes::new()),
-        incoming,
-        path: "/passgo".into(),
-    };
-    let serving = tokio::spawn(passgo_transport::serve_h2(
-        listener,
-        tls,
-        gateway,
-        CancellationToken::new(),
-    ));
-    let connection =
-        ClientConnection::connect(address, "localhost", Some(ca.as_bytes()), Carrier::H2)
-            .await
-            .unwrap();
-    let stream = connection
-        .open("localhost", "/passgo", &"a".repeat(64), protocol)
-        .await
-        .unwrap();
-    let remote = requests.recv().await.unwrap().stream;
-    let opening = session::open_frame(
-        protocol,
-        &Target::new("localhost", 1).unwrap(),
-        &session::Options::tcp(),
-        0,
-    );
-    let (_, mut n) = session::negotiate(&opening, &stream).unwrap();
-    n.window = 4096;
-    n.rx_grant = 4096;
-    n.tx_grant = 4096;
-    Harness {
-        link: Link {
-            stream,
-            n,
-            budget: Budget::new(100_000_000),
-        },
-        remote,
-        serving,
-    }
-}
+use crate::session::{self, test_support::harness};
 fn bytes(link: &Link, offset: u64, data: Bytes) -> Input {
     Input::Wire(Event {
         frame: link.bound("BYTES", vec![V::U(offset), V::B(data)]),
@@ -84,7 +11,7 @@ fn bytes(link: &Link, offset: u64, data: Bytes) -> Input {
 #[tokio::test]
 async fn tiny_frames_bound_storage_and_acknowledge_only_short_writes() {
     for protocol in Protocol::ALL {
-        let mut h = harness(protocol).await;
+        let mut h = harness(protocol, session::Options::tcp()).await;
         let (mut app, io) = tokio::io::duplex(8);
         let mut state = TcpState::new(Box::new(io), &h.link).unwrap();
         for i in 0..4096 {
@@ -142,7 +69,7 @@ async fn tiny_frames_bound_storage_and_acknowledge_only_short_writes() {
 #[tokio::test]
 async fn stalled_write_deadline_precedes_other_ready_work() {
     for protocol in Protocol::ALL {
-        let mut h = harness(protocol).await;
+        let mut h = harness(protocol, session::Options::tcp()).await;
         let (mut app, io) = tokio::io::duplex(1);
         let mut state = TcpState::new(Box::new(io), &h.link).unwrap();
         state

@@ -90,8 +90,10 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
                 # tray popup. Place only this owned test window on its screen.
                 position = api('SetWindowPos', W.BOOL, W.HWND, W.HWND,
                                C.c_int, C.c_int, C.c_int, C.c_int, W.UINT)
-                width = min(1152, u.GetSystemMetrics(0) - 80)
-                height = min(864, u.GetSystemMetrics(1) - 80)
+                get_dpi = api('GetDpiForWindow', W.UINT, W.HWND)
+                dpi = get_dpi(hwnd)
+                width = min(1152 * dpi // 96, u.GetSystemMetrics(0) - 80)
+                height = min(864 * dpi // 96, u.GetSystemMetrics(1) - 80)
                 assert position(hwnd, -1, 20, 20, width, height, 0x0040)
                 visual = verify_pixels(u, hwnd, child, shown, click, text, wait, traffic_burst)
             finally:

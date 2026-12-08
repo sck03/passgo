@@ -110,13 +110,19 @@ pub(super) async fn cancel_flow(client: &Arc<Client>, target: &Target) -> Result
     let mut tasks = JoinSet::new();
     tasks.spawn(tunnel.forward_io(Box::new(core)));
     app.write_all(&[0; 1024]).await?;
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    let mut reply = [0; 1024];
+    tokio::time::timeout(Duration::from_secs(5), app.read_exact(&mut reply)).await??;
+    if reply != [0; 1024] {
+        return Err("cancel fixture echo mismatch".into());
+    }
     tasks.abort_all();
     while let Some(done) = tasks.join_next().await {
-        if let Err(error) = done
-            && !error.is_cancelled()
-        {
-            return Err(error.into());
+        match done {
+            Err(error) if error.is_cancelled() => {}
+            result => {
+                result??;
+                return Err("cancelled fixture ended before cancellation".into());
+            }
         }
     }
     Ok(())

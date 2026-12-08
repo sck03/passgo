@@ -5,7 +5,7 @@ use crate::{
     session::{Link, udp::UdpState},
 };
 use bytes::Bytes;
-use passgo_protocol::{Error as Reject, Protocol, Target, wire::Value as V};
+use passgo_protocol::{Error as Reject, Protocol, Target};
 use std::{
     sync::{
         Arc,
@@ -14,6 +14,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
+mod close;
 mod idle;
 use idle::Idle;
 
@@ -246,8 +247,6 @@ async fn forward_udp(
             packet = queue.recv() => {
                 let Some(packet) = packet else { return Ok(None) };
                 let Some(data) = packet.data else {
-                    link.send(&link.bound("CLOSE", vec![V::from("NORMAL")])).await?;
-                    link.stream.finish().await?;
                     return Ok(None);
                 };
                 state.send_at(data, link, packet.at).await?;
@@ -260,7 +259,10 @@ async fn forward_udp(
         let result = match tokio::time::timeout_at(deadline, operation).await {
             Ok(Ok(Some(packets))) => Ok(packets),
             Ok(Err(error)) => Err(error),
-            Ok(Ok(None)) | Err(_) => return Ok(()),
+            // Terminal close never enters Anchor recovery, even if its final
+            // records or peer EOF are lost. The application association is gone.
+            Ok(Ok(None)) => return close::finish(link).await,
+            Err(_) => return Ok(()),
         };
         match result {
             Ok(packets) => {

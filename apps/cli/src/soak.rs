@@ -110,11 +110,12 @@ pub async fn run(
                 cfg.carriers = vec![carrier];
                 cfg.protocol_strategy = Strategy::Manual;
                 persistent::apply(&client, &cfg).await?;
-                // Anchor deliberately retains a detached lease for 15 seconds.
-                // Keep at most one abandoned lease alongside the mixed load;
-                // repeatedly cancelling every cycle would test admission LIMIT,
-                // not steady-state recovery under the existing eight-flow budget.
-                if (cancelled_flows == 0 || last_cancellation.elapsed() >= Duration::from_secs(20))
+                // Rotate cancellation across all protocols while leaving at
+                // most one 15-second Anchor lease beside the mixed workload.
+                if protocol_index == (cancelled_flows % 3) as usize
+                    && carrier == Carrier::H2
+                    && (cancelled_flows == 0
+                        || last_cancellation.elapsed() >= Duration::from_secs(20))
                     && deadline.saturating_duration_since(Instant::now()) > Duration::from_secs(20)
                 {
                     tokio::time::timeout(
@@ -165,7 +166,7 @@ pub async fn run(
                     writeln!(
                         log,
                         "{}",
-                        json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"network":network,"samples":samples,"encoded_upload_bytes":client.budget.charged.load(Ordering::Relaxed),"resource":resource()})
+                        json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"network":network,"samples":samples,"encoded_upload_bytes":client.budget.charged.load(Ordering::Relaxed),"resource":resource(),"local_flow_slots":client.snapshot().resources.flows_used})
                     )?;
                     log.flush()?;
                 }

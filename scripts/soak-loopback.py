@@ -115,6 +115,15 @@ async def main():
         report['server_log_truncated'] = total > 8 * 1048576
     monitoring = asyncio.create_task(monitor())
     stderr_task = None
+    active_tcp = set()
+    report['peak_target_tcp_connections'] = 0
+    async def tracked_echo(reader, writer):
+        active_tcp.add(writer)
+        report['peak_target_tcp_connections'] = max(report['peak_target_tcp_connections'], len(active_tcp))
+        try:
+            await tcp_echo(reader, writer)
+        finally:
+            active_tcp.discard(writer)
     try:
         result = await run('dev-cert', '--out-dir', folder)
         if result['exit_code']:
@@ -133,7 +142,7 @@ async def main():
         stderr_task = asyncio.create_task(server_log(server.stderr))
         targets = []
         for host in ('127.0.0.1', '::1'):
-            tcp = await asyncio.start_server(tcp_echo, host, 0)
+            tcp = await asyncio.start_server(tracked_echo, host, 0)
             udp, _ = await asyncio.get_running_loop().create_datagram_endpoint(Echo, local_addr=(host, 0))
             peers.append(tcp)
             transports.append(udp)
@@ -173,8 +182,12 @@ async def main():
                            '--udp-target', targets[1][1], '--seconds', args.seconds,
                            '--output', folder / 'soak.jsonl', timeout=args.seconds + 300)
         report['soak'] = result
+        drain_until = time.monotonic() + 3
+        while active_tcp and time.monotonic() < drain_until:
+            await asyncio.sleep(.05)
+        report['target_tcp_connections_after_drain'] = len(active_tcp)
         report['completed'] = (result['exit_code'] == 0 and all(r['passed'] for r in report['matrix'])
-                               and report['resource_samples'] > 0 and not report['resource_limit_exceeded'])
+                               and report['resource_samples'] > 0 and not report['resource_limit_exceeded'] and not active_tcp)
         report['local_business_24h_completed'] = args.seconds >= 86400 and report['completed']
         report['release_24h_acceptance_completed'] = False
         report['unverified'] = ['physical network recovery', 'platform power/background lifecycle',
