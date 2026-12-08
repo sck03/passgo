@@ -186,6 +186,44 @@ fn reject_checksum_tampering_traversal_duplicate_and_symlink() {
     assert!(files::verify(&package).is_err());
 }
 #[test]
+fn atomic_permissions_survive_private_umask() {
+    use std::os::unix::fs::PermissionsExt;
+    const CHILD: &str = "PASSGO_ADMIN_UMASK_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // umask is process-global. Isolate it from the parallel test runner.
+        let status = Command::new("/bin/sh")
+            .args(["-c", "umask 077; exec \"$1\" --exact server_admin::tests::atomic_permissions_survive_private_umask --nocapture", "passgo-umask-test"])
+            .arg(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    let fixture = Fixture::new();
+    for mode in [0o755, 0o644, 0o640, 0o600] {
+        let file = fixture.root.join(format!("mode-{mode:o}"));
+        for content in [b"first".as_slice(), b"replacement".as_slice()] {
+            files::atomic(&file, content, mode).unwrap();
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                mode
+            );
+            assert_eq!(files::read(&file, 64).unwrap(), content);
+        }
+    }
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    for path in [
+        fixture.manager.shortcut.clone(),
+        fixture.manager.base.join("server"),
+    ] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+}
+#[test]
 fn install_does_not_start_unconfigured_server_and_keeps_only_two_releases() {
     let fixture = Fixture::new();
     for id in ['a', 'b', 'c'] {

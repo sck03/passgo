@@ -59,9 +59,13 @@ pub fn atomic(path: &Path, data: &[u8], permissions: u32) -> Result<()> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .mode(permissions)
+            .mode(0o600)
             .open(&temporary)?;
         file.write_all(data)?;
+        // Creation modes are filtered by the caller's umask (the bootstrap
+        // deliberately uses 077). Publish the exact reviewed permissions only
+        // after the private temporary file has been written.
+        file.set_permissions(fs::Permissions::from_mode(permissions))?;
         file.sync_all()?;
         fs::rename(&temporary, path)?;
         File::open(parent)?.sync_all()?;
