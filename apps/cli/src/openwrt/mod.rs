@@ -1,0 +1,64 @@
+//! OpenWrt host adaptation. Only reads owned state; procd/supervisor own recovery.
+mod network;
+mod status;
+use clap::Subcommand;
+use std::{path::PathBuf, time::Duration};
+#[derive(Subcommand)]
+pub(super) enum Action {
+    /// Compose the existing core snapshot and bounded gateway status in one process.
+    Status,
+    /// Monitor core health and owned networking without starting another proxy runtime.
+    Monitor,
+    /// Verify the exact owned IPv4/IPv6 policy rules without changing networking.
+    Policy,
+}
+pub(super) async fn run(action: Action) -> super::Result<()> {
+    let state = PathBuf::from("/var/run/passgo-owned");
+    let endpoint = "/var/run/passgo/control.sock";
+    match action {
+        Action::Status => status::print(endpoint, &state).await,
+        Action::Policy => network::policy().await,
+        Action::Monitor => {
+            let network = network::Network::load(&state, "/sys/class/net".as_ref())?;
+            let mut instance = None;
+            let mut tick = tokio::time::interval(Duration::from_secs(2));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let result = tokio::time::timeout(Duration::from_secs(3), async {
+                    tokio::try_join!(
+                        super::health::check(endpoint, &mut instance),
+                        network.check()
+                    )?;
+                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
+                })
+                .await;
+                match result {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        network.record_failure(&error.to_string());
+                        return Err(error);
+                    }
+                    Err(_) => {
+                        network.record_failure("OWNERSHIP_CHECK_TIMEOUT");
+                        return Err("OpenWrt ownership check timed out".into());
+                    }
+                }
+            }
+        }
+    }
+}
+fn read(path: &std::path::Path, limit: u64) -> super::Result<String> {
+    use std::io::Read;
+    if !std::fs::symlink_metadata(path)?.is_file() {
+        return Err("non-regular OpenWrt state".into());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(limit + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err("OpenWrt state exceeds limit".into());
+    }
+    Ok(String::from_utf8(bytes)?)
+}

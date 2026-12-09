@@ -152,6 +152,20 @@ class MainActivity : ComponentActivity() {
                         items(nodes?.length() ?: 0) { i -> val name = nodes!!.getString(i)
                             OutlinedButton(onClick = { send("select_node", mapOf("name" to name, "strategy" to "selector")) }, enabled = !pending) { Text(name) }
                         }
+                        val namedGroups = state?.optJSONArray("proxy_groups")
+                        items(namedGroups?.length() ?: 0) { i ->
+                            val group = namedGroups!!.getJSONObject(i)
+                            val members = group.optJSONArray("member_indices")
+                            Text(group.getString("name")+" · "+group.getString("strategy"))
+                            for (j in 0 until (members?.length() ?: 0)) {
+                                val index = members!!.getInt(j)
+                                val name = nodes?.optString(index) ?: continue
+                                val selected = group.has("selected_index") && group.optInt("selected_index", -1) == index
+                                if (group.optString("strategy") == "manual") {
+                                    OutlinedButton(onClick={send("select_group", mapOf("group" to group.getString("name"), "member" to name))},enabled=!pending && !selected) { Text(name+if(selected) "（已确认）" else "") }
+                                } else { Text(name) }
+                            }
+                        }
                     }
                     2 -> {
                         item { Text("订阅更新："+(state?.optString("subscription_update_status") ?: "未连接")) }

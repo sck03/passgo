@@ -202,7 +202,15 @@ async fn open_ack_lost_after_real_dial_is_terminal_even_with_a_healthy_fallback(
         healthy.name = "fallback".into();
         config.nodes.push(healthy);
         config.nodes[0].port = port;
-        config.node_strategy = Strategy::Fallback;
+        config.node_strategy = Strategy::Manual;
+        config.proxy_groups = vec![passgo_core::config::NodeGroup {
+            name: "resilient".into(),
+            strategy: Strategy::Fallback,
+            proxies: vec![config.nodes[0].name.clone(), "fallback".into()],
+            selected: None,
+        }];
+        config.rules =
+            vec![toml::from_str("name='fallback'\naction='proxy'\nnode='resilient'").unwrap()];
         config.protocol_strategy = Strategy::Fallback;
         config
             .protocols

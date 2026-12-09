@@ -15,6 +15,18 @@ pub(super) fn describe(config: &ClientConfig, values: &BTreeMap<String, String>)
         if !removed && !renamed && !moved {
             continue;
         }
+        let groups = config
+            .proxy_groups
+            .iter()
+            .filter(|g| g.proxies.contains(&node.name))
+            .map(|g| g.name.as_str())
+            .collect::<Vec<_>>();
+        if !groups.is_empty() {
+            lines.push(format!(
+                "此节点还被节点组 {} 引用；须同时修改成员，否则保存会拒绝。",
+                groups.join("、")
+            ));
+        }
         let mut count = 0;
         let shown = config
             .rules

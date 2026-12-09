@@ -1,0 +1,231 @@
+#![allow(clippy::unwrap_used)]
+mod support;
+use passgo_control::Command;
+use passgo_core::{
+    client::{Client, FlowOptions},
+    config::{NodeGroup, Strategy, document},
+};
+use passgo_protocol::{Protocol, Target};
+use passgo_transport::Carrier;
+use std::{sync::Arc, time::Duration};
+const YAML: &str = r#"
+listen: [127.0.0.1:0]
+proxies:
+  - name: VPS-A
+    host: 127.0.0.1
+    port: 443
+    server-name: localhost
+    token-env: TOKEN_A
+  - name: VPS-B
+    host: 127.0.0.1
+    port: 8443
+    server-name: localhost
+    token-env: TOKEN_B
+proxy-groups:
+  - name: 日常主备
+    type: fallback
+    proxies: [VPS-A, VPS-B]
+  - name: 固定出口
+    type: select
+    proxies: [VPS-A, VPS-B]
+    selected: VPS-B
+rules:
+  - DOMAIN,example.com,DIRECT
+  - RULE-SET,sites:icloud,DIRECT
+  - IP-CIDR,192.168.0.0/16,DIRECT,no-resolve
+  - DST-PORT,8000-9000,固定出口
+  - MATCH,日常主备
+"#;
+#[test]
+fn readable_rules_are_exact_and_roundtrip_without_losing_groups() {
+    let mut config = document::decode(YAML.as_bytes()).unwrap();
+    config.routing.load(std::path::Path::new(".")).unwrap();
+    config.routing.prepare_rules(&config.rules).unwrap();
+    config.validate().unwrap();
+    let a = Target::new("example.com", 443).unwrap();
+    let sub = Target::new("sub.example.com", 443).unwrap();
+    assert!(config.rules[0].matches(&a));
+    assert!(!config.rules[0].matches(&sub));
+    let output = document::encode(&config).unwrap();
+    assert!(output.contains("type: select"));
+    assert!(output.contains("RULE-SET,sites:icloud,DIRECT"));
+    let restored = document::decode(output.as_bytes()).unwrap();
+    assert_eq!(restored.proxy_groups[1].selected.as_deref(), Some("VPS-B"));
+    assert_eq!(
+        serde_json::to_value(&config.rules).unwrap(),
+        serde_json::to_value(&restored.rules).unwrap()
+    );
+}
+#[test]
+fn invalid_yaml_expansion_rules_and_groups_fail_before_runtime() {
+    for text in [
+        YAML.replace("type: fallback", "type: load-balance"),
+        YAML.replace("[VPS-A, VPS-B]", "[VPS-A, VPS-A]"),
+        YAML.replace("[VPS-A, VPS-B]", "[日常主备]"),
+        YAML.replace("selected: VPS-B", "selected: missing"),
+        YAML.replace(
+            "DOMAIN,example.com,DIRECT",
+            "DOMAIN,example.com,DIRECT,unknown",
+        ),
+        YAML.replace(
+            "RULE-SET,sites:icloud,DIRECT",
+            "RULE-SET,sites:icloud,DIRECT,no-resolve",
+        ),
+        YAML.replace("name: VPS-A", "name: DIRECT"),
+        format!("{YAML}\nlisten: [127.0.0.1:1]"),
+        format!("{YAML}\nnode-strategy: fallback\nnode_strategy: auto"),
+        format!("a: {}0{}", "[".repeat(40), "]".repeat(40)),
+        format!("a: [{}]", vec!["0"; 33000].join(",")),
+    ] {
+        assert!(
+            document::decode(text.as_bytes())
+                .and_then(|c| c.validate())
+                .is_err()
+        );
+    }
+    let mut old = document::decode(YAML.replace("sites:icloud", "site:icloud").as_bytes()).unwrap();
+    old.routing.load(std::path::Path::new(".")).unwrap();
+    assert!(old.routing.prepare_rules(&old.rules).is_err());
+    assert!(
+        document::decode(
+            format!("x: &x [{}]\ny: [*x,*x,*x]", vec!["0"; 12000].join(",")).as_bytes()
+        )
+        .is_err()
+    );
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_vps_groups_are_isolated_selection_is_confirmed_and_existing_flows_survive() {
+    let first = support::Fixture::new(false).await;
+    let second = support::Fixture::new(false).await;
+    let mut config = first.config(Protocol::Quota, Carrier::H2);
+    config.nodes[0].name = "A".into();
+    let mut node = second.config(Protocol::Quota, Carrier::H2).nodes.remove(0);
+    node.name = "B".into();
+    node.token_env = "TOKEN_B".into();
+    config.nodes.push(node);
+    config.proxy_groups = vec![NodeGroup {
+        name: "fixed".into(),
+        strategy: Strategy::Manual,
+        proxies: vec!["A".into(), "B".into()],
+        selected: Some("A".into()),
+    }];
+    config.rules = vec![toml::from_str("name='fixed'\naction='proxy'\nnode='fixed'").unwrap()];
+    let (a, b) = (first.token.clone(), second.token.clone());
+    let client = Client::with_credentials(
+        config,
+        Arc::new(move |key| {
+            Some(if key == "TOKEN_B" {
+                b.clone()
+            } else {
+                a.clone()
+            })
+        }),
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+    let original = client
+        .open_tcp(target.clone(), FlowOptions::tcp())
+        .await
+        .unwrap();
+    let peer = listener.accept().await.unwrap();
+    assert_eq!(client.snapshot().flows[0].node, "A");
+    let snapshot = client.snapshot();
+    let change = || Command::SelectGroup {
+        expected_instance: snapshot.instance.clone(),
+        expected_generation: snapshot.generation,
+        group: "fixed".into(),
+        member: "B".into(),
+    };
+    assert!(client.command(change()).await.error.is_none());
+    assert_eq!(
+        client.command(change()).await.error.as_deref(),
+        Some("CONFLICT")
+    );
+    let next = client.open_tcp(target, FlowOptions::tcp()).await.unwrap();
+    let second_peer = listener.accept().await.unwrap();
+    let flows = client.snapshot().flows;
+    assert_eq!(flows.len(), 2);
+    assert!(flows.iter().any(|f| f.node == "A"));
+    assert!(flows.iter().any(|f| f.node == "B"));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), listener.accept())
+            .await
+            .is_err()
+    );
+    drop((original, next, peer, second_peer));
+    first.server.shutdown().await;
+    second.server.shutdown().await;
+}
+
+#[test]
+fn toml_and_yaml_share_compilation_and_preserve_destination_format() {
+    let yaml = document::decode(YAML.as_bytes()).unwrap();
+    let text = document::encode_for_path(std::path::Path::new("profile.toml"), &yaml).unwrap();
+    assert!(text.contains("[[proxy-groups]]"));
+    assert!(text.contains("RULE-SET,sites:icloud,DIRECT"));
+    let toml = document::decode(text.as_bytes()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&yaml).unwrap(),
+        serde_json::to_value(&toml).unwrap()
+    );
+    assert!(document::decode(b"listen: []\n---\nlisten: []").is_err());
+    assert!(document::decode(b"listen: !secret []").is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn named_fallback_recovers_preopen_failure_but_never_replays_denial() {
+    let first = support::Fixture::new(false).await;
+    let second = support::Fixture::new(false).await;
+    let mut config = first.config(Protocol::Quota, Carrier::H2);
+    config.nodes[0].name = "A".into();
+    let mut b = second.config(Protocol::Quota, Carrier::H2).nodes.remove(0);
+    b.name = "B".into();
+    b.token_env = "TOKEN_B".into();
+    config.nodes.push(b);
+    config.rules = vec![toml::from_str("name='pin'\naction='proxy'\nnode='B'").unwrap()];
+    let a_token = first.token.clone();
+    let b_token = second.token.clone();
+    let credentials: passgo_core::client::TokenProvider = Arc::new(move |key| {
+        Some(if key == "TOKEN_B" {
+            b_token.clone()
+        } else {
+            a_token.clone()
+        })
+    });
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = Target::new("127.0.0.1", target.local_addr().unwrap().port()).unwrap();
+    config.proxy_groups = vec![NodeGroup {
+        name: "daily".into(),
+        strategy: Strategy::Fallback,
+        proxies: vec!["A".into(), "B".into()],
+        selected: None,
+    }];
+    config.rules[0].node = Some("daily".into());
+    first.server.shutdown().await;
+    // A fails before any OPEN, so B is eligible.
+    let client = Client::with_credentials(config.clone(), credentials.clone()).unwrap();
+    let flow = client
+        .open_tcp(destination.clone(), FlowOptions::tcp())
+        .await
+        .unwrap();
+    let peer = target.accept().await.unwrap();
+    assert_eq!(client.snapshot().flows[0].node, "B");
+    drop((flow, peer, client));
+    let mut server = first.server_config;
+    server.egress.deny = vec!["127.0.0.1/32".parse().unwrap()];
+    let denied = passgo_core::server::Server::start(server).await.unwrap();
+    config.nodes[0].port = denied.addresses[0].port();
+    let client = Client::with_credentials(config, credentials).unwrap();
+    assert!(matches!(
+        client.open_tcp(destination, FlowOptions::tcp()).await,
+        Err(passgo_core::Error::Protocol(passgo_protocol::Error::Denied))
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target.accept())
+            .await
+            .is_err()
+    );
+    denied.shutdown().await;
+    second.server.shutdown().await;
+}

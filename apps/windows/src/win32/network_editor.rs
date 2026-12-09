@@ -481,7 +481,8 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                 } else if (id == SAVE || id == IDOK as usize)
                     && !app.pending
                     && let Some(view) = &app.view
-                    && let Some(output) = profiles::choose_file(h, "TOML 配置\0*.toml\0\0", true)
+                    && let Some(output) =
+                        profiles::choose_file(h, "YAML / TOML 配置\0*.yaml;*.yml;*.toml\0\0", true)
                 {
                     let values: BTreeMap<_, _> = view
                         .fields

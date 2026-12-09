@@ -48,7 +48,7 @@ impl Packs {
     pub fn contains(&self, name: &str) -> bool {
         name == "cn"
             || name
-                .strip_prefix("site:")
+                .strip_prefix("sites:")
                 .is_some_and(|n| self.sites.contains(n))
             || name
                 .strip_prefix("ip:")
@@ -68,7 +68,7 @@ impl Packs {
             let mut doc = self.sites.document("cn")?;
             doc.cidrs = self.ip.document("cn")?.cidrs;
             doc
-        } else if let Some(name) = name.strip_prefix("site:") {
+        } else if let Some(name) = name.strip_prefix("sites:") {
             self.sites.document(name)?
         } else if let Some(name) = name.strip_prefix("ip:") {
             self.ip.document(name)?
@@ -149,6 +149,12 @@ impl Prepared {
         Ok(self)
     }
     pub fn commit(mut self) -> Result<Arc<Packs>> {
+        self.publish()?;
+        self.prune();
+        Ok(self.packs.clone())
+    }
+    /// Publish prepared disk state. Caller must finish the matching live commit.
+    pub(crate) fn publish(&mut self) -> Result<()> {
         // Staging never renews the active receipt. For a new generation the
         // receipt becomes visible only when its current pointer is published.
         if let Some(temporary) = &self.publication {
@@ -165,7 +171,7 @@ impl Prepared {
             && read_id(&self.pointer).is_ok_and(|next| next == id)
         {
             self.created = None;
-            return Ok(self.packs.clone());
+            return Ok(());
         }
         let previous = ["current", "previous"].into_iter().find_map(|name| {
             load_pointer(&self.cache, name).ok()?;
@@ -179,6 +185,11 @@ impl Prepared {
         }
         std::fs::rename(&self.pointer, &self.current)?;
         self.created = None;
+        Ok(())
+    }
+    /// Best-effort collection happens after the live state is published, off-runtime.
+    pub(crate) fn prune(&self) {
+        let previous = read_id(&self.cache.join("previous")).ok();
         // Data is owned in memory, so removing old disk generations cannot
         // invalidate existing connections or a live category index.
         if let Ok(current) = read_id(&self.current)
@@ -197,7 +208,6 @@ impl Prepared {
                 }
             }
         }
-        Ok(self.packs.clone())
     }
 }
 impl Drop for Prepared {

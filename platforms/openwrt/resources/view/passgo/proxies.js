@@ -22,15 +22,28 @@ return view.extend({
         }
         add('默认出站' ,'mode',[['rule','规则'],['global','全局代理'],['direct','直连']],c.outbound_mode);
         add('节点组','node',(c.nodes || []).map(function(n){return [n,n];}),(c.nodes || [])[0],c.node_strategy || 'fallback');
+        (c.proxy_groups || []).forEach(function(group){
+            var members=(group.member_indices || []).map(function(i){return c.nodes[i];});
+            if(group.strategy!=='manual'){rows.push(E('p',{},group.name+' · '+group.strategy+' · '+members.join(' → ')));return;}
+            var observed=c,select=pg.select(members.map(function(n){return[n,n];}),c.nodes[group.selected_index]);
+            rows.push(E('div',{'class':'cbi-value'},[E('label',{'class':'cbi-value-title'},group.name),select,' ',pg.button('应用组选择',function(){return apply(['group',group.name,select.value],observed).finally(function(){observed=c;});})]));
+        });
         add('协议组','protocol',['anchor','quota','folio'].map(function(n){return[n,n];}),String((c.protocol_order || [])[0] || '').toLowerCase(),c.protocol_strategy || 'fallback');
         add('到节点地址族','family',[['auto','自动'],['ipv4-only','仅 IPv4'],['ipv6-only','仅 IPv6']],c.node_family);
         add('大流自适应退让','adaptive',[['true','启用'],['false','关闭']],String(!!c.adaptive_upload));
+        var probeTicket=0;
         var probeNode=pg.select((c.nodes || []).map(function(n){return[n,n];}),(c.nodes || [])[0]);
         var probeProtocol=pg.select(['anchor','quota','folio'].map(function(n){return[n,n];}),'quota');
         var probeResult=E('p',{},c.url_test ? '仅在手动测量时发出请求；核心运行后可测量。' : '测速不可用：请先在配置编辑器启用 URLTest 并设置测试地址。');
         rows.push(E('div',{},[probeNode,' ',probeProtocol,' ',pg.button('测量节点',function(){
+            var observed=c,ticket=++probeTicket;
             return pg.mutate('test_node',[probeNode.value,probeProtocol.value],['node','protocol'],c).then(function(r){
-                var p=r.probe || r;probeResult.textContent=p.delay_ms!=null ? p.node+' / '+p.protocol+' / '+p.carrier+' · '+p.delay_ms+' ms（'+(p.cached?'缓存结果':'本次测量')+'，来源：'+(p.source||'未知')+'，返回时样本年龄 '+(p.age_ms||0)+' ms；HTTP 响应，UDP 质量另计）' : '未返回测量结果';
+                var snapshot=r.snapshot;
+                if(ticket!==probeTicket)return;
+                if(!snapshot || snapshot.instance!==observed.instance || snapshot.generation!==observed.generation || snapshot.network_generation!==observed.network_generation || snapshot.instance!==c.instance || snapshot.generation!==c.generation || snapshot.network_generation!==c.network_generation) {
+                    probeResult.textContent='测量结果已过期，请在当前配置与网络下重新测量';return;
+                }
+                var p=r.probe || {};probeResult.textContent=p.delay_ms!=null ? p.node+' / '+p.protocol+' / '+p.carrier+' · '+p.delay_ms+' ms（'+(p.cached?'缓存结果':'本次测量')+'，来源：'+(p.source||'未知')+'，返回时样本年龄 '+(p.age_ms||0)+' ms；HTTP 响应，UDP 质量另计）' : '未返回测量结果';
             });
         },null,function(){return !!(c.running && c.url_test);}),probeResult]));
         rows.push(E('p',{},c.selection_policy || '请刷新核心以查看选路说明'));

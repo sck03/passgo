@@ -6,25 +6,20 @@ use std::{
     path::Path,
     time::Duration,
 };
-const MAX: usize = 1024 * 1024;
 fn source(input: &str) -> Result<reqwest::Url> {
     Ok(passgo_core::subscription::source(input)?)
 }
 fn stage(output: &Path, data: &[u8]) -> Result<()> {
-    if output
-        .extension()
-        .is_none_or(|ext| !ext.eq_ignore_ascii_case("toml"))
-    {
-        return Err("choose a new TOML file".into());
+    if output.extension().is_none_or(|ext| {
+        !["toml", "yaml", "yml"]
+            .iter()
+            .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+    }) {
+        return Err("choose a new YAML or TOML file".into());
     }
-    if data.len() > MAX
-        || std::str::from_utf8(data)
-            .ok()
-            .and_then(|s| toml::from_str::<passgo_core::config::ClientConfig>(s).ok())
-            .is_none()
-    {
-        return Err("invalid PassGo subscription format".into());
-    }
+    let config = passgo_core::config::document::decode(data)?;
+    let text = passgo_core::config::document::encode_for_path(output, &config)?;
+    let data = text.as_bytes();
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -131,7 +126,12 @@ mod tests {
         assert!(download(&client, url.clone(), &path).await.is_err());
         assert!(!path.exists());
         download(&client, url, &path).await.unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let saved = passgo_core::config::document::decode(&std::fs::read(&path).unwrap()).unwrap();
+        let source = passgo_core::config::document::decode(data).unwrap();
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(source).unwrap()
+        );
         server.await.unwrap();
         std::fs::remove_file(path).unwrap();
     }
@@ -154,7 +154,12 @@ mod tests {
         let data = PROFILE;
         stage(&path, data).unwrap();
         assert!(stage(&path, data).is_err());
-        assert_eq!(std::fs::read(&path).unwrap(), data);
+        let saved = passgo_core::config::document::decode(&std::fs::read(&path).unwrap()).unwrap();
+        let source = passgo_core::config::document::decode(data).unwrap();
+        assert_eq!(
+            serde_json::to_value(saved).unwrap(),
+            serde_json::to_value(source).unwrap()
+        );
         std::fs::remove_file(path).unwrap();
     }
 }

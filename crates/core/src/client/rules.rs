@@ -38,33 +38,32 @@ impl Client {
         let client = self.clone();
         let stop = state.cancel;
         tokio::spawn(async move {
-            let result = tokio::select! {
-                _ = stop.cancelled() => Err(Error::Cancelled),
-                result = async {
-                    let proxy = format!("socks5h://{address}");
-                    let published = release::fetch_packs(Some(&proxy)).await?;
-                    if expected != client.state().generation { return Err(Error::Config("configuration changed")); }
-                    let path = config.routing.updates.cache_dir.clone();
-                    let mut routing=config.routing.clone();let rules=config.rules.clone();let dns=config.dns.clone();
-                    let (prepared,routing) = tokio::task::spawn_blocking(move || -> Result<_> {
-                        let prepared=catalogs::prepare(&path,&published.sites,&published.ip)?.with_publication(published.publication)?;
-                        routing.install(prepared.packs.clone(),&rules,dns.as_ref())?;
-                        Ok((prepared,routing))
-                    })
-                        .await.map_err(|_| Error::Cancelled)??;
-                    let _serial = client.control_lock.lock().await;
-                    if expected != client.state().generation { return Err(Error::Config("configuration changed")); }
-                    // Only this final management commit is serialized; DNS, download,
-                    // parsing and fsync never hold the control/configuration lock.
-                    prepared.commit()?;
-                    let mut state = client.state.write().expect("state lock");
-                    Arc::make_mut(&mut state.config).routing=routing;
-                    state.generation += 1;
-                    state.path_generation = state.generation;
-                    state.url_tests = Default::default();
-                    Ok(())
-                } => result,
-            };
+            let result = async {
+                let proxy = format!("socks5h://{address}");
+                let published = tokio::select! {
+                    _ = stop.cancelled() => return Err(Error::Cancelled),
+                    result = release::fetch_packs(Some(&proxy)) => result?,
+                };
+                if expected != client.state().generation {
+                    return Err(Error::Config("configuration changed"));
+                }
+                let path = config.routing.updates.cache_dir.clone();
+                let mut routing = config.routing.clone();
+                let rules = config.rules.clone();
+                let dns = config.dns.clone();
+                let (prepared, routing) = tokio::task::spawn_blocking(move || -> Result<_> {
+                    let prepared = catalogs::prepare(&path, &published.sites, &published.ip)?
+                        .with_publication(published.publication)?;
+                    routing.install(prepared.packs.clone(), &rules, dns.as_ref())?;
+                    Ok((prepared, routing))
+                })
+                .await
+                .map_err(|_| Error::Cancelled)??;
+                // Once admitted, this owned transaction must finish disk + live
+                // publication even when its requester is dropped.
+                client.owned_rule_commit(expected, prepared, routing).await
+            }
+            .await;
             client.rule_updates.running.store(false, Ordering::Release);
             client.rule_status(if result.is_ok() {
                 "规则已更新，新连接立即生效"
@@ -73,6 +72,53 @@ impl Client {
             });
         });
         Response::ok(self.snapshot())
+    }
+    async fn owned_rule_commit(
+        self: &Arc<Self>,
+        expected: u64,
+        prepared: catalogs::Prepared,
+        routing: route::Routing,
+    ) -> Result<()> {
+        let owner = self.clone();
+        tokio::spawn(async move { owner.commit_rule_update(expected, prepared, routing).await })
+            .await
+            .map_err(|_| Error::Cancelled)?
+    }
+    async fn commit_rule_update(
+        &self,
+        expected: u64,
+        prepared: catalogs::Prepared,
+        routing: route::Routing,
+    ) -> Result<()> {
+        let serial = self.control_lock.lock().await;
+        if self.state().generation != expected || !self.state().running {
+            return Err(Error::Config("configuration changed"));
+        }
+        let generation = expected
+            .checked_add(1)
+            .ok_or(Error::Config("generation exhausted"))?;
+        // Disk operations never run on a Tokio worker or under the state RwLock.
+        let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut prepared = prepared;
+            prepared.publish()?;
+            Ok(prepared)
+        })
+        .await
+        .map_err(|_| Error::Cancelled)??;
+        {
+            let mut state = self.state.write().expect("state lock");
+            Arc::make_mut(&mut state.config).routing = routing;
+            state.generation = generation;
+            state.path_generation = state.generation;
+            state.url_tests = Default::default();
+        }
+        drop(serial);
+        self.changed();
+        // Hold the pack's file lock until collection ends, outside the control writer.
+        tokio::task::spawn_blocking(move || prepared.prune())
+            .await
+            .map_err(|_| Error::Cancelled)?;
+        Ok(())
     }
     /// Shared by every daemon frontend. No updater runs unless explicitly configured.
     pub async fn run_rule_updates(self: Arc<Self>, stop: CancellationToken) {
@@ -94,3 +140,7 @@ impl Client {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "rules_tests.rs"]
+mod tests;

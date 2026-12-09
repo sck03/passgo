@@ -10,6 +10,7 @@ pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> St
 }
 use crate::selector::{Objective, Sample};
 struct Prepared {
+    scope: String,
     reason: String,
     conn: Arc<ClientConnection>,
     caps: Capabilities,
@@ -49,7 +50,7 @@ impl FlowOptions {
 }
 impl Context {
     pub(super) async fn observe(&self, carrier: Carrier, sample: Sample) {
-        let scope = flow_scope(&self.state, &self.options);
+        let scope = &self.selection_scope;
         let node = format!("{scope}/{}", self.node.name);
         self.client
             .selector
@@ -80,13 +81,13 @@ impl Client {
             protocol: p,
             stream,
             reason,
+            scope,
             ..
         } = self.prepare(state, &options, node, p, true).await?;
         let started = Instant::now();
         let config = &state.config;
         let authority = authority(&node);
         let link = self.negotiate(stream, p, target, &options).await?;
-        let scope = flow_scope(state, &options);
         let node_key = format!("{scope}/{}", node.name);
         let elapsed = started.elapsed();
         let now = Instant::now();
@@ -108,6 +109,7 @@ impl Client {
             options,
             protocol: p,
             instance: caps.instance,
+            selection_scope: scope,
             authority,
             path: config.path.clone(),
             state: state.clone(),
@@ -156,23 +158,33 @@ impl Client {
         new_flow: bool,
     ) -> Result<Prepared> {
         let config = &state.config;
-        let scope = flow_scope(state, options);
+        let group =
+            node_filter.and_then(|name| config.proxy_groups.iter().find(|g| g.name == name));
+        let node_strategy = group.map_or(config.node_strategy, |g| g.strategy);
+        let selection = group
+            .map(|g| format!("group/{}", g.name))
+            .unwrap_or_else(|| {
+                node_filter.map_or_else(|| "default".into(), |name| format!("node/{name}"))
+            });
+        let scope = format!("{}/{}", flow_scope(state, options), selection);
         let goal = options.objective();
-        let mut nodes: Vec<_> = config
-            .nodes
-            .iter()
-            .take(if config.node_strategy == Strategy::Manual {
-                1
-            } else {
-                usize::MAX
-            })
-            .filter(|n| node_filter.is_none_or(|s| s == n.name))
+        let members = group.map_or_else(|| config.nodes.iter().collect(), |g| g.members(config));
+        let mut nodes: Vec<_> = members
+            .into_iter()
+            .take(
+                if group.is_none() && config.node_strategy == Strategy::Manual {
+                    1
+                } else {
+                    usize::MAX
+                },
+            )
+            .filter(|n| group.is_some() || node_filter.is_none_or(|name| name == n.name))
             .map(|n| (format!("{scope}/{}", n.name), n))
             .collect();
         let node_reason = self.node_selector.lock().await.rank(
             &scope,
             &mut nodes,
-            config.node_strategy,
+            node_strategy,
             goal,
             Instant::now(),
         );
@@ -212,7 +224,7 @@ impl Client {
                 });
             }
         }
-        let test_nodes = new_flow && config.node_strategy == Strategy::UrlTest;
+        let test_nodes = new_flow && node_strategy == Strategy::UrlTest;
         let test_paths = new_flow && config.protocol_strategy == Strategy::UrlTest;
         let selection_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
         if test_nodes {
@@ -308,7 +320,7 @@ impl Client {
                         return Ok(Prepared {
                             reason: format!(
                                 "node:{};path:{}",
-                                if node_filter.is_some() {
+                                if node_filter.is_some() && group.is_none() {
                                     "RULE_PIN"
                                 } else if test_nodes {
                                     "HTTP_DELAY_TOLERANCE"
@@ -325,6 +337,7 @@ impl Client {
                                     reason
                                 }
                             ),
+                            scope: scope.clone(),
                             conn,
                             caps,
                             node: node.clone(),

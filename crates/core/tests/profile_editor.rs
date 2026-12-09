@@ -174,7 +174,10 @@ fn chunked_import_is_inert_bounded_and_requires_one_confirmed_commit() {
     let result = call(&path, commit());
     assert!(result.error.is_none(), "{:?}", result.error);
     assert_eq!(result.outcome, "saved");
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), candidate);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("# upload fixture"));
+    let original = passgo_core::config::document::decode(original.as_bytes()).unwrap();
+    assert!(ClientConfig::load(&path).unwrap().nodes == original.nodes);
     assert!(call(&path, commit()).error.is_some());
     assert!(!path.with_extension("passgo-upload").exists());
 }
@@ -338,9 +341,11 @@ fn full_import_is_validated_revision_checked_and_digest_bound() {
     assert!(import::commit(&path, &old, revision, candidate).is_err());
     assert!(import::commit(&path, &next, "stale", candidate).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), old);
+    let committed = import::commit(&path, &next, revision, candidate).unwrap();
+    use sha2::Digest;
     assert_eq!(
-        import::commit(&path, &next, revision, candidate).unwrap()["revision"],
-        candidate
+        committed["revision"],
+        hex::encode(sha2::Sha256::digest(std::fs::read(&path).unwrap()))
     );
     let fresh = path.with_file_name("fresh.toml");
     let p = import::preview(&fresh, &next).unwrap();

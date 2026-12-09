@@ -170,7 +170,7 @@ token_env='TOKEN'
 name='service'
 action='reject'
 [rules.match]
-all=[{rule_set=['site:github']},{network=['udp']}]
+all=[{rule_set=['sites:github']},{network=['udp']}]
 [dns]
 listen='127.0.0.1:0'
 direct_resolver='127.0.0.1:5353'
@@ -180,7 +180,7 @@ fake_ip=true
 query_type=['AAAA']
 resolver='reject'
 [dns.rules.match]
-rule_set=['site:github']
+rule_set=['sites:github']
 "#,
     )
     .expect("config");

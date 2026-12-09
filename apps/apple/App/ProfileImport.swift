@@ -38,14 +38,14 @@ struct ProfileImport: View {
                 let id = history[index]["revision"] as? String ?? ""
                 Button("预览历史 " + String(id.prefix(12))) { historyAction(["type":"restore","revision":id]) }.disabled(active || busy)
             }
-            Button("导入 TOML 配置") { image = false; picking = true }.disabled(active || busy)
+            Button("导入 YAML / TOML 配置") { image = false; picking = true }.disabled(active || busy)
             Button("从 HTTPS URL 导入") { urlDialog = true }.disabled(active || busy)
             Button("摄像头扫码") { camera = true }.disabled(active || busy)
             Button("二维码图片") { image = true; picking = true }.disabled(active || busy)
             if busy { ProgressView() }
             if !status.isEmpty { Text(status).accessibilityLabel("导入状态：" + status) }
         }
-        .fileExporter(isPresented: $exporting, document: backup, contentType: .data, defaultFilename: "passgo-backup.toml") { result in
+        .fileExporter(isPresented: $exporting, document: backup, contentType: .data, defaultFilename: "passgo-backup.yaml") { result in
             if case .success = result { status="配置备份已导出；凭据和外部文件须单独准备。" }
             else if case .failure(let error) = result { status="备份未完成："+error.localizedDescription }
             backup=nil;busy=false
@@ -76,7 +76,7 @@ struct ProfileImport: View {
         .sheet(isPresented: $urlDialog) {
             Form {
                 Text("确认下载来源").font(.headline)
-                Text("使用系统网络下载完整 PassGo TOML，最多 1 MiB、15 秒，不跟随跳转。下载后预览，不会自动连接。地址可能含令牌，请勿分享。")
+                Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒，不跟随跳转。下载后预览，不会自动连接。地址可能含令牌，请勿分享。")
                 TextField("HTTPS URL", text: $url, axis: .vertical).lineLimit(1...5)
                 Button("下载并预览") { let source = url; urlDialog = false; prepare { try ProfileAPI.fetch(source) } }.disabled(active || busy)
                 Button("取消") { urlDialog = false }

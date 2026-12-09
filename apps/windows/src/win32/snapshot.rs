@@ -132,15 +132,7 @@ impl App {
                     }
                     let strategy =
                         |key: &str| key.parse::<Strategy>().map_or("未知", Strategy::label);
-                    self.set(
-                        NODE_CURRENT,
-                        &format!(
-                            "{}  ·  首选 {}  ·  {} 个成员",
-                            strategy(&s.node_strategy),
-                            s.nodes.first().map_or("—", String::as_str),
-                            s.nodes.len()
-                        ),
-                    );
+                    self.show_node_status(&s);
                     self.set(
                         PROTOCOL_CURRENT,
                         &format!(

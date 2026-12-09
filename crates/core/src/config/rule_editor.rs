@@ -117,7 +117,11 @@ fn commit(
     }
     let path = path.canonicalize()?;
     config.resolve(path.parent().ok_or_else(invalid)?)?;
-    let text = toml::to_string_pretty(&config).map_err(|_| invalid())?;
+    let text = crate::config::document::encode_for_path(
+        output.as_deref().map(Path::new).unwrap_or(&path),
+        &config,
+    )
+    .map_err(|_| invalid())?;
     if text.len() > super::MAX_CONFIG {
         return Err(invalid());
     }

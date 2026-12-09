@@ -26,7 +26,7 @@ impl Form {
     }
     fn controls(self) -> &'static [usize] {
         match self {
-            Self::Node => &[NODES, NODE_STRATEGY],
+            Self::Node => &[GROUPS, NODES, NODE_STRATEGY],
             Self::Protocol => &[PROTOCOL, STRATEGY],
             Self::Family => &[FAMILY],
             Self::Limit => &[LIMIT],
@@ -137,8 +137,77 @@ impl App {
                 }
             }
         }
+        unsafe {
+            if selection(self.h(GROUPS)) > 0 {
+                EnableWindow(self.h(NODE_STRATEGY), 0);
+                let manual = self
+                    .snapshot
+                    .as_ref()
+                    .and_then(|s| s.proxy_groups.get(selection(self.h(GROUPS)) - 1))
+                    .is_some_and(|g| g.strategy == "manual");
+                EnableWindow(self.h(NODE), (manual && !self.pending) as i32);
+            }
+        }
     }
 
+    pub(super) unsafe fn show_node_form(&mut self, s: &Snapshot) {
+        unsafe {
+            let group = selection(self.h(GROUPS))
+                .checked_sub(1)
+                .and_then(|i| s.proxy_groups.get(i));
+            SendMessageW(self.h(NODES), CB_RESETCONTENT, 0, 0);
+            let members: Vec<_> = group.map_or_else(
+                || s.nodes.iter().collect(),
+                |g| {
+                    g.member_indices
+                        .iter()
+                        .filter_map(|i| s.nodes.get(*i as usize))
+                        .collect()
+                },
+            );
+            for name in &members {
+                SendMessageW(self.h(NODES), CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+            }
+            let selected = group
+                .and_then(|g| g.selected_index)
+                .and_then(|i| s.nodes.get(i as usize))
+                .and_then(|name| members.iter().position(|n| *n == name))
+                .unwrap_or(0);
+            SendMessageW(self.h(NODES), CB_SETCURSEL, selected, 0);
+            self.show_strategy(
+                NODE_STRATEGY,
+                group.map_or(s.node_strategy.as_str(), |g| g.strategy.as_str()),
+            );
+            self.show_node_status(s);
+        }
+    }
+    pub(super) unsafe fn show_node_status(&mut self, s: &Snapshot) {
+        unsafe {
+            let group = selection(self.h(GROUPS))
+                .checked_sub(1)
+                .and_then(|i| s.proxy_groups.get(i));
+            let strategy = group.map_or(s.node_strategy.as_str(), |g| g.strategy.as_str());
+            let selected = group
+                .and_then(|g| g.selected_index)
+                .and_then(|i| s.nodes.get(i as usize));
+            self.set(
+                NODE_CURRENT,
+                &format!(
+                    "{} · 已确认 {} · {} 个成员",
+                    strategy.parse::<Strategy>().map_or("未知", Strategy::label),
+                    selected.map_or_else(
+                        || if group.is_some() {
+                            "按组策略"
+                        } else {
+                            s.nodes.first().map_or("—", String::as_str)
+                        },
+                        String::as_str
+                    ),
+                    group.map_or(s.nodes.len(), |g| g.member_indices.len())
+                ),
+            );
+        }
+    }
     pub(super) unsafe fn show_form(&mut self, s: &Snapshot) {
         // Native edits send EN_CHANGE even for programmatic text updates.
         self.forms.rendering = true;
@@ -162,12 +231,27 @@ impl App {
                 );
             }
             if self.forms.clean(Form::Node) {
-                SendMessageW(self.h(NODES), CB_RESETCONTENT, 0, 0);
-                for name in &s.nodes {
-                    SendMessageW(self.h(NODES), CB_ADDSTRING, 0, wide(name).as_ptr() as isize);
+                let current = (selection(self.h(GROUPS)) > 0).then(|| text(self.h(GROUPS)));
+                SendMessageW(self.h(GROUPS), CB_RESETCONTENT, 0, 0);
+                SendMessageW(
+                    self.h(GROUPS),
+                    CB_ADDSTRING,
+                    0,
+                    wide("默认节点策略").as_ptr() as isize,
+                );
+                for group in &s.proxy_groups {
+                    SendMessageW(
+                        self.h(GROUPS),
+                        CB_ADDSTRING,
+                        0,
+                        wide(&group.name).as_ptr() as isize,
+                    );
                 }
-                SendMessageW(self.h(NODES), CB_SETCURSEL, 0, 0);
-                self.show_strategy(NODE_STRATEGY, &s.node_strategy);
+                let index = current
+                    .and_then(|name| s.proxy_groups.iter().position(|g| g.name == name))
+                    .map_or(0, |i| i + 1);
+                SendMessageW(self.h(GROUPS), CB_SETCURSEL, index, 0);
+                self.show_node_form(s);
             }
             if self.forms.clean(Form::Protocol) {
                 self.show_strategy(STRATEGY, &s.protocol_strategy);

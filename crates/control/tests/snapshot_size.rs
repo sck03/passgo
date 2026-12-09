@@ -5,6 +5,14 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
     // Quotes exercise the worst permitted JSON escaping overhead.
     let node = "\"".repeat(64);
     let snapshot = Snapshot {
+        proxy_groups: (0..8)
+            .map(|_| NodeGroupView {
+                name: node.clone(),
+                strategy: "fallback".into(),
+                member_indices: (0..16).collect(),
+                selected_index: Some(15),
+            })
+            .collect(),
         instance: "f".repeat(32),
         selection_policy: selection_policy(Strategy::Auto, Strategy::Auto),
         selection_reasons: selection_reasons(),

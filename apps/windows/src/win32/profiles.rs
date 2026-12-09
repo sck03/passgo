@@ -12,7 +12,7 @@ pub(super) unsafe fn choose_file(owner: HWND, filter: &str, save: bool) -> Optio
     unsafe {
         let mut path = [0u16; 32768];
         let filter = wide(filter);
-        let extension = wide("toml");
+        let extension = wide("yaml");
         let mut dialog: OPENFILENAMEW = std::mem::zeroed();
         dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
         dialog.hwndOwner = owner;
@@ -61,7 +61,9 @@ pub(super) unsafe fn backup(owner: HWND, source: PathBuf) {
             {
                 return Ok(None);
             }
-            let Some(output) = choose_file(owner, "TOML 配置\0*.toml\0\0", true) else {
+            let Some(output) =
+                choose_file(owner, "YAML / TOML 配置\0*.yaml;*.yml;*.toml\0\0", true)
+            else {
                 return Ok(None);
             };
             let mut file = std::fs::OpenOptions::new()
@@ -138,7 +140,7 @@ pub(super) fn download(
     };
     if !sent || !status.success() {
         return Err(
-            "下载失败，请检查 HTTPS 地址、PassGo TOML 格式及输出文件名（须为新文件）".into(),
+            "下载失败，请检查 HTTPS 地址、PassGo YAML / TOML 格式及输出文件名（须为新文件）".into(),
         );
     }
     Ok(())

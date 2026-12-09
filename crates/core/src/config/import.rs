@@ -18,7 +18,7 @@ pub(super) fn destination(path: &Path) -> Result<PathBuf> {
 pub fn preview(path: &Path, data: &[u8]) -> Result<serde_json::Value> {
     let path = destination(path)?;
     let root = path.parent().ok_or(Error::Config("PROFILE_IMPORT_PATH"))?;
-    let raw: ClientConfig = super::parse(data)?;
+    let raw = super::document::decode(data)?;
     if raw.nodes.len() > 16 || raw.routing.rule_sets.len() > 8 {
         return Err(Error::Config("PROFILE_IMPORT_LIMIT"));
     }
@@ -90,7 +90,12 @@ pub(super) fn commit_owned(
     if result["valid"] != true {
         return Err(Error::Config("PROFILE_DEPENDENCIES_MISSING"));
     }
-    store::replace(path, data, current)?;
-    result["revision"] = json!(candidate);
+    let config = ClientConfig::parse(
+        data,
+        path.parent().ok_or(Error::Config("PROFILE_IMPORT_PATH"))?,
+    )?;
+    let text = super::document::encode_for_path(path, &config)?;
+    store::replace(path, text.as_bytes(), current)?;
+    result["revision"] = json!(hex::encode(Sha256::digest(text.as_bytes())));
     Ok(result)
 }

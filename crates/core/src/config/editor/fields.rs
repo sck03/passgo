@@ -221,6 +221,7 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
             });
         }
     }
+    super::groups::fields(config, &mut fields);
     Ok(View {
         offset: 0,
         total: fields.len(),
@@ -458,6 +459,7 @@ pub(super) fn edit(
     }
     json["nodes"] = serde_json::to_value(nodes).map_err(|_| invalid())?;
     let mut next: ClientConfig = serde_json::from_value(json).map_err(|_| invalid())?;
+    next.proxy_groups = super::groups::edit(config, &values)?;
     next.resolve(root)?;
     if let Some(tun) = &next.tun
         && tun.dns_hijack

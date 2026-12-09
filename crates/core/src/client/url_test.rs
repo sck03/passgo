@@ -332,8 +332,19 @@ impl Client {
             if rule.action != route::Action::Proxy {
                 return Outcome::Terminal(Reject::Denied);
             }
-            if rule.node.as_ref().is_some_and(|v| v != &node.name)
-                || rule.protocol.is_some_and(|v| v != protocol)
+            if rule.node.as_ref().is_some_and(|target| {
+                state
+                    .config
+                    .proxy_groups
+                    .iter()
+                    .find(|group| &group.name == target)
+                    .map_or(target != &node.name, |group| {
+                        group
+                            .members(&state.config)
+                            .iter()
+                            .all(|member| member.name != node.name)
+                    })
+            }) || rule.protocol.is_some_and(|v| v != protocol)
                 || rule.requirements.apply(&mut options).is_err()
                 || !options.allows(protocol)
             {

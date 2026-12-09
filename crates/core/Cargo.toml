@@ -23,6 +23,7 @@ subtle.workspace = true
 rand.workspace = true
 hex.workspace = true
 toml.workspace = true
+serde_yaml_ng.workspace = true
 ipnet.workspace = true
 regex.workspace = true
 time.workspace = true

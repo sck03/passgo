@@ -43,7 +43,7 @@ impl Store {
     pub fn save(&self, config: &ClientConfig, imported: Option<[u8; 32]>) -> Result<()> {
         let mut digest = self.digest.lock().expect("configuration digest");
         let expected = imported.unwrap_or(*digest);
-        let text = toml::to_string_pretty(config)
+        let text = crate::config::document::encode_for_path(&self.path, config)
             .map_err(|_| Error::Config("cannot encode configuration"))?;
         replace(&self.path, text.as_bytes(), Some(expected))?;
         *digest = Sha256::digest(text.as_bytes()).into();

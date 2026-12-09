@@ -158,7 +158,8 @@ impl Layout {
             }
             Page::Proxies => {
                 l.card(x, 76, width, 130);
-                l.put(NODE_GROUP, left, 88, inner, 25);
+                l.put(NODE_GROUP, left, 88, inner - 220, 25);
+                l.put(GROUPS, right - inset - 208, 88, 208, 230);
                 l.put(NODE_CURRENT, left, 119, inner, 22);
                 l.card(x, 220, width, 130);
                 l.put(PROTOCOL_GROUP, left, 232, inner, 25);

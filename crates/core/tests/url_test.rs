@@ -143,6 +143,14 @@ async fn node_urltest_selects_fast_peer_and_coalesces_across_flows() {
     fast.name = "fast".into();
     fast.token_env = "FAST_TOKEN".into();
     config.nodes.push(fast);
+    config.node_strategy = Strategy::Manual;
+    config.proxy_groups = vec![passgo_core::config::NodeGroup {
+        name: "daily".into(),
+        strategy: Strategy::UrlTest,
+        proxies: vec!["slow".into(), "fast".into()],
+        selected: None,
+    }];
+    config.rules = vec![toml::from_str("name='daily'\naction='proxy'\nnode='daily'").unwrap()];
     config.url_test = Some(probe.config.clone());
     let (slow_token, fast_token) = (f.token.clone(), second.token.clone());
     let client = Client::with_credentials(

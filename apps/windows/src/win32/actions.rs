@@ -20,9 +20,11 @@ impl App {
     }
     pub(super) unsafe fn browse(&self, h: HWND) -> bool {
         unsafe {
-            if let Some(path) =
-                profiles::choose_file(h, "PassGo 配置\0*.toml\0所有文件\0*.*\0", false)
-            {
+            if let Some(path) = profiles::choose_file(
+                h,
+                "PassGo 配置\0*.yaml;*.yml;*.toml\0所有文件\0*.*\0",
+                false,
+            ) {
                 self.remember_profile(&path.to_string_lossy());
                 true
             } else {
@@ -40,8 +42,12 @@ impl App {
                 && ((id == LIMIT && notification == EN_CHANGE)
                     || (id != LIMIT && notification == CBN_SELCHANGE))
             {
-                if let Some(s) = &self.snapshot {
+                if let Some(s) = self.snapshot.clone() {
                     self.forms.edit(form, s.generation);
+                    if id == GROUPS {
+                        self.show_node_form(&s);
+                        self.enable_forms();
+                    }
                 }
                 return;
             }
@@ -63,7 +69,8 @@ impl App {
                     return;
                 }
                 RULE_EDITOR => {
-                    if let Some(path) = profiles::choose_file(h, "TOML 配置\0*.toml\0\0", false)
+                    if let Some(path) =
+                        profiles::choose_file(h, "YAML / TOML 配置\0*.yaml;*.yml;*.toml\0\0", false)
                         && let Some(saved) = rule_editor::show(h, path)
                     {
                         self.set(PATH, &saved.to_string_lossy());
@@ -82,9 +89,11 @@ impl App {
                     if choice == IDCANCEL {
                         return;
                     }
-                    if let Some(path) =
-                        profiles::choose_file(h, "TOML 配置\0*.toml\0\0", choice == IDNO)
-                        && let Some(saved) = network_editor::show(h, path)
+                    if let Some(path) = profiles::choose_file(
+                        h,
+                        "YAML / TOML 配置\0*.yaml;*.yml;*.toml\0\0",
+                        choice == IDNO,
+                    ) && let Some(saved) = network_editor::show(h, path)
                     {
                         self.set(PATH, &saved.to_string_lossy());
                         self.set(DETAIL, passgo_control::profile::outcome_notice("saved"));
@@ -108,7 +117,8 @@ impl App {
                             self.set(DETAIL, "请输入 HTTPS 订阅地址");
                             return;
                         }
-                        let Some(path) = profiles::choose_file(h, "新 PassGo 配置\0*.toml\0", true)
+                        let Some(path) =
+                            profiles::choose_file(h, "新 PassGo 配置\0*.yaml;*.yml;*.toml\0", true)
                         else {
                             return;
                         };
@@ -173,7 +183,7 @@ impl App {
                     if std::path::Path::new(&path).is_file() {
                         let _ = std::process::Command::new("notepad.exe").arg(path).spawn();
                     } else {
-                        self.set(DETAIL, "请先选择要编辑的 TOML 配置文件");
+                        self.set(DETAIL, "请先选择要编辑的 YAML / TOML 配置文件");
                     }
                     return;
                 }
@@ -307,6 +317,12 @@ impl App {
                         expected_instance: expected_instance.clone(),
                         expected_generation,
                         path: text(self.h(PATH)),
+                    },
+                    NODE if selection(self.h(GROUPS)) > 0 => Command::SelectGroup {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                        group: text(self.h(GROUPS)),
+                        member: text(self.h(NODES)),
                     },
                     NODE | SELECT => {
                         let group = self.h(if id == NODE { NODE_STRATEGY } else { STRATEGY });

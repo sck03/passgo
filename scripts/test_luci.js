@@ -50,6 +50,22 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(pg.selection('node:PINNED;path:UDP_SEQUENCE_COVERAGE'),'节点 手动固定；协议 UDP 序列覆盖率');
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"test_node":{"node":"","protocol":"","instance":"","generation":""}'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));
+  for(const change of ['generation','instance','network_generation']) {
+    let finish;
+    const old={instance:'a'.repeat(32),generation:1,network_generation:1,running:true,nodes:['one'],url_test:{samples:[],total:0},proxy_groups:[]};
+    let latest={...old};
+    const localPg={...pg,mutate:(method)=>method==='test_node'?new Promise(resolve=>{finish=resolve;}):Promise.resolve(latest)};
+    const viewProbe=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,localPg,E);
+    const probePage=viewProbe.render({core:old});
+    const measure=walk(probePage,n=>n.tagName==='BUTTON' && n.textContent==='测量节点');
+    const pending=measure.attrs.click({currentTarget:measure});await Promise.resolve();
+    latest={...old,[change]:change==='instance'?'b'.repeat(32):2};
+    const applyNew=walk(probePage,n=>n.tagName==='BUTTON' && n.textContent==='应用');
+    await applyNew.attrs.click({currentTarget:applyNew});
+    finish({snapshot:old,probe:{node:'one',protocol:'quota',carrier:'h2',delay_ms:42}});await pending;
+    assert.ok(walk(probePage,n=>n.textContent==='测量结果已过期，请在当前配置与网络下重新测量'),change);
+    assert.equal(walk(probePage,n=>n.textContent.includes('42 ms')),undefined,change);
+  }
   const connections=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/connections.js','utf8'))(view,poll,pg,E);
   const flow={id:1,node:'one',protocol:'quota',carrier:'h2',node_family:'ipv4',target_family:'unverified',application_upload_bytes:1,application_download_bytes:2};
   current={...current,flows:[flow]};const table=connections.render({core:current});

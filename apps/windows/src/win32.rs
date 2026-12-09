@@ -62,6 +62,7 @@ const LIMIT: usize = 210;
 const FAMILY: usize = 209;
 const PATH: usize = 201;
 const NODES: usize = 202;
+const GROUPS: usize = 212;
 const NODE_STRATEGY: usize = 203;
 const PROTOCOL: usize = 204;
 const STRATEGY: usize = 205;
@@ -633,6 +634,7 @@ impl App {
             self.button(h, SCAN, "读二维码");
             self.button(h, UPDATE_SUBSCRIPTION, "刷新订阅节点");
             self.label(h, SUBSCRIPTION_STATUS, "未配置自动订阅", 1, false, true);
+            self.combo(h, GROUPS, &["默认节点策略"]);
             self.combo(h, NODES, &[]);
             let strategies = Strategy::ALL.map(Strategy::label);
             self.combo(h, NODE_STRATEGY, &strategies);

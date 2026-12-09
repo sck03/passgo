@@ -22,7 +22,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
     var url by session.url; var urlDialog by session.urlDialog; var camera by session.camera
     var history by session.history
     var restoring by session.restoring
-    val backup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/toml")) { uri ->
+    val backup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/yaml")) { uri ->
         val bytes=session.backup.value
         session.backup.value=null
         if(uri==null || bytes==null) { busy=false }
@@ -63,7 +63,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
                 val exported=ProfileApi.request(store,JSONObject().put("type","export")).getJSONObject("explanation")
                 session.backup.value=exported.getString("text").toByteArray(Charsets.UTF_8)
                 status=exported.getString("note")
-                backup.launch("passgo-backup.toml")
+                backup.launch("passgo-backup.yaml")
             } catch(e:Exception) { session.backup.value=null;busy=false;status=e.message ?: "备份读取失败" }
         }},enabled=!busy){Text("导出私密配置备份")}
         Text("备份可能含订阅地址和本机路径；不包含凭据库、证书、规则包和运行数据库。恢复使用下方导入预览。")
@@ -72,7 +72,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
             val id=entries.getJSONObject(i).getString("revision")
             TextButton(onClick={busy=true;scope.launch {try{val p=ProfileApi.request(store,JSONObject().put("type","restore").put("revision",id)).getJSONObject("explanation");restoring=p.put("history_revision",id)}catch(e:Exception){status=e.message ?: "恢复预览失败"}finally{busy=false}}},enabled=enabled && !busy){Text("预览历史 "+id.take(12))}
         } }
-        Button(onClick={file.launch(arrayOf("*/*"))},enabled=enabled && !busy){Text("导入 TOML 配置")}
+        Button(onClick={file.launch(arrayOf("*/*"))},enabled=enabled && !busy){Text("导入 YAML / TOML 配置")}
         OutlinedButton(onClick={urlDialog=true},enabled=enabled && !busy){Text("从 HTTPS URL 导入")}
         Row {
             TextButton(onClick={permission.launch(Manifest.permission.CAMERA)},enabled=enabled && !busy){Text("摄像头扫码")}
@@ -84,7 +84,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
     restoring?.let { p -> AlertDialog(onDismissRequest={if(!busy)restoring=null},title={Text("确认恢复历史配置")},text={Text("恢复仍校验文件版本与所有权。凭据不随历史恢复。\n"+p.getJSONObject("impact").getString("note"))},confirmButton={TextButton(onClick={busy=true;scope.launch {try{ProfileApi.request(store,JSONObject().put("type","restore").put("revision",p.getString("history_revision")).put("expected_revision",p.getString("revision")));restoring=null;history=null;status="历史配置已恢复，下次连接生效"}catch(e:Exception){status=e.message ?: "恢复失败"}finally{busy=false}}},enabled=enabled && !busy && p.optBoolean("valid",true)){Text("恢复")}},dismissButton={TextButton(onClick={restoring=null}){Text("取消")}}) }
     if(camera && enabled) QrScanner(onResult={url=it;camera=false;urlDialog=true},onClose={camera=false})
     if(urlDialog) AlertDialog(onDismissRequest={urlDialog=false},title={Text("确认下载来源")},text={Column {
-        Text("使用系统网络下载完整 PassGo TOML，最多 1 MiB、15 秒；不跟随跳转。下载后先预览，不会自动连接。订阅地址可能包含令牌，请勿分享。")
+        Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒；不跟随跳转。下载后先预览，不会自动连接。订阅地址可能包含令牌，请勿分享。")
         OutlinedTextField(url,{if(it.toByteArray().size<=4096)url=it},label={Text("HTTPS URL")},maxLines=4)
     }},confirmButton={TextButton(onClick={urlDialog=false;prepare { withContext(Dispatchers.IO){ Native.fetchProfile(url.trim().toByteArray()) } }},enabled=enabled && !busy){Text("下载并预览")}},dismissButton={TextButton(onClick={urlDialog=false}){Text("取消")}})
     preview?.let { p -> AlertDialog(onDismissRequest={if(!busy){preview=null;data=null}},title={Text("确认替换完整配置")},text={Text(

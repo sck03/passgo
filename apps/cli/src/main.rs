@@ -1,6 +1,7 @@
 mod daemon;
 mod explain;
 mod health;
+mod openwrt;
 mod profile;
 mod restart;
 mod router;
@@ -37,6 +38,11 @@ enum Command {
     },
     /// Restore an abandoned per-user system-proxy lease without enabling it.
     ProxyRecover,
+    /// Read-only OpenWrt host monitoring and LuCI status adaptation.
+    Openwrt {
+        #[command(subcommand)]
+        action: openwrt::Action,
+    },
     #[command(hide = true)]
     ProxyOwner { port: u16 },
     /// Explain an offline routing/DNS decision without resolving or connecting.
@@ -82,7 +88,7 @@ enum Command {
         #[arg(short, long)]
         config: PathBuf,
     },
-    /// Stage an HTTPS subscription in a NEW local TOML file. Read the URL from stdin.
+    /// Stage an HTTPS subscription in a NEW local YAML/TOML file. Read the URL from stdin.
     FetchProfile {
         #[arg(long)]
         output: PathBuf,
@@ -211,6 +217,10 @@ enum Control {
     Family {
         family: String,
     },
+    SelectGroup {
+        group: String,
+        member: String,
+    },
     SelectNode {
         name: String,
         #[arg(long, default_value = "Selector", help = STRATEGY_HELP)]
@@ -263,6 +273,7 @@ async fn run(args: Args) -> Result<()> {
             bytes,
             output,
         } => soak::run(config, tcp_target, udp_target, seconds, bytes, output).await,
+        Command::Openwrt { action } => openwrt::run(action).await,
         Command::RouterPlan {
             network,
             settings,
@@ -411,6 +422,12 @@ async fn control(
     let expected_instance = expected_instance.unwrap_or_else(|| snapshot.instance.clone());
     let command = match action {
         Control::Health | Control::Monitor => unreachable!("handled above"),
+        Control::SelectGroup { group, member } => ControlCommand::SelectGroup {
+            expected_instance: expected_instance.clone(),
+            expected_generation,
+            group,
+            member,
+        },
         Control::Mode { mode } => ControlCommand::OutboundMode {
             expected_instance: expected_instance.clone(),
             expected_generation,
@@ -430,12 +447,13 @@ async fn control(
                 },
             )
             .await?;
-            let probe = response.probe.ok_or_else(|| {
-                response
+            if response.probe.is_none() || response.snapshot.is_none() {
+                return Err(response
                     .error
-                    .unwrap_or_else(|| "missing measurement".into())
-            })?;
-            println!("{}", serde_json::to_string_pretty(&probe)?);
+                    .unwrap_or_else(|| "missing scoped measurement".into())
+                    .into());
+            }
+            println!("{}", serde_json::to_string_pretty(&response)?);
             return Ok(());
         }
         Control::Adaptive { enabled } => ControlCommand::AdaptiveUpload {

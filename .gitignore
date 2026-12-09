@@ -1,6 +1,7 @@
 .tools/
 /.archive-pre-rust-20261201/
 .local/
+/template/
 bin/
 *.test
 *.exe

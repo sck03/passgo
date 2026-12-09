@@ -90,7 +90,10 @@ impl Routing {
         let mut names = HashSet::new();
         let mut total = 0;
         for source in &mut self.rule_sets {
-            if source.name.is_empty()
+            if source.name.starts_with("sites:")
+                || source.name.starts_with("ip:")
+                || source.name == "cn"
+                || source.name.is_empty()
                 || source.name.len() > 64
                 || !names.insert(source.name.clone())
             {
@@ -206,7 +209,7 @@ impl Routing {
     }
     pub(crate) fn match_condition(&self, condition: &super::Condition, c: &Context<'_>) -> Match {
         condition.matches(c, &|name, context| {
-            if (name.starts_with("site:") && context.ip.is_some())
+            if (name.starts_with("sites:") && context.ip.is_some())
                 || (name.starts_with("ip:") && context.ip.is_none())
             {
                 return Match::Unknown;

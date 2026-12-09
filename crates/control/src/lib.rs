@@ -160,7 +160,16 @@ pub struct ResourceView {
     pub commands_limit: usize,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
+pub struct NodeGroupView {
+    pub name: String,
+    pub strategy: String,
+    pub member_indices: Vec<u8>,
+    pub selected_index: Option<u8>,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub proxy_groups: Vec<NodeGroupView>,
     #[serde(default)]
     pub selection_reasons: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -271,6 +280,12 @@ pub enum Command {
         protocol: String,
         strategy: String,
     },
+    SelectGroup {
+        expected_instance: String,
+        expected_generation: u64,
+        group: String,
+        member: String,
+    },
     SelectNode {
         expected_instance: String,
         expected_generation: u64,
@@ -356,6 +371,9 @@ impl Command {
                 expected_instance, ..
             }
             | Self::Select {
+                expected_instance, ..
+            }
+            | Self::SelectGroup {
                 expected_instance, ..
             }
             | Self::SelectNode {

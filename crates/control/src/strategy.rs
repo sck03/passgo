@@ -64,7 +64,12 @@ pub fn selection_explanation(reason: &str) -> String {
 #[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Strategy {
-    #[serde(alias = "selector", alias = "Selector", alias = "Manual")]
+    #[serde(
+        alias = "select",
+        alias = "selector",
+        alias = "Selector",
+        alias = "Manual"
+    )]
     Manual,
     #[default]
     #[serde(alias = "Fallback")]

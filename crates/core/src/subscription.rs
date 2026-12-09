@@ -1,7 +1,7 @@
 //! Bounded HTTPS node feeds. Local policy, trust and credentials remain locally owned.
 use crate::{
     Error, Result,
-    config::{ClientConfig, MAX_CONFIG, Node, Strategy},
+    config::{ClientConfig, MAX_CONFIG, Strategy},
 };
 use serde::{Deserialize, Serialize};
 
@@ -81,26 +81,11 @@ pub async fn bootstrap(input: &str) -> Result<Vec<u8>> {
     download(&client, url).await
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Feed {
-    nodes: Vec<Node>,
-}
-
 pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig> {
     if bytes.len() > MAX_CONFIG {
         return Err(Error::Config("subscription too large"));
     }
-    let text = std::str::from_utf8(bytes).map_err(|_| Error::Config("invalid subscription"))?;
-    // A native node-only feed or an existing PassGo profile; only nodes are imported.
-    let mut nodes = match toml::from_str::<Feed>(text) {
-        Ok(feed) => feed.nodes,
-        Err(_) => {
-            toml::from_str::<ClientConfig>(text)
-                .map_err(|_| Error::Config("invalid subscription"))?
-                .nodes
-        }
-    };
+    let mut nodes = crate::config::document::nodes(bytes)?;
     if nodes.is_empty() || nodes.len() > 16 {
         return Err(Error::Config("invalid subscription nodes"));
     }
@@ -234,6 +219,39 @@ token_env = "TOKEN"
             }
             .validate()
             .is_err()
+        );
+    }
+    #[test]
+    fn feeds_cannot_remove_named_group_members_or_change_local_selection() {
+        let mut current = config();
+        current.proxy_groups = vec![crate::config::NodeGroup {
+            name: "fixed".into(),
+            strategy: Strategy::Manual,
+            proxies: vec!["primary".into()],
+            selected: Some("primary".into()),
+        }];
+        let mut feed = current.clone();
+        feed.nodes[0].name = "replacement".into();
+        current.node_strategy = Strategy::Fallback;
+        assert!(
+            merge(
+                &current,
+                crate::config::document::encode(&feed)
+                    .expect("valid fixture")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+        let restored = merge(
+            &current,
+            crate::config::document::encode(&current)
+                .expect("valid fixture")
+                .as_bytes(),
+        )
+        .expect("valid fixture");
+        assert_eq!(
+            restored.proxy_groups[0].selected.as_deref(),
+            Some("primary")
         );
     }
 }

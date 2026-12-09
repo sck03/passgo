@@ -281,7 +281,9 @@ impl Editor {
         if self.saved.is_some() {
             return Some(None);
         }
-        self.output = unsafe { profiles::choose_file(h, "新 TOML 配置\0*.toml\0\0", true) };
+        self.output = unsafe {
+            profiles::choose_file(h, "新 YAML / TOML 配置\0*.yaml;*.yml;*.toml\0\0", true)
+        };
         self.output
             .as_ref()
             .map(|p| Some(p.to_string_lossy().into_owned()))

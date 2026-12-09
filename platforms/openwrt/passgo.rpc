@@ -26,18 +26,7 @@ case "${1:-}" in
 list) echo '{"status":{},"diagnostics":{},"gateway":{},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
-    status)
-        core=$(control status || echo null)
-        phase=$(cat "$STATE/phase" 2>/dev/null || echo stopped)
-        pending=0
-        if [ "$phase" = active ] && [ ! -f "$STATE/confirmed" ]; then
-            pending=$(/usr/libexec/passgo-supervisor remaining)
-        fi
-        json_init; json_add_string phase "$phase"; json_add_int pending "$pending"
-        json_add_boolean configured "$([ -f /etc/passgo/client.toml ] && echo 1 || echo 0)"
-        json_add_boolean credentials "$([ -f /etc/passgo/environment ] && echo 1 || echo 0)"
-        gateway=$(json_dump)
-        printf '{"core":%s,"gateway":%s}\n' "$core" "$gateway" ;;
+    status) "$CORE" openwrt status ;;
     diagnostics)
         json_init; json_add_boolean ok 1; json_add_object dependencies
         for tool in ip nft flock ubus uci jsonfilter fw4 sha256sum; do json_add_boolean "$tool" "$(command -v "$tool" >/dev/null 2>&1 && echo 1 || echo 0)"; done
@@ -58,7 +47,7 @@ call)
         json_add_boolean rollback_pending "$([ -f "$STATE/deadline" ] && [ ! -f "$STATE/confirmed" ] && echo 1 || echo 0)"
         json_add_boolean journal_present "$([ -d "$STATE" ] && echo 1 || echo 0)"
         reason=$(cat "$STATE/last_failure" 2>/dev/null || true)
-        case "$reason" in INTERFACE_CHANGED|FW4_RULES_CHANGED|CAPTURE_OWNERSHIP_CHANGED|TUN_ROUTE_MISSING|POLICY_RULE_CHANGED) ;; *) reason=NONE ;; esac
+        case "$reason" in INTERFACE_CHANGED|FW4_RULES_CHANGED|CAPTURE_OWNERSHIP_CHANGED|TUN_ROUTE_MISSING|POLICY_RULE_CHANGED|OWNERSHIP_CHECK_TIMEOUT) ;; *) reason=NONE ;; esac
         json_add_string last_recovery_reason "$reason"
         json_add_string capture_scope '仅接管选定接口及设备；不替换现有 SQM，不据配置推断双栈接管成功'
         json_dump ;;
@@ -161,10 +150,12 @@ call)
         set)
             load_input; precondition; json_get_var kind kind; json_get_var value value
             json_get_var strategy strategy || strategy=''
+            case "$kind" in group) ;; *)
             case "$strategy" in ''|manual|selector|fallback|urltest|auto) ;; *) exit 1 ;; esac
-            strategy=${strategy:-selector}
+            strategy=${strategy:-selector} ;; esac
             case "$kind" in
             protocol) case "$value" in anchor|quota|folio) mutate select "$value" --strategy "$strategy" ;; *) exit 1 ;; esac ;;
+            group) [ -n "$value" ] && [ "${#value}" -le 128 ] && [ -n "$strategy" ] && [ "${#strategy}" -le 128 ] && mutate select-group -- "$value" "$strategy" ;;
             node) [ "${#value}" -le 128 ] && [ -n "$value" ] && mutate select-node --strategy "$strategy" -- "$value" ;;
             family) case "$value" in auto|ipv4-only|ipv6-only) mutate family "$value" ;; *) exit 1 ;; esac ;;
             mode) case "$value" in rule|global|direct) mutate mode "$value" ;; *) exit 1 ;; esac ;;

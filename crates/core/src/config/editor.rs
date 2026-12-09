@@ -13,6 +13,7 @@ use std::{
 
 mod drafts;
 mod fields;
+mod groups;
 mod impact;
 mod paging;
 mod upload;
@@ -87,14 +88,15 @@ fn execute(path: &Path, action: Action) -> Result<View> {
                 .canonicalize()?,
             &confirm_remove,
         )?;
-        let text = toml::to_string_pretty(&next).map_err(|_| invalid())?;
+        let text = crate::config::document::encode_for_path(Path::new(&output), &next)
+            .map_err(|_| invalid())?;
         if text.len() > super::MAX_CONFIG {
             return Err(invalid());
         }
         if load(path)?.1 != current {
             return Err(Error::Config("PROFILE_CONFLICT"));
         }
-        let response = paging::prepared(&next)?;
+        let response = paging::prepared(&next, &text)?;
         create_file(Path::new(&output), text.as_bytes())?;
         return Ok(response);
     }
@@ -117,8 +119,9 @@ fn execute(path: &Path, action: Action) -> Result<View> {
                 .unwrap_or(Path::new("."))
                 .canonicalize()?;
             let next = edit(&config, values, &root, &confirm_remove)?;
-            let text = toml::to_string_pretty(&next).map_err(|_| invalid())?;
-            let response = paging::prepared(&next)?;
+            let text =
+                crate::config::document::encode_for_path(path, &next).map_err(|_| invalid())?;
+            let response = paging::prepared(&next, &text)?;
             super::store::replace(path, text.as_bytes(), None)?;
             return Ok(response);
         }
@@ -141,7 +144,8 @@ fn execute(path: &Path, action: Action) -> Result<View> {
                 store.path().parent().ok_or_else(invalid)?,
                 &confirm_remove,
             )?;
-            let response = paging::prepared(&config)?;
+            let response =
+                paging::prepared(&config, &super::document::encode_for_path(path, &config)?)?;
             store.save(&config, None)?;
             return Ok(response);
         }
@@ -193,15 +197,16 @@ fn execute(path: &Path, action: Action) -> Result<View> {
     } else {
         None
     };
-    let response = match paging::prepared(&config) {
-        Ok(response) => response,
-        Err(error) => {
-            if let Some(path) = created {
-                let _ = std::fs::remove_file(path);
+    let response =
+        match paging::prepared(&config, &super::document::encode_for_path(path, &config)?) {
+            Ok(response) => response,
+            Err(error) => {
+                if let Some(path) = created {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(error);
             }
-            return Err(error);
-        }
-    };
+        };
     if let Err(error) = store.save(&config, None) {
         if let Some(path) = created {
             let _ = std::fs::remove_file(path);
@@ -354,7 +359,7 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
                     return Err(Error::Config("PROFILE_NOT_FOUND"));
                 }
                 // Serialize validated fields, not comments or unrelated secret files.
-                let text = toml::to_string_pretty(&config).map_err(|_| invalid())?;
+                let text = crate::config::document::encode(&config).map_err(|_| invalid())?;
                 Ok(Response {
                     explanation: Some(serde_json::json!({
                         "revision": revision,

@@ -14,6 +14,36 @@ impl Client {
             state.running,
         );
         Snapshot {
+            proxy_groups: config
+                .proxy_groups
+                .iter()
+                .map(|g| passgo_control::NodeGroupView {
+                    name: g.name.clone(),
+                    strategy: g.strategy.key().into(),
+                    member_indices: g
+                        .proxies
+                        .iter()
+                        .filter_map(|name| {
+                            config
+                                .nodes
+                                .iter()
+                                .position(|n| &n.name == name)
+                                .map(|i| i as u8)
+                        })
+                        .collect(),
+                    selected_index: (g.strategy == Strategy::Manual)
+                        .then(|| {
+                            config
+                                .nodes
+                                .iter()
+                                .position(|n| {
+                                    n.name == *g.selected.as_ref().unwrap_or(&g.proxies[0])
+                                })
+                                .map(|i| i as u8)
+                        })
+                        .flatten(),
+                })
+                .collect(),
             resources: passgo_control::ResourceView {
                 capabilities: passgo_control::ingress_capabilities(),
                 limits: format!(

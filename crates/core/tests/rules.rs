@@ -46,25 +46,36 @@ fn bundled_dual_stack_cn_and_atomic_failure_preserve_valid_data() {
     update::publish(&path, &pack).expect("replace existing on this OS");
     let checksum = hex::encode(Sha256::digest(&pack));
     let config = format!(
-        "profile='bypass-cn'\n[[rule_sets]]\nname='cn'\npath='custom.pgr'\nsha256='{checksum}'"
+        "profile='bypass-cn'\n[[rule_sets]]\nname='custom'\npath='custom.pgr'\nsha256='{checksum}'"
     );
     let mut custom: Routing = toml::from_str(&config).expect("routing source");
+    for name in ["cn", "sites:apple", "ip:cn"] {
+        let mut reserved: Routing =
+            toml::from_str(&config.replace("name='custom'", &format!("name='{name}'")))
+                .expect("source");
+        assert!(
+            reserved.load(&root).is_err(),
+            "custom data must not shadow built-in categories"
+        );
+    }
     custom.load(&root).expect("custom set");
+    let rules =
+        vec![toml::from_str("name='custom'\naction='direct'\nrule_set='custom'").expect("rule")];
     let target = Target::new("custom.example", 443).expect("target");
-    assert!(custom.decide(&[], &target).is_some());
+    assert!(custom.decide(&rules, &target).is_some());
     std::fs::write(&path, b"corrupt").expect("corrupt fixture");
     assert!(custom.load(&root).is_err());
     assert!(
-        custom.decide(&[], &target).is_some(),
+        custom.decide(&rules, &target).is_some(),
         "failed load must preserve active index"
     );
     let builtin = Packs::bundled();
     assert_eq!(builtin.sites.metadata().sources.len(), 2);
     assert_eq!(builtin.ip.metadata().sources.len(), 4);
     for (name, host) in [
-        ("site:apple", "www.apple.com"),
-        ("site:microsoft", "www.microsoft.com"),
-        ("site:tencent", "qq.com"),
+        ("sites:apple", "www.apple.com"),
+        ("sites:microsoft", "www.microsoft.com"),
+        ("sites:tencent", "qq.com"),
         ("ip:apple", "17.1.2.3"),
         ("ip:cn", "2001:250::1"),
     ] {
@@ -118,7 +129,7 @@ fn pair_activation_cancellation_lock_retention_and_corruption_recovery() {
     assert!(
         Packs::load(&root)
             .expect("current")
-            .set("site:sample")
+            .set("sites:sample")
             .expect("set")
             .matches("one.example")
     );
@@ -141,7 +152,7 @@ fn pair_activation_cancellation_lock_retention_and_corruption_recovery() {
     );
     assert!(
         active
-            .set("site:sample")
+            .set("sites:sample")
             .expect("live index")
             .matches("two.example")
     );
@@ -154,7 +165,7 @@ fn pair_activation_cancellation_lock_retention_and_corruption_recovery() {
     let fallback = Packs::load(&root).expect("previous generation");
     assert!(
         fallback
-            .set("site:sample")
+            .set("sites:sample")
             .expect("fallback category")
             .matches("two.example")
     );
@@ -171,7 +182,7 @@ fn pair_activation_cancellation_lock_retention_and_corruption_recovery() {
     assert!(
         Packs::load(&root)
             .expect("repaired")
-            .set("site:sample")
+            .set("sites:sample")
             .expect("category")
             .matches("three.example")
     );

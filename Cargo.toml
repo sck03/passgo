@@ -43,6 +43,7 @@ subtle = "2.6"
 rand = "0.9"
 hex = "0.4"
 toml = "0.9"
+serde_yaml_ng = "0.10"
 ipnet = { version = "2", features = ["serde"] }
 time = { version = "0.3", features = ["parsing"] }
 clap = { version = "4", features = ["derive"] }

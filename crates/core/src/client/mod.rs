@@ -99,6 +99,7 @@ pub(super) struct Context {
     pub options: FlowOptions,
     pub protocol: Protocol,
     pub instance: String,
+    selection_scope: String,
     pub authority: String,
     pub path: String,
     state: ClientState,

@@ -230,7 +230,7 @@ async fn invalid_nested_rules_preserve_disk_generation_and_live_routing() {
         "domain_regex=['(']",
         "any=[]",
         "not={missing=['udp']}",
-        "rule_set=['site:no-such-passgo-category']",
+        "rule_set=['sites:no-such-passgo-category']",
     ] {
         let configuration = format!(
             "{original}\n[[rules]]\nname='invalid'\naction='reject'\n[rules.match]\n{expression}\n"
@@ -248,7 +248,7 @@ async fn invalid_nested_rules_preserve_disk_generation_and_live_routing() {
         assert!(client.snapshot().running);
     }
     let configuration = format!(
-        "{original}\n[[rules]]\nname='dns-category'\naction='reject'\n[rules.match]\nall=[{{rule_set=['site:github']}},{{network=['udp']}}]\n"
+        "{original}\n[[rules]]\nname='dns-category'\naction='reject'\n[rules.match]\nall=[{{rule_set=['sites:github']}},{{network=['udp']}}]\n"
     );
     assert!(
         client

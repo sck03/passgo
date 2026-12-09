@@ -67,7 +67,7 @@ fn read(path: &Path) -> Result<Arc<ReadView>> {
     Ok(value)
 }
 fn build(config: &ClientConfig, revision: String) -> Result<Arc<ReadView>> {
-    let text = toml::to_string_pretty(config).map_err(|_| invalid())?;
+    let text = crate::config::document::encode(config).map_err(|_| invalid())?;
     if text.len() > super::super::MAX_CONFIG {
         return Err(Error::Config("PROFILE_TOO_LARGE"));
     }
@@ -120,8 +120,7 @@ fn page_ref(view: &View, offset: usize) -> Result<View> {
     }
     Ok(view)
 }
-pub(super) fn prepared(config: &ClientConfig) -> Result<View> {
-    let text = toml::to_string_pretty(config).map_err(|_| invalid())?;
+pub(super) fn prepared(config: &ClientConfig, text: &str) -> Result<View> {
     let view = view(config, hex::encode(Sha256::digest(text.as_bytes())))?;
     // Validate every field before the write without cloning the full form per page.
     for field in &view.fields {

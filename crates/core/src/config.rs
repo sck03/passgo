@@ -9,6 +9,9 @@ use std::{
     path::{Path, PathBuf},
 };
 mod dependencies;
+pub mod document;
+pub mod groups;
+pub use groups::NodeGroup;
 pub mod editor;
 pub mod explain;
 pub mod history;
@@ -77,6 +80,8 @@ pub struct Node {
 pub struct ClientConfig {
     pub listen: Vec<SocketAddr>,
     pub nodes: Vec<Node>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub proxy_groups: Vec<NodeGroup>,
     #[serde(default = "protocols")]
     pub protocols: Vec<Protocol>,
     #[serde(default = "carriers")]
@@ -251,7 +256,12 @@ impl ClientConfig {
         Ok(())
     }
     pub(crate) fn uses_url_test(&self) -> bool {
-        self.node_strategy == Strategy::UrlTest || self.protocol_strategy == Strategy::UrlTest
+        self.node_strategy == Strategy::UrlTest
+            || self.protocol_strategy == Strategy::UrlTest
+            || self
+                .proxy_groups
+                .iter()
+                .any(|group| group.strategy == Strategy::UrlTest)
     }
     pub fn validate(&self) -> Result<()> {
         check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
@@ -288,7 +298,9 @@ impl ClientConfig {
             return Err(Error::Config("invalid local listeners/nodes/carriers"));
         }
         for (i, n) in self.nodes.iter().enumerate() {
-            if n.name.is_empty()
+            if n.name.trim() != n.name
+                || groups::reserved(&n.name)
+                || n.name.is_empty()
                 || n.name.len() > 64
                 || n.name.chars().any(char::is_control)
                 || n.port == 0
@@ -321,6 +333,7 @@ impl ClientConfig {
                 }
             }
         }
+        groups::validate(self)?;
         if self.rules.len() > 1024 {
             return Err(Error::Config("too many route rules"));
         }
@@ -330,10 +343,10 @@ impl ClientConfig {
                 condition.validate(&mut match_budget, false)?;
             }
             r.validate()?;
-            if r.node
-                .as_ref()
-                .is_some_and(|name| !self.nodes.iter().any(|n| &n.name == name))
-            {
+            if r.node.as_ref().is_some_and(|name| {
+                !self.nodes.iter().any(|n| &n.name == name)
+                    && !self.proxy_groups.iter().any(|g| &g.name == name)
+            }) {
                 return Err(Error::Config("route references an unknown node"));
             }
         }
@@ -362,7 +375,7 @@ impl ClientConfig {
         Self::parse(&read_bytes(&path)?, path.parent().unwrap_or(Path::new(".")))
     }
     pub(crate) fn parse(bytes: &[u8], root: &Path) -> Result<Self> {
-        let mut c: Self = parse(bytes)?;
+        let mut c: Self = document::decode(bytes)?;
         c.resolve(root)?;
         Ok(c)
     }
@@ -408,9 +421,8 @@ fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     if bytes.len() > MAX_CONFIG {
         return Err(Error::Config("configuration too large"));
     }
-    let text =
-        std::str::from_utf8(bytes).map_err(|_| Error::Config("invalid configuration encoding"))?;
-    toml::from_str(text).map_err(|_| Error::Config("invalid TOML configuration"))
+    serde_json::from_value(document::raw(bytes)?)
+        .map_err(|_| Error::Config("invalid configuration"))
 }
 fn resolve(root: &Path, path: &mut PathBuf) {
     if path.is_relative() {

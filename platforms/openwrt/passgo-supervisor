@@ -129,30 +129,6 @@ link_indices() {
         printf '%s %s\n' "$device" "$index"
     done
 }
-policy_rules_intact() {
-    for family in 4 6; do
-        # Numeric, detailed output includes the protocol owner. Reject duplicates
-        # or extra selectors at our reserved priority instead of guessing intent.
-        rules=$(ip -"$family" -o -N -d rule show priority "$PREF") || return 1
-        [ "$(printf '%s\n' "$rules" | awk '{$1=$1; print}')" = "$PREF: from all fwmark $MARK lookup $TABLE proto 242" ] || return 1
-    done
-}
-network_intact() {
-    failure_reason=INTERFACE_CHANGED
-    current_links=$(link_indices) || return 1
-    [ "$current_links" = "$expected_links" ] || return 1
-    failure_reason=FW4_RULES_CHANGED
-    [ "$(nft list chain inet fw4 forward 2>/dev/null | grep -Fc "comment \"$tag\"" || true)" = 2 ] || return 1
-    failure_reason=CAPTURE_OWNERSHIP_CHANGED
-    owned_table || return 1
-    failure_reason=TUN_ROUTE_MISSING
-    for family in 4 6; do
-        ip -"$family" route show table "$TABLE" proto 242 2>/dev/null | awk -v dev="$tun" '$1 == "default" && $2 == "dev" && $3 == dev { found=1 } END { exit !found }' || return 1
-    done
-    failure_reason=POLICY_RULE_CHANGED
-    policy_rules_intact || return 1
-    failure_reason=
-}
 stop_child() {
     [ -f "$STATE/child" ] || return 0
     read -r pid birth < "$STATE/child"
@@ -264,7 +240,7 @@ remaining)
     confirmation_remaining 2>/dev/null || echo 0
     exit 0 ;;
 rules-intact)
-    policy_rules_intact
+    "$CORE" openwrt policy
     exit $? ;;
 validate)
     tmp=$(mktemp -d /var/run/passgo-validate.XXXXXX)
@@ -340,7 +316,8 @@ for i in $(seq 1 60); do
     sleep 1
 done
 [ "$ready" = 1 ] || exit 1
-expected_links=$(link_indices) || exit 1
+link_indices > "$STATE/links.new" || exit 1
+mv "$STATE/links.new" "$STATE/links"
 capture_batch "$STATE/active.nft" > "$STATE/transition.nft"
 nft -c -f "$STATE/transition.nft"
 for family in 4 6; do
@@ -354,9 +331,9 @@ start_confirmation
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
 if [ "$(confirmed_digest || true)" = "$(cat "$STATE/digest")" ]; then : > "$STATE/confirmed"; fi
-# One persistent local IPC monitor replaces repeated CLI startup/full snapshots.
-# Ownership checks keep their original two-second bound and never generate WAN traffic.
-"$CORE" control --endpoint "$ENDPOINT" monitor >/dev/null 2>&1 9>&- &
+# The independent Rust adapter checks health + networking every two seconds.
+# Each sample has a three-second deadline; it never changes routes or generates WAN traffic.
+"$CORE" openwrt monitor >/dev/null 2>&1 9>&- &
 monitor_pid=$!
 while kill -0 "$child" 2>/dev/null; do
     if [ ! -f "$STATE/confirmed" ] && ! confirmation_open && rollback_unconfirmed; then
@@ -371,13 +348,6 @@ while kill -0 "$child" 2>/dev/null; do
         exit 0
     fi
     kill -0 "$monitor_pid" 2>/dev/null || exit 1
-    # A recreated device can have the same name but lose its routes. Recover
-    # only owned state and let procd revalidate the complete capture plan.
-    if ! network_intact; then
-        printf '%s\n' "$failure_reason" > "$STATE/last_failure"
-        logger -t passgo "Gateway recovery: $failure_reason"
-        exit 1
-    fi
     sleep 2
 done
 wait "$child"

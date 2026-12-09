@@ -1,0 +1,138 @@
+#![allow(clippy::unwrap_used)]
+use super::*;
+struct Fixture {
+    root: PathBuf,
+    network: Network,
+}
+impl Fixture {
+    fn new() -> Self {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/tests")
+            .join(format!("router-native-{:016x}", rand::random::<u64>()));
+        let state = root.join("state");
+        let sysfs = root.join("sysfs");
+        std::fs::create_dir_all(&state).unwrap();
+        for (name, index) in [("pgtest", 7), ("br-lan.20", 8)] {
+            std::fs::create_dir_all(sysfs.join(name)).unwrap();
+            std::fs::write(sysfs.join(name).join("ifindex"), index.to_string()).unwrap();
+        }
+        std::fs::write(
+            state.join("owner"),
+            "passgo-00000000000000000000000000000000",
+        )
+        .unwrap();
+        std::fs::write(state.join("tun"), "pgtest").unwrap();
+        std::fs::write(state.join("links"), "pgtest 7\nbr-lan.20 8\n").unwrap();
+        let network = Network::load(&state, &sysfs).unwrap();
+        Self { root, network }
+    }
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+#[test]
+fn recreated_interfaces_and_changed_owners_require_independent_recovery() {
+    let f = Fixture::new();
+    assert!(f.network.interfaces().is_ok());
+    for (name, index) in [("pgtest", 7), ("br-lan.20", 8)] {
+        let file = f.network.sysfs.join(name).join("ifindex");
+        std::fs::write(&file, "91").unwrap();
+        assert_eq!(
+            f.network.interfaces().unwrap_err().to_string(),
+            "INTERFACE_CHANGED"
+        );
+        std::fs::write(&file, index.to_string()).unwrap();
+    }
+    std::fs::write(
+        f.network.state.join("owner"),
+        "passgo-11111111111111111111111111111111",
+    )
+    .unwrap();
+    assert_eq!(
+        f.network.interfaces().unwrap_err().to_string(),
+        "CAPTURE_OWNERSHIP_CHANGED"
+    );
+}
+#[test]
+fn missing_routes_duplicate_policies_and_firewall_reload_are_detected() {
+    assert!(has_route(
+        "default dev pgtest proto 242 scope link\n",
+        "pgtest"
+    ));
+    for route in [
+        "",
+        "default dev other",
+        "unreachable default",
+        "192.0.2.0/24 dev pgtest",
+    ] {
+        assert!(!has_route(route, "pgtest"));
+    }
+    assert!(exact_policy(&format!("  {POLICY}\n")));
+    for policy in [
+        String::new(),
+        POLICY.replace("242", "241"),
+        POLICY.replace("20391", "main"),
+        format!("{POLICY}\n{POLICY}"),
+    ] {
+        assert!(!exact_policy(&policy));
+    }
+    let tag = "comment \"passgo-00000000000000000000000000000000\"";
+    assert!(forward_intact(
+        &format!("accept {tag}\naccept {tag}\n"),
+        tag
+    ));
+    for output in [
+        String::new(),
+        format!("accept {tag}\n"),
+        format!("{tag}\n{tag}\n{tag}"),
+    ] {
+        assert!(!forward_intact(&output, tag));
+    }
+}
+#[test]
+fn state_is_bounded_and_failure_records_never_truncate_foreign_files() {
+    for input in [
+        "",
+        "../escape 7",
+        ". 7",
+        ".. 7",
+        "br;lan 7",
+        "too-long-interface 7",
+        "pgtest 0",
+        "pgtest 7\npgtest 8",
+        "pgtest 7 extra",
+    ] {
+        assert!(links(input).is_err());
+    }
+    assert!(links("br_guest 7\nbr-lan.20 8").is_ok());
+    let f = Fixture::new();
+    let temp = f.network.state.join("last_failure.new");
+    std::fs::write(&temp, "foreign").unwrap();
+    f.network.record_failure("POLICY_RULE_CHANGED");
+    assert_eq!(std::fs::read_to_string(&temp).unwrap(), "foreign");
+    assert!(!f.network.state.join("last_failure").exists());
+    std::fs::remove_file(temp).unwrap();
+    f.network.record_failure("POLICY_RULE_CHANGED");
+    assert_eq!(
+        std::fs::read_to_string(f.network.state.join("last_failure")).unwrap(),
+        "POLICY_RULE_CHANGED"
+    );
+    std::fs::write(f.network.state.join("owner"), "x".repeat(65)).unwrap();
+    assert!(Network::load(&f.network.state, &f.network.sysfs).is_err());
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn read_only_helpers_have_output_and_execution_limits() {
+    assert_eq!(
+        command("sh", &["-c", "printf checked"]).await.unwrap(),
+        "checked"
+    );
+    assert!(command("sh", &["-c", "exec sleep 5"]).await.is_err());
+    assert!(
+        command("sh", &["-c", "head -c 262145 /dev/zero"])
+            .await
+            .is_err()
+    );
+}

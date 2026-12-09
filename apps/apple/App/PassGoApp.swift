@@ -67,6 +67,7 @@ private struct ProxiesView: View {
     @ObservedObject var model: Model
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
 
+    private var groups: [[String:Any]] { model.snapshot["proxy_groups"] as? [[String:Any]] ?? [] }
     var body: some View {
         Form {
             Text("协议策略：" + (model.snapshot["protocol_strategy"] as? String ?? "未连接"))
@@ -82,6 +83,21 @@ private struct ProxiesView: View {
             }
             ForEach(nodes, id: \.self) { name in
                 Button(name) { Task { await model.command("select_node", values: ["name": name, "strategy": "selector"]) } }
+            }
+            ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
+                let name = group["name"] as? String ?? ""
+                let strategy = group["strategy"] as? String ?? ""
+                Section(name + " · " + strategy) {
+                    ForEach(group["member_indices"] as? [Int] ?? [], id: \.self) { index in
+                        if nodes.indices.contains(index) {
+                            let member = nodes[index]
+                            let selected = group["selected_index"] as? Int == index
+                            if strategy == "manual" {
+                                Button(member + (selected ? "（已确认）" : "")) { Task { await model.command("select_group", values:["group":name,"member":member]) } }.disabled(selected)
+                            } else { Text(member) }
+                        }
+                    }
+                }
             }
         }.disabled(!model.connected || model.busy)
     }

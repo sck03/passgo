@@ -179,6 +179,10 @@ impl Client {
                 expected_generation,
                 ..
             }
+            | Command::SelectGroup {
+                expected_generation,
+                ..
+            }
             | Command::SelectNode {
                 expected_generation,
                 ..
@@ -235,8 +239,8 @@ impl Client {
                     &bytes,
                     path.parent().unwrap_or(std::path::Path::new(".")),
                 )?;
-                let text =
-                    toml::to_string(&c).map_err(|_| Error::Config("invalid configuration"))?;
+                let text = crate::config::document::encode(&c)
+                    .map_err(|_| Error::Config("invalid configuration"))?;
                 Ok((path, digest, text))
             })
             .await;
@@ -289,6 +293,16 @@ impl Client {
                 c.protocols.retain(|v| *v != p);
                 c.protocols.insert(0, p);
                 c.protocol_strategy = strategy;
+            }
+            Command::SelectGroup { group, member, .. } => {
+                let config = Arc::make_mut(&mut next.config);
+                let Some(group) = config.proxy_groups.iter_mut().find(|g| g.name == group) else {
+                    return Response::error("GROUP");
+                };
+                if group.strategy != Strategy::Manual || !group.proxies.contains(&member) {
+                    return Response::error("GROUP_MEMBER");
+                }
+                group.selected = Some(member);
             }
             Command::SelectNode { name, strategy, .. } => {
                 let Ok(strategy) = strategy.parse() else {

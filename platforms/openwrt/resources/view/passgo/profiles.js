@@ -7,19 +7,19 @@ return view.extend({
     render:function(data){
         var profile=E('textarea',{'class':'cbi-input-textarea',rows:24,style:'width:100%;font-family:monospace',spellcheck:'false'},data.text || '');
         var secrets=E('textarea',{'class':'cbi-input-textarea',rows:3,style:'width:100%',autocomplete:'off',spellcheck:'false',placeholder:'{"PASSGO_NODE_TOKEN":"64 位十六进制令牌"}'});
-        var upload=E('input',{type:'file',accept:'.toml',change:function(e){var f=e.target.files[0];if(!f)return;if(f.size>1048576){ui.addNotification(null,E('p',{},'配置不得超过 1 MiB'),'error');return;}return f.text().then(function(t){profile.value=t;});}});
-        return E('div',{},[E('h2',{},'核心配置'),E('p',{},'先停止服务，再保存凭据和导入 TOML。整份配置最多 1 MiB，分块上传后显示完整校验预览，确认才替换文件。上传保留五分钟，失效后重新预览。凭据只写入设备私有文件，不通过状态接口返回。'),
+        var upload=E('input',{type:'file',accept:'.yaml,.yml,.toml',change:function(e){var f=e.target.files[0];if(!f)return;if(f.size>1048576){ui.addNotification(null,E('p',{},'配置不得超过 1 MiB'),'error');return;}return f.text().then(function(t){profile.value=t;});}});
+        return E('div',{},[E('h2',{},'核心配置'),E('p',{},'先停止服务，再保存凭据和导入 YAML / TOML。整份配置最多 1 MiB，分块上传后显示完整校验预览，确认才替换文件。上传保留五分钟，失效后重新预览。凭据只写入设备私有文件，不通过状态接口返回。'),
             pg.button('刷新订阅节点',function(){return pg.mutate('update_subscription',[],[],data.core).then(function(next){data.core=next;ui.addNotification(null,E('p',{},'更新已提交，请在状态页查看结果。'));});}),
             E('h3',{},'节点凭据'),secrets,pg.button('保存凭据',function(){return pg.call('credentials',[secrets.value],['text']).then(function(){secrets.value='';pg.notice('凭据文件已保存；核心尚未应用，下次启动读取。');});}),
-            E('h3',{},'TOML 配置'),upload,profile,E('div',{'class':'cbi-page-actions'},[
+            E('h3',{},'YAML / TOML 配置'),upload,profile,E('div',{'class':'cbi-page-actions'},[
                 pg.button('导出私密配置备份',function(){
                     return pg.profile({type:'export'}).then(function(result){
                         if(result.error) throw new Error(result.error);
                         var value=result.explanation;
                         if(!value || typeof value.text!=='string') throw new Error('备份未确认');
                         if(!window.confirm(value.note)) return;
-                        var url=URL.createObjectURL(new Blob([value.text],{type:'application/toml;charset=utf-8'}));
-                        var link=E('a',{href:url,download:'passgo-backup.toml'});
+                        var url=URL.createObjectURL(new Blob([value.text],{type:'application/yaml;charset=utf-8'}));
+                        var link=E('a',{href:url,download:'passgo-backup.yaml'});
                         document.body.appendChild(link);link.click();link.remove();
                         setTimeout(function(){URL.revokeObjectURL(url);},1000);
                     });

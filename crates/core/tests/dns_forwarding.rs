@@ -128,7 +128,7 @@ async fn category_and_record_type_conditions_reject_before_any_upstream_query() 
 query_type = ["AAAA"]
 resolver = "reject"
 [match]
-all = [{ rule_set = ["site:github"] }, { not = { domain_suffix = ["allowed.github.com"] } }]
+all = [{ rule_set = ["sites:github"] }, { not = { domain_suffix = ["allowed.github.com"] } }]
 "#,
         )
         .unwrap(),
