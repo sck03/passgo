@@ -327,6 +327,11 @@ done
 nft insert rule inet fw4 forward meta mark '&' 0xff000000 '==' 0x39000000 oifname "$tun" accept comment "$tag"
 nft insert rule inet fw4 forward iifname "$tun" ct state established,related accept comment "$tag"
 nft -f "$STATE/transition.nft"
+[ ! -L "$STATE/capture.sha256.new" ] || exit 1
+capture_dump=$(nft list table inet passgo_capture) || exit 1
+capture_hash=$(printf '%s\n' "$capture_dump" | sha256sum) || exit 1
+printf '%s\n' "${capture_hash%% *}" > "$STATE/capture.sha256.new"
+mv "$STATE/capture.sha256.new" "$STATE/capture.sha256"
 start_confirmation
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"

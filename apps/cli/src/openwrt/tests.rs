@@ -22,6 +22,9 @@ impl Fixture {
         )
         .unwrap();
         std::fs::write(state.join("tun"), "pgtest").unwrap();
+        let capture = "table inet passgo_capture {\n    comment \"passgo-00000000000000000000000000000000\"\n}\n";
+        let digest = sha2::Sha256::digest(capture.as_bytes());
+        std::fs::write(state.join("capture.sha256"), hex::encode(digest)).unwrap();
         std::fs::write(state.join("links"), "pgtest 7\nbr-lan.20 8\n").unwrap();
         let network = Network::load(&state, &sysfs).unwrap();
         Self { root, network }
@@ -57,17 +60,26 @@ fn recreated_interfaces_and_changed_owners_require_independent_recovery() {
 }
 #[test]
 fn missing_routes_duplicate_policies_and_firewall_reload_are_detected() {
-    assert!(has_route(
+    assert!(only_owned_default_route(
         "default dev pgtest proto 242 scope link\n",
+        "pgtest"
+    ));
+    assert!(only_owned_default_route(
+        "default dev pgtest proto 242",
         "pgtest"
     ));
     for route in [
         "",
-        "default dev other",
+        "default dev other proto 242 scope link",
+        "default dev pgtest proto 241 scope link",
         "unreachable default",
-        "192.0.2.0/24 dev pgtest",
+        "192.0.2.0/24 dev pgtest proto 242",
+        "default via 192.0.2.1 dev pgtest proto 242",
+        "default dev pgtest proto 242 metric 10",
+        "default dev pgtest proto 242 scope link\n192.0.2.0/24 dev pgtest proto 99",
+        "default dev pgtest proto 242 scope link\nunreachable default proto 99",
     ] {
-        assert!(!has_route(route, "pgtest"));
+        assert!(!only_owned_default_route(route, "pgtest"), "{route}");
     }
     assert!(exact_policy(&format!("  {POLICY}\n")));
     for policy in [
@@ -78,18 +90,52 @@ fn missing_routes_duplicate_policies_and_firewall_reload_are_detected() {
     ] {
         assert!(!exact_policy(&policy));
     }
-    let tag = "comment \"passgo-00000000000000000000000000000000\"";
+    let owner = "passgo-00000000000000000000000000000000";
+    let expected_mark = format!(
+        "meta mark & 0xff000000 == 0x39000000 oifname \"pgtest\" accept comment \"{owner}\""
+    );
+    let expected_tun =
+        format!("iifname \"pgtest\" ct state established,related accept comment \"{owner}\"");
     assert!(forward_intact(
-        &format!("accept {tag}\naccept {tag}\n"),
-        tag
+        &format!("{expected_tun} # handle 17\n{expected_mark} # handle 23\n"),
+        "pgtest",
+        owner
     ));
     for output in [
         String::new(),
-        format!("accept {tag}\n"),
-        format!("{tag}\n{tag}\n{tag}"),
+        format!("{expected_mark}\n"),
+        format!("{expected_mark}\n{expected_mark}\n"),
+        format!("accept comment \"{owner}\"\n{expected_tun}"),
+        format!(
+            "{}\n{expected_tun}",
+            expected_mark.replace("0xff000000", "0x00ffffff")
+        ),
+        format!(
+            "{}\n{expected_mark}",
+            expected_tun.replace("ct state established,related", "ct state established")
+        ),
+        format!(
+            "{}\n{expected_mark}",
+            expected_tun.replace("pgtest", "other-tun")
+        ),
+        format!("{expected_mark} # handle nope\n{expected_tun}"),
     ] {
-        assert!(!forward_intact(&output, tag));
+        assert!(!forward_intact(&output, "pgtest", owner), "{output}");
     }
+
+    let capture = format!("table inet passgo_capture {{\n    comment \"{owner}\"\n}}\n");
+    let digest = hex::encode(sha2::Sha256::digest(capture.as_bytes()));
+    assert!(capture_intact(&capture, owner, &digest));
+    assert!(!capture_intact(
+        &capture.replace("passgo_capture", "other_table"),
+        owner,
+        &digest
+    ));
+    assert!(!capture_intact(
+        &capture.replace(owner, "passgo-11111111111111111111111111111111"),
+        owner,
+        &digest
+    ));
 }
 #[test]
 fn state_is_bounded_and_failure_records_never_truncate_foreign_files() {

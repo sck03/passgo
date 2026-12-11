@@ -14,7 +14,8 @@ return view.extend({
         list('interfaces','接管入口接口','填写实际设备名，例如 br-lan；最多 8 个。');
         select('scope','客户端范围',[['include','仅选中设备'],['all','所选接口全部设备']],'include');
         list('include_ip','选中 IP／网段');list('include_mac','选中设备 MAC','MAC 用于直连二层设备；跨路由器时请使用 IP／网段。');
-        list('exclude_ip','排除 IP／网段');list('exclude_mac','排除设备 MAC');list('bypass_destination','额外绕过目标 IP／网段');
+        list('exclude_ip','排除 IP／网段');list('exclude_mac','排除设备 MAC');
+        list('bypass_destination','内核直连例外 IP／网段','静态 IP/CIDR 命中后由 nftables 直接走系统路由，不进入 PassGo TUN/核心，因此不计核心上行预算或流量统计；仅对已选客户端生效。按需少量配置，并在应用确认后验证。');
         group('DNS 与 IPv6','网关设置不修改 DHCP 或 RA。旁路由模式下，请确认所选客户端的 IPv4 与 IPv6 路由都经过本机。');
         select('dns','客户端 DNS',[['hijack','接管选中设备的 TCP／UDP 53'],['preserve','保留客户端解析器']],'hijack','接管后由核心决定直连或代理解析。加密 DNS 不属于 53 端口劫持范围。');
         select('ipv6','IPv6 转发',[['capture','与 IPv4 一并接管'],['block','阻止选中设备的公网 IPv6'],['bypass','明确绕过 IPv6']],'capture');

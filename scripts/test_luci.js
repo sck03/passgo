@@ -24,6 +24,9 @@ for(const key of ['Manual','Fallback','URLTest','Auto','Selector']) {
 function walk(node,match){if(match(node))return node;for(const c of node.children){const result=walk(c,match);if(result)return result;}}
 (async()=>{
   const view={extend:x=>x};const poll={add:fn=>poll.tick=fn};
+  const gateway=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,ui,pg,E);
+  const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});
+  assert.ok(walk(gatewayPage,n=>n.textContent.includes('不计核心上行预算或流量统计')),'kernel bypass must explain its accounting boundary');
   const proxies=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,pg,E);
   const page=proxies.render({core:current});
   const apply=walk(page,n=>n.tagName==='BUTTON' && n.textContent==='应用');

@@ -1,5 +1,6 @@
 //! Bounded, read-only host checks. Failure is handled by the independent supervisor.
 use super::super::Result;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
@@ -13,6 +14,7 @@ pub(super) struct Network {
     sysfs: PathBuf,
     tag: String,
     tun: String,
+    capture_digest: String,
     links: BTreeMap<String, u32>,
 }
 fn device(name: &str) -> bool {
@@ -57,6 +59,16 @@ impl Network {
             return Err("CAPTURE_OWNERSHIP_CHANGED".into());
         }
         let tun = super::read(&state.join("tun"), 32)?.trim().to_owned();
+        let capture_digest = super::read(&state.join("capture.sha256"), 65)?
+            .trim()
+            .to_owned();
+        if capture_digest.len() != 64
+            || !capture_digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err("CAPTURE_OWNERSHIP_CHANGED".into());
+        }
         let links = links(&super::read(&state.join("links"), 1024)?)?;
         if !device(&tun) || !links.contains_key(&tun) {
             return Err("INTERFACE_CHANGED".into());
@@ -66,6 +78,7 @@ impl Network {
             sysfs: sysfs.into(),
             tag,
             tun,
+            capture_digest,
             links,
         })
     }
@@ -85,27 +98,23 @@ impl Network {
     }
     pub(super) async fn check(&self) -> Result<()> {
         self.interfaces()?;
-        let comment = format!("comment \"{}\"", self.tag);
         let forward = command("nft", &["list", "chain", "inet", "fw4", "forward"])
             .await
             .map_err(|_| "FW4_RULES_CHANGED")?;
-        if !forward_intact(&forward, &comment) {
+        if !forward_intact(&forward, &self.tun, &self.tag) {
             return Err("FW4_RULES_CHANGED".into());
         }
         let capture = command("nft", &["list", "table", "inet", "passgo_capture"])
             .await
             .map_err(|_| "CAPTURE_OWNERSHIP_CHANGED")?;
-        if !capture.contains(&comment) {
+        if !capture_intact(&capture, &self.tag, &self.capture_digest) {
             return Err("CAPTURE_OWNERSHIP_CHANGED".into());
         }
         for family in ["-4", "-6"] {
-            let routes = command(
-                "ip",
-                &[family, "route", "show", "table", "20391", "proto", "242"],
-            )
-            .await
-            .map_err(|_| "TUN_ROUTE_MISSING")?;
-            if !has_route(&routes, &self.tun) {
+            let routes = command("ip", &[family, "route", "show", "table", "20391"])
+                .await
+                .map_err(|_| "TUN_ROUTE_MISSING")?;
+            if !only_owned_default_route(&routes, &self.tun) {
                 return Err("TUN_ROUTE_MISSING".into());
             }
         }
@@ -139,14 +148,69 @@ impl Network {
         }
     }
 }
-fn forward_intact(text: &str, comment: &str) -> bool {
-    text.lines().filter(|line| line.contains(comment)).count() == 2
+fn forward_intact(text: &str, tun: &str, owner: &str) -> bool {
+    let expected = [
+        format!(
+            "meta mark & 0xff000000 == 0x39000000 oifname \"{tun}\" accept comment \"{owner}\""
+        ),
+        format!("iifname \"{tun}\" ct state established,related accept comment \"{owner}\""),
+    ];
+    let mut found = [false; 2];
+    let mut owned_lines = 0;
+    for line in text.lines() {
+        let Some(rule) = without_handle(line) else {
+            return false;
+        };
+        let normalized = rule.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !normalized.contains(&format!("comment \"{owner}\"")) {
+            continue;
+        }
+        owned_lines += 1;
+        let Some(index) = expected.iter().position(|expected| *expected == normalized) else {
+            return false;
+        };
+        if found[index] {
+            return false;
+        }
+        found[index] = true;
+    }
+    owned_lines == 2 && found.into_iter().all(|present| present)
 }
-fn has_route(text: &str, tun: &str) -> bool {
-    text.lines().any(|line| {
-        let mut words = line.split_whitespace();
-        words.next() == Some("default") && words.next() == Some("dev") && words.next() == Some(tun)
-    })
+fn capture_intact(text: &str, owner: &str, expected_digest: &str) -> bool {
+    let owner_comment = format!("comment \"{owner}\"");
+    text.lines()
+        .filter(|line| line.trim() == owner_comment)
+        .count()
+        == 1
+        && hex::encode(Sha256::digest(text.as_bytes())) == expected_digest
+}
+fn without_handle(line: &str) -> Option<&str> {
+    match line.split_once(" # handle ") {
+        Some((rule, handle))
+            if !handle.is_empty() && handle.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            Some(rule)
+        }
+        Some(_) => None,
+        None => Some(line),
+    }
+}
+fn only_owned_default_route(text: &str, tun: &str) -> bool {
+    let mut routes = text.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(route) = routes.next() else {
+        return false;
+    };
+    if routes.next().is_some() {
+        return false;
+    }
+    let fields: Vec<_> = route.split_whitespace().collect();
+    fields.len() >= 5
+        && fields[0] == "default"
+        && fields[1] == "dev"
+        && fields[2] == tun
+        && fields[3] == "proto"
+        && fields[4] == "242"
+        && (fields.len() == 5 || fields[5..] == ["scope", "link"])
 }
 fn exact_policy(text: &str) -> bool {
     text.split_whitespace().collect::<Vec<_>>().join(" ") == POLICY

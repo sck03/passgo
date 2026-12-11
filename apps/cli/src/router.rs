@@ -301,6 +301,24 @@ mod tests {
         );
     }
     #[test]
+    fn explicit_destination_bypasses_stay_in_the_kernel_path_before_tun_marking() {
+        let (n, mut s) = input();
+        s["values"]["main"]["bypass_destination"] = json!(["203.0.113.0/24", "2001:db8:1234::/48"]);
+        let p = plan(&n, &s, OWNER).expect("plan");
+        let nft = p["nft"].as_str().expect("nft");
+        let dns = nft.find("th dport 53").expect("DNS intercept");
+        let v4 = nft.find("203.0.113.0/24").expect("IPv4 fast path");
+        let v6 = nft.find("2001:db8:1234::/48").expect("IPv6 fast path");
+        let mark = nft.rfind("meta mark set").expect("TUN capture");
+        assert!(dns < v4 && v4 < mark && dns < v6 && v6 < mark);
+
+        let blocked = p["blocked_nft"].as_str().expect("blocked nft");
+        assert!(
+            blocked.find("203.0.113.0/24").expect("explicit bypass")
+                < blocked.rfind("        drop\n").expect("fail-closed drop")
+        );
+    }
+    #[test]
     fn rejects_injection_oversized_lists_empty_selection_and_invalid_families() {
         let (n, s) = input();
         for key in [
