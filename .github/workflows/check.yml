@@ -44,6 +44,11 @@ jobs:
         run: ./scripts/test_cleanup.ps1
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+      - name: Check actual nft plans and route output in a disposable Linux network namespace
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v nft >/dev/null; then sudo apt-get -qq update && sudo apt-get install -y --no-install-recommends nftables; fi
+          cargo test --locked -p passgo --bin passgo linux_kernel_checks_gateway_plan_in_fresh_netns -- --ignored
       - name: Verify vendored packet queue and socket bounds
         run: cargo test --locked --manifest-path vendor/netstack-smoltcp-0.2.5/Cargo.toml --lib
       - name: Record Windows port allocation diagnostics after failure

@@ -6,9 +6,11 @@ var status = rpc.declare({ object: 'passgo', method: 'status', expect: {} });
 var statusRequest;
 var fieldId = 0;
 function method(name, params) { return rpc.declare({ object: 'passgo', method: name, params: params || [], expect: {} }); }
-function profileRequest(action) {
+function profileRequest(action, transfer) {
     var deadline=Date.now()+60000;
+    function checkRead(){if(transfer?.signal?.aborted)throw new Error('读取已取消');}
     function read(a) {
+        checkRead();
         if(Date.now()>deadline)return Promise.reject(new Error('配置读取超时'));
         var input=JSON.stringify({version:1,action:a});
         if(new TextEncoder().encode(JSON.stringify({text:input})).length>65536)return Promise.reject(new Error('配置改动超过 64 KiB，请分批保存'));
@@ -17,14 +19,20 @@ function profileRequest(action) {
     if(action.type==='export') {
         var text='',size=0,revision=null,digest=null,total=null,pages=0;
         function chunk() {return read({type:'export_chunk',revision:revision,offset:size}).then(function(r){
-            var p=r.explanation,end=size+new TextEncoder().encode(p.text).length;
-            if(++pages>256 || p.total<1 || p.total>1048576 || (total!==null && total!==p.total) || p.offset!==size || p.next!==end || end<=size || end>p.total || (revision!==null && revision!==p.revision) || (digest!==null && digest!==p.sha256))throw new Error('配置分块无效');
+            checkRead();
+            var p=r.explanation;
+            if(!p || typeof p.text!=='string' || p.text.length>8192)throw new Error('配置分块无效');
+            var end=size+new TextEncoder().encode(p.text).length;
+            if(end-size>8192)throw new Error('配置分块无效');
+            if(++pages>256 || !Number.isInteger(p.total) || p.total<1 || p.total>1048576 || !/^[a-f0-9]{64}$/.test(p.sha256) || !/^[a-f0-9]{64}$/.test(p.revision) || (total!==null && total!==p.total) || p.offset!==size || p.next!==end || end<=size || end>p.total || (revision!==null && revision!==p.revision) || (digest!==null && digest!==p.sha256))throw new Error('配置分块无效');
             revision=p.revision;digest=p.sha256;total=p.total;size=end;text+=p.text;
+            if(transfer?.progress)transfer.progress(size,total);
+            checkRead();
             if(size<total)return chunk();
             p.text=text;
             if(typeof crypto!=='undefined' && crypto.subtle)return crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)).then(function(hash){
                 var actual=Array.from(new Uint8Array(hash)).map(function(b){return b.toString(16).padStart(2,'0');}).join('');
-                if(actual!==digest)throw new Error('配置备份摘要不匹配');return r;
+                checkRead();if(actual!==digest)throw new Error('配置备份摘要不匹配');return r;
             });
             return r;
         });}

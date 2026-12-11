@@ -1,5 +1,6 @@
 .tools/
 /.archive-pre-rust-20261201/
+/_manual-delete-build-tools-*/
 .local/
 /template/
 bin/
@@ -11,6 +12,12 @@ coverage/
 *.pem
 *.key
 *.mmdb
+*.db
+*.sqlite
+*.sqlite3
+*.db-*
+*.sqlite-*
+*.sqlite3-*
 *.pcap*
 *.md
 !/licenses/**/*.md

@@ -242,10 +242,11 @@ remaining)
 rules-intact)
     "$CORE" openwrt policy
     exit $? ;;
-validate)
+validate|preview)
     tmp=$(mktemp -d /var/run/passgo-validate.XXXXXX)
     trap 'rm -f "$tmp/network.json" "$tmp/settings.json" "$tmp/plan.json" "$tmp/active.nft" "$tmp/blocked.nft"; rmdir "$tmp"' EXIT
     prepare "$tmp" passgo-00000000000000000000000000000000 "${2:-}"
+    if [ "$1" = preview ]; then jsonfilter -i "$tmp/plan.json" -e '@.preview'; fi
     # nft check runs separately during installation tests and before capture.
     exit 0 ;;
 confirm)

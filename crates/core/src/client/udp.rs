@@ -183,7 +183,7 @@ impl UdpTunnel {
                             packet = queue.recv() => {
                                 let Some(packet) = packet else { return Ok(false) };
                                 let Some(data) = packet.data else { return Ok(false) };
-                                client.budget.acquire_for(data.len(), Arc::from("local"), class.into()).await;
+                                client.budget.acquire_for(data.len(), crate::budget::local_owner(), class.into()).await;
                                 if socket.send(&data).await? != data.len() {
                                     return Err(Reject::TooLarge.into());
                                 }

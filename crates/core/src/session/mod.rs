@@ -439,7 +439,7 @@ pub(crate) fn negotiate(frame: &Frame, stream: &Stream) -> Result<(Target, Negot
             tx_grant: if kind == Kind::Tcp { window as u64 } else { 0 },
             rx_grant: if kind == Kind::Tcp { window as u64 } else { 0 },
             max_record,
-            budget_owner: Arc::from("local"),
+            budget_owner: crate::budget::local_owner(),
         },
     ))
 }
@@ -580,7 +580,7 @@ pub(crate) fn read_ok(f: &Frame, p: Protocol, options: &Options) -> Result<Negot
         tx_grant,
         rx_grant,
         max_record: lim[0].u()? as usize,
-        budget_owner: Arc::from("local"),
+        budget_owner: crate::budget::local_owner(),
     })
 }
 pub(crate) fn reason(error: &Error) -> passgo_protocol::Error {

@@ -34,6 +34,21 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.ok(walk(gatewayPage,n=>n.textContent==='入口与客户端'),'gateway fields are grouped into a clear section');
   assert.ok(walk(gatewayPage,n=>n.textContent.includes('不计核心上行预算或流量统计')),'kernel bypass must explain its accounting boundary');
   assert.equal(styleLinks.length,1);assert.equal(styleLinks[0].href,'/luci-static/resources/passgo.css');
+  global.window={confirm:()=>true};
+  const base='a'.repeat(64),receipt='b'.repeat(64),foreign='c'.repeat(64);
+  let stored=base,saves=0,hold,postPreview;
+  const gatewayRpc={...pg,call:async(name,args)=>{
+    assert.notEqual(name,'gateway','never rebase existing controls on an independently fetched revision');
+    if(args.at(-1)!==stored)throw Error('GATEWAY_CONFLICT');
+    if(name==='preview_gateway'){if(hold)await hold;return {revision:stored,preview:'candidate from planner'};}
+    assert.equal(name,'save_gateway');saves++;stored=foreign;return {revision:receipt,code:'SAVED'};
+  }};
+  const gatewayEditor=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,ui,gatewayRpc,E);
+  gatewayEditor.render({values:{main:{}},revision:base});
+  hold=new Promise(r=>postPreview=r);const outstanding=gatewayEditor.save(false);
+  gatewayEditor.fields.dns.value='preserve';postPreview();await assert.rejects(outstanding,/草稿已改变/);hold=null;
+  assert.equal(saves,0);await gatewayEditor.save(false);assert.equal(gatewayEditor.revision,receipt);
+  await assert.rejects(gatewayEditor.save(false),/其他编辑者/);assert.equal(saves,1);assert.equal(gatewayEditor.fields.dns.value,'preserve');
   const pageStyles=fs.readFileSync('platforms/openwrt/resources/passgo.css','utf8');
   assert.ok(pageStyles.includes('72rem') && pageStyles.includes('max-width: 48rem'),'layout stays bounded and switches to a single column on narrow screens');
   const proxies=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,pg,E);
@@ -57,7 +72,12 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.ok(running);
   failStatus=true;await poll.tick();assert.equal(running.textContent,'状态未知');
   assert.equal(walk(overviewPage,n=>n.tagName==='TD' && n.textContent==='运行中'),undefined);
+  const cell=(page,label)=>walk(page,n=>n.tagName==='TR' && n.children[0]?.textContent===label).children[1].textContent;
+  for(const label of ['待确认时间','活动连接','应用上传 / 下载','订阅更新'])assert.equal(cell(overviewPage,label),'状态未知',label);
+  assert.equal(cell(overviewPage,'核心配置 / 凭据'),'状态未知 / 状态未知');
   failStatus=false;await poll.tick();assert.equal(running.textContent,'运行中','retain cell identity after recovery');
+  const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
+  assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'应用上传 / 下载'),'0 / 0 B');assert.equal(cell(known,'活动连接'),'0');
   assert.ok(walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点'));
   const unavailable=walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点');
   assert.equal(unavailable.disabled,true,'unconfigured measurement must stay disabled');
@@ -66,20 +86,24 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(calls.length,beforeMeasurement,'unavailable measurement must not send RPC');
   assert.equal(unavailable.disabled,true,'completion must preserve capability gating');
   const profileText='listen:\n  - 127.0.0.1:1080\n';
-  const profilesPg={...pg,profile:async action=>{assert.equal(action.type,'export');return {explanation:{text:profileText}};},call:async name=>name==='profile'?{text:'listen=["127.0.0.1:1080"]'}:{core:current}};
+  let exports=0,finishRead,delayRead=false;
+  const profilesPg={...pg,profile:async(action,transfer)=>{assert.equal(action.type,'export');exports++;transfer.progress(4,8);if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},call:async name=>name==='profile'?{text:'listen=["127.0.0.1:1080"]',revision:base}:{core:current}};
   const profiles=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,profilesPg,E);
-  const loaded=await profiles.load();assert.equal(loaded.format,'yaml');assert.equal(loaded.text,profileText);
+  const loaded=await profiles.load();assert.equal(exports,0);
   const profilePage=profiles.render(loaded);
   const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='PassGo YAML 或 TOML 配置');
-  assert.equal(codeEditor.value,profileText,'existing configuration is presented as core-generated YAML by default');
+  function click(page,label){const btn=walk(page,n=>n.tagName==='BUTTON' && n.textContent===label);return btn.attrs.click({currentTarget:btn});}
+  assert.equal(exports,0,'page render must not fetch even the first config chunk');
+  await click(profilePage,'读取已保存的 YAML');assert.equal(codeEditor.value,profileText);assert.equal(exports,1);
+  delayRead=true;let late=click(profilePage,'读取已保存的 YAML');await Promise.resolve();await click(profilePage,'取消读取');
+  codeEditor.value='my draft';finishRead();await late;assert.equal(codeEditor.value,'my draft');
+  late=click(profilePage,'读取已保存的 YAML');await Promise.resolve();codeEditor.value='edited while reading';codeEditor.attrs.input();finishRead();await late;assert.equal(codeEditor.value,'edited while reading');
+  delayRead=false;
   const profileUpload=walk(profilePage,n=>n.tagName==='INPUT' && n.attrs.type==='file');
   await profileUpload.attrs.change({target:{files:[{size:12,name:'compat.toml',text:async()=> 'listen=["127.0.0.1:1080"]'}]}});
   assert.equal(codeEditor.value,'listen=["127.0.0.1:1080"]');
   assert.ok(walk(profilePage,n=>n.textContent.includes('已载入 TOML 文件')),'TOML upload remains supported and clearly identified');
-  const rawProfilesPg={...profilesPg,profile:async()=>{throw new Error('PROFILE_NOT_FOUND');},call:async name=>name==='profile'?{text:''}:{core:current}};
-  const rawProfiles=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,rawProfilesPg,E);
-  const rawLoaded=await rawProfiles.load();assert.equal(rawLoaded.format,'raw');
-  assert.ok(walk(rawProfiles.render(rawLoaded),n=>n.textContent.includes('尚未读取到配置文件')),'empty first-run state explains how to import configuration');
+  await click(profilePage,'读取原文（修复）');assert.equal(codeEditor.value,'listen=["127.0.0.1:1080"]');
   assert.equal(pg.selection('node:PINNED;path:UDP_SEQUENCE_COVERAGE'),'节点 手动固定；协议 UDP 序列覆盖率');
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"test_node":{"node":"","protocol":"","instance":"","generation":""}'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));
@@ -111,12 +135,15 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   let wrong=false;
   const transport={declare:()=>async(input)=>{
     const a=JSON.parse(input).action;transferCalls.push(a.type);
-    if(a.type==='export_chunk')return {version:1,explanation:{revision:'same',sha256:require('node:crypto').createHash('sha256').update('abcd').digest('hex'),offset:a.offset,next:a.offset+2,total:4,text:a.offset===0?'ab':'cd'}};
+    if(a.type==='export_chunk')return {version:1,explanation:{revision:base,sha256:require('node:crypto').createHash('sha256').update('abcd').digest('hex'),offset:a.offset,next:a.offset+2,total:4,text:a.offset===0?'ab':'cd'}};
     return {version:1,profile:{revision:wrong && a.type==='inspect_page'?'changed':'same',offset:a.offset||0,total:2,fields:[{key:a.offset?'b':'a'}],nodes:[]}};
   }};
   const transfer=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(transport,ui,{extend:x=>x},E);
   assert.equal((await transfer.profile({type:'inspect'})).profile.fields.length,2);
   assert.equal((await transfer.profile({type:'export'})).explanation.text,'abcd');
+  const abort=new AbortController(),beforeChunks=transferCalls.length;
+  await assert.rejects(transfer.profile({type:'export'},{signal:abort.signal,progress(){abort.abort();}}),/取消/);
+  assert.equal(transferCalls.length-beforeChunks,1,'no more chunk RPCs after cancellation');
   wrong=true;await assert.rejects(transfer.profile({type:'save'}),/保存已确认/);
   assert.equal(transferCalls.filter(t=>t==='save').length,1);
   let received='',uploadCalls=0;

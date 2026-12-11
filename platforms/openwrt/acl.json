@@ -23,6 +23,7 @@
           "validate",
           "confirm",
           "save_gateway",
+          "preview_gateway",
           "preview_profile",
           "save_profile",
           "profile_editor",

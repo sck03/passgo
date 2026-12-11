@@ -12,7 +12,11 @@ for name in filter(None, paths):
         continue
     if path.name == 'CMakeLists.txt' or path.name.startswith('requirements') and path.suffix == '.txt':
         continue
-    if (path.suffix.lower() in documents | {'.txt'} or path.name.lower().startswith('readme')
+    suffix = path.suffix.lower()
+    if (suffix in documents | {'.txt', '.mmdb', '.db', '.sqlite', '.sqlite3', '.pcap', '.pcapng'}
+            or suffix.startswith(('.db-', '.sqlite-', '.sqlite3-'))
+            or lower.startswith(('target/', 'dist/', 'template/', '_manual-delete-build-tools-'))
+            or path.name.lower().startswith('readme')
             or any(part.lower() in {'docs', 'doc', 'reports', 'screenshots', '.local'} for part in path.parts)):
         rejected.append(name)
 if rejected:

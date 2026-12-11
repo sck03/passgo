@@ -1,5 +1,6 @@
 //! OpenWrt's capture policy is separate from core outbound policy. Pure, bounded planning.
 use ipnet::IpNet;
+use passgo_core::dns::FakeIp;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::Read, net::IpAddr, path::Path};
 
@@ -57,7 +58,7 @@ fn list(data: &Value, key: &str) -> crate::Result<Vec<String>> {
         .into_iter()
         .collect())
 }
-fn device(name: &str) -> bool {
+pub(crate) fn device(name: &str) -> bool {
     !name.is_empty()
         && ![".", ".."].contains(&name)
         && name.len() <= 15
@@ -65,18 +66,26 @@ fn device(name: &str) -> bool {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
-fn addresses(values: &[String]) -> crate::Result<(Vec<String>, Vec<String>)> {
-    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+fn addresses(
+    values: impl IntoIterator<Item = impl AsRef<str>>,
+) -> crate::Result<(Vec<String>, Vec<String>)> {
+    let mut networks = Vec::new();
     for value in values {
-        let network: IpNet = value
+        let s = value.as_ref();
+        let network: IpNet = s
             .parse()
-            .or_else(|_| value.parse::<IpAddr>().map(IpNet::from))?;
+            .or_else(|_| s.parse::<IpAddr>().map(IpNet::from))?;
+        networks.push(network.trunc());
+    }
+    let (mut v4, mut v6) = (Vec::new(), Vec::new());
+    // nft interval sets must not contain overlapping prefixes of the same family.
+    for network in IpNet::aggregate(&networks) {
         let target = if network.addr().is_ipv4() {
             &mut v4
         } else {
             &mut v6
         };
-        target.push(network.trunc().to_string());
+        target.push(network.to_string());
     }
     Ok((v4, v6))
 }
@@ -100,7 +109,7 @@ fn rule(field: &str, entries: &[String], action: &str) -> String {
     }
 }
 
-fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> {
+pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> {
     if owner.len() != 39
         || !owner.starts_with("passgo-")
         || !owner[7..].bytes().all(|b| b.is_ascii_hexdigit())
@@ -140,24 +149,47 @@ fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> 
     if !dns4.is_ipv4() || !dns6.is_ipv6() {
         return Err("invalid DNS peer families".into());
     }
-    let (include4, include6) = addresses(&list(main, "include_ip")?)?;
+    let (include4, include6) = addresses(list(main, "include_ip")?)?;
     let include_mac = macs(&list(main, "include_mac")?)?;
-    let (exclude4, exclude6) = addresses(&list(main, "exclude_ip")?)?;
+    let (exclude4, exclude6) = addresses(list(main, "exclude_ip")?)?;
     let exclude_mac = macs(&list(main, "exclude_mac")?)?;
     if mode == "include" && include4.is_empty() && include6.is_empty() && include_mac.is_empty() {
         return Err("selected-client mode requires at least one IP/CIDR or MAC".into());
     }
-    let (extra4, extra6) = addresses(&list(main, "bypass_destination")?)?;
-    let bypass4: Vec<_> = BYPASS4
-        .iter()
-        .map(|s| s.to_string())
-        .chain(extra4)
-        .collect();
-    let bypass6: Vec<_> = BYPASS6
-        .iter()
-        .map(|s| s.to_string())
-        .chain(extra6)
-        .collect();
+    let extra = list(main, "bypass_destination")?;
+    let (bypass4, bypass6) = addresses(
+        BYPASS4
+            .iter()
+            .chain(BYPASS6)
+            .copied()
+            .chain(extra.iter().map(String::as_str)),
+    )?;
+    let selected_sources = if mode == "all" {
+        "全部（排除项仍优先）".to_owned()
+    } else {
+        examples(&[&include4, &include6, &include_mac])
+    };
+    let families = match ipv6 {
+        "bypass" => "IPv6 整族绕过，包括 DNS 和 FakeIP",
+        "block" => "IPv6 接管 DNS 后阻断公网，保留管理与显式例外",
+        _ => "IPv4 与 IPv6 均接管",
+    };
+    let dns_policy = if dns == "hijack" {
+        "先接管所选地址族的 TCP/UDP 53"
+    } else {
+        "保留客户端 DNS，不劫持 53"
+    };
+    let on_failure = if failure == "block" {
+        "故障时阻断已选流量；管理地址与静态例外仍保留"
+    } else {
+        "故障时恢复原网络路径"
+    };
+    let preview = format!(
+        "入口：{}\n设备：{selected_sources}\n优先排除：{}\n地址族：{families}；{dns_policy}。\n内核直连目的例外：{}。接管范围内，本机与 FakeIP 先处理；仅内核例外不进入 TUN，不计核心流量、流名额或上行预算。\n{on_failure}。此为候选计划，不是实际接管状态。",
+        interfaces.join(", "),
+        examples(&[&exclude4, &exclude6, &exclude_mac]),
+        examples(&[&extra])
+    );
     let interfaces_nft = interfaces
         .iter()
         .map(|s| format!("\"{s}\""))
@@ -193,14 +225,14 @@ fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> 
             s += &format!("        meta l4proto {{ tcp, udp }} th dport 53 {dns_action}\n");
         }
         s += "        fib daddr type local return\n";
-        // FakeIP v6 is a ULA, but it must reach the core before the ordinary
-        // private-network bypass. Otherwise AAAA answers silently escape TUN.
-        let fake6 = if blocked || ipv6 == "block" {
-            "drop".to_owned()
-        } else {
-            format!("{mark} return")
-        };
-        s += &format!("        ip6 daddr fd00:7061:7373::/96 {fake6}\n");
+        // Synthetic destinations (even unmapped IDs) must never use a static
+        // direct exception. The explicit whole-family IPv6 bypass stays first.
+        let fake6 = if ipv6 == "block" { "drop" } else { &dns_action };
+        s += &format!(
+            "        ip daddr {} {dns_action}\n        ip6 daddr {} {fake6}\n",
+            FakeIp::IPV4_POOL,
+            FakeIp::IPV6_POOL
+        );
         s += &rule("ip daddr", &bypass4, "return");
         s += &rule("ip6 daddr", &bypass6, "return");
         if ipv6 == "block" {
@@ -233,8 +265,27 @@ fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> 
         s + "}\n"
     };
     Ok(
-        json!({"version":1,"owner":owner,"tun":tun,"interfaces":interfaces,"scope":mode,"dns":dns,"ipv6":ipv6,"failure":failure,"nft":render(false),"blocked_nft":render(true),"mark":MARK,"mask":MASK,"table":20391,"priority":12010}),
+        json!({"version":1,"owner":owner,"tun":tun,"interfaces":interfaces,"scope":mode,"dns":dns,"ipv6":ipv6,"failure":failure,"preview":preview,"nft":render(false),"blocked_nft":render(true),"mark":MARK,"mask":MASK,"table":20391,"priority":12010}),
     )
+}
+
+fn examples(parts: &[&[String]]) -> String {
+    let total: usize = parts.iter().map(|p| p.len()).sum();
+    if total == 0 {
+        return "无".into();
+    }
+    let sample = parts
+        .iter()
+        .flat_map(|p| p.iter())
+        .take(6)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if total > 6 {
+        format!("{sample} …（共 {total} 项）")
+    } else {
+        sample
+    }
 }
 
 #[cfg(test)]
@@ -317,6 +368,39 @@ mod tests {
             blocked.find("203.0.113.0/24").expect("explicit bypass")
                 < blocked.rfind("        drop\n").expect("fail-closed drop")
         );
+    }
+    #[test]
+    fn both_fakeip_pools_precede_even_overlapping_exceptions_in_active_and_blocked_plans() {
+        let (n, mut s) = input();
+        s["values"]["main"]["bypass_destination"] =
+            json!(["198.18.0.0/16", "fd00:7061:7373::/96", "203.0.113.0/24"]);
+        for family_policy in ["capture", "block", "bypass"] {
+            s["values"]["main"]["ipv6"] = json!(family_policy);
+            let p = plan(&n, &s, OWNER).expect("plan");
+            for (key, blocked) in [("nft", false), ("blocked_nft", true)] {
+                let text = p[key].as_str().expect("rules");
+                let position = |needle: &str| text.find(needle).expect(needle);
+                let verdict = |drop| if drop { "drop" } else { "meta mark set" };
+                let v4 = position(&format!(
+                    "ip daddr {} {}",
+                    FakeIp::IPV4_POOL,
+                    verdict(blocked)
+                ));
+                let v6 = position(&format!(
+                    "ip6 daddr {} {}",
+                    FakeIp::IPV6_POOL,
+                    verdict(blocked || family_policy == "block")
+                ));
+                assert!(position("th dport 53") < position("fib daddr type local return"));
+                assert!(
+                    position("fib daddr type local return") < v4 && v4 < position("198.18.0.0/16")
+                );
+                assert!(v6 < position("fc00::/7") && v4 < position("203.0.113.0/24"));
+                if family_policy == "bypass" {
+                    assert!(position("meta nfproto ipv6 return") < v6);
+                }
+            }
+        }
     }
     #[test]
     fn rejects_injection_oversized_lists_empty_selection_and_invalid_families() {

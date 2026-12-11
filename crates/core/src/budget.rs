@@ -18,6 +18,12 @@ const QUANTUM: usize = 1024;
 const MAX_WAITERS: usize = 256;
 const WEIGHTS: [usize; 4] = [1, 2, 4, 4];
 
+/// A local payer is shared, not allocated for every payload or control record.
+pub(crate) fn local_owner() -> Arc<str> {
+    static OWNER: std::sync::LazyLock<Arc<str>> = std::sync::LazyLock::new(|| Arc::from("local"));
+    Arc::clone(&OWNER)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) enum Traffic {
     Bulk,
@@ -238,8 +244,7 @@ impl Budget {
         })
     }
     pub async fn acquire(&self, n: usize) {
-        self.acquire_for(n, Arc::from("local"), Traffic::Normal)
-            .await;
+        self.acquire_for(n, local_owner(), Traffic::Normal).await;
     }
     pub(crate) async fn acquire_for(&self, n: usize, owner: Arc<str>, class: Traffic) {
         if n == 0 {

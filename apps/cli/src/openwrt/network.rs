@@ -1,5 +1,6 @@
 //! Bounded, read-only host checks. Failure is handled by the independent supervisor.
 use super::super::Result;
+use crate::router::device;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -16,15 +17,6 @@ pub(super) struct Network {
     tun: String,
     capture_digest: String,
     links: BTreeMap<String, u32>,
-}
-fn device(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 15
-        && name != "."
-        && name != ".."
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
 }
 fn links(text: &str) -> Result<BTreeMap<String, u32>> {
     let mut links = BTreeMap::new();
@@ -114,7 +106,7 @@ impl Network {
             let routes = command("ip", &[family, "route", "show", "table", "20391"])
                 .await
                 .map_err(|_| "TUN_ROUTE_MISSING")?;
-            if !only_owned_default_route(&routes, &self.tun) {
+            if !only_owned_default_route(&routes, &self.tun, family == "-6") {
                 return Err("TUN_ROUTE_MISSING".into());
             }
         }
@@ -195,7 +187,7 @@ fn without_handle(line: &str) -> Option<&str> {
         None => Some(line),
     }
 }
-fn only_owned_default_route(text: &str, tun: &str) -> bool {
+fn only_owned_default_route(text: &str, tun: &str, ipv6: bool) -> bool {
     let mut routes = text.lines().map(str::trim).filter(|line| !line.is_empty());
     let Some(route) = routes.next() else {
         return false;
@@ -203,14 +195,26 @@ fn only_owned_default_route(text: &str, tun: &str) -> bool {
     if routes.next().is_some() {
         return false;
     }
-    let fields: Vec<_> = route.split_whitespace().collect();
-    fields.len() >= 5
-        && fields[0] == "default"
-        && fields[1] == "dev"
-        && fields[2] == tun
-        && fields[3] == "proto"
-        && fields[4] == "242"
-        && (fields.len() == 5 || fields[5..] == ["scope", "link"])
+    let mut fields = route.split_whitespace();
+    if fields.next() != Some("default") {
+        return false;
+    }
+    let mut seen = 0u8;
+    while let Some(key) = fields.next() {
+        let bit = match (key, fields.next()) {
+            ("dev", Some(name)) if name == tun => 1,
+            ("proto", Some("242")) => 2,
+            ("scope", Some("link")) => 4,
+            ("metric", Some("1024")) if ipv6 => 8,
+            ("pref", Some("medium")) if ipv6 => 16,
+            _ => return false,
+        };
+        if seen & bit != 0 {
+            return false;
+        }
+        seen |= bit;
+    }
+    seen & 3 == 3
 }
 fn exact_policy(text: &str) -> bool {
     text.split_whitespace().collect::<Vec<_>>().join(" ") == POLICY

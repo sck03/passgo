@@ -61,7 +61,7 @@ impl Client {
         session::send_control(
             &query,
             &self.budget,
-            Arc::from("local"),
+            crate::budget::local_owner(),
             &Frame::new(
                 Protocol::Anchor,
                 "STATUS",
@@ -95,7 +95,7 @@ impl Client {
         session::send_control(
             &stream,
             &self.budget,
-            Arc::from("local"),
+            crate::budget::local_owner(),
             &Frame::new(
                 Protocol::Anchor,
                 "ATTACH",

@@ -125,7 +125,7 @@ impl TcpTunnel {
                             loop {
                                 let n = read.read(&mut buffer).await?;
                                 if n == 0 { break; }
-                                client.budget.acquire_for(n, Arc::from("local"), class.into()).await;
+                                client.budget.acquire_for(n, crate::budget::local_owner(), class.into()).await;
                                 let started = std::time::Instant::now();
                                 remote_write.write_all(&buffer[..n]).await?;
                                 client.budget.observe_transport(started.elapsed());

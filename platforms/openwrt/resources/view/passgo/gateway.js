@@ -49,10 +49,29 @@ return view.extend({
             pg.section('故障恢复','选择核心意外退出时的安全策略；更改需在运行概览中继续确认。',recovery)
         ]);
     },
-    save:function(apply){
-        var self=this, main={}, fields=this.fields;
-        Object.keys(fields).forEach(function(key){var c=fields[key];main[key]=c.tagName==='TEXTAREA'?c.value.split(/\s+/).filter(Boolean):c.value;});
-        return pg.call('save_gateway',[JSON.stringify({values:{main:main}}),String(apply),this.revision],['text','apply','revision']).then(function(){ui.addNotification(null,E('p',{},apply?'配置校验通过并已提交启动请求。请在运行概览检查实际状态，并在 90 秒内确认。':'网关配置已保存；运行中的接管设置保持到下次应用。'));return pg.call('gateway').then(function(next){self.revision=next.revision;});});
+    save:async function(apply){
+        if(this.saving) return;
+        var fields=this.fields, revision=this.revision;
+        function draft(){
+            var main={};
+            Object.keys(fields).forEach(function(key){var c=fields[key];main[key]=c.tagName==='TEXTAREA'?c.value.split(/\s+/).filter(Boolean):c.value;});
+            return JSON.stringify({values:{main:main}});
+        }
+        var text=draft();
+        this.saving=true;
+        try {
+            var plan=await pg.call('preview_gateway',[text,revision],['text','revision']);
+            if(plan.revision!==revision || typeof plan.preview!=='string' || !plan.preview) throw new Error('未取得候选网关计划，未提交。');
+            if(this.fields!==fields || this.revision!==revision || draft()!==text) throw new Error('草稿已改变，请重新预览；未提交。');
+            if(!window.confirm(plan.preview+'\n\n'+(apply?'保存并请求启动？启动后仍须确认接管。':'只保存配置，不改变当前接管？'))) return;
+            var result=await pg.call('save_gateway',[text,String(apply),revision],['text','apply','revision']);
+            if(!/^[a-f0-9]{64}$/.test(result.revision || '')) throw new Error('未取得本次保存的版本，请重新读取核对，不要重复提交。');
+            if(this.fields===fields && this.revision===revision) this.revision=result.revision;
+            pg.notice(result.code==='SAVED_RESTART_FAILED'?'配置文件已保存，但启动请求失败；请核对网关状态。':apply?'文件已保存并已请求启动。请在运行概览检查实际状态，并在 90 秒内确认。':'网关文件已保存；运行中的接管设置保持到下次应用。');
+        } catch(e) {
+            if(e.message==='GATEWAY_CONFLICT') throw new Error('网关配置已被其他编辑者更改；草稿保留，请核对后重新载入，未覆盖新版本。');
+            throw e;
+        } finally { this.saving=false; }
     },
     handleSave:function(){return this.save(false);},handleSaveApply:function(){return this.save(true);},handleReset:null
 });

@@ -62,11 +62,13 @@ fn recreated_interfaces_and_changed_owners_require_independent_recovery() {
 fn missing_routes_duplicate_policies_and_firewall_reload_are_detected() {
     assert!(only_owned_default_route(
         "default dev pgtest proto 242 scope link\n",
-        "pgtest"
+        "pgtest",
+        false
     ));
     assert!(only_owned_default_route(
         "default dev pgtest proto 242",
-        "pgtest"
+        "pgtest",
+        true
     ));
     for route in [
         "",
@@ -79,7 +81,35 @@ fn missing_routes_duplicate_policies_and_firewall_reload_are_detected() {
         "default dev pgtest proto 242 scope link\n192.0.2.0/24 dev pgtest proto 99",
         "default dev pgtest proto 242 scope link\nunreachable default proto 99",
     ] {
-        assert!(!only_owned_default_route(route, "pgtest"), "{route}");
+        for v6 in [false, true] {
+            assert!(!only_owned_default_route(route, "pgtest", v6), "{route}");
+        }
+    }
+    let base = "default dev pgtest proto 242";
+    for extra in [
+        "metric 1024 pref medium",
+        "pref medium metric 1024",
+        "metric 1024",
+    ] {
+        let text = format!("{base} {extra}");
+        assert!(only_owned_default_route(&text, "pgtest", true));
+        assert!(!only_owned_default_route(&text, "pgtest", false));
+    }
+    for extra in [
+        "metric 1025",
+        "pref high",
+        "pref medium pref medium",
+        "metric",
+        "via ::1",
+        "linkdown",
+        "metric 1024\nother",
+        "dev pgtest",
+    ] {
+        assert!(!only_owned_default_route(
+            &format!("{base} {extra}"),
+            "pgtest",
+            true
+        ));
     }
     assert!(exact_policy(&format!("  {POLICY}\n")));
     for policy in [
@@ -181,4 +211,67 @@ async fn read_only_helpers_have_output_and_execution_limits() {
             .await
             .is_err()
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "explicit CI fixture: requires sudo, unshare, iproute2 and nft"]
+fn linux_kernel_checks_gateway_plan_in_fresh_netns() {
+    use serde_json::json;
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let plan = crate::router::plan(
+        &json!({"name":"pgtest", "control":"/var/run/passgo/control.sock", "dns4":"198.19.255.2", "dns6":"fd00::2"}),
+        &json!({"values":{"main":{"interfaces":["pg-lan"],"scope":"all","failure":"block","bypass_destination":["198.18.0.0/16","fd00:7061:7373::/96","203.0.113.0/24"]}}}),
+        "passgo-00000000000000000000000000000001",
+    ).unwrap();
+    // No host interface, policy, nft table, default route, or persistent namespace.
+    // A failed unshare must never fall back to executing in the parent namespace.
+    for key in ["nft", "blocked_nft"] {
+        let mut child = Command::new("sudo")
+            .args([
+                "-n",
+                "timeout",
+                "15",
+                "unshare",
+                "--net",
+                "--",
+                "sh",
+                "-ec",
+                r#"
+            ip link add pgtest type dummy
+            ip link set pgtest up
+            nft -f -
+            for family in 4 6; do
+                ip -"$family" route add table 20391 default dev pgtest proto 242
+                ip -"$family" route show table 20391
+            done
+        "#,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(plan[key].as_str().unwrap().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "{key}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        let routes: Vec<_> = text.lines().collect();
+        assert_eq!(routes.len(), 2, "{text}");
+        for (route, v6) in routes.into_iter().zip([false, true]) {
+            assert!(only_owned_default_route(route, "pgtest", v6), "{route}");
+        }
+    }
 }

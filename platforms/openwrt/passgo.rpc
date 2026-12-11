@@ -7,6 +7,7 @@ CORE=/usr/bin/passgo
 ENDPOINT=/var/run/passgo/control.sock
 STATE=/var/run/passgo-owned
 reply() { json_init; json_add_boolean ok "$1"; json_add_string code "${2:-}"; json_dump; }
+file_revision() { local sum; sum=$(sha256sum "$1") || return 1; printf '%s\n' "${sum%% *}"; }
 control() { "$CORE" control --endpoint "$ENDPOINT" "$@" 2>/dev/null; }
 precondition() {
     json_get_var expected_instance instance; json_get_var expected_generation generation
@@ -23,7 +24,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"diagnostics":{},"gateway":{},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
@@ -34,17 +35,17 @@ call)
         json_add_boolean core_available "$([ -x "$CORE" ] && echo 1 || echo 0)"
         json_add_boolean tun_available "$([ -c /dev/net/tun ] && echo 1 || echo 0)"
         json_add_boolean fw4_ready "$(nft list chain inet fw4 forward >/dev/null 2>&1 && echo 1 || echo 0)"
-        owned_rules=0; capture_owned=0
-        tag=$(cat "$STATE/owner" 2>/dev/null || true)
-        if [ "${#tag}" = 39 ] && printf '%s' "$tag" | grep -Eq '^passgo-[0-9a-f]{32}$'; then
-            owned_rules=$(nft list chain inet fw4 forward 2>/dev/null | grep -Fc "comment \"$tag\"" || true)
-            capture_owned=$(nft list table inet passgo_capture 2>/dev/null | grep -Fq "comment \"$tag\"" && echo 1 || echo 0)
-        fi
-        json_add_int owned_forward_rules "$owned_rules"
-        json_add_boolean capture_owned "$capture_owned"
-        json_add_boolean policy_rules_intact "$(/usr/libexec/passgo-supervisor rules-intact >/dev/null 2>&1 && echo 1 || echo 0)"
-        json_add_string phase "$(cat "$STATE/phase" 2>/dev/null || echo stopped)"
-        json_add_boolean rollback_pending "$([ -f "$STATE/deadline" ] && [ ! -f "$STATE/confirmed" ] && echo 1 || echo 0)"
+        phase=$(cat "$STATE/phase" 2>/dev/null || true)
+        case "$phase" in
+            active) verification=unverified
+                if "$CORE" openwrt verify >/dev/null 2>&1; then
+                    verification=verified; json_add_int owned_forward_rules 2
+                    json_add_boolean capture_owned 1; json_add_boolean policy_rules_intact 1
+                fi ;;
+            starting|blocked|stopped) verification=not_active ;;
+            *) phase=unknown; verification=unknown ;;
+        esac
+        json_add_string phase "$phase"; json_add_string network_verification "$verification"
         json_add_boolean journal_present "$([ -d "$STATE" ] && echo 1 || echo 0)"
         reason=$(cat "$STATE/last_failure" 2>/dev/null || true)
         case "$reason" in INTERFACE_CHANGED|FW4_RULES_CHANGED|CAPTURE_OWNERSHIP_CHANGED|TUN_ROUTE_MISSING|POLICY_RULE_CHANGED|OWNERSHIP_CHECK_TIMEOUT) ;; *) reason=NONE ;; esac
@@ -52,31 +53,44 @@ call)
         json_add_string capture_scope '仅接管选定接口及设备；不替换现有 SQM，不据配置推断双栈接管成功'
         json_dump ;;
     gateway)
-        revision=$(sha256sum /etc/config/passgo | cut -d ' ' -f1)
+        revision=$(file_revision /etc/config/passgo)
         value=$(ubus call uci get '{"config":"passgo"}')
-        [ "$revision" = "$(sha256sum /etc/config/passgo | cut -d ' ' -f1)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
+        [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
         json_load "$value"; json_add_string revision "$revision"; json_dump ;;
     profile)
-        value=$(head -c 65537 /etc/passgo/client.toml 2>/dev/null || true)
-        [ "${#value}" -le 65536 ] || exit 1
-        json_init; json_add_string text "$value"; json_dump ;;
+        path=/etc/passgo/client.toml
+        [ -f "$path" ] && [ ! -L "$path" ] || { reply 0 PROFILE_NOT_FOUND; exit 0; }
+        exec 8>/var/run/passgo-profile-read.lock
+        flock -n 8 || { reply 0 BUSY; exit 0; }
+        snap=$(mktemp /var/run/passgo-read.XXXXXX); trap 'rm -f "$snap"' EXIT
+        head -c 65537 "$path" > "$snap"
+        [ "$(wc -c < "$snap")" -le 65536 ] || { reply 0 PROFILE_RAW_LIMIT; exit 0; }
+        revision=$(file_revision "$snap"); value=$(cat "$snap"; printf .); value=${value%.}
+        json_init; json_add_string text "$value"; json_add_string revision "$revision"; json_dump ;;
     *)
         # A slow measurement must not block stop or configuration confirmation.
         if [ "$2" = test_node ]; then
             exec 8>/var/run/passgo-measurement.lock
+        elif [ "$2" = preview_gateway ]; then
+            exec 8>/var/run/passgo-gateway-preview.lock
         else
             exec 8>/var/run/passgo-rpc.lock
         fi
         flock -n 8 || { reply 0 BUSY; exit 0; }
         case "$2" in
-        save_gateway)
-            load_input; json_get_var value text; json_get_var apply apply; json_get_var revision revision
-            [ "$revision" = "$(sha256sum /etc/config/passgo | cut -d ' ' -f1)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
-            case "$apply" in true|false) ;; *) exit 1 ;; esac
+        preview_gateway|save_gateway)
+            load_input; json_get_var value text; json_get_var revision revision
+            [ "${#revision}" = 64 ] && [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
             tmp=$(mktemp -d /var/run/passgo-edit.XXXXXX)
-            trap 'rm -f "$tmp/settings.json" "$tmp/network.json" "$tmp/passgo" "$tmp/.uci/passgo"; rmdir "$tmp/.uci" "$tmp" 2>/dev/null || true' EXIT
+            staged=''
+            trap '[ -z "$staged" ] || rm -f "$staged"; rm -f "$tmp/settings.json" "$tmp/passgo" "$tmp/.uci/passgo"; rmdir "$tmp/.uci" "$tmp" 2>/dev/null || true' EXIT
             printf '%s' "$value" > "$tmp/settings.json"
-            [ ! -f /etc/passgo/environment ] || { set -a; . /etc/passgo/environment; set +a; }
+            if [ "$2" = preview_gateway ]; then
+                summary=$(/usr/libexec/passgo-supervisor preview "$tmp/settings.json" 2>/dev/null) && [ -n "$summary" ] || { reply 0 INVALID_GATEWAY_POLICY; exit 0; }
+                json_init; json_add_boolean ok 1; json_add_string preview "$summary"; json_add_string revision "$revision"; json_dump; exit 0
+            fi
+            json_get_var apply apply
+            case "$apply" in true|false) ;; *) exit 1 ;; esac
             # Validate the candidate's real interfaces and runtime dependencies
             # before replacing the saved settings or stopping a working daemon.
             /usr/libexec/passgo-supervisor validate "$tmp/settings.json" >/dev/null 2>&1 || { reply 0 INVALID_GATEWAY_POLICY; exit 0; }
@@ -97,10 +111,22 @@ call)
             done
             if [ "$apply" = true ]; then uci -c "$tmp" -t "$tmp/.uci" set passgo.main.enabled=1; fi
             uci -c "$tmp" -t "$tmp/.uci" commit passgo
-            [ "$revision" = "$(sha256sum /etc/config/passgo | cut -d ' ' -f1)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
-            cp "$tmp/passgo" /etc/config/passgo.new; mv /etc/config/passgo.new /etc/config/passgo
-            if [ "$apply" = true ]; then /etc/init.d/passgo restart >/dev/null 2>&1; fi
-            reply 1 ;;
+            committed=$(file_revision "$tmp/passgo")
+            # The supervisor can restore the saved UCI file independently of rpcd.
+            # Serialize only publication, never validation or the restart itself.
+            exec 7>/var/run/passgo-confirmation.lock
+            flock -n 7 || { reply 0 BUSY; exit 0; }
+            [ ! -e /etc/passgo/restore.pending ] && [ ! -L /etc/passgo/restore.pending ] || { reply 0 BUSY; exit 0; }
+            staged=$(mktemp /etc/config/passgo.new.XXXXXX)
+            cp "$tmp/passgo" "$staged"
+            [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
+            mv "$staged" /etc/config/passgo; staged=''
+            exec 7>&-
+            code=SAVED
+            if [ "$apply" = true ]; then
+                if /etc/init.d/passgo restart >/dev/null 2>&1; then code=START_REQUESTED; else code=SAVED_RESTART_FAILED; fi
+            fi
+            json_init; json_add_boolean ok 1; json_add_string revision "$committed"; json_add_string code "$code"; json_dump ;;
         validate) /usr/libexec/passgo-supervisor validate >/dev/null 2>&1 && reply 1 || reply 0 INVALID_CONFIGURATION ;;
         start|apply)
             /usr/libexec/passgo-supervisor validate >/dev/null 2>&1 || { reply 0 INVALID_CONFIGURATION; exit 0; }

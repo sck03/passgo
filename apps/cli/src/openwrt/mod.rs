@@ -3,6 +3,7 @@ mod network;
 mod status;
 use clap::Subcommand;
 use std::{path::PathBuf, time::Duration};
+const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 #[derive(Subcommand)]
 pub(super) enum Action {
     /// Compose the existing core snapshot and bounded gateway status in one process.
@@ -11,6 +12,8 @@ pub(super) enum Action {
     Monitor,
     /// Verify the exact owned IPv4/IPv6 policy rules without changing networking.
     Policy,
+    /// Read-only check of the active gateway, using the monitor's exact verifier.
+    Verify,
 }
 pub(super) async fn run(action: Action) -> super::Result<()> {
     let state = PathBuf::from("/var/run/passgo-owned");
@@ -18,6 +21,10 @@ pub(super) async fn run(action: Action) -> super::Result<()> {
     match action {
         Action::Status => status::print(endpoint, &state).await,
         Action::Policy => network::policy().await,
+        Action::Verify => {
+            let network = network::Network::load(&state, "/sys/class/net".as_ref())?;
+            tokio::time::timeout(CHECK_TIMEOUT, network.check()).await?
+        }
         Action::Monitor => {
             let network = network::Network::load(&state, "/sys/class/net".as_ref())?;
             let mut instance = None;
@@ -25,7 +32,7 @@ pub(super) async fn run(action: Action) -> super::Result<()> {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                let result = tokio::time::timeout(Duration::from_secs(3), async {
+                let result = tokio::time::timeout(CHECK_TIMEOUT, async {
                     tokio::try_join!(
                         super::health::check(endpoint, &mut instance),
                         network.check()

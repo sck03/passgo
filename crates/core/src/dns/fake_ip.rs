@@ -205,10 +205,17 @@ impl FakeIp {
         journal.file = Some(file);
         Ok(map)
     }
+    // Also consumed by host capture planners. Keep allocation, reverse lookup
+    // and interception on the same networks, including unallocated synthetic IDs.
+    pub const IPV4_POOL: ipnet::Ipv4Net =
+        ipnet::Ipv4Net::new_assert(Ipv4Addr::new(198, 18, 0, 0), 15);
+    pub const IPV6_POOL: ipnet::Ipv6Net =
+        ipnet::Ipv6Net::new_assert(Ipv6Addr::new(0xfd00, 0x7061, 0x7373, 0, 0, 0, 0, 0), 96);
+
     pub fn reverse(&self, ip: IpAddr) -> Option<String> {
         let id = match ip {
             IpAddr::V4(ip) if Self::synthetic(ip.into()) => {
-                u32::from(ip) - u32::from_be_bytes([198, 18, 0, 0])
+                u32::from(ip) - u32::from(Self::IPV4_POOL.addr())
             }
             IpAddr::V6(ip) if Self::synthetic(ip.into()) => {
                 let s = ip.segments();
@@ -225,28 +232,18 @@ impl FakeIp {
     }
     pub fn synthetic(ip: IpAddr) -> bool {
         match ip {
-            IpAddr::V4(ip) => {
-                let b = ip.octets();
-                b[0] == 198 && (b[1] == 18 || b[1] == 19)
-            }
-            IpAddr::V6(ip) => ip.segments()[..6] == [0xfd00, 0x7061, 0x7373, 0, 0, 0],
+            IpAddr::V4(ip) => Self::IPV4_POOL.contains(&ip),
+            IpAddr::V6(ip) => Self::IPV6_POOL.contains(&ip),
         }
     }
 }
 fn address(id: u32, v6: bool) -> IpAddr {
     if v6 {
-        IpAddr::V6(Ipv6Addr::new(
-            0xfd00,
-            0x7061,
-            0x7373,
-            0,
-            0,
-            0,
-            (id >> 16) as u16,
-            id as u16,
+        IpAddr::V6(Ipv6Addr::from(
+            u128::from(FakeIp::IPV6_POOL.addr()) | u128::from(id),
         ))
     } else {
-        IpAddr::V4(Ipv4Addr::from(u32::from_be_bytes([198, 18, 0, 0]) + id))
+        IpAddr::V4(Ipv4Addr::from(u32::from(FakeIp::IPV4_POOL.addr()) + id))
     }
 }
 

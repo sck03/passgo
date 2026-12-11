@@ -134,7 +134,7 @@ impl Client {
         let packet_limit = offered.bind_path(stream.native_limit())?;
         let open = session::open_frame(p, target, &offered, packet_limit);
         stream.activate_datagrams();
-        session::send_control(&stream, &self.budget, Arc::from("local"), &open).await?;
+        session::send_control(&stream, &self.budget, crate::budget::local_owner(), &open).await?;
         let event = tokio::time::timeout(Duration::from_secs(8), stream.recv_control())
             .await
             .map_err(|_| Reject::Timeout)??;

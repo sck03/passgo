@@ -22,6 +22,30 @@ fn remaining(deadline: &str, boot: &str, uptime: &str) -> Result<u64> {
     }
     Ok(left)
 }
+fn file_state(path: &Path) -> Option<bool> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => Some(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        _ => None,
+    }
+}
+
+fn confirmation(
+    phase: &str,
+    marker: Option<bool>,
+    deadline: impl FnOnce() -> Result<u64>,
+) -> (&'static str, Option<u64>) {
+    match (phase, marker) {
+        ("active", Some(true)) => ("confirmed", Some(0)),
+        ("active", Some(false)) => match deadline() {
+            Ok(0) => ("expired", Some(0)),
+            Ok(left) => ("pending", Some(left)),
+            Err(_) => ("pending_unknown", None),
+        },
+        ("stopped" | "blocked", _) => ("none", Some(0)),
+        _ => ("unknown", None),
+    }
+}
 pub(super) async fn print(endpoint: &str, state: &Path) -> Result<()> {
     let core = tokio::time::timeout(
         Duration::from_secs(3),
@@ -39,28 +63,24 @@ pub(super) async fn print(endpoint: &str, state: &Path) -> Result<()> {
         .and_then(std::result::Result::ok)
         .filter(|r| r.error.is_none())
         .and_then(|r| r.snapshot);
-    let phase = super::read(&state.join("phase"), 32).unwrap_or_else(|_| "stopped".into());
+    let phase = super::read(&state.join("phase"), 32).unwrap_or_default();
     let phase = match phase.trim() {
         "active" => "active",
         "blocked" => "blocked",
         "starting" => "starting",
-        _ => "stopped",
+        "stopped" => "stopped",
+        _ => "unknown",
     };
-    let pending = if phase == "active" && !state.join("confirmed").exists() {
-        let read = || -> Result<u64> {
-            remaining(
-                &super::read(&state.join("deadline"), 128)?,
-                &super::read(Path::new("/proc/sys/kernel/random/boot_id"), 128)?,
-                &super::read(Path::new("/proc/uptime"), 128)?,
-            )
-        };
-        read().unwrap_or(0)
-    } else {
-        0
-    };
+    let (confirmation, pending) = confirmation(phase, file_state(&state.join("confirmed")), || {
+        remaining(
+            &super::read(&state.join("deadline"), 128)?,
+            &super::read(Path::new("/proc/sys/kernel/random/boot_id"), 128)?,
+            &super::read(Path::new("/proc/uptime"), 128)?,
+        )
+    });
     println!(
         "{}",
-        json!({"core":core,"gateway":{"phase":phase,"pending":pending,"configured":Path::new("/etc/passgo/client.toml").is_file(),"credentials":Path::new("/etc/passgo/environment").is_file()}})
+        json!({"core":core,"gateway":{"phase":phase,"confirmation":confirmation,"pending":pending,"configured":file_state(Path::new("/etc/passgo/client.toml")),"credentials":file_state(Path::new("/etc/passgo/environment"))}})
     );
     Ok(())
 }
@@ -68,6 +88,25 @@ pub(super) async fn print(endpoint: &str, state: &Path) -> Result<()> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[test]
+    fn pending_is_not_cleared_by_expiry_or_read_failure() {
+        for (marker, left, expected) in [
+            (Some(false), Some(9), ("pending", Some(9))),
+            (Some(false), Some(0), ("expired", Some(0))),
+            (Some(false), None, ("pending_unknown", None)),
+            (None, None, ("unknown", None)),
+            (Some(true), None, ("confirmed", Some(0))),
+        ] {
+            assert_eq!(
+                confirmation("active", marker, || left.ok_or_else(|| "unreadable".into())),
+                expected
+            );
+        }
+        assert_eq!(
+            confirmation("unknown", Some(false), || unreachable!()),
+            ("unknown", None)
+        );
+    }
     #[test]
     fn deadline_uses_monotonic_time_and_never_accepts_another_boot() {
         assert_eq!(
