@@ -4,8 +4,9 @@ const assert=require('node:assert/strict');
 class Element {
   constructor(tag,attrs={},children=[]) {this.tagName=tag.toUpperCase();this.attrs=attrs;this.children=[];this.textContent='';this.value=attrs.value || '';this.disabled=false;this.checked=attrs.checked!=null;
     (Array.isArray(children)?children:[children]).forEach(child=>{if(child instanceof Element)this.appendChild(child);else if(child!=null)this.textContent+=String(child);});
-    if(tag==='select'){const current=this.children.find(c=>c.attrs.selected!=null);this.value=(current||this.children[0]||{}).value;}}
+    if(tag==='select'){const current=this.children.find(c=>c.attrs.selected!=null);this.value=(current||this.children[0]||{}).value;}if(tag==='textarea')this.value=this.textContent;}
   appendChild(child){child.parent=this;this.children.push(child);return child;}
+  setAttribute(name,value){this.attrs[name]=String(value);this[name]=String(value);}
   removeChild(child){this.children.splice(this.children.indexOf(child),1);}
   remove(){this.parent.removeChild(this);}
   get firstChild(){return this.children[0];}
@@ -17,6 +18,9 @@ let failStatus=false;
 const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});if(method==='status'&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(method==='status'?{core:current}:current);}};
 const ui={addNotification:()=>{}};
 const pg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(rpc,ui,{extend:x=>x},E);
+const styleLinks=[];
+global.L={resource:path=>'/luci-static/resources/'+path};
+global.document={hidden:false,head:{appendChild:link=>styleLinks.push(link)},createElement:tag=>new Element(tag),getElementById:id=>styleLinks.find(link=>link.id===id)};
 for(const key of ['Manual','Fallback','URLTest','Auto','Selector']) {
   const select=pg.select(['manual','fallback','urltest','auto'].map(x=>[x,x]),pg.strategyKey(key));
   assert.equal(select.children.filter(c=>c.attrs.selected!=null).length,1,key);
@@ -26,9 +30,20 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const view={extend:x=>x};const poll={add:fn=>poll.tick=fn};
   const gateway=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,ui,pg,E);
   const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});
+  assert.equal(gatewayPage.attrs.class,'pg-page');
+  assert.ok(walk(gatewayPage,n=>n.textContent==='入口与客户端'),'gateway fields are grouped into a clear section');
   assert.ok(walk(gatewayPage,n=>n.textContent.includes('不计核心上行预算或流量统计')),'kernel bypass must explain its accounting boundary');
+  assert.equal(styleLinks.length,1);assert.equal(styleLinks[0].href,'/luci-static/resources/passgo.css');
+  const pageStyles=fs.readFileSync('platforms/openwrt/resources/passgo.css','utf8');
+  assert.ok(pageStyles.includes('72rem') && pageStyles.includes('max-width: 48rem'),'layout stays bounded and switches to a single column on narrow screens');
   const proxies=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,pg,E);
   const page=proxies.render({core:current});
+  assert.ok(walk(page,n=>n.textContent==='协议与网络'),'proxy controls are grouped by purpose');
+  assert.ok(walk(page,n=>n.textContent==='按顺序回退'),'strategy options use plain-language labels');
+  const nodeStrategy=walk(page,n=>n.tagName==='SELECT' && n.attrs['aria-label']==='节点选择策略');
+  assert.ok(nodeStrategy,'secondary strategy controls have accessible names');
+  const nodeLabel=walk(page,n=>n.tagName==='LABEL' && n.textContent==='默认节点');
+  assert.equal(nodeLabel.attrs.for,walk(page,n=>n.tagName==='SELECT' && n.id===nodeLabel.attrs.for).id,'setting labels are associated with their primary control');
   const apply=walk(page,n=>n.tagName==='BUTTON' && n.textContent==='应用');
   current={...current,generation:2};
   await apply.attrs.click({currentTarget:apply});
@@ -50,6 +65,21 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   await unavailable.attrs.click({currentTarget:unavailable});
   assert.equal(calls.length,beforeMeasurement,'unavailable measurement must not send RPC');
   assert.equal(unavailable.disabled,true,'completion must preserve capability gating');
+  const profileText='listen:\n  - 127.0.0.1:1080\n';
+  const profilesPg={...pg,profile:async action=>{assert.equal(action.type,'export');return {explanation:{text:profileText}};},call:async name=>name==='profile'?{text:'listen=["127.0.0.1:1080"]'}:{core:current}};
+  const profiles=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,profilesPg,E);
+  const loaded=await profiles.load();assert.equal(loaded.format,'yaml');assert.equal(loaded.text,profileText);
+  const profilePage=profiles.render(loaded);
+  const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='PassGo YAML 或 TOML 配置');
+  assert.equal(codeEditor.value,profileText,'existing configuration is presented as core-generated YAML by default');
+  const profileUpload=walk(profilePage,n=>n.tagName==='INPUT' && n.attrs.type==='file');
+  await profileUpload.attrs.change({target:{files:[{size:12,name:'compat.toml',text:async()=> 'listen=["127.0.0.1:1080"]'}]}});
+  assert.equal(codeEditor.value,'listen=["127.0.0.1:1080"]');
+  assert.ok(walk(profilePage,n=>n.textContent.includes('已载入 TOML 文件')),'TOML upload remains supported and clearly identified');
+  const rawProfilesPg={...profilesPg,profile:async()=>{throw new Error('PROFILE_NOT_FOUND');},call:async name=>name==='profile'?{text:''}:{core:current}};
+  const rawProfiles=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,rawProfilesPg,E);
+  const rawLoaded=await rawProfiles.load();assert.equal(rawLoaded.format,'raw');
+  assert.ok(walk(rawProfiles.render(rawLoaded),n=>n.textContent.includes('尚未读取到配置文件')),'empty first-run state explains how to import configuration');
   assert.equal(pg.selection('node:PINNED;path:UDP_SEQUENCE_COVERAGE'),'节点 手动固定；协议 UDP 序列覆盖率');
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"test_node":{"node":"","protocol":"","instance":"","generation":""}'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));

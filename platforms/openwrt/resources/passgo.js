@@ -4,6 +4,7 @@
 'require baseclass';
 var status = rpc.declare({ object: 'passgo', method: 'status', expect: {} });
 var statusRequest;
+var fieldId = 0;
 function method(name, params) { return rpc.declare({ object: 'passgo', method: name, params: params || [], expect: {} }); }
 function profileRequest(action) {
     var deadline=Date.now()+60000;
@@ -72,9 +73,51 @@ async function stageImport(text) {
         throw error;
     }
 }
+function ensureStyles() {
+    if (typeof document === 'undefined' || !document.head || !document.createElement) return;
+    if (document.getElementById && document.getElementById('passgo-ui-styles')) return;
+    var link = document.createElement('link');
+    link.id = 'passgo-ui-styles';
+    link.rel = 'stylesheet';
+    link.href = typeof L !== 'undefined' && L.resource ? L.resource('passgo.css') : '/luci-static/resources/passgo.css';
+    document.head.appendChild(link);
+}
 return baseclass.extend({
     stageImport: stageImport,
     profile: profileRequest,
+    page: function(title, description, sections) {
+        ensureStyles();
+        return E('div', {'class':'pg-page'}, [
+            E('header', {'class':'pg-page-header'}, [E('h2',{},title), description ? E('p',{'class':'pg-page-intro'},description) : '']),
+            E('div', {'class':'pg-page-content'}, sections || [])
+        ]);
+    },
+    section: function(title, description, content) {
+        return E('section', {'class':'pg-section'}, [
+            E('header', {'class':'pg-section-header'}, [E('h3',{},title), description ? E('p',{'class':'pg-section-description'},description) : '']),
+            E('div', {'class':'pg-section-content'}, content || [])
+        ]);
+    },
+    grid: function(items, className) {
+        return E('div', {'class':'pg-grid' + (className ? ' ' + className : '')}, items || []);
+    },
+    field: function(label, control, hint, wide) {
+        if (!control.id) control.id = 'pg-control-' + (++fieldId);
+        return E('div', {'class':'pg-field' + (wide ? ' pg-field-wide' : '')}, [
+            E('label', {'class':'pg-label',for:control.id},label),
+            control,
+            hint ? E('small', {'class':'pg-help'},hint) : ''
+        ]);
+    },
+    setting: function(label, controls, hint) {
+        var items = Array.isArray(controls) ? controls : [controls];
+        var primary = items.find(function(item) { return item && ['SELECT','INPUT','TEXTAREA'].indexOf(item.tagName) >= 0; });
+        if (primary && !primary.id) primary.id = 'pg-control-' + (++fieldId);
+        return E('div', {'class':'pg-setting-row'}, [
+            primary ? E('label', {'class':'pg-setting-label',for:primary.id},label) : E('div', {'class':'pg-setting-label'},label),
+            E('div', {'class':'pg-setting-body'}, [E('div', {'class':'pg-inline-controls'},items), hint ? E('small', {'class':'pg-help'},hint) : ''])
+        ]);
+    },
     status: function() {
         if (!statusRequest) statusRequest = status().then(checked).finally(function() { statusRequest = null; });
         return statusRequest;
