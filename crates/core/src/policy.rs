@@ -114,7 +114,26 @@ impl Policy {
             return Err(Reject::Denied.into());
         }
         if !public(ip) {
-            return if state.config.allow_private.iter().any(|n| n.contains(&ip)) {
+            // Non-public is not synonymous with private. Reserved, multicast,
+            // and unsupported transition addresses are not private exceptions.
+            let local = match ip {
+                IpAddr::V4(v) => {
+                    v.is_private()
+                        || v.is_loopback()
+                        || v.is_link_local()
+                        || matches!(v.octets(), [100, 64..=127, _, _])
+                }
+                IpAddr::V6(v) => {
+                    v.is_loopback() || v.is_unique_local() || v.is_unicast_link_local()
+                }
+            };
+            return if local
+                && state.config.allow_private.iter().any(|n| n.contains(&ip))
+                && !state
+                    .countries
+                    .as_ref()
+                    .is_some_and(|c| c.country(ip) == Country::China)
+            {
                 Ok(())
             } else {
                 Err(Reject::Denied.into())
@@ -226,7 +245,9 @@ pub fn public(ip: IpAddr) -> bool {
                 && a[0] < 224
                 && !(a[0] == 100 && (64..128).contains(&a[1]))
                 && !(a[0] == 198 && (a[1] == 18 || a[1] == 19))
-                && !(a[0] == 192 && a[1] == 0)
+                // IANA IPv4 protocol assignments are a /24, not a /16.
+                // The two globally reachable anycast addresses still need GeoIP.
+                && !matches!(a, [192, 0, 0, 0..=8 | 11..=255] | [192, 88, 99, _])
         }
         IpAddr::V6(v) => {
             let s = v.segments();
@@ -235,6 +256,7 @@ pub fn public(ip: IpAddr) -> bool {
                 && !v.is_multicast()
                 && (s[0] & 0xe000) == 0x2000
                 && !(s[0] == 0x2001 && s[1] == 0xdb8)
+                && !(s[0] == 0x3fff && s[1] < 0x1000)
         }
     }
 }

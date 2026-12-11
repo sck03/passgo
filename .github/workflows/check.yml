@@ -38,6 +38,13 @@ jobs:
       - run: python -B scripts/test_openwrt_confirmation.py
       - run: python -B scripts/test_openwrt_rpc.py
       - run: python -B scripts/test_network_acceptance.py
+      - name: Prepare disposable Linux network tests
+        if: runner.os == 'Linux'
+        run: |
+          if ! command -v nft >/dev/null || ! command -v iperf3 >/dev/null; then
+            sudo apt-get -qq update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends nftables iperf3
+          fi
+      - run: python -B scripts/test_direct_benchmark.py
       - name: Validate workspace cleanup guards
         if: runner.os == 'Windows'
         shell: pwsh
@@ -46,9 +53,7 @@ jobs:
       - run: cargo test --locked --workspace
       - name: Check actual nft plans and route output in a disposable Linux network namespace
         if: runner.os == 'Linux'
-        run: |
-          if ! command -v nft >/dev/null; then sudo apt-get -qq update && sudo apt-get install -y --no-install-recommends nftables; fi
-          cargo test --locked -p passgo --bin passgo linux_kernel_checks_gateway_plan_in_fresh_netns -- --ignored
+        run: cargo test --locked -p passgo --bin passgo linux_kernel_checks_gateway_plan_in_fresh_netns -- --ignored
       - name: Verify vendored packet queue and socket bounds
         run: cargo test --locked --manifest-path vendor/netstack-smoltcp-0.2.5/Cargo.toml --lib
       - name: Record Windows port allocation diagnostics after failure

@@ -91,6 +91,24 @@ async fn saved_settings_survive_restart_and_file_is_exclusively_owned() {
             .is_none()
     );
     assert!(!client.configuration_changed().unwrap());
+    assert_eq!(
+        client
+            .command(Command::VerifySavedConfig)
+            .await
+            .health
+            .unwrap()
+            .saved_file_matches,
+        Some(true)
+    );
+    assert!(
+        client
+            .command(Command::Health)
+            .await
+            .health
+            .unwrap()
+            .saved_file_matches
+            .is_none()
+    );
     let saved = ClientConfig::load(&path).unwrap();
     assert_eq!(saved.family, Family::Ipv6Only);
     assert_eq!(saved.upload_bytes_per_second, 12345);
@@ -108,6 +126,15 @@ async fn disk_conflict_and_write_failure_preserve_live_state_until_explicit_relo
     external.upload_bytes_per_second = 43210;
     std::fs::write(&path, toml::to_string(&external).unwrap()).unwrap();
     assert!(client.configuration_changed().unwrap());
+    assert_eq!(
+        client
+            .command(Command::VerifySavedConfig)
+            .await
+            .health
+            .unwrap()
+            .saved_file_matches,
+        Some(false)
+    );
     let before = client.snapshot();
     let failed = client
         .command(Command::UploadLimit {

@@ -176,6 +176,10 @@
 	overflow-x: auto;
 }
 
+.pg-status-table .table { width: 100%; table-layout: fixed; }
+.pg-status-table .th { width: 32%; }
+.pg-status-table .td, .pg-status-table .th { overflow-wrap: anywhere; white-space: normal; }
+
 .pg-table-wrap > .table {
 	min-width: 38rem;
 	width: 100%;

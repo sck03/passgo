@@ -274,6 +274,23 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn local_payments_share_one_backing_allocation() {
+        // Keep all handles live: an allocator cannot recycle a freed address.
+        // Measures owner storage only, not whole-transfer allocations or speed.
+        let distinct = |owners: Vec<Arc<str>>| {
+            owners
+                .iter()
+                .map(|s| s.as_ptr())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+        };
+        assert_eq!(
+            distinct((0..1024).map(|_| Arc::from("local")).collect()),
+            1024
+        );
+        assert_eq!(distinct((0..1024).map(|_| local_owner()).collect()), 1);
+    }
     fn job(owner: &str, class: Traffic, bytes: usize) -> (Job, oneshot::Receiver<()>) {
         let (done, wait) = oneshot::channel();
         (

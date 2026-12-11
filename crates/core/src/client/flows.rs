@@ -1,16 +1,16 @@
-use super::{BoxIo, Client, Context, FlowGuard};
+use super::{BoxIo, Context, FlowGuard};
 use crate::{
     Error, Result,
     session::{Link, tcp::TcpState},
 };
 use passgo_protocol::{Protocol, wire::Value as V};
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::net::TcpStream;
 
 #[allow(clippy::large_enum_variant)]
 enum TcpInner {
     Proxy { link: Link, context: Context },
-    Direct(TcpStream, Arc<Client>, passgo_protocol::quota::Class),
+    Direct(TcpStream, passgo_protocol::quota::Class),
 }
 pub struct TcpTunnel {
     inner: TcpInner,
@@ -97,12 +97,11 @@ impl TcpTunnel {
     }
     pub(super) fn direct(
         socket: TcpStream,
-        client: Arc<Client>,
         guard: FlowGuard,
         class: passgo_protocol::quota::Class,
     ) -> Self {
         Self {
-            inner: TcpInner::Direct(socket, client, class),
+            inner: TcpInner::Direct(socket, class),
             guard,
         }
     }
@@ -116,7 +115,8 @@ impl TcpTunnel {
             _ = guard.cancel.cancelled() => Err(Error::Cancelled),
             result = async {
                 match inner {
-                    TcpInner::Direct(mut socket, client, class) => {
+                    TcpInner::Direct(mut socket, class) => {
+                        let budget = &guard.client.budget;
                         use tokio::io::{AsyncReadExt, AsyncWriteExt};
                         let (mut read, mut write) = tokio::io::split(&mut io);
                         let (mut remote_read, mut remote_write) = socket.split();
@@ -125,10 +125,10 @@ impl TcpTunnel {
                             loop {
                                 let n = read.read(&mut buffer).await?;
                                 if n == 0 { break; }
-                                client.budget.acquire_for(n, crate::budget::local_owner(), class.into()).await;
+                                budget.acquire_for(n, crate::budget::local_owner(), class.into()).await;
                                 let started = std::time::Instant::now();
                                 remote_write.write_all(&buffer[..n]).await?;
-                                client.budget.observe_transport(started.elapsed());
+                                budget.observe_transport(started.elapsed());
                             }
                             remote_write.shutdown().await
                         };

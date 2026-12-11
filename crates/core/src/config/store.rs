@@ -36,9 +36,10 @@ impl Store {
         hex::encode(*self.digest.lock().expect("configuration digest"))
     }
     pub fn changed(&self) -> Result<bool> {
-        let digest = self.digest.lock().expect("configuration digest");
+        let digest = *self.digest.lock().expect("configuration digest");
         let current: [u8; 32] = Sha256::digest(read_bytes(&self.path)?).into();
-        Ok(current != *digest)
+        // A concurrent save wins; the periodic watcher can retry next tick.
+        Ok(current != digest && digest == *self.digest.lock().expect("configuration digest"))
     }
     pub fn save(&self, config: &ClientConfig, imported: Option<[u8; 32]>) -> Result<()> {
         let mut digest = self.digest.lock().expect("configuration digest");

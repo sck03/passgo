@@ -64,8 +64,8 @@ async fn established_egress_sockets_recheck_policy_before_every_write() {
 impl Countries for Map {
     fn country(&self, ip: IpAddr) -> Country {
         match ip.to_string().as_str() {
-            "8.8.8.8" => Country::Foreign,
-            "1.1.1.1" | "2606:4700:4700::1111" => Country::China,
+            "8.8.8.8" | "192.0.3.1" => Country::Foreign,
+            "1.1.1.1" | "2606:4700:4700::1111" | "10.0.0.2" => Country::China,
             _ => Country::Unknown,
         }
     }
@@ -98,11 +98,46 @@ fn country_unknown_mapped_and_private_fail_closed() {
     assert!(p.check("::ffff:127.0.0.1".parse().unwrap()).is_ok());
     assert!(p.check("127.0.0.2".parse().unwrap()).is_err());
 }
+#[test]
+fn broad_private_exceptions_do_not_replace_numeric_public_authorization() {
+    let policy = Policy::with_countries(
+        EgressConfig {
+            allow_private: vec!["0.0.0.0/0".parse().unwrap(), "::/0".parse().unwrap()],
+            ..Default::default()
+        },
+        Some(Arc::new(Map)),
+    );
+    for ip in [
+        "192.0.3.2",
+        "::ffff:192.0.3.2",
+        "192.0.0.9",
+        "10.0.0.2",
+        "1.1.1.1",
+        "2606:4700:4700::1111",
+        "224.0.0.1",
+        "ff02::1",
+        "64:ff9b::1",
+        "192.0.2.1",
+        "3fff::1",
+    ] {
+        assert!(
+            matches!(
+                policy.check(ip.parse().unwrap()),
+                Err(passgo_core::Error::Protocol(Error::Denied))
+            ),
+            "{ip}"
+        );
+    }
+    for ip in ["192.0.3.1", "::ffff:127.0.0.1", "10.0.0.1", "fd00::1"] {
+        assert!(policy.check(ip.parse().unwrap()).is_ok(), "{ip}");
+    }
+}
 #[tokio::test]
 async fn denied_open_produces_no_target_connection_and_is_terminal() {
     let f = support::Fixture::new(false).await;
     let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = target.local_addr().unwrap();
+    let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
     f.server
         .server
         .policy
@@ -121,10 +156,20 @@ async fn denied_open_produces_no_target_connection_and_is_terminal() {
                 result,
                 Err(passgo_core::Error::Protocol(Error::Denied))
             ));
+            let udp_target = Target::new("127.0.0.1", udp.local_addr().unwrap().port()).unwrap();
+            assert!(matches!(
+                c.open_udp(udp_target, FlowOptions::udp(false)).await,
+                Err(passgo_core::Error::Protocol(Error::Denied))
+            ));
         }
     }
     assert!(
         tokio::time::timeout(Duration::from_millis(50), target.accept())
+            .await
+            .is_err()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), udp.recv(&mut [0; 32]))
             .await
             .is_err()
     );

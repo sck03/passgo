@@ -10,17 +10,28 @@ function confirmation(g) {
 return view.extend({
     load: function() { return pg.status().catch(function(){return {};}); },
     render: function(data) {
-        var content = E('div'), diagnostics=E('div'), cells=[], lastConfirmed='尚未确认';
-        function draw(value) {
+        var content = E('div',{'class':'pg-status-table'}), diagnostics=E('div',{'class':'pg-status-table','aria-live':'polite'}), cells=[], lastConfirmed='尚未确认';
+        var last, identity=null, epoch=0, receipt=null;
+        function stamp(c) {
+            return c && typeof c.instance==='string' && c.instance && Number.isSafeInteger(c.generation) && Number.isSafeInteger(c.network_generation)
+                ? [c.instance,c.generation,c.network_generation,c.running].join(':') : null;
+        }
+        function draw(value, fresh=true) {
             var c=value.core || {}, g=value.gateway || {};
-            if(value.core) lastConfirmed=new Date().toLocaleTimeString();
+            var coreStamp=stamp(c), key=coreStamp && coreStamp+':'+g.phase+':'+g.configured;
+            if(key!==identity){identity=key;epoch++;receipt=null;diagnostics.replaceChildren();}
+            last=value;
+            if(fresh && value.core) lastConfirmed=new Date().toLocaleTimeString();
+            var fileMatch=receipt ? flag(receipt.matches,'与保存文件一致','与保存文件不一致')+'（'+receipt.time+' 核对）':'与保存文件是否一致：未核对';
             var rows=[
-                ['核心状态', flag(c.running,'运行中','已停止')], ['网关接管', g.phase && g.phase!=='unknown' ? g.phase : '状态未知'],
+                ['核心状态', flag(c.running,'运行中','已停止')], ['监督器阶段', g.phase && g.phase!=='unknown' ? g.phase : '状态未知'],
                 ['最近读取核心快照', lastConfirmed],
-                ['文件 / 核心 / 系统接管', flag(g.configured,'文件已保存','文件未保存')+' / 核心代数 '+(c.generation??'未知待核对')+' / '+(g.phase||'未知待核对')],
+                ['设备配置文件',flag(g.configured,'已保存','未找到')],
+                ['核心实际配置',c.running===true && Number.isSafeInteger(c.generation) ? '运行代数 '+c.generation+'；'+fileMatch : flag(c.running,'运行版本未知','核心已停止')],
+                ['系统接管核验', receipt ? receipt.network+'（'+receipt.time+'；不代表实测业务路径）' : '尚无本次实例的核验结果；可运行下方诊断'],
                 ['包入口拒绝分类', c.resources?.udp_ingress?.packet_rejections ? JSON.stringify(c.resources.udp_ingress.packet_rejections) : '状态未知'],
                 ['待确认时间', confirmation(g)],
-                ['核心配置 / 凭据', flag(g.configured,'已导入','未导入')+' / '+flag(g.credentials,'已保存','未保存')],
+                ['节点凭据文件', flag(g.credentials,'已保存','未找到')],
                 ['出站模式', c.outbound_mode], ['节点 / 协议策略', (c.node_strategy || '—') + ' / ' + (c.protocol_strategy || '—')],
                 ['到节点地址族', c.node_family], ['活动连接', Array.isArray(c.flows) ? c.flows.length : '状态未知'],
                 ['协商上限', c.resources ? c.resources.limits : '未知'],
@@ -36,17 +47,24 @@ return view.extend({
             rows.forEach(function(r,i){var text=String(r[1]==null?'—':r[1]);if(cells[i].textContent!==text)cells[i].textContent=text;});
         }
         function showDiagnostics(){
+            var started=epoch;receipt=null;diagnostics.replaceChildren();draw(last,false);
             return pg.call('diagnostics').then(function(d){
+                if(started!==epoch)return;
                 var verified=({verified:'本次核验通过',unverified:'本次未能核验通过',not_active:'不在活动接管阶段'})[d.network_verification] || '状态未知';
+                if(identity && stamp(d.file_check)===stamp(last.core) && d.phase===last.gateway?.phase){
+                    receipt={matches:d.file_check.saved_file_matches,network:verified,time:new Date().toLocaleTimeString()};
+                    draw(last,false);
+                }
                 var rows=Object.keys(d.dependencies || {}).map(k=>[k,flag(d.dependencies[k],'已安装','缺少')]);
-                rows.push(['拥有状态',d.phase],['核心可执行',d.core_available],['TUN 设备',d.tun_available],['fw4 就绪',d.fw4_ready],['自有接口、捕获表、fw4 与双栈路由',verified],['最近恢复原因',d.last_recovery_reason],['作用范围',d.capture_scope]);
-                while(diagnostics.firstChild)diagnostics.removeChild(diagnostics.firstChild);
-                diagnostics.appendChild(pg.table(rows));
+                rows.push(['拥有状态',d.phase],['核心可执行',d.core_available],['TUN 设备',d.tun_available],['fw4 就绪',d.fw4_ready],['最近恢复原因',d.last_recovery_reason],['作用范围',d.capture_scope]);
+                diagnostics.replaceChildren(pg.table(rows));
             });
         }
         draw(data);
         poll.add(function() { if (document.hidden) return Promise.resolve(); return pg.status().then(draw).catch(function(){draw({});}); }, 3);
-        return E('div', {}, [E('h2', {}, 'PassGo · 运行概览'), E('p', {}, '旁路由只处理经所选接口、符合设备范围的流量。路由器自身出站保持系统网络路径。'), content,
-            E('div', {'class':'cbi-page-actions'}, [pg.button('依赖与恢复诊断',showDiagnostics), diagnostics, ' ', pg.button('启动', function(){return pg.call('start');}), ' ', pg.button('停止并恢复网络', function(){return pg.call('stop');}), ' ', pg.button('确认本次网关配置', function(){return pg.call('confirm').then(()=>pg.notice('网关配置已由监督器确认；实际网络路径须单独核验。'));}, 'cbi-button-positive')])]);
+        return pg.page('PassGo · 运行概览','旁路由只处理经所选接口、符合设备范围的流量。路由器自身出站保持系统网络路径。',[
+            pg.section('运行状态','保存文件、核心加载和系统接管分别核对。静态内核直连不计入下方核心数据。',content),
+            pg.section('诊断与控制','核对配置与网络规则只在主动诊断时执行，不会启动服务或更改网络。',[
+                E('div',{'class':'pg-actions'},[pg.button('依赖与恢复诊断',showDiagnostics),pg.button('启动',function(){return pg.call('start');}),pg.button('停止并恢复网络',function(){return pg.call('stop');}),pg.button('确认本次网关配置',function(){return pg.call('confirm').then(()=>pg.notice('网关配置已由监督器确认；实际网络路径须单独核验。'));},'cbi-button-positive')]),diagnostics])]);
     }, handleSaveApply:null, handleSave:null, handleReset:null
 });

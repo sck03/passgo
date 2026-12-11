@@ -256,6 +256,8 @@ pub struct Snapshot {
 pub enum Command {
     /// Minimal readiness response; no flow list, selector locks or rate sampling.
     Health,
+    /// Explicit, read-only comparison with the daemon's saved profile. No file contents returned.
+    VerifySavedConfig,
     SystemProxy {
         expected_instance: String,
         expected_generation: u64,
@@ -360,7 +362,7 @@ impl Command {
     /// Required mutation precondition. A restart must invalidate every old command.
     pub fn expected_instance(&self) -> Option<&str> {
         match self {
-            Self::Health | Self::Snapshot | Self::Watch { .. } => None,
+            Self::Health | Self::VerifySavedConfig | Self::Snapshot | Self::Watch { .. } => None,
             Self::Start {
                 expected_instance, ..
             }
@@ -439,6 +441,8 @@ pub struct Response {
 }
 #[derive(Serialize, Deserialize)]
 pub struct HealthView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_file_matches: Option<bool>,
     pub instance: String,
     pub generation: u64,
     pub running: bool,

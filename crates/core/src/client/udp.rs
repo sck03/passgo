@@ -1,11 +1,11 @@
 use super::flows::lost;
-use super::{Client, Context, FlowGuard};
+use super::{Context, FlowGuard};
 use crate::{
     Error, Result,
     session::{Link, udp::UdpState},
 };
 use bytes::Bytes;
-use passgo_protocol::{Error as Reject, Protocol, Target};
+use passgo_protocol::{Error as Reject, Protocol};
 use std::{
     sync::{
         Arc,
@@ -142,31 +142,17 @@ impl UdpTunnel {
             current_limit: limit,
         }
     }
-    pub(super) async fn direct(
-        target: Target,
-        client: Arc<Client>,
-        state: super::ClientState,
+    pub(super) fn direct(
+        socket: tokio::net::UdpSocket,
         guard: FlowGuard,
         class: passgo_protocol::quota::Class,
-    ) -> Result<Self> {
-        let addr = tokio::time::timeout(
-            Duration::from_secs(5),
-            crate::dns::direct::resolve(&target, state.config.dns.as_ref()),
-        )
-        .await
-        .map_err(|_| Reject::Dns)??
-        .into_iter()
-        .next()
-        .ok_or(Reject::Dns)?;
-        let socket = passgo_socket::udp(addr)?;
-        socket.connect(addr).await?;
-        guard.target_family(socket.peer_addr()?);
+    ) -> Self {
         let (tx, mut queue) = mpsc::channel::<Queued>(8);
         let (incoming, rx) = mpsc::channel(8);
         let out_bytes = Arc::new(tokio::sync::Semaphore::new(65536));
         let close_queue = CloseQueue(out_bytes.clone());
         let counters = guard.counters.clone();
-        let total = client.traffic.clone();
+        let total = guard.client.traffic.clone();
         let cancel = guard.cancel.clone();
         let task = tokio::spawn(async move {
             let _close_queue = close_queue;
@@ -183,7 +169,7 @@ impl UdpTunnel {
                             packet = queue.recv() => {
                                 let Some(packet) = packet else { return Ok(false) };
                                 let Some(data) = packet.data else { return Ok(false) };
-                                client.budget.acquire_for(data.len(), crate::budget::local_owner(), class.into()).await;
+                                guard.client.budget.acquire_for(data.len(), crate::budget::local_owner(), class.into()).await;
                                 if socket.send(&data).await? != data.len() {
                                     return Err(Reject::TooLarge.into());
                                 }
@@ -212,16 +198,16 @@ impl UdpTunnel {
                 let _ = incoming.try_send(Err(e));
             }
         });
-        Ok(Self {
+        Self {
             counters,
             total,
             out_bytes,
             tx,
             rx,
             task: Some(task),
-            max_packet: 16_000,
-            current_limit: Arc::new(AtomicUsize::new(16_000)),
-        })
+            max_packet: crate::session::STREAM_PACKET,
+            current_limit: Arc::new(AtomicUsize::new(crate::session::STREAM_PACKET)),
+        }
     }
 }
 

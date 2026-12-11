@@ -1,3 +1,4 @@
+mod admission;
 mod capabilities;
 mod connections;
 mod control;
@@ -321,68 +322,27 @@ impl Client {
         force_proxy: bool,
         state: ClientState,
     ) -> Result<TcpTunnel> {
-        if options.kind != Kind::Tcp {
-            return Err(Reject::Protocol.into());
-        }
-        let target = self.restore(target)?;
-        let config = &state.config;
-        let rule = if force_proxy {
-            None
-        } else {
-            config.routing.decide_flow_metadata(
-                &config.rules,
-                &target,
-                options.kind,
-                &options.metadata,
-            )
-        };
-        if let Some(rule) = rule {
-            rule.requirements.apply(&mut options)?;
-        }
-        match rule.map(|r| r.action).unwrap_or_default() {
-            route::Action::Reject => return Err(Reject::Denied.into()),
-            route::Action::Direct => {
-                if options.require_repair || options.require_resume {
-                    return Err(Reject::ModeUnavailable.into());
-                }
-                let permit = self
-                    .slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| Reject::Limit)?;
+        let (target, path, permit) =
+            self.admit(&state, target, &mut options, Kind::Tcp, force_proxy)?;
+        match path {
+            admission::Path::Direct => {
                 let socket = tokio::time::timeout(
                     Duration::from_secs(8),
                     crate::dns::direct::connect(&target, state.config.dns.as_ref()),
                 )
                 .await
                 .map_err(|_| Reject::Timeout)??;
-                let guard = self.track_direct(permit, "tcp", &state);
-                guard.target_family(socket.peer_addr()?);
-                return Ok(TcpTunnel::direct(
-                    socket,
-                    self.clone(),
-                    guard,
-                    options.class,
-                ));
+                let guard = self.track_direct(permit, "tcp", socket.peer_addr()?, &state);
+                Ok(TcpTunnel::direct(socket, guard, options.class))
             }
-            route::Action::Proxy => {}
+            admission::Path::Proxy(node, protocol) => {
+                let ready = self
+                    .open_link(&state, &target, options, node, protocol)
+                    .await?;
+                let guard = self.track(&ready, permit);
+                Ok(TcpTunnel::proxy(ready.link, ready.context, guard))
+            }
         }
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Reject::Limit)?;
-        let ready = self
-            .open_link(
-                &state,
-                &target,
-                options,
-                rule.and_then(|r| r.node.as_deref()),
-                rule.and_then(|r| r.protocol),
-            )
-            .await?;
-        let guard = self.track(&ready, permit);
-        Ok(TcpTunnel::proxy(ready.link, ready.context, guard))
     }
     pub async fn open_udp(
         self: &Arc<Self>,
@@ -428,59 +388,23 @@ impl Client {
         force_proxy: bool,
         state: ClientState,
     ) -> Result<UdpTunnel> {
-        if options.kind != Kind::Udp {
-            return Err(Reject::Protocol.into());
-        }
-        let target = self.restore(target)?;
-        let config = &state.config;
-        let rule = if force_proxy {
-            None
-        } else {
-            config.routing.decide_flow_metadata(
-                &config.rules,
-                &target,
-                options.kind,
-                &options.metadata,
-            )
-        };
-        if let Some(rule) = rule {
-            rule.requirements.apply(&mut options)?;
-        }
-        match rule.map(|r| r.action).unwrap_or_default() {
-            route::Action::Reject => return Err(Reject::Denied.into()),
-            route::Action::Direct => {
-                if options.require_repair || options.require_resume || options.queue_ms != 0 {
-                    return Err(Reject::ModeUnavailable.into());
-                }
-                if !options.modes.contains(&passgo_protocol::Mode::NativeDgram) {
-                    return Err(Reject::ModeUnavailable.into());
-                }
-                let permit = self
-                    .slots
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| Reject::Limit)?;
-                let guard = self.track_direct(permit, "udp", &state);
-                return UdpTunnel::direct(target, self.clone(), state, guard, options.class).await;
+        let (target, path, permit) =
+            self.admit(&state, target, &mut options, Kind::Udp, force_proxy)?;
+        match path {
+            admission::Path::Direct => {
+                let socket =
+                    crate::dns::direct::connect_udp(&target, state.config.dns.as_ref()).await?;
+                let guard = self.track_direct(permit, "udp", socket.peer_addr()?, &state);
+                Ok(UdpTunnel::direct(socket, guard, options.class))
             }
-            route::Action::Proxy => {}
+            admission::Path::Proxy(node, protocol) => {
+                let ready = self
+                    .open_link(&state, &target, options, node, protocol)
+                    .await?;
+                let guard = self.track(&ready, permit);
+                Ok(UdpTunnel::proxy(ready.link, ready.context, guard))
+            }
         }
-        let permit = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Reject::Limit)?;
-        let ready = self
-            .open_link(
-                &state,
-                &target,
-                options,
-                rule.and_then(|r| r.node.as_deref()),
-                rule.and_then(|r| r.protocol),
-            )
-            .await?;
-        let guard = self.track(&ready, permit);
-        Ok(UdpTunnel::proxy(ready.link, ready.context, guard))
     }
     fn restore(&self, target: Target) -> Result<Target> {
         if let Some(ip) = target.socket().map(|a| a.ip())
@@ -495,6 +419,7 @@ impl Client {
         self: &Arc<Self>,
         permit: tokio::sync::OwnedSemaphorePermit,
         kind: &str,
+        peer: std::net::SocketAddr,
         state: &ClientState,
     ) -> FlowGuard {
         self.register(
@@ -504,7 +429,7 @@ impl Client {
                 carrier: "本机套接字".into(),
                 mode: kind.into(),
                 node_family: "不适用".into(),
-                target_family: "未验证".into(),
+                target_family: if peer.is_ipv6() { "IPv6" } else { "IPv4" }.into(),
                 selection_reason: "DIRECT_RULE".into(),
                 ..FlowView::default()
             },

@@ -163,18 +163,6 @@ impl FlowGuard {
         }
         self.client.event(Some(self.id), "ANCHOR_REATTACHED");
     }
-    pub fn target_family(&self, address: std::net::SocketAddr) {
-        if let Some(record) = self
-            .client
-            .flows
-            .write()
-            .expect("flows lock")
-            .get_mut(&self.id)
-        {
-            record.view.target_family = if address.is_ipv6() { "IPv6" } else { "IPv4" }.into();
-        }
-        self.client.changed();
-    }
 }
 struct Metered {
     io: BoxIo,

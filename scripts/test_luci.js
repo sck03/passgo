@@ -8,6 +8,7 @@ class Element {
   appendChild(child){child.parent=this;this.children.push(child);return child;}
   setAttribute(name,value){this.attrs[name]=String(value);this[name]=String(value);}
   removeChild(child){this.children.splice(this.children.indexOf(child),1);}
+  replaceChildren(...nodes){this.children=[];nodes.forEach(n=>this.appendChild(n));}
   remove(){this.parent.removeChild(this);}
   get firstChild(){return this.children[0];}
 }
@@ -74,10 +75,21 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(walk(overviewPage,n=>n.tagName==='TD' && n.textContent==='运行中'),undefined);
   const cell=(page,label)=>walk(page,n=>n.tagName==='TR' && n.children[0]?.textContent===label).children[1].textContent;
   for(const label of ['待确认时间','活动连接','应用上传 / 下载','订阅更新'])assert.equal(cell(overviewPage,label),'状态未知',label);
-  assert.equal(cell(overviewPage,'核心配置 / 凭据'),'状态未知 / 状态未知');
+  assert.equal(cell(overviewPage,'节点凭据文件'),'状态未知');
+  assert.equal(cell(overviewPage,'设备配置文件'),'状态未知');
   failStatus=false;await poll.tick();assert.equal(running.textContent,'运行中','retain cell identity after recovery');
   const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
   assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'应用上传 / 下载'),'0 / 0 B');assert.equal(cell(known,'活动连接'),'0');
+  let releaseProof,live={core:{...current,network_generation:1},gateway:{phase:'active',configured:true}},mismatch=false;
+  const diagPg={...pg,status:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:'verified'};await new Promise(ok=>releaseProof=ok);return r;}};
+  const overview2=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,diagPg,E);
+  const statusPage=overview2.render(live),diag=walk(statusPage,n=>n.tagName==='BUTTON' && n.textContent==='依赖与恢复诊断');
+  assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
+  async function checkDiag(change){const wait=diag.attrs.click({currentTarget:diag});await Promise.resolve();if(change)await change();releaseProof();await wait;}
+  await checkDiag();assert.match(cell(statusPage,'核心实际配置'),/与保存文件一致/);assert.match(cell(statusPage,'系统接管核验'),/本次核验通过/);
+  mismatch=true;await checkDiag();assert.match(cell(statusPage,'核心实际配置'),/不一致/);
+  await checkDiag(async()=>{live={...live,core:{...live.core,generation:live.core.generation+1}};await poll.tick();});
+  assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
   assert.ok(walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点'));
   const unavailable=walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点');
   assert.equal(unavailable.disabled,true,'unconfigured measurement must stay disabled');
@@ -89,11 +101,17 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   let exports=0,finishRead,delayRead=false;
   const profilesPg={...pg,profile:async(action,transfer)=>{assert.equal(action.type,'export');exports++;transfer.progress(4,8);if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},call:async name=>name==='profile'?{text:'listen=["127.0.0.1:1080"]',revision:base}:{core:current}};
   const profiles=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,profilesPg,E);
-  const loaded=await profiles.load();assert.equal(exports,0);
+  const callsBeforeProfile=calls.length,loaded=await profiles.load();assert.equal(exports,0);
   const profilePage=profiles.render(loaded);
   const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='PassGo YAML 或 TOML 配置');
   function click(page,label){const btn=walk(page,n=>n.tagName==='BUTTON' && n.textContent===label);return btn.attrs.click({currentTarget:btn});}
   assert.equal(exports,0,'page render must not fetch even the first config chunk');
+  assert.equal(calls.length,callsBeforeProfile,'no status RPC on configuration page open');
+  let observed,confirmGeneration;profilesPg.status=async()=>({core:{instance:base,generation:8,running:true,subscription_configured:true}});
+  profilesPg.mutate=async(name,args,params,core)=>{assert.equal(name,'update_subscription');observed=core;};
+  const previousConfirm=window.confirm;window.confirm=message=>{confirmGeneration=message;return false;};
+  await click(profilePage,'刷新订阅节点');assert.equal(observed,undefined);assert.match(confirmGeneration,/第 8 代/);
+  window.confirm=()=>true;await click(profilePage,'刷新订阅节点');assert.equal(observed.generation,8);window.confirm=previousConfirm;
   await click(profilePage,'读取已保存的 YAML');assert.equal(codeEditor.value,profileText);assert.equal(exports,1);
   delayRead=true;let late=click(profilePage,'读取已保存的 YAML');await Promise.resolve();await click(profilePage,'取消读取');
   codeEditor.value='my draft';finishRead();await late;assert.equal(codeEditor.value,'my draft');

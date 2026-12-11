@@ -46,22 +46,32 @@ fn confirmation(
         _ => ("unknown", None),
     }
 }
-pub(super) async fn print(endpoint: &str, state: &Path) -> Result<()> {
-    let core = tokio::time::timeout(
+async fn read_core(endpoint: &str, command: Command) -> Option<passgo_control::Response> {
+    tokio::time::timeout(
         Duration::from_secs(3),
         ipc::request(
             endpoint,
             Request {
                 version: VERSION,
-                command: Command::Snapshot,
+                command,
             },
         ),
     )
-    .await;
-    let core = core
-        .ok()
-        .and_then(std::result::Result::ok)
-        .filter(|r| r.error.is_none())
+    .await
+    .ok()
+    .and_then(std::result::Result::ok)
+    .filter(|r| r.error.is_none())
+}
+pub(super) async fn file_check(endpoint: &str) -> Result<()> {
+    let health = read_core(endpoint, Command::VerifySavedConfig)
+        .await
+        .and_then(|r| r.health);
+    println!("{}", json!({"file_check":health}));
+    Ok(())
+}
+pub(super) async fn print(endpoint: &str, state: &Path) -> Result<()> {
+    let core = read_core(endpoint, Command::Snapshot)
+        .await
         .and_then(|r| r.snapshot);
     let phase = super::read(&state.join("phase"), 32).unwrap_or_default();
     let phase = match phase.trim() {

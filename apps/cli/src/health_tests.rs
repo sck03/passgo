@@ -20,6 +20,7 @@ async fn monitor_exits_on_stopped_or_replaced_core() {
                     error: None,
                     probe: None,
                     health: Some(HealthView {
+                        saved_file_matches: None,
                         sequence: 1,
                         network_generation: 1,
                         instance: if first || !replaced {

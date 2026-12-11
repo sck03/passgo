@@ -53,3 +53,70 @@ async fn direct_udp_idle_reclaims_flow_and_sender_without_replay() {
     );
     f.server.shutdown().await;
 }
+
+#[tokio::test]
+async fn direct_tcp_and_udp_charge_the_same_budget_and_report_confirmed_flows() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let fixture = support::Fixture::new(false).await;
+        let mut config = fixture.config(Protocol::Quota, Carrier::H2);
+        config.rules = vec![toml::from_str("name='direct'\naction='direct'").unwrap()];
+        let token = fixture.token.clone();
+        let client =
+            Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = |addr: std::net::SocketAddr| Target::new("127.0.0.1", addr.port()).unwrap();
+        let stream = client
+            .open_tcp(target(tcp.local_addr().unwrap()), FlowOptions::tcp())
+            .await
+            .unwrap();
+        let mut packets = client
+            .open_udp(target(udp.local_addr().unwrap()), FlowOptions::udp(false))
+            .await
+            .unwrap();
+        let before = client.snapshot();
+        assert_eq!(before.resources.flows_used, 2);
+        assert!(
+            before
+                .flows
+                .iter()
+                .all(|f| f.selection_reason == "DIRECT_RULE" && f.target_family == "IPv4")
+        );
+        let (mut app, local) = tokio::io::duplex(64);
+        let forward = tokio::spawn(stream.forward_io(Box::new(local)));
+        let (mut remote, _) = tcp.accept().await.unwrap();
+        app.write_all(b"tcp").await.unwrap();
+        app.shutdown().await.unwrap();
+        let mut data = Vec::new();
+        remote.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"tcp");
+        remote.write_all(b"ack").await.unwrap();
+        remote.shutdown().await.unwrap();
+        data.clear();
+        app.read_to_end(&mut data).await.unwrap();
+        assert_eq!(data, b"ack");
+        forward.await.unwrap().unwrap();
+        packets.send(Bytes::from_static(b"udp!")).await.unwrap();
+        let mut buf = [0; 16];
+        let (n, from) = udp.recv_from(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"udp!");
+        udp.send_to(b"ok", from).await.unwrap();
+        assert_eq!(packets.recv().await.unwrap(), b"ok"[..]);
+        packets.close().await;
+        let after = client.snapshot();
+        assert_eq!(after.upload_bytes - before.upload_bytes, 7);
+        assert_eq!(
+            after.application_upload_bytes - before.application_upload_bytes,
+            7
+        );
+        assert_eq!(
+            after.application_download_bytes - before.application_download_bytes,
+            5
+        );
+        assert_eq!(after.resources.flows_used, 0);
+        fixture.server.shutdown().await;
+    })
+    .await
+    .expect("loopback deadline");
+}

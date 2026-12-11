@@ -185,7 +185,7 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
         "故障时恢复原网络路径"
     };
     let preview = format!(
-        "入口：{}\n设备：{selected_sources}\n优先排除：{}\n地址族：{families}；{dns_policy}。\n内核直连目的例外：{}。接管范围内，本机与 FakeIP 先处理；仅内核例外不进入 TUN，不计核心流量、流名额或上行预算。\n{on_failure}。此为候选计划，不是实际接管状态。",
+        "入口：{}\n设备：{selected_sources}\n优先排除：{}；未选设备保持系统路径。\n地址族：{families}；{dns_policy}。\n显式内核直连目的例外：{}。接管族先处理 DNS 策略、本机和 FakeIP；内置保留范围与显式目的例外随后按系统路由，不计核心流量、流名额或上行预算。进入核心的 DIRECT 仍计数、占名额并受限速；不会把域名或进程规则转为内核例外。\n{on_failure}。此为候选计划，不是实际接管状态。",
         interfaces.join(", "),
         examples(&[&exclude4, &exclude6, &exclude_mac]),
         examples(&[&extra])

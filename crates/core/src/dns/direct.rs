@@ -43,6 +43,20 @@ async fn direct_socket(address: SocketAddr) -> Result<tokio::net::TcpStream> {
         .map_err(|_| Reject::Timeout)?
         .map_err(Into::into)
 }
+pub(crate) async fn connect_udp(
+    target: &Target,
+    config: Option<&DnsConfig>,
+) -> Result<tokio::net::UdpSocket> {
+    let addr = tokio::time::timeout(Duration::from_secs(5), resolve(target, config))
+        .await
+        .map_err(|_| Reject::Dns)??
+        .into_iter()
+        .next()
+        .ok_or(Reject::Dns)?;
+    let socket = passgo_socket::udp(addr)?;
+    socket.connect(addr).await?;
+    Ok(socket)
+}
 pub(crate) async fn resolve(
     target: &Target,
     config: Option<&DnsConfig>,

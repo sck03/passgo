@@ -3,8 +3,8 @@
 'require ui';
 'require passgo as pg';
 return view.extend({
-    load:function(){return pg.status().catch(function(){return {};});},
-    render:function(data){
+    load:function(){return {};},
+    render:function(){
         var reader=null,epoch=0,base=null;
         function invalidate(){epoch++;if(reader){reader.abort();formatStatus.textContent='读取已取消；草稿未被替换。';}}
         var profile=E('textarea',{'class':'cbi-input-textarea pg-control pg-code-editor',rows:24,spellcheck:'false',autocomplete:'off','input':invalidate,'aria-label':'PassGo YAML 或 TOML 配置'});
@@ -63,6 +63,14 @@ return view.extend({
                 pg.notice(result.notice || '文件已保存；核心尚未应用，下次启动生效；系统接管须另行确认。');
             } finally { await pg.profile({type:'abort_import',upload:staged.upload}).catch(function(){}); }
         }
+        async function refreshSubscription(){
+            var observed=(await pg.status()).core;
+            if(!observed?.running || !observed.instance || !Number.isSafeInteger(observed.generation))throw new Error('核心状态未确认，未刷新订阅。');
+            if(observed.subscription_configured!==true){pg.notice(observed.subscription_configured===false?'当前运行配置没有订阅来源。':'订阅状态未知，未提交。');return;}
+            if(!window.confirm('刷新核心运行配置（第 '+observed.generation+' 代）的订阅节点？不会提交编辑区草稿。'))return;
+            await pg.mutate('update_subscription',[],[],observed);
+            pg.notice('更新已提交，请在运行概览查看结果。');
+        }
 
         return pg.page('核心配置','以核心校验结果为准；保存配置不会自动启动服务或改变系统接管。',[
             pg.section('配置文件','推荐 YAML；兼容 YAML、YML 和 TOML。上传后先由核心完整解析和预览，确认后才替换本地配置。',[formatStatus,
@@ -73,7 +81,7 @@ return view.extend({
                     pg.button('校验网关与核心配置',function(){return pg.call('validate').then(function(){pg.notice('只读校验通过；未应用配置或改变系统接管。');});})
                 ])]),
             pg.section('节点凭据','凭据与可编辑配置分开保存，便于备份配置时不带出令牌。',[credentialField,pg.button('保存凭据',function(){return pg.call('credentials',[secrets.value],['text']).then(function(){secrets.value='';pg.notice('凭据文件已保存；核心尚未应用，下次启动读取。');});})]),
-            pg.section('订阅','只更新配置中已明确声明的订阅来源；是否应用仍需按核心状态确认。',pg.button('刷新订阅节点',function(){return pg.mutate('update_subscription',[],[],data.core).then(function(next){data.core=next;ui.addNotification(null,E('p',{},'更新已提交，请在运行概览查看结果。'));});}))
+            pg.section('订阅','仅在点击时核对核心运行版本；只刷新该版本已声明的来源，不读取或覆盖编辑区。',pg.button('刷新订阅节点',refreshSubscription))
         ]);
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

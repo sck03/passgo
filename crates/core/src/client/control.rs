@@ -42,21 +42,56 @@ impl Client {
         self.node_selector.lock().await.network_changed();
         self.address_selector.lock().await.network_changed();
     }
+    fn health(&self) -> passgo_control::HealthView {
+        let state = self.state.read().expect("state lock");
+        passgo_control::HealthView {
+            instance: self.instance.clone(),
+            generation: state.generation,
+            running: state.running,
+            sequence: *self.sequence.borrow(),
+            network_generation: state.network_generation,
+            saved_file_matches: None,
+        }
+    }
+
+    async fn saved_file_check(&self) -> Option<passgo_control::HealthView> {
+        // Sample both sides of the read. A writer may be between saving the file
+        // and publishing its generation, in which case no match is certified.
+        let before = {
+            let _writer = self.control_lock.try_lock().ok()?;
+            self.health()
+        };
+        let Some(store) = self.store.clone().filter(|_| before.running) else {
+            return Some(before);
+        };
+        let permit = self.control_slots.clone().try_acquire_owned().ok()?;
+        let same = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            store.changed().ok().map(|changed| !changed)
+        })
+        .await
+        .ok()?;
+        let _writer = self.control_lock.try_lock().ok()?;
+        let mut after = self.health();
+        if before.generation == after.generation && after.running {
+            after.saved_file_matches = same;
+        }
+        Some(after)
+    }
+
     pub async fn command(self: &Arc<Self>, command: Command) -> Response {
-        if matches!(command, Command::Health) {
-            let state = self.state.read().expect("state lock");
+        if matches!(command, Command::Health | Command::VerifySavedConfig) {
+            let health = if matches!(command, Command::Health) {
+                Some(self.health())
+            } else {
+                self.saved_file_check().await
+            };
             return Response {
                 version: passgo_control::VERSION,
                 snapshot: None,
-                error: None,
+                error: health.is_none().then(|| "CONTROL_BUSY".into()),
                 probe: None,
-                health: Some(passgo_control::HealthView {
-                    instance: self.instance.clone(),
-                    generation: state.generation,
-                    running: state.running,
-                    sequence: *self.sequence.borrow(),
-                    network_generation: state.network_generation,
-                }),
+                health,
             };
         }
         if command
@@ -539,10 +574,20 @@ proxy_resolver="{address}"
             })
             .await;
         assert!(response.error.is_none());
+        let observed = client.clone();
         let server = tokio::spawn(async move {
             let mut bytes = [0; 4096];
             for _ in 0..2 {
                 let (n, peer) = resolver.recv_from(&mut bytes).await.expect("query");
+                let snapshot = observed.snapshot();
+                assert_eq!(
+                    snapshot.resources.flows_used, 1,
+                    "DNS holds the common slot"
+                );
+                assert!(
+                    snapshot.flows.is_empty(),
+                    "DNS is not a confirmed UDP socket"
+                );
                 let mut reply = bytes[..n].to_vec();
                 reply[2] = 0x81;
                 if bytes[n - 3] == 1 {
@@ -638,6 +683,9 @@ proxy_resolver="{address}"
         let client =
             Client::with_credentials(config, Arc::new(|_| Some("11".repeat(32)))).expect("client");
         let lock = client.control_lock.lock().await;
+        let busy = client.command(Command::VerifySavedConfig).await;
+        assert_eq!(busy.error.as_deref(), Some("CONTROL_BUSY"));
+        assert!(busy.health.is_none());
         let caller = tokio::spawn({
             let c = client.clone();
             async move {

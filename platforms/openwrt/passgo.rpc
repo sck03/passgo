@@ -29,7 +29,8 @@ call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
     diagnostics)
-        json_init; json_add_boolean ok 1; json_add_object dependencies
+        evidence=$("$CORE" openwrt file-status 2>/dev/null) && json_load "$evidence" || json_init
+        json_add_boolean ok 1; json_add_object dependencies
         for tool in ip nft flock ubus uci jsonfilter fw4 sha256sum; do json_add_boolean "$tool" "$(command -v "$tool" >/dev/null 2>&1 && echo 1 || echo 0)"; done
         json_close_object
         json_add_boolean core_available "$([ -x "$CORE" ] && echo 1 || echo 0)"
