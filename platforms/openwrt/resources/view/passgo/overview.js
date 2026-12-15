@@ -3,6 +3,13 @@
 'require poll';
 'require passgo as pg';
 function flag(v, yes, no) { return v===true ? yes : v===false ? no : '状态未知'; }
+function kernelHits(receipt) {
+    if(!receipt || !receipt.direct)return '尚无有效核验';
+    return ['IPv4','IPv6'].map(function(family){
+        var d=receipt.direct[family];
+        return family+(d ? ' '+d.packets+' 包 / '+d.bytes+' B' : ' 未配置');
+    }).join('；')+'（'+receipt.time+'，本次装载以来）';
+}
 function confirmation(g) {
     if(g.confirmation==='pending' && g.pending>0) return g.pending+' 秒，超时恢复上次确认配置';
     return ({confirmed:'已确认',none:'无待确认变更',expired:'确认已到期，等待恢复',pending_unknown:'待确认，剩余时间未知'})[g.confirmation] || '状态未知';
@@ -29,6 +36,7 @@ return view.extend({
                 ['设备配置文件',flag(g.configured,'已保存','未找到')],
                 ['核心实际配置',c.running===true && Number.isSafeInteger(c.generation) ? '运行代数 '+c.generation+'；'+fileMatch : flag(c.running,'运行版本未知','核心已停止')],
                 ['系统接管核验', receipt ? receipt.network+'（'+receipt.time+'；不代表实测业务路径）' : '尚无本次实例的核验结果；可运行下方诊断'],
+                ['内核直连例外命中',kernelHits(receipt)],
                 ['包入口拒绝分类', c.resources?.udp_ingress?.packet_rejections ? JSON.stringify(c.resources.udp_ingress.packet_rejections) : '状态未知'],
                 ['待确认时间', confirmation(g)],
                 ['节点凭据文件', flag(g.credentials,'已保存','未找到')],
@@ -52,7 +60,7 @@ return view.extend({
                 if(started!==epoch)return;
                 var verified=({verified:'本次核验通过',unverified:'本次未能核验通过',not_active:'不在活动接管阶段'})[d.network_verification] || '状态未知';
                 if(identity && stamp(d.file_check)===stamp(last.core) && d.phase===last.gateway?.phase){
-                    receipt={matches:d.file_check.saved_file_matches,network:verified,time:new Date().toLocaleTimeString()};
+                    receipt={matches:d.file_check.saved_file_matches,network:verified,time:new Date().toLocaleTimeString(),direct:d.network_verification==='verified'?d.kernel_direct:null};
                     draw(last,false);
                 }
                 var rows=Object.keys(d.dependencies || {}).map(k=>[k,flag(d.dependencies[k],'已安装','缺少')]);

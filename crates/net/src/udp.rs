@@ -1,6 +1,6 @@
 use super::*;
 use passgo_core::client::IngressDrop;
-use std::{collections::HashMap, net::SocketAddr};
+use std::net::SocketAddr;
 type Flow = (SocketAddr, SocketAddr);
 type Reply = (Vec<u8>, SocketAddr, SocketAddr);
 
@@ -28,7 +28,7 @@ async fn association(
             answer = tunnel.recv() => {
                 let Ok(answer) = answer else { break };
                 if answer.len() > mtu - if target.is_ipv6() {48} else {28} { client.record_ingress_drop(IngressDrop::PacketMtu, answer.len()); continue; }
-                client.enqueue_ingress(&replies, answer.len(), (answer.to_vec(), target, source));
+                client.enqueue_ingress(&replies, answer.len(), (answer.into(), target, source));
             },
         }
     }
@@ -43,7 +43,7 @@ pub async fn forward(
 ) -> io::Result<()> {
     let (mut input, mut output) = socket.split();
     let (replies, mut packets) = mpsc::channel::<Reply>(64);
-    let mut flows: HashMap<Flow, mpsc::Sender<Bytes>> = HashMap::new();
+    let mut flows = passgo_core::client::UdpAssociations::<Flow, 32>::default();
     let mut tasks = tokio::task::JoinSet::new();
     let dns_slots = Arc::new(Semaphore::new(16));
     loop {
@@ -60,21 +60,18 @@ pub async fn forward(
                         let _permit = permit;
                         if let Ok(answer) = dns::resolve_query(client.clone(), data.into(), false).await {
                             if answer.len() > mtu - if target.is_ipv6() {48} else {28} { client.record_ingress_drop(IngressDrop::PacketMtu, answer.len()); return; }
-                client.enqueue_ingress(&replies, answer.len(), (answer.to_vec(), target, source));
+                            client.enqueue_ingress(&replies, answer.len(), (answer.into(), target, source));
                         }
                     });
                     continue;
                 }
-                flows.retain(|_, sender| !sender.is_closed());
-                let key = (source, target);
-                if !flows.contains_key(&key) {
-                    if flows.len() >= 32 { client.record_ingress_drop(IngressDrop::FlowLimit, data.len()); continue; }
-                    let (tx, rx) = mpsc::channel::<Bytes>(8);
-                    flows.insert(key, tx);
-                    let options = FlowOptions::udp(false).packet_size(data.len()).metadata(passgo_core::route::FlowMetadata::ingress("tun", source));
+                let size = data.len();
+                if let Err(reason)=flows.dispatch((source,target), || data.into(), |_,rx| {
+                    let options = FlowOptions::udp(false).packet_size(size).metadata(passgo_core::route::FlowMetadata::ingress("tun", source));
                     tasks.spawn(association(client.clone(), source, target, options, rx, replies.clone(), mtu));
+                }) {
+                    client.record_ingress_drop(reason,size);
                 }
-                if let Some(tx) = flows.get(&key) { client.enqueue_ingress(tx, data.len(), data.into()); }
             }
         }
     }

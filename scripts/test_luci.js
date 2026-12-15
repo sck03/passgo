@@ -81,14 +81,23 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
   assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'应用上传 / 下载'),'0 / 0 B');assert.equal(cell(known,'活动连接'),'0');
   let releaseProof,live={core:{...current,network_generation:1},gateway:{phase:'active',configured:true}},mismatch=false;
-  const diagPg={...pg,status:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:'verified'};await new Promise(ok=>releaseProof=ok);return r;}};
+  let verification='verified',kernelDirect;
+  const diagPg={...pg,status:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:verification,kernel_direct:kernelDirect};await new Promise(ok=>releaseProof=ok);return r;}};
   const overview2=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,diagPg,E);
   const statusPage=overview2.render(live),diag=walk(statusPage,n=>n.tagName==='BUTTON' && n.textContent==='依赖与恢复诊断');
   assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
   async function checkDiag(change){const wait=diag.attrs.click({currentTarget:diag});await Promise.resolve();if(change)await change();releaseProof();await wait;}
   await checkDiag();assert.match(cell(statusPage,'核心实际配置'),/与保存文件一致/);assert.match(cell(statusPage,'系统接管核验'),/本次核验通过/);
+  const hits=()=>cell(statusPage,'内核直连例外命中');
+  assert.equal(hits(),'尚无有效核验');
+  kernelDirect={IPv4:{packets:'0',bytes:'0'},IPv6:{packets:'9007199254740993',bytes:'18446744073709551615'}};
+  await checkDiag();assert.ok(hits().includes('IPv4 0 包 / 0 B；IPv6 9007199254740993 包 / 18446744073709551615 B'));
+  verification='unverified';await checkDiag();assert.equal(hits(),'尚无有效核验');
+  verification='verified';delete kernelDirect.IPv6;
   mismatch=true;await checkDiag();assert.match(cell(statusPage,'核心实际配置'),/不一致/);
+  assert.match(hits(),/IPv6 未配置/);
   await checkDiag(async()=>{live={...live,core:{...live.core,generation:live.core.generation+1}};await poll.tick();});
+  assert.equal(hits(),'尚无有效核验');
   assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
   assert.ok(walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点'));
   const unavailable=walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点');
@@ -149,6 +158,25 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(walk(table,n=>n.tagName==='BUTTON' && n.textContent==='关闭连接 1'),button,'refresh must retain focused controls');
   current={...current,instance:'b'.repeat(32)};await poll.tick();
   assert.notEqual(walk(table,n=>n.tagName==='BUTTON' && n.textContent==='关闭连接 1'),button,'restart must discard old flow identity');
+  const normalStatus=pg.status;
+  for(const failure of [false,true]){
+    let release;
+    const previous=current;
+    pg.status=()=>new Promise((ok,no)=>{release=()=>failure?no(new Error('late')):ok({core:previous});});
+    const oldRead=poll.tick();
+    current={...current,generation:current.generation+1};
+    await click(table,'更新核心规则');release();await oldRead;
+    assert.ok(walk(table,n=>n.textContent==='已确认版本 '+current.generation));
+  }
+  let finishClose;const beforeClose=current;
+  pg.status=()=>new Promise(ok=>finishClose=()=>ok({core:beforeClose}));
+  const staleFlows=poll.tick();current={...current,flows:[]};
+  await click(table,'关闭连接 1');finishClose();await staleFlows;
+  assert.equal(walk(table,n=>n.textContent==='关闭连接 1'),undefined,'same-generation close must survive a stale poll');
+  pg.status=normalStatus;current=beforeClose;await poll.tick();
+  const pathFilter=walk(table,n=>n.tagName==='SELECT');pathFilter.value='direct';pathFilter.onchange();
+  assert.equal(walk(table,n=>n.textContent==='关闭连接 1'),undefined);
+  pathFilter.value='proxy';pathFilter.onchange();assert.ok(walk(table,n=>n.textContent==='关闭连接 1'));
   const transferCalls=[];
   let wrong=false;
   const transport={declare:()=>async(input)=>{

@@ -8,7 +8,8 @@ import NetworkExtension
     @Published var error = ""
     @Published var busy = false
     @Published var measuring = false
-    private var reading = false
+    private var readingRevision: UInt64?
+    private var writeRevision: UInt64 = 0
     @Published var probe = "未测量"
     private var manager: NETunnelProviderManager?
     private var observer: NSObjectProtocol?
@@ -68,10 +69,18 @@ import NetworkExtension
         let measurement = type == "test_node"
         let read = ["snapshot", "watch", "health"].contains(type)
         let mutation = !measurement && !read
-        guard !(mutation && busy), !(measurement && measuring), !(read && reading) else { return }
+        let reconcile = type == "snapshot" && !confirmed
+        guard !busy || reconcile, !(measurement && measuring), !(read && readingRevision == writeRevision) else { return }
         if !read && (!confirmed || snapshot.isEmpty) { error = "核心状态未知待核对；表单保留，请先只读刷新"; return }
-        if mutation { busy = true }; if measurement { measuring = true }; if read { reading = true }
-        defer { if mutation { busy = false }; if measurement { measuring = false }; if read { reading = false } }
+        if mutation { busy = true; writeRevision &+= 1 }
+        if measurement { measuring = true }
+        if read { readingRevision = writeRevision }
+        let observedWrite = writeRevision
+        defer {
+            if mutation { busy = false }
+            if measurement { measuring = false }
+            if read && readingRevision == observedWrite { readingRevision = nil }
+        }
         let revision = connectionRevision
         let observedSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
         do {
@@ -79,7 +88,7 @@ import NetworkExtension
             if !read { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
             let data = try JSONSerialization.data(withJSONObject: ["version": 2, "command": command])
             let response = try await CoreControl.request(session, data: data)
-            guard connected, revision == connectionRevision else { return }
+            guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
             guard let response, let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
             if let message = object["error"] as? String { throw ProfileStore.failure(message) }
 
@@ -88,7 +97,7 @@ import NetworkExtension
                     guard let a = health[$0] as? NSObject, let b = snapshot[$0] as? NSObject else { return false }
                     return a == b
                 }
-                if !unchanged { reading = false; await self.command("snapshot") }
+                if !unchanged { readingRevision = nil; await self.command("snapshot") }
                 return
             }
 
@@ -111,7 +120,7 @@ import NetworkExtension
             }
             if type != "snapshot" { error = "" }
         } catch {
-            guard connected, revision == connectionRevision else { return }
+            guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
             guard ((snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0) <= observedSequence else { return }
             self.error = error.localizedDescription
             confirmed = false; status = "VPN 已连接，核心状态未知待核对；保留上次确认数据与草稿"

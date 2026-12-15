@@ -27,7 +27,10 @@ impl Persistent {
             config.carriers = vec![Carrier::H2];
             config.protocol_strategy = Strategy::Manual;
             apply(client, config).await?;
-            let tunnel = client.open_tcp(target.clone(), FlowOptions::tcp()).await?;
+            let tunnel = client
+                .open_tcp(target.clone(), FlowOptions::tcp().require_proxy())
+                .await?;
+            crate::tools::verified_path(client, tunnel.flow_id(), protocol, Carrier::H2, false)?;
             let (app, core) = tokio::io::duplex(8192);
             let stop = this.stop.clone();
             let cycles = this.cycles.clone();
@@ -104,8 +107,15 @@ pub(super) async fn apply(client: &Arc<Client>, config: &ClientConfig) -> Result
     Ok(())
 }
 /// An explicit abandoned flow is never retried; the next test opens a new flow.
-pub(super) async fn cancel_flow(client: &Arc<Client>, target: &Target) -> Result<()> {
-    let tunnel = client.open_tcp(target.clone(), FlowOptions::tcp()).await?;
+pub(super) async fn cancel_flow(
+    client: &Arc<Client>,
+    target: &Target,
+    protocol: Protocol,
+) -> Result<()> {
+    let tunnel = client
+        .open_tcp(target.clone(), FlowOptions::tcp().require_proxy())
+        .await?;
+    crate::tools::verified_path(client, tunnel.flow_id(), protocol, Carrier::H2, false)?;
     let (mut app, core) = tokio::io::duplex(1024);
     let mut tasks = JoinSet::new();
     tasks.spawn(tunnel.forward_io(Box::new(core)));

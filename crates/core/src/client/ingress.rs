@@ -1,5 +1,49 @@
 //! Instance-scoped, allocation-free ingress loss counters. They never replay packets.
 use super::*;
+use tokio::sync::mpsc;
+
+/// Per-ingress associations. Never retry a send after a receiver races closure.
+pub struct UdpAssociations<K, const LIMIT: usize>(
+    std::collections::HashMap<K, mpsc::Sender<bytes::Bytes>>,
+);
+impl<K, const LIMIT: usize> Default for UdpAssociations<K, LIMIT> {
+    fn default() -> Self {
+        Self(std::collections::HashMap::new())
+    }
+}
+impl<K: Clone + std::hash::Hash + Eq, const LIMIT: usize> UdpAssociations<K, LIMIT> {
+    pub fn dispatch(
+        &mut self,
+        key: K,
+        packet: impl FnOnce() -> bytes::Bytes,
+        start: impl FnOnce(K, mpsc::Receiver<bytes::Bytes>),
+    ) -> std::result::Result<(), IngressDrop> {
+        let send = |tx: &mpsc::Sender<bytes::Bytes>| {
+            let slot = tx.try_reserve().map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => IngressDrop::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => IngressDrop::QueueClosed,
+            })?;
+            slot.send(packet());
+            Ok(())
+        };
+        if let Some(tx) = self.0.get(&key)
+            && !tx.is_closed()
+        {
+            return send(tx);
+        }
+        if self.0.len() >= LIMIT {
+            self.0.retain(|_, tx| !tx.is_closed());
+            if self.0.len() >= LIMIT {
+                return Err(IngressDrop::FlowLimit);
+            }
+        }
+        let (tx, rx) = mpsc::channel(8);
+        send(&tx)?;
+        self.0.insert(key.clone(), tx);
+        start(key, rx);
+        Ok(())
+    }
+}
 #[derive(Clone, Copy)]
 pub enum IngressDrop {
     QueueFull,
@@ -93,6 +137,54 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn associations_reclaim_only_closed_entries_without_replay() {
+        fn check<const LIMIT: usize>() {
+            let mut flows = UdpAssociations::<usize, LIMIT>::default();
+            let mut listeners = Vec::new();
+            for key in 0..LIMIT {
+                assert!(
+                    flows
+                        .dispatch(key, bytes::Bytes::new, |_, rx| listeners.push(rx))
+                        .is_ok()
+                );
+            }
+            assert!(matches!(
+                flows.dispatch(LIMIT, || panic!("unexpected allocation"), |_, _| panic!()),
+                Err(IngressDrop::FlowLimit)
+            ));
+            for _ in 1..8 {
+                assert!(
+                    flows
+                        .dispatch(0, bytes::Bytes::new, |_, _| panic!())
+                        .is_ok()
+                );
+            }
+            assert!(matches!(
+                flows.dispatch(0, || panic!(), |_, _| panic!()),
+                Err(IngressDrop::QueueFull)
+            ));
+            for _ in 0..100 {
+                drop(listeners.remove(0));
+                assert!(
+                    flows
+                        .dispatch(0, bytes::Bytes::new, |_, rx| listeners.insert(0, rx))
+                        .is_ok()
+                );
+                assert_eq!(listeners[0].len(), 1);
+            }
+            drop(listeners.remove(0));
+            assert!(
+                flows
+                    .dispatch(LIMIT, bytes::Bytes::new, |_, rx| listeners.push(rx))
+                    .is_ok()
+            );
+            assert_eq!(flows.0.len(), LIMIT);
+        }
+        check::<1>();
+        check::<8>();
+        check::<32>();
+    }
     #[test]
     fn full_and_closed_queues_are_counted_without_replay() {
         let counters = Counters::default();

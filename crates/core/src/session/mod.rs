@@ -41,6 +41,7 @@ pub struct Options {
     pub min_packet: usize,
     /// Local-only facts. Missing identity stays unknown; never serialized on the wire.
     pub metadata: crate::route::FlowMetadata,
+    pub(crate) proxy_only: bool,
 }
 impl Options {
     /// Narrow the wire offer to the selected request, before revealing the target.
@@ -102,6 +103,7 @@ impl Options {
             class: Class::Normal,
             min_packet: 0,
             metadata: Default::default(),
+            proxy_only: false,
         }
     }
     pub fn udp(native_only: bool) -> Self {
@@ -119,7 +121,13 @@ impl Options {
             class: Class::Normal,
             min_packet: 0,
             metadata: Default::default(),
+            proxy_only: false,
         }
+    }
+    /// A measurement can narrow an allowed route, never override a route or a denial.
+    pub fn require_proxy(mut self) -> Self {
+        self.proxy_only = true;
+        self
     }
     pub fn metadata(mut self, metadata: crate::route::FlowMetadata) -> Self {
         self.metadata = metadata;

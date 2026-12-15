@@ -5,7 +5,6 @@ use crate::{
 use bytes::Bytes;
 use passgo_protocol::{Error as Reject, Target};
 use std::{
-    collections::HashMap,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -210,7 +209,7 @@ async fn associate(mut control: TcpStream, request: Target, client: Arc<Client>)
     let cancel = client.cancellation();
     let children = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut flows: HashMap<Target, mpsc::Sender<Bytes>> = HashMap::new();
+    let mut flows = crate::client::UdpAssociations::<Target, 8>::default();
     let mut source = None;
     let mut data = vec![0; 65536];
     let mut byte = [0];
@@ -228,15 +227,12 @@ async fn associate(mut control: TcpStream, request: Target, client: Arc<Client>)
                 if n < 4 || data[..3] != [0, 0, 0] { continue; }
                 let Ok((target, used)) = decode_address(&data[3..n]) else { continue; };
                 source = Some(peer);
-                let payload = Bytes::copy_from_slice(&data[3 + used..n]);
-                flows.retain(|_, tx| !tx.is_closed());
-                if !flows.contains_key(&target) {
-                    if flows.len() >= 8 { client.record_ingress_drop(crate::client::IngressDrop::FlowLimit, payload.len()); continue; }
-                    let (tx, rx) = mpsc::channel(8);
-                    flows.insert(target.clone(), tx);
-                    tasks.spawn(relay_udp(client.clone(), target.clone(), payload.len(), rx, udp.clone(), peer, children.child_token()));
+                let payload = &data[3 + used..n];
+                if let Err(reason)=flows.dispatch(target, || Bytes::copy_from_slice(payload), |target,rx| {
+                    tasks.spawn(relay_udp(client.clone(), target, payload.len(), rx, udp.clone(), peer, children.child_token()));
+                }) {
+                    client.record_ingress_drop(reason,payload.len());
                 }
-                if let Some(tx) = flows.get(&target) { client.enqueue_ingress(tx, payload.len(), payload); }
             }
         }
     }

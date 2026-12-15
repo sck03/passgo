@@ -4,7 +4,7 @@ mod connections;
 mod control;
 mod flows;
 mod ingress;
-pub use ingress::IngressDrop;
+pub use ingress::{IngressDrop, UdpAssociations};
 mod quality;
 mod rules;
 mod snapshot;

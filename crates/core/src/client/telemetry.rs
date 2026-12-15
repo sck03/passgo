@@ -69,6 +69,7 @@ impl FlowRecord {
             .map(|d| passgo_control::DatagramView {
                 sent: d.sent.load(Ordering::Relaxed),
                 received: d.received.load(Ordering::Relaxed),
+                inactive_dropped: Some(d.inactive_dropped.load(Ordering::Relaxed)),
                 queue_dropped: d
                     .queue_dropped
                     .load(Ordering::Relaxed)
@@ -82,6 +83,26 @@ impl FlowRecord {
     }
 }
 impl Client {
+    /// A concurrent measurement must not attribute another flow's counters to itself.
+    pub fn flow_view(&self, id: u64) -> Option<FlowView> {
+        self.flows
+            .read()
+            .expect("flows lock")
+            .get(&id)
+            .map(FlowRecord::snapshot)
+    }
+    /// Detailed bench-only counter, outside the bounded all-flow IPC snapshot.
+    pub fn datagrams_enqueued(&self, id: u64) -> Option<u64> {
+        let flows = self.flows.read().expect("flows lock");
+        Some(
+            flows
+                .get(&id)?
+                .datagrams
+                .as_ref()?
+                .enqueued
+                .load(Ordering::Relaxed),
+        )
+    }
     pub(crate) fn event(&self, flow_id: Option<u64>, reason: &str) {
         let mut diagnostics = self.diagnostics.write().expect("diagnostics");
         diagnostics.next = diagnostics.next.saturating_add(1);

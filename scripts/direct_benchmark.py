@@ -101,6 +101,30 @@ def net_delta(a, b, *, rx_only=False):
     return rx if rx_only else rx + tx
 
 
+def direct_delta(before, after, family):
+    def counters(item):
+        require(isinstance(item, dict), "missing nft path observation")
+        digest = item.get("digest")
+        require(isinstance(digest, str) and len(digest) == 64 and all(c in '0123456789abcdef' for c in digest),
+                "invalid capture digest")
+        values = item.get("counters")
+        require(isinstance(values, dict), "missing nft counter set")
+        row = values.get(f"IPv{family}")
+        require(isinstance(row, dict), "missing family-specific nft counter")
+        result = []
+        for key in ("packets", "bytes"):
+            raw = row.get(key)
+            require(isinstance(raw, str) and 1 <= len(raw) <= 20 and raw.isascii() and raw.isdigit(),
+                    "invalid nft counter")
+            result.append(number(int(raw), high=2**64 - 1, integer=True))
+        return digest, *result
+
+    tag, packets, size = counters(before)
+    current, next_packets, next_size = counters(after)
+    require(tag == current and next_packets > packets and next_size > size, "nft path changed or inactive")
+    return next_packets - packets, next_size - size
+
+
 def measure(root, case, arm, family, proto, controls):
     def read(name):
         return json.loads(artifact(root, Path(case) / name))
@@ -175,6 +199,8 @@ def measure(root, case, arm, family, proto, controls):
         require(tun in (0, None) and core in (0, None), "supposed bypass entered PassGo")
         if arm == "nft":
             require(tun == 0 and core == 0, "active PassGo counters required for nft baseline")
+            hits, direct_bytes = direct_delta(a.get("direct"), b.get("direct"), family)
+            require(direct_bytes >= payload, "nft counters cannot account for receiver bytes")
     ticks = [delta(x, y) for x, y in zip(a["cpu"], b["cpu"], strict=True)]
     total, idle, soft = ticks
     require(total > 0 and idle + soft <= total, "invalid CPU interval")
@@ -204,6 +230,8 @@ def measure(root, case, arm, family, proto, controls):
         )
         packets = number(rx["packets"], 1, integer=True)
         lost = number(rx["lost_packets"], 0, packets, integer=True)
+        if arm == "nft":
+            require(hits >= packets - lost, "nft counters cannot account for received UDP packets")
         metrics.update(pps=(packets - lost) / seconds, loss_pct=100 * lost / packets)
     return metrics, limit if arm in ("nft", "core") else None, (a["boot"], a["uptime"], b["uptime"])
 

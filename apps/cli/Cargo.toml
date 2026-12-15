@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [dependencies]
+bytes.workspace = true
 passgo-socket.workspace = true
 passgo-system-proxy = { path = "../../crates/system-proxy" }
 passgo-core.workspace = true

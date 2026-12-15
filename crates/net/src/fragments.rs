@@ -35,6 +35,10 @@ impl Reassembler {
         !self.entries.is_empty()
     }
     pub fn expire(&mut self, now: Instant) -> usize {
+        // Equal TTL, monotonic insertion order; retirement never renews an entry.
+        if self.entries.first().is_none_or(|entry| entry.until > now) {
+            return 0;
+        }
         let mut expired = 0;
         self.entries.retain(|e| {
             if e.until > now {

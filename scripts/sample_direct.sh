@@ -25,6 +25,7 @@ if [ "$3" != '-' ]; then
     process=$(printf '{"pid":%s,"start":%s,"rss_kib":%s}' "$3" "$identity" "$rss")
 fi
 core=null
+direct=null
 if [ -S /var/run/passgo/control.sock ]; then
     snapshot=$(/usr/bin/passgo control --endpoint /var/run/passgo/control.sock status)
     values=$(jsonfilter -s "$snapshot" -e '@.instance' -e '@.generation' -e '@.network_generation' -e '@.application_upload_bytes' -e '@.application_download_bytes' -e '@.upload_bytes_per_second')
@@ -34,8 +35,19 @@ if [ -S /var/run/passgo/control.sock ]; then
     case "$3" in *[!a-f0-9]*) exit 2;; esac
     for number in "$4" "$5" "$6" "$7" "$8"; do case "$number" in ''|*[!0-9]*) exit 2;; esac; done
     core=$(printf '{"instance":"%s","generation":%s,"network":%s,"up":%s,"down":%s,"limit_Bps":%s}' "$3" "$4" "$5" "$6" "$7" "$8")
+    if [ -f /var/run/passgo-owned/capture.sha256 ]; then
+        digest=$(cat /var/run/passgo-owned/capture.sha256)
+        case "$digest" in *[!a-f0-9]*) exit 2;; esac
+        [ "${#digest}" -eq 64 ] || exit 2
+        /usr/bin/passgo openwrt verify >/dev/null
+        stats=$(/usr/bin/passgo openwrt file-status)
+        counters=$(jsonfilter -s "$stats" -e '@.kernel_direct')
+        case "$counters" in '{'*'}') ;; *) exit 2;; esac
+        [ "$digest" = "$(cat /var/run/passgo-owned/capture.sha256)" ] || exit 2
+        direct=$(printf '{"digest":"%s","counters":%s}' "$digest" "$counters")
+    fi
 fi
 cpu=$(awk '$1=="cpu" {total=0; for(i=2;i<=9;i++)total+=$i;printf "[%.0f,%.0f,%.0f]",total,$5+$6,$8;exit}' /proc/stat)
 read -r uptime unused < /proc/uptime
 boot=$(cat /proc/sys/kernel/random/boot_id); lan=$(net "$1"); tun=$(net "$2")
-printf '{"boot":"%s","uptime":%s,"cpu":%s,"lan":%s,"tun":%s,"process":%s,"core":%s}\n' "$boot" "$uptime" "$cpu" "$lan" "$tun" "$process" "$core"
+printf '{"boot":"%s","uptime":%s,"cpu":%s,"lan":%s,"tun":%s,"process":%s,"core":%s,"direct":%s}\n' "$boot" "$uptime" "$cpu" "$lan" "$tun" "$process" "$core" "$direct"

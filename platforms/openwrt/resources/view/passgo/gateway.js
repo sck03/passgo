@@ -34,7 +34,7 @@ return view.extend({
         ];
         var bypass=list('bypass_destination','内核直连例外 IP／网段','仅静态 IP/CIDR。命中后由 nftables 按系统路由直连，不进入 TUN/核心；不计核心上行预算或流量统计，也不支持域名规则卸载。',true);
         var dns=[
-            select('dns','客户端 DNS',[['hijack','接管选中设备的 TCP／UDP 53'],['preserve','保留客户端解析器']],'hijack','接管后由核心按配置决定直连或代理解析；加密 DNS 不属于 53 端口劫持范围。'),
+            select('dns','客户端 DNS',[['hijack','接管选中设备的 TCP／UDP 53'],['original','保留原解析器，按普通流量路由'],['preserve','兼容：网关不改写，TUN 仍接管']],'hijack','保留原解析器不会绕过拒绝或 IPv6 阻断。加密 DNS 不属于 53 端口接管范围。'),
             select('ipv6','IPv6 转发',[['capture','与 IPv4 一并接管'],['block','阻止选中设备的公网 IPv6'],['bypass','明确绕过 IPv6']],'capture','旁路由模式下还需确认客户端的 IPv6 路由实际经过本机。')
         ];
         var recovery=select('failure','核心故障后',[['bypass','恢复原网络路径'],['block','阻止选中设备公网访问，保留 LAN 管理']],'bypass','主动停止始终恢复网络；未确认的接管变更在 90 秒后回滚到上次确认配置。');

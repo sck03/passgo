@@ -30,6 +30,7 @@ impl Drop for CloseQueue {
     }
 }
 pub struct UdpTunnel {
+    id: u64,
     counters: Arc<super::telemetry::Counters>,
     total: Arc<super::telemetry::Counters>,
     out_bytes: Arc<tokio::sync::Semaphore>,
@@ -48,6 +49,9 @@ impl Drop for UdpTunnel {
     }
 }
 impl UdpTunnel {
+    pub fn flow_id(&self) -> u64 {
+        self.id
+    }
     pub fn packet_limit(&self) -> usize {
         self.current_limit.load(Ordering::Acquire)
     }
@@ -107,6 +111,7 @@ impl UdpTunnel {
         // Drop aborts a task that cannot finish (e.g. peer backpressure or lost transport).
     }
     pub(super) fn proxy(mut link: Link, context: Context, guard: FlowGuard) -> Self {
+        let id = guard.id;
         let link_window = link.n.window;
         let (tx, mut queue) = mpsc::channel::<Queued>(8);
         let (incoming, rx) = mpsc::channel(8);
@@ -132,6 +137,7 @@ impl UdpTunnel {
             }
         });
         Self {
+            id,
             counters,
             total,
             out_bytes,
@@ -147,6 +153,7 @@ impl UdpTunnel {
         guard: FlowGuard,
         class: passgo_protocol::quota::Class,
     ) -> Self {
+        let id = guard.id;
         let (tx, mut queue) = mpsc::channel::<Queued>(8);
         let (incoming, rx) = mpsc::channel(8);
         let out_bytes = Arc::new(tokio::sync::Semaphore::new(65536));
@@ -199,6 +206,7 @@ impl UdpTunnel {
             }
         });
         Self {
+            id,
             counters,
             total,
             out_bytes,
@@ -307,6 +315,7 @@ mod tests {
         let (_incoming, rx) = mpsc::channel(1);
         let budget = Arc::new(tokio::sync::Semaphore::new(8));
         let flow = UdpTunnel {
+            id: 1,
             counters: Arc::new(super::super::telemetry::Counters::default()),
             total: Arc::new(super::super::telemetry::Counters::default()),
             out_bytes: budget.clone(),

@@ -36,6 +36,25 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn stateless_ownership_is_separate_from_family_counters() {
+    let capture = "table inet passgo_capture {\n comment \"owner\"\n counter pg_direct4 {\n }\n}\n";
+    let live = capture.replace("\n }", "\n packets 5 bytes 18446744073709551615\n }");
+    assert_eq!(
+        direct_stats(&live, "owner").unwrap()["IPv4"]["bytes"],
+        "18446744073709551615"
+    );
+    assert!(direct_stats(&live, "other").is_none());
+    assert!(direct_stats(&live.replace("5 bytes", "-2 bytes"), "owner").is_none());
+    assert!(direct_stats(&live.replace("5 bytes", "5 unknown bytes"), "owner").is_none());
+    let digest = hex::encode(sha2::Sha256::digest(capture));
+    assert!(capture_intact(capture, "owner", &digest));
+    assert!(!capture_intact(
+        &capture.replace("pg_direct4", "pg_direct6"),
+        "owner",
+        &digest
+    ));
+}
+#[test]
 fn recreated_interfaces_and_changed_owners_require_independent_recovery() {
     let f = Fixture::new();
     assert!(f.network.interfaces().is_ok());
@@ -244,6 +263,8 @@ fn linux_kernel_checks_gateway_plan_in_fresh_netns() {
             ip link add pgtest type dummy
             ip link set pgtest up
             nft -f -
+            nft -s list table inet passgo_capture | grep -q 'counter pg_direct4'
+            nft list table inet passgo_capture | grep -q 'packets 0 bytes 0'
             for family in 4 6; do
                 ip -"$family" route add table 20391 default dev pgtest proto 242
                 ip -"$family" route show table 20391

@@ -57,6 +57,8 @@ class Benchmark(unittest.TestCase):
                 cpu=[1000 + 100 * after, 400 + 30 * after, 100 + 20 * after],
                 lan=link(1, 2000 * after),
                 tun=link(2, via * 2000) if arm in ("nft", "core") else None,
+                direct=dict(digest="a" * 64, counters={f"IPv{family}": dict(
+                    packets=str(1 + 20 * after), bytes=str(100 + 1500 * after))}) if arm == "nft" else None,
                 core=dict(
                     instance="fixture", generation=1, network=1, up=via * 1000, down=0, limit_Bps=100000
                 )
@@ -121,6 +123,13 @@ class Benchmark(unittest.TestCase):
         for file, keys, value in [
             ("after.json", ("tun", "rx"), 1),
             ("after.json", ("core", "up"), 1),
+            ("after.json", ("direct",), None),
+            ("after.json", ("direct", "digest"), "b" * 64),
+            ("after.json", ("direct", "counters"), {"IPv6": {"packets":"30", "bytes":"1600"}}),
+            ("after.json", ("direct", "counters", "IPv4", "packets"), "20"),
+            ("after.json", ("direct", "counters", "IPv4", "bytes"), "1099"),
+            ("after.json", ("direct", "counters", "IPv4", "bytes"), "99"),
+            ("after.json", ("direct", "counters", "IPv4", "bytes"), str(2**64)),
             ("after.json", ("core",), None),
             ("after.json", ("boot",), "different"),
             ("after.json", ("core", "network"), 2),

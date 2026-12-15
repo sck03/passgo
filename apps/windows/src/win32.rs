@@ -669,7 +669,7 @@ impl App {
                 self.h(FILTER),
                 EM_SETCUEBANNER,
                 0,
-                wide("筛选节点、协议或承载…").as_ptr() as isize,
+                wide("筛选编号、直连/代理、协议或地址族…").as_ptr() as isize,
             );
             self.add(
                 h,

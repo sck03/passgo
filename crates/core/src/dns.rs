@@ -330,14 +330,27 @@ async fn tcp_dns_with_task(
     io.read_exact(&mut b).await?;
     Ok(b.into())
 }
+async fn bind_listeners(listen: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
+    // An ephemeral UDP reservation does not reserve the same port for TCP.
+    let mut retries = if listen.port() == 0 { 7 } else { 0 };
+    loop {
+        let udp = UdpSocket::bind(listen).await?;
+        match TcpListener::bind(udp.local_addr()?).await {
+            Ok(tcp) => return Ok((udp, tcp)),
+            Err(e) if retries > 0 && e.kind() == std::io::ErrorKind::AddrInUse => retries -= 1,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 pub async fn serve(
     client: Arc<Client>,
     config: DnsConfig,
     cancel: CancellationToken,
 ) -> Result<()> {
     config.validate()?;
-    let udp = Arc::new(UdpSocket::bind(config.listen).await?);
-    let tcp = TcpListener::bind(udp.local_addr()?).await?;
+    let (udp, tcp) = bind_listeners(config.listen).await?;
+    let udp = Arc::new(udp);
     let slots = Arc::new(Semaphore::new(32));
     let mut tasks = tokio::task::JoinSet::new();
     let mut buffer = vec![0; 4097];
@@ -351,4 +364,23 @@ pub async fn serve(
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+#[cfg(test)]
+mod listener_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dns_requires_both_protocols_without_changing_fixed_ports() {
+        let (udp, tcp) = bind_listeners(([127, 0, 0, 1], 0).into())
+            .await
+            .expect("pair");
+        let port = tcp.local_addr().expect("TCP address");
+        assert_eq!(udp.local_addr().expect("UDP address"), port);
+        drop(udp);
+        assert!(bind_listeners(port).await.is_err());
+        let _released = UdpSocket::bind(port)
+            .await
+            .expect("no stranded UDP binding");
+    }
 }

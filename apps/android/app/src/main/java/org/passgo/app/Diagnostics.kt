@@ -41,7 +41,17 @@ internal object Diagnostics {
     fun uploadBytes(value: String): Long? = value.toBigDecimalOrNull()?.multiply(java.math.BigDecimal(125000))?.let {
         runCatching { it.longValueExact() }.getOrNull()?.takeIf { bytes -> bytes in 1024L..1000000000L }
     }
-    fun datagrams(value: JSONObject?) = value?.let { "本路径原生数据报：提交 ${it.optLong("sent")}，收包 ${it.optLong("received")}，队列丢弃 ${it.optLong("queue_dropped")}，超限 ${it.optLong("too_large")}。未测量链路丢包率。" } ?: "此连接无原生数据报观测"
+    fun datagrams(value: JSONObject?) = value?.let {
+        val inactive = if (it.isNull("inactive_dropped")) "未知" else it.optString("inactive_dropped")
+        "原生数据报：提交 ${it.optLong("sent")}，匹配 ${it.optLong("received")}，激活前丢弃 $inactive，" +
+            "队列丢弃 ${it.optLong("queue_dropped")}，应用丢弃 ${it.optLong("application_dropped")}，超限 ${it.optLong("too_large")}。未测量链路丢包率。"
+    } ?: "此连接无原生数据报观测"
+    fun matches(flow: JSONObject, query: String): Boolean {
+        if (query.isBlank()) return true
+        val path = if (flow.optString("selection_reason") == "DIRECT_RULE") "直连 direct" else "代理 proxy"
+        return path.contains(query, true) || listOf("id", "node", "protocol", "carrier", "mode", "node_family", "target_family")
+            .any { flow.optString(it).contains(query, ignoreCase = true) }
+    }
     private fun capability(value: JSONObject, key: String) =
         if (value.isNull(key) || !value.has(key)) "未验证" else if (value.optBoolean(key)) "支持" else "不支持"
     fun probe(value: JSONObject?) = value?.let {

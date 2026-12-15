@@ -76,8 +76,8 @@ pub async fn run(
     }
     let (tcp, udp) = (target(&tcp)?, target(&udp)?);
     let mut cfg = ClientConfig::load(&config)?;
-    crate::tools::require_proxy(&cfg, &tcp)?;
-    crate::tools::require_proxy(&cfg, &udp)?;
+    crate::tools::require_proxy(&cfg, &tcp, passgo_protocol::Kind::Tcp)?;
+    crate::tools::require_proxy(&cfg, &udp, passgo_protocol::Kind::Udp)?;
     let client = Client::new(cfg.clone())?;
     if let Some(parent) = output.parent() {
         std::fs::create_dir_all(parent)?;
@@ -120,7 +120,7 @@ pub async fn run(
                 {
                     tokio::time::timeout(
                         Duration::from_secs(15),
-                        persistent::cancel_flow(&client, &tcp),
+                        persistent::cancel_flow(&client, &tcp, protocol),
                     )
                     .await??;
                     cancelled_flows += 1;
@@ -129,14 +129,28 @@ pub async fn run(
                 let case = async {
                     tokio::try_join!(
                         async {
-                            crate::tools::echo(client.clone(), tcp.clone(), bytes, false, carrier)
-                                .await
-                                .map_err(|e| ("tcp", e))
+                            crate::tools::echo(
+                                client.clone(),
+                                tcp.clone(),
+                                bytes,
+                                false,
+                                protocol,
+                                carrier,
+                            )
+                            .await
+                            .map_err(|e| ("tcp", e))
                         },
                         async {
-                            crate::tools::echo(client.clone(), udp.clone(), 2048, true, carrier)
-                                .await
-                                .map_err(|e| ("udp", e))
+                            crate::tools::echo(
+                                client.clone(),
+                                udp.clone(),
+                                2048,
+                                true,
+                                protocol,
+                                carrier,
+                            )
+                            .await
+                            .map_err(|e| ("udp", e))
                         }
                     )
                 };

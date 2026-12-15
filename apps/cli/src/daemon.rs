@@ -4,13 +4,17 @@ use passgo_core::{client::Client, config::ServerConfig, server::Server};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio_util::sync::CancellationToken;
 
-pub async fn client(path: PathBuf, reload: bool) -> Result<()> {
+pub async fn client(
+    path: PathBuf,
+    reload: bool,
+    gateway_dns: Option<crate::router::GatewayDns>,
+) -> Result<()> {
     let path = path.canonicalize()?;
     let mut client = Client::from_file(&path)?;
     let mut path = path;
     let mut fallback: Option<(PathBuf, Arc<Client>)> = None;
     loop {
-        match run_client(path.clone(), client.clone(), reload).await {
+        match run_client(path.clone(), client.clone(), reload, gateway_dns).await {
             Ok(Some((next_path, next))) => {
                 fallback = Some((path, client));
                 path = next_path;
@@ -42,8 +46,16 @@ async fn run_client(
     path: PathBuf,
     client: Arc<Client>,
     reload: bool,
+    gateway_dns: Option<crate::router::GatewayDns>,
 ) -> Result<Option<(PathBuf, Arc<Client>)>> {
-    let config = client.config();
+    let mut config = client.config();
+    if let Some(policy) = gateway_dns {
+        let tun = config.tun.as_mut().ok_or("gateway DNS requires TUN")?;
+        if policy.intercept() && !tun.dns_hijack {
+            return Err("gateway DNS interception is not enabled in the profile".into());
+        }
+        tun.dns_hijack = policy.intercept();
+    }
     let (restart, mut restarting) = tokio::sync::mpsc::channel(1);
     let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel = CancellationToken::new();
@@ -96,7 +108,13 @@ async fn run_client(
         let c = client.clone();
         let stop = cancel.clone();
         tasks.spawn(async move {
-            passgo_core::dns::serve(c, dns, stop).await?;
+            passgo_core::dns::serve(c, dns, stop)
+                .await
+                .inspect_err(|e| {
+                    if let passgo_core::Error::Io(e) = e {
+                        eprintln!("DNS listener failed: {:?}", e.kind());
+                    }
+                })?;
             Ok(())
         });
     }
@@ -169,7 +187,9 @@ async fn run_client(
             })
         });
         tasks.spawn(async move {
-            ipc::serve(&endpoint, handler).await?;
+            ipc::serve(&endpoint, handler).await.inspect_err(|e| {
+                eprintln!("control listener failed: {:?}", e.kind());
+            })?;
             Ok(())
         });
     }

@@ -16,6 +16,7 @@ const BYTES: usize = 128 * 1024;
 pub struct DatagramCounters {
     pub sent: AtomicU64,
     pub received: AtomicU64,
+    pub enqueued: AtomicU64,
     pub queue_dropped: AtomicU64,
     pub byte_dropped: AtomicU64,
     pub inactive_dropped: AtomicU64,
@@ -80,6 +81,7 @@ impl Inbox {
             self.counters.byte_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
+        self.counters.enqueued.fetch_add(1, Ordering::Relaxed);
         slot.send(Datagram {
             bytes,
             _reservation: reservation,
@@ -101,6 +103,14 @@ mod tests {
             inbox.deliver(Bytes::new());
         }
         assert_eq!(received.len(), RECORDS);
+        assert_eq!(
+            inbox.counters.received.load(Ordering::Relaxed),
+            RECORDS as u64 + 2
+        );
+        assert_eq!(
+            inbox.counters.enqueued.load(Ordering::Relaxed),
+            RECORDS as u64
+        );
         assert_eq!(inbox.counters.inactive_dropped.load(Ordering::Relaxed), 1);
         assert_eq!(inbox.counters.queue_dropped.load(Ordering::Relaxed), 1);
         assert_eq!(inbox.budget.available_permits(), BYTES - RECORDS);

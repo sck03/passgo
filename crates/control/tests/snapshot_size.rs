@@ -51,6 +51,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                 datagrams: Some(DatagramView {
                     sent: u64::MAX,
                     received: u64::MAX,
+                    inactive_dropped: Some(u64::MAX),
                     queue_dropped: u64::MAX,
                     too_large: u64::MAX,
                     send_failed: u64::MAX,

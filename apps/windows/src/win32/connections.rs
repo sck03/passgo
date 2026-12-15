@@ -13,10 +13,19 @@ fn fields(f: &FlowView) -> [&str; 6] {
     ]
 }
 fn matches(f: &FlowView, query: &str) -> bool {
-    query.is_empty()
-        || format!("{} {}", f.id, fields(f).join(" "))
-            .to_lowercase()
-            .contains(query)
+    if query.is_empty() {
+        return true;
+    }
+    let path = if f.selection_reason == "DIRECT_RULE" {
+        "直连 direct"
+    } else {
+        "代理 proxy"
+    };
+    path.contains(query)
+        || f.id.to_string().contains(query)
+        || fields(f)
+            .iter()
+            .any(|field| field.to_lowercase().contains(query))
 }
 /// Changed indices in the new table. Removing a tail only changes the item count.
 fn update_rows<'a>(
@@ -158,6 +167,10 @@ mod tests {
         assert!(update_rows(&mut rows, [&f].into_iter()).is_empty());
         f.target_family = "IPv6".into();
         assert!(matches(&f, "ipv6"));
+        assert!(matches(&f, "代理"));
+        f.selection_reason = "DIRECT_RULE".into();
+        assert!(matches(&f, "direct"));
+        assert!(!matches(&f, "代理"));
         assert_eq!(update_rows(&mut rows, [&f].into_iter()), 0..1);
         f.id = 9;
         assert_eq!(update_rows(&mut rows, [&f].into_iter()), 0..1);

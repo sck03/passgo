@@ -35,6 +35,11 @@ impl Client {
         }
         let path = match rule.map(|r| r.action).unwrap_or_default() {
             Action::Reject => return Err(Reject::Denied.into()),
+            Action::Direct if options.proxy_only => {
+                return Err(crate::Error::Config(
+                    "benchmark target must match a proxy rule",
+                ));
+            }
             Action::Direct
                 if options.require_resume
                     || options.require_repair

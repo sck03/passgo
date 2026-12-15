@@ -87,6 +87,8 @@ enum Command {
     NetworkPlan {
         #[arg(short, long)]
         config: PathBuf,
+        #[arg(long, value_enum, hide = true)]
+        gateway_dns: Option<router::GatewayDns>,
     },
     /// Stage an HTTPS subscription in a NEW local YAML/TOML file. Read the URL from stdin.
     FetchProfile {
@@ -117,6 +119,8 @@ enum Command {
         config: PathBuf,
         #[arg(long)]
         reload: bool,
+        #[arg(long, value_enum, hide = true)]
+        gateway_dns: Option<router::GatewayDns>,
     },
     Server {
         #[arg(short, long)]
@@ -279,14 +283,18 @@ async fn run(args: Args) -> Result<()> {
             settings,
             owner,
         } => router::run(&network, &settings, &owner),
-        Command::NetworkPlan { config } => {
+        Command::NetworkPlan {
+            config,
+            gateway_dns,
+        } => {
             let config = passgo_core::config::ClientConfig::load(&config)?;
             config.validate_runtime(true)?;
             let tun = config.tun.as_ref().ok_or("TUN configuration required")?;
             let ipv6 = tun
                 .ipv6
                 .ok_or("managed capture requires IPv6 configuration")?;
-            if !tun.dns_hijack || config.dns.is_none() {
+            let intercept = gateway_dns.is_none_or(router::GatewayDns::intercept);
+            if intercept && (!tun.dns_hijack || config.dns.is_none()) {
                 return Err(
                     "managed capture requires DNS interception and usable dual-stack peers".into(),
                 );
@@ -296,7 +304,7 @@ async fn run(args: Args) -> Result<()> {
                 "{}",
                 serde_json::json!({"version":1, "name":tun.name, "mtu":tun.mtu,
                 "ipv4":tun.ipv4.to_string(), "ipv6":ipv6.to_string(),
-                "dns4":peer4.to_string(), "dns6":peer6.to_string(), "control":config.control,
+                "dns4":peer4.to_string(), "dns6":peer6.to_string(), "control":config.control,"tun_dns_hijack":intercept,
                 "nodes":config.nodes.iter().map(|node|node.host.clone()).collect::<Vec<_>>(),
                 "bootstrap_resolvers":config.nodes.iter().map(|node|node.bootstrap_resolver.map(|p|p.ip().to_string())).collect::<Vec<_>>(),
                 "direct_resolver":config.dns.as_ref().map(|dns|dns.direct_resolver.ip().to_string())})
@@ -338,7 +346,11 @@ async fn run(args: Args) -> Result<()> {
         Command::Rules { action } => rules::run(action).await,
         #[cfg(target_os = "linux")]
         Command::ServerAdmin { action } => server_admin::run(action).await,
-        Command::Client { config, reload } => daemon::client(config, reload).await,
+        Command::Client {
+            config,
+            reload,
+            gateway_dns,
+        } => daemon::client(config, reload, gateway_dns).await,
         Command::Server { config, reload } => daemon::server(config, reload).await,
         Command::Check { role, config } => {
             match role {

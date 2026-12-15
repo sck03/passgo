@@ -7,6 +7,55 @@ use passgo_transport::Carrier;
 use std::{sync::Arc, time::Duration};
 
 #[tokio::test]
+async fn measurement_never_overrides_a_conditional_direct_or_rejection() {
+    let fixture = support::Fixture::new(false).await;
+    let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    for action in ["direct", "reject"] {
+        let mut config = fixture.config(Protocol::Anchor, Carrier::H2);
+        config.rules = vec![
+            toml::from_str(&format!(
+                "name='conditional'\naction='{action}'\n[match]\nall=[{{network=['tcp','udp']}}]"
+            ))
+            .unwrap(),
+            toml::from_str("name='fallback'\naction='proxy'").unwrap(),
+        ];
+        let token = fixture.token.clone();
+        let client =
+            Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+        let tcp = client
+            .open_tcp(target.clone(), FlowOptions::tcp().require_proxy())
+            .await
+            .err()
+            .unwrap();
+        let udp = client
+            .open_udp(target.clone(), FlowOptions::udp(false).require_proxy())
+            .await
+            .err()
+            .unwrap();
+        for error in [tcp, udp] {
+            match action {
+                "direct" => assert!(matches!(
+                    error,
+                    passgo_core::Error::Config("benchmark target must match a proxy rule")
+                )),
+                _ => assert!(matches!(
+                    error,
+                    passgo_core::Error::Protocol(passgo_protocol::Error::Denied)
+                )),
+            }
+        }
+        assert_eq!(client.snapshot().resources.flows_used, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), peer.accept())
+                .await
+                .is_err()
+        );
+    }
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
 async fn direct_udp_idle_reclaims_flow_and_sender_without_replay() {
     let f = support::Fixture::new(false).await;
     let mut config = f.config(Protocol::Quota, Carrier::H2);
@@ -76,6 +125,11 @@ async fn direct_tcp_and_udp_charge_the_same_budget_and_report_confirmed_flows() 
             .await
             .unwrap();
         let before = client.snapshot();
+        assert_ne!(stream.flow_id(), packets.flow_id());
+        for id in [stream.flow_id(), packets.flow_id()] {
+            assert_eq!(client.flow_view(id).unwrap().id, id);
+        }
+        assert!(client.flow_view(u64::MAX).is_none());
         assert_eq!(before.resources.flows_used, 2);
         assert!(
             before

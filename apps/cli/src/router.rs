@@ -1,11 +1,41 @@
 //! OpenWrt's capture policy is separate from core outbound policy. Pure, bounded planning.
+use clap::ValueEnum;
 use ipnet::IpNet;
 use passgo_core::dns::FakeIp;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::Read, net::IpAddr, path::Path};
+mod destinations;
+use destinations::Destinations;
 
 const MARK: &str = "0x39000000";
 const MASK: &str = "0xff000000";
+
+/// UCI 'preserve' historically skipped DNAT, not TUN interception.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum GatewayDns {
+    Hijack,
+    Preserve,
+    Original,
+}
+impl GatewayDns {
+    pub(crate) fn intercept(self) -> bool {
+        self != Self::Original
+    }
+    fn preview(self, ipv6: &str) -> String {
+        let family = match ipv6 {
+            "bypass" => "IPv6 整族绕过，包括 DNS 和 FakeIP",
+            "block" if self == Self::Hijack => "IPv6 先接管 DNS，再阻断非例外公网",
+            "block" => "IPv6 阻断非例外公网，包括 TCP/UDP 53",
+            _ => "IPv4 与 IPv6 均接管",
+        };
+        let handling = match self {
+            Self::Hijack => "先接管所选地址族的 TCP/UDP 53，改写至隧道 DNS",
+            Self::Preserve => "兼容模式：网关不改写 53；进入 TUN 的 53 仍由核心 DNS 接管",
+            Self::Original => "保留原解析器：不改写或接管 53，按普通流量匹配路由、例外和阻断策略",
+        };
+        format!("{family}；{handling}")
+    }
+}
 const BYPASS4: &[&str] = &[
     "0.0.0.0/8",
     "10.0.0.0/8",
@@ -121,10 +151,16 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
         .ok_or("missing passgo.main UCI section")?;
     let mode = text(main, "scope", "include")?;
     let dns = text(main, "dns", "hijack")?;
+    let policy = GatewayDns::from_str(dns, false)?;
+    if network
+        .get("tun_dns_hijack")
+        .is_some_and(|v| v.as_bool() != Some(policy.intercept()))
+    {
+        return Err("network plan and gateway DNS policy disagree".into());
+    }
     let ipv6 = text(main, "ipv6", "capture")?;
     let failure = text(main, "failure", "bypass")?;
     if !["all", "include"].contains(&mode)
-        || !["hijack", "preserve"].contains(&dns)
         || !["capture", "bypass", "block"].contains(&ipv6)
         || !["bypass", "block"].contains(&failure)
     {
@@ -157,38 +193,23 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
         return Err("selected-client mode requires at least one IP/CIDR or MAC".into());
     }
     let extra = list(main, "bypass_destination")?;
-    let (bypass4, bypass6) = addresses(
-        BYPASS4
-            .iter()
-            .chain(BYPASS6)
-            .copied()
-            .chain(extra.iter().map(String::as_str)),
-    )?;
+    let destinations = Destinations::parse(&extra)?;
     let selected_sources = if mode == "all" {
         "全部（排除项仍优先）".to_owned()
     } else {
         examples(&[&include4, &include6, &include_mac])
     };
-    let families = match ipv6 {
-        "bypass" => "IPv6 整族绕过，包括 DNS 和 FakeIP",
-        "block" => "IPv6 接管 DNS 后阻断公网，保留管理与显式例外",
-        _ => "IPv4 与 IPv6 均接管",
-    };
-    let dns_policy = if dns == "hijack" {
-        "先接管所选地址族的 TCP/UDP 53"
-    } else {
-        "保留客户端 DNS，不劫持 53"
-    };
+    let dns_policy = policy.preview(ipv6);
     let on_failure = if failure == "block" {
         "故障时阻断已选流量；管理地址与静态例外仍保留"
     } else {
         "故障时恢复原网络路径"
     };
     let preview = format!(
-        "入口：{}\n设备：{selected_sources}\n优先排除：{}；未选设备保持系统路径。\n地址族：{families}；{dns_policy}。\n显式内核直连目的例外：{}。接管族先处理 DNS 策略、本机和 FakeIP；内置保留范围与显式目的例外随后按系统路由，不计核心流量、流名额或上行预算。进入核心的 DIRECT 仍计数、占名额并受限速；不会把域名或进程规则转为内核例外。\n{on_failure}。此为候选计划，不是实际接管状态。",
+        "入口：{}\n设备：{selected_sources}\n优先排除：{}；未选设备保持系统路径。\n地址族：{dns_policy}。\n显式内核直连目的例外：{}。接管族先处理 DNS 策略、本机和 FakeIP；内置保留范围与显式目的例外随后按系统路由，不计核心流量、流名额或上行预算。进入核心的 DIRECT 仍计数、占名额并受限速；不会把域名或进程规则转为内核例外。\n{on_failure}。此为候选计划，不是实际接管状态。",
         interfaces.join(", "),
         examples(&[&exclude4, &exclude6, &exclude_mac]),
-        examples(&[&extra])
+        destinations.summary()
     );
     let interfaces_nft = interfaces
         .iter()
@@ -196,9 +217,6 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
         .collect::<Vec<_>>()
         .join(", ");
     let mark = format!("meta mark set (meta mark & 0x00ffffff) | {MARK}");
-    let prefix = format!(
-        "table inet passgo_capture {{\n    comment \"{owner}\"\n    chain ingress {{\n        type filter hook prerouting priority -140; policy accept;\n        iifname {{ {interfaces_nft} }} jump clients\n    }}\n    chain clients {{\n__CLIENTS__"
-    );
     let mut clients = rule("ip saddr", &exclude4, "return");
     clients += &rule("ip6 saddr", &exclude6, "return");
     clients += &rule("ether saddr", &exclude_mac, "return");
@@ -209,6 +227,10 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
     } else {
         clients += "        goto selected\n";
     }
+    let prefix = format!(
+        "table inet passgo_capture {{\n    comment \"{owner}\"\n{}    chain ingress {{\n        type filter hook prerouting priority -140; policy accept;\n        iifname {{ {interfaces_nft} }} jump clients\n    }}\n    chain clients {{\n{clients}",
+        destinations.objects
+    );
     let before_dest = match ipv6 {
         "bypass" => "        meta nfproto ipv6 return\n",
         _ => "",
@@ -221,7 +243,7 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
             format!("{mark} return")
         };
         let mut s = before_dest.to_owned();
-        if dns == "hijack" {
+        if policy == GatewayDns::Hijack {
             s += &format!("        meta l4proto {{ tcp, udp }} th dport 53 {dns_action}\n");
         }
         s += "        fib daddr type local return\n";
@@ -233,8 +255,7 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
             FakeIp::IPV4_POOL,
             FakeIp::IPV6_POOL
         );
-        s += &rule("ip daddr", &bypass4, "return");
-        s += &rule("ip6 daddr", &bypass6, "return");
+        s += &destinations.rules;
         if ipv6 == "block" {
             s += "        meta nfproto ipv6 drop\n";
         }
@@ -245,12 +266,12 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
         s
     };
     let render = |blocked: bool| {
-        let mut s = prefix.replace("__CLIENTS__", &clients);
+        let mut s = prefix.clone();
         s += &format!(
             "    }}\n    chain selected {{\n{}    }}\n",
             selected(blocked)
         );
-        if !blocked && dns == "hijack" {
+        if !blocked && policy == GatewayDns::Hijack {
             s += &format!(
                 "    chain dns {{\n        type nat hook prerouting priority -101; policy accept;\n        meta mark & {MASK} == {MARK} meta nfproto ipv4 meta l4proto {{ tcp, udp }} th dport 53 dnat ip to {dns4}\n        meta mark & {MASK} == {MARK} meta nfproto ipv6 meta l4proto {{ tcp, udp }} th dport 53 dnat ip6 to {dns6}\n    }}\n"
             );
@@ -265,7 +286,7 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
         s + "}\n"
     };
     Ok(
-        json!({"version":1,"owner":owner,"tun":tun,"interfaces":interfaces,"scope":mode,"dns":dns,"ipv6":ipv6,"failure":failure,"preview":preview,"nft":render(false),"blocked_nft":render(true),"mark":MARK,"mask":MASK,"table":20391,"priority":12010}),
+        json!({"version":1,"owner":owner,"tun":tun,"interfaces":interfaces,"scope":mode,"dns":dns,"ipv6":ipv6,"failure":failure,"preview":preview,"nft":render(false),"blocked_nft":render(true),"mark":MARK,"mask":MASK,"table":20391,"priority":12010,"destination_set":destinations.metadata()}),
     )
 }
 
@@ -329,6 +350,34 @@ mod tests {
         }
     }
     #[test]
+    fn gateway_dns_distinguishes_redirect_tun_and_normal_routing() {
+        let (mut n, mut s) = input();
+        for dns in ["hijack", "preserve", "original"] {
+            for family in ["capture", "block", "bypass"] {
+                s["values"]["main"]["dns"] = json!(dns);
+                s["values"]["main"]["ipv6"] = json!(family);
+                n["tun_dns_hijack"] = json!(dns != "original");
+                let p = plan(&n, &s, OWNER).expect("consistent policy");
+                for key in ["nft", "blocked_nft"] {
+                    let rules = p[key].as_str().expect("rules");
+                    assert_eq!(rules.contains("th dport 53"), dns == "hijack");
+                    assert_eq!(rules.contains("dnat"), dns == "hijack" && key == "nft");
+                    assert!(rules.contains("fib daddr type local return"));
+                }
+                if family == "block" && dns != "hijack" {
+                    assert!(
+                        p["preview"]
+                            .as_str()
+                            .expect("preview")
+                            .contains("包括 TCP/UDP 53")
+                    );
+                }
+                n["tun_dns_hijack"] = json!(dns == "original");
+                assert!(plan(&n, &s, OWNER).is_err());
+            }
+        }
+    }
+    #[test]
     fn selected_clients_preserve_management_and_exclusions_precede_capture() {
         let (n, s) = input();
         let p = plan(&n, &s, OWNER).expect("plan");
@@ -358,14 +407,19 @@ mod tests {
         let p = plan(&n, &s, OWNER).expect("plan");
         let nft = p["nft"].as_str().expect("nft");
         let dns = nft.find("th dport 53").expect("DNS intercept");
-        let v4 = nft.find("203.0.113.0/24").expect("IPv4 fast path");
-        let v6 = nft.find("2001:db8:1234::/48").expect("IPv6 fast path");
+        assert!(nft.contains("203.0.113.0/24") && nft.contains("2001:db8:1234::/48"));
+        let v4 = nft
+            .find("ip daddr @direct4 counter name pg_direct4 return")
+            .expect("IPv4 fast path");
+        let v6 = nft
+            .find("ip6 daddr @direct6 counter name pg_direct6 return")
+            .expect("IPv6 fast path");
         let mark = nft.rfind("meta mark set").expect("TUN capture");
         assert!(dns < v4 && v4 < mark && dns < v6 && v6 < mark);
 
         let blocked = p["blocked_nft"].as_str().expect("blocked nft");
         assert!(
-            blocked.find("203.0.113.0/24").expect("explicit bypass")
+            blocked.find("ip daddr @direct4").expect("explicit bypass")
                 < blocked.rfind("        drop\n").expect("fail-closed drop")
         );
     }
@@ -393,9 +447,10 @@ mod tests {
                 ));
                 assert!(position("th dport 53") < position("fib daddr type local return"));
                 assert!(
-                    position("fib daddr type local return") < v4 && v4 < position("198.18.0.0/16")
+                    position("fib daddr type local return") < v4
+                        && v4 < position("ip daddr @direct4")
                 );
-                assert!(v6 < position("fc00::/7") && v4 < position("203.0.113.0/24"));
+                assert!(v6 < position("fc00::/7") && v6 < position("ip6 daddr @direct6"));
                 if family_policy == "bypass" {
                     assert!(position("meta nfproto ipv6 return") < v6);
                 }

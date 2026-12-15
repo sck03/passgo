@@ -67,6 +67,8 @@ pub struct FlowView {
 pub struct DatagramView {
     pub sent: u64,
     pub received: u64,
+    #[serde(default)]
+    pub inactive_dropped: Option<u64>,
     pub queue_dropped: u64,
     pub too_large: u64,
     pub send_failed: u64,

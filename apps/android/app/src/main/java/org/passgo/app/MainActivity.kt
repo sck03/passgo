@@ -63,7 +63,10 @@ class MainActivity : ComponentActivity() {
             if (!fresh) { error="核心状态未知待核对；保留当前表单，请先只读刷新"; return }
             val probe = type == "test_node"
             if (if (probe) measuring || pending else pending) return
-            if (probe) measuring = true else pending = true
+            if (probe) measuring = true else {
+                pending = true
+                revision.advance()
+            }
             val instance = state?.optString("instance") ?: ""
             val generation = state?.optLong("generation") ?: 0
             val ticket = revision.capture(TunnelService.handle)
@@ -72,7 +75,9 @@ class MainActivity : ComponentActivity() {
                     val command = JSONObject().put("type", type).put("expected_instance", instance).put("expected_generation", generation)
                     values.forEach { (key, value) -> command.put(key, value) }
                     val next = control.request(command)
-                    if (!probe || (state?.optString("instance") == instance && state?.optLong("generation") == generation && state?.optLong("network_generation") == next.optLong("network_generation"))) publish(next)
+                    if (ticket.handle != TunnelService.handle || state?.optString("instance") != instance) return@launch
+                    if (probe && (pending || state?.optLong("generation") != generation || state?.optLong("network_generation") != next.optLong("network_generation"))) return@launch
+                    publish(next)
                     error = ""
                 } catch (e: CancellationException) {
                     throw e
@@ -81,7 +86,11 @@ class MainActivity : ComponentActivity() {
                         error = e.message ?: "操作未确认，请核对当前状态"
                         fresh = false
                         revision.advance()
-                        try { publish(control.request(JSONObject().put("type", "snapshot"))) }
+                        val refresh = revision.capture(ticket.handle)
+                        try {
+                            val snapshot = control.request(JSONObject().put("type", "snapshot"))
+                            if (revision.isCurrent(refresh, TunnelService.handle)) publish(snapshot)
+                        }
                         catch (cancelled: CancellationException) { throw cancelled }
                         catch (_: Exception) { }
                     }
@@ -93,6 +102,7 @@ class MainActivity : ComponentActivity() {
             owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 var ticks = 0
                 while (isActive) {
+                    if (pending) { delay(1000); continue }
                     if (TunnelService.handle > 0) {
                         val ticket = revision.capture(TunnelService.handle)
                         try { control.poll(if(fresh) state else null, ticks++ % 5 == 0)?.let { if(revision.isCurrent(ticket, TunnelService.handle)) publish(it) } }
@@ -211,16 +221,17 @@ class MainActivity : ComponentActivity() {
                         item { Text("作用域冷却（不代表节点整体不可用）："+Diagnostics.cooldowns(state)) }
                         item { Text("脱敏诊断："+Diagnostics.events(state)) }
                         item { Text("活动连接", style = MaterialTheme.typography.titleMedium) }
-                        item { OutlinedTextField(connectionFilter, { if (it.length <= 128) connectionFilter = it }, label = { Text("筛选节点、协议或承载") }) }
+                        item { OutlinedTextField(connectionFilter, { if (it.length <= 128) connectionFilter = it }, label = { Text("筛选路径、节点、协议或地址族") }, singleLine = true) }
                         val flows = state?.optJSONArray("flows")
-                        items(flows?.length() ?: 0) { i -> val flow = flows!!.getJSONObject(i)
-                            if (connectionFilter.isNotBlank() && listOf("node", "protocol", "carrier").none { flow.optString(it).contains(connectionFilter, ignoreCase = true) }) return@items
+                        val instance = state?.optString("instance")
+                        val visible = List(flows?.length() ?: 0) { flows!!.getJSONObject(it) }.filter { Diagnostics.matches(it, connectionFilter) }
+                        items(visible, key = { "$instance:${it.getLong("id")}" }) { flow ->
                             Text(flow.optString("node")+" / "+flow.optString("protocol")+" / "+flow.optString("carrier"))
                             Text(flow.optString("node_family")+" → "+flow.optString("target_family"))
                             Text("选择依据："+Diagnostics.selection(flow.optString("selection_reason"),state?.optJSONObject("selection_reasons")))
                             if(!flow.isNull("negotiated_payload")) Text("${flow.optString("mode")} 实际协商载荷上限 ${flow.optInt("negotiated_payload")} B")
                             Text(Diagnostics.datagrams(flow.optJSONObject("datagrams")))
-                            TextButton(onClick = { send("close_flow", mapOf("flow_id" to flow.getLong("id"))) }, enabled = !pending,
+                            TextButton(onClick = { if (instance == state?.optString("instance")) send("close_flow", mapOf("flow_id" to flow.getLong("id"))) }, enabled = fresh && !pending,
                                 modifier = Modifier.semantics { contentDescription = "关闭 ${flow.optString("node")} 的 ${flow.optString("protocol")} 连接 ${flow.optLong("id")}" }) { Text("关闭连接") }
                         }
                     }

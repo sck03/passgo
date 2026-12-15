@@ -89,6 +89,9 @@ async fn forward_proxy(
     }
 }
 impl TcpTunnel {
+    pub fn flow_id(&self) -> u64 {
+        self.guard.id
+    }
     pub(super) fn proxy(link: Link, context: Context, guard: FlowGuard) -> Self {
         Self {
             inner: TcpInner::Proxy { link, context },

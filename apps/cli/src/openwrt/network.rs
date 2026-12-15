@@ -90,13 +90,14 @@ impl Network {
     }
     pub(super) async fn check(&self) -> Result<()> {
         self.interfaces()?;
-        let forward = command("nft", &["list", "chain", "inet", "fw4", "forward"])
+        // Some OpenWrt nft builds cannot list a chain and a different table in one call.
+        let forward = command("nft", &["-s", "list", "chain", "inet", "fw4", "forward"])
             .await
             .map_err(|_| "FW4_RULES_CHANGED")?;
         if !forward_intact(&forward, &self.tun, &self.tag) {
             return Err("FW4_RULES_CHANGED".into());
         }
-        let capture = command("nft", &["list", "table", "inet", "passgo_capture"])
+        let capture = command("nft", &["-s", "list", "table", "inet", "passgo_capture"])
             .await
             .map_err(|_| "CAPTURE_OWNERSHIP_CHANGED")?;
         if !capture_intact(&capture, &self.tag, &self.capture_digest) {
@@ -111,6 +112,13 @@ impl Network {
             }
         }
         policy().await
+    }
+    pub(super) async fn direct_stats(&self) -> Option<serde_json::Value> {
+        self.interfaces().ok()?;
+        let table = command("nft", &["list", "table", "inet", "passgo_capture"])
+            .await
+            .ok()?;
+        direct_stats(&table, &self.tag)
     }
     pub(super) fn record_failure(&self, reason: &str) {
         if !matches!(
@@ -140,6 +148,39 @@ impl Network {
         }
     }
 }
+fn direct_stats(text: &str, owner: &str) -> Option<serde_json::Value> {
+    let tag = format!("comment \"{owner}\"");
+    let mut lines = text.lines().map(str::trim);
+    if lines.next()? != "table inet passgo_capture {" || lines.next()? != tag {
+        return None;
+    }
+    let mut families = serde_json::Map::new();
+    while let Some(line) = lines.next() {
+        let key = match line {
+            "counter pg_direct4 {" => "IPv4",
+            "counter pg_direct6 {" => "IPv6",
+            _ => continue,
+        };
+        let mut fields = lines.next()?.split_whitespace();
+        if fields.next()? != "packets" {
+            return None;
+        }
+        let packets = fields.next()?.parse::<u64>().ok()?;
+        if fields.next()? != "bytes" {
+            return None;
+        }
+        let bytes = fields.next()?.parse::<u64>().ok()?;
+        if fields.next().is_some() || lines.next()? != "}" || families.contains_key(key) {
+            return None;
+        }
+        // Preserve u64 precision through rpcd and JavaScript.
+        families.insert(
+            key.into(),
+            serde_json::json!({"packets":packets.to_string(),"bytes":bytes.to_string()}),
+        );
+    }
+    Some(serde_json::Value::Object(families))
+}
 fn forward_intact(text: &str, tun: &str, owner: &str) -> bool {
     let expected = [
         format!(
@@ -149,12 +190,16 @@ fn forward_intact(text: &str, tun: &str, owner: &str) -> bool {
     ];
     let mut found = [false; 2];
     let mut owned_lines = 0;
+    let tag = format!("comment \"{owner}\"");
     for line in text.lines() {
         let Some(rule) = without_handle(line) else {
             return false;
         };
+        if !rule.contains(owner) {
+            continue;
+        }
         let normalized = rule.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !normalized.contains(&format!("comment \"{owner}\"")) {
+        if !normalized.contains(&tag) {
             continue;
         }
         owned_lines += 1;
@@ -217,7 +262,7 @@ fn only_owned_default_route(text: &str, tun: &str, ipv6: bool) -> bool {
     seen & 3 == 3
 }
 fn exact_policy(text: &str) -> bool {
-    text.split_whitespace().collect::<Vec<_>>().join(" ") == POLICY
+    text.split_whitespace().eq(POLICY.split_whitespace())
 }
 pub(super) async fn policy() -> Result<()> {
     for family in ["-4", "-6"] {

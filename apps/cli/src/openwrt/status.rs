@@ -66,7 +66,12 @@ pub(super) async fn file_check(endpoint: &str) -> Result<()> {
     let health = read_core(endpoint, Command::VerifySavedConfig)
         .await
         .and_then(|r| r.health);
-    println!("{}", json!({"file_check":health}));
+    let state = Path::new("/var/run/passgo-owned");
+    let counters = match super::network::Network::load(state, Path::new("/sys/class/net")) {
+        Ok(network) => network.direct_stats().await,
+        Err(_) => None,
+    };
+    println!("{}", json!({"file_check":health,"kernel_direct":counters}));
     Ok(())
 }
 pub(super) async fn print(endpoint: &str, state: &Path) -> Result<()> {

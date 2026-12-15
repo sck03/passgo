@@ -3,7 +3,7 @@ use passgo_core::{
     client::{Client, FlowOptions},
     config::{ClientConfig, Strategy},
 };
-use passgo_protocol::{Protocol, Target};
+use passgo_protocol::{Kind, Mode, Protocol, Target};
 use passgo_transport::Carrier;
 use sha2::{Digest, Sha256};
 use std::{
@@ -65,10 +65,10 @@ pub struct Bench {
     pub udp: bool,
     pub output: Option<PathBuf>,
 }
-pub(crate) fn require_proxy(config: &ClientConfig, target: &Target) -> Result<()> {
+pub(crate) fn require_proxy(config: &ClientConfig, target: &Target, kind: Kind) -> Result<()> {
     if config
         .routing
-        .decide(&config.rules, target)
+        .decide_flow(&config.rules, target, kind)
         .map(|r| r.action)
         .unwrap_or_default()
         != passgo_core::route::Action::Proxy
@@ -101,7 +101,7 @@ pub async fn bench(b: Bench) -> Result<()> {
         port.parse()?,
     )?;
     let mut config = ClientConfig::load(&b.config)?;
-    require_proxy(&config, &target)?;
+    require_proxy(&config, &target, if b.udp { Kind::Udp } else { Kind::Tcp })?;
     config.protocols = vec![protocol];
     config.carriers = vec![carrier];
     config.protocol_strategy = Strategy::Manual;
@@ -114,7 +114,7 @@ pub async fn bench(b: Bench) -> Result<()> {
         tasks.spawn(async move {
             tokio::time::timeout(
                 Duration::from_secs(120),
-                echo(c, t, b.bytes, b.udp, carrier),
+                echo(c, t, b.bytes, b.udp, protocol, carrier),
             )
             .await?
         });
@@ -140,34 +140,77 @@ pub async fn bench(b: Bench) -> Result<()> {
     println!("{text}");
     Ok(())
 }
+pub(crate) fn verified_path(
+    client: &Client,
+    id: u64,
+    protocol: Protocol,
+    carrier: Carrier,
+    udp: bool,
+) -> Result<serde_json::Value> {
+    let actual = client
+        .flow_view(id)
+        .ok_or("measurement flow closed before confirmation")?;
+    let mode = match (udp, carrier) {
+        (false, _) => Mode::Stream,
+        (true, Carrier::H2) => Mode::StreamDgram,
+        (true, Carrier::H3) => Mode::NativeDgram,
+    };
+    if actual.protocol != format!("{protocol:?}")
+        || actual.carrier != format!("{carrier:?}")
+        || actual.mode != mode.text()
+    {
+        return Err("negotiated path differs from requested measurement".into());
+    }
+    Ok(
+        serde_json::json!({"protocol":actual.protocol,"carrier":actual.carrier,"mode":actual.mode,"node_family":actual.node_family,"negotiated_payload":actual.negotiated_payload}),
+    )
+}
 pub(crate) async fn echo(
     client: std::sync::Arc<Client>,
     target: Target,
     bytes: usize,
     udp: bool,
+    protocol: Protocol,
     carrier: Carrier,
 ) -> Result<serde_json::Value> {
     let started = Instant::now();
     if udp {
         let mut flow = client
-            .open_udp(target, FlowOptions::udp(carrier == Carrier::H3))
+            .open_udp(
+                target,
+                FlowOptions::udp(carrier == Carrier::H3).require_proxy(),
+            )
             .await?;
         let setup = started.elapsed().as_secs_f64();
+        let path = verified_path(&client, flow.flow_id(), protocol, carrier, true)?;
+        let id = flow.flow_id();
+        let counters = || {
+            client
+                .flow_view(id)
+                .and_then(|v| v.datagrams)
+                .map(|d| {
+                    let mut detail = serde_json::json!(d);
+                    detail["enqueued"] = serde_json::json!(client.datagrams_enqueued(id));
+                    detail
+                })
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
         let mut completed = 0;
         let mut latencies = Vec::new();
         while completed < bytes {
-            let data: Vec<u8> = (completed..(completed + 512).min(bytes))
+            let data: bytes::Bytes = (completed..(completed + 512).min(bytes))
                 .map(|i| (i % 251) as u8)
                 .collect();
             let at = Instant::now();
-            flow.send(data.clone().into()).await?;
+            flow.send(data.clone()).await?;
             let reply = tokio::time::timeout(Duration::from_secs(5), flow.recv())
                 .await
                 .map_err(|_| {
-                    let stats: Vec<_> = client.snapshot().flows.into_iter().filter_map(|flow| flow.datagrams).collect();
+                    let stats = counters();
                     format!("UDP echo timed out after {completed} verified payload bytes; delivery is unknown and was not replayed; local_datagrams={}", serde_json::to_string(&stats).unwrap_or_default())
                 })??;
-            if reply.as_ref() != data {
+            if reply != data {
                 return Err("UDP echo payload mismatch".into());
             }
             if latencies.len() < 4096 {
@@ -175,20 +218,19 @@ pub(crate) async fn echo(
             }
             completed += data.len();
         }
-        let datagrams: Vec<_> = client
-            .snapshot()
-            .flows
-            .into_iter()
-            .filter_map(|flow| flow.datagrams)
-            .collect();
+        let datagrams = counters();
+        verified_path(&client, flow.flow_id(), protocol, carrier, true)?;
         flow.close().await;
         latencies.sort_by(f64::total_cmp);
         Ok(
-            serde_json::json!({"setup_seconds":setup,"elapsed_seconds":started.elapsed().as_secs_f64(),"rtt_p95_ms_first_4096":latencies[latencies.len()*95/100],"local_datagrams":datagrams}),
+            serde_json::json!({"path":path,"setup_seconds":setup,"elapsed_seconds":started.elapsed().as_secs_f64(),"rtt_p95_ms_first_4096":latencies[latencies.len()*95/100],"local_datagrams":datagrams}),
         )
     } else {
-        let tunnel = client.open_tcp(target, FlowOptions::tcp()).await?;
+        let tunnel = client
+            .open_tcp(target, FlowOptions::tcp().require_proxy())
+            .await?;
         let setup = started.elapsed().as_secs_f64();
+        let path = verified_path(&client, tunnel.flow_id(), protocol, carrier, false)?;
         let (a, b) = tokio::io::duplex(65536);
         let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
         tasks.spawn(async move {
@@ -233,7 +275,7 @@ pub(crate) async fn echo(
             done??;
         }
         Ok(
-            serde_json::json!({"setup_seconds":setup,"first_byte_seconds":first,"elapsed_seconds":started.elapsed().as_secs_f64()}),
+            serde_json::json!({"path":path,"setup_seconds":setup,"first_byte_seconds":first,"elapsed_seconds":started.elapsed().as_secs_f64()}),
         )
     }
 }

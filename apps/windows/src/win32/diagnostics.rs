@@ -135,10 +135,11 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .filter_map(|flow| {
             flow.datagrams.as_ref().map(|d| {
                 format!(
-                    "#{} 原生提交 {} / 收包 {} / 队列丢弃 {} / 应用丢弃 {} / 超限 {} / 发送失败 {}",
+                    "#{} 原生提交 {} / 匹配 {} / 激活前丢弃 {} / 队列丢弃 {} / 应用丢弃 {} / 超限 {} / 发送失败 {}",
                     flow.id,
                     d.sent,
                     d.received,
+                    d.inactive_dropped.map_or_else(||"未知".into(),|n|n.to_string()),
                     d.queue_dropped,
                     d.application_dropped,
                     d.too_large,

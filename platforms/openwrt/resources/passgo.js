@@ -127,7 +127,12 @@ return baseclass.extend({
         ]);
     },
     status: function() {
-        if (!statusRequest) statusRequest = status().then(checked).finally(function() { statusRequest = null; });
+        if (!statusRequest) {
+            var request = status().then(checked).finally(function() {
+                if (statusRequest === request) statusRequest = null;
+            });
+            statusRequest = request;
+        }
         return statusRequest;
     },
     call: function(name, args, params) { return method(name, params).apply(null, args || []).then(checked); },
@@ -153,7 +158,10 @@ return baseclass.extend({
     },
     mutate: function(name, args, params, snapshot) {
         if (!snapshot || !snapshot.instance || !snapshot.generation) return Promise.reject(new Error('核心状态未知，请刷新后重试。'));
-        return this.call(name, (args || []).concat([snapshot.instance, String(snapshot.generation)]), (params || []).concat(['instance','generation']));
+        return this.call(name, (args || []).concat([snapshot.instance, String(snapshot.generation)]), (params || []).concat(['instance','generation'])).then(function(next) {
+            statusRequest = null;
+            return next;
+        });
     },
     confirmed: function() { ui.addNotification(null, E('p', {'role':'status'}, '核心已应用；系统接管状态请在概览中单独核对。')); },
     notice: function(text) { ui.addNotification(null, E('p', {'role':'status','aria-live':'polite'}, text)); }

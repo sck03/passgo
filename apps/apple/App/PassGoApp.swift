@@ -107,10 +107,27 @@ private struct ToolsView: View {
     @State private var uploadLimit = ""
     @State private var testNode = ""
     @State private var testProtocol = ""
+    @State private var flowFilter = ""
     @ObservedObject var model: Model
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
     private var protocols: [String] { (model.snapshot["protocol_order"] as? [String] ?? []).map { $0.lowercased() } }
-    private var flows: [[String: Any]] { model.snapshot["flows"] as? [[String: Any]] ?? [] }
+    private struct Connection: Identifiable {
+        let instance: String
+        let number: UInt64
+        let flow: [String: Any]
+        var id: String { "\(instance):\(number)" }
+    }
+    private var flows: [Connection] {
+        guard let instance = model.snapshot["instance"] as? String else { return [] }
+        let records = model.snapshot["flows"] as? [[String: Any]] ?? []
+        return records.compactMap { flow in
+            guard let number = (flow["id"] as? NSNumber)?.uint64Value else { return nil }
+            let path = flow["selection_reason"] as? String == "DIRECT_RULE" ? "直连 direct" : "代理 proxy"
+            let fields = ["node", "protocol", "carrier", "mode", "node_family", "target_family"].compactMap { flow[$0] as? String }
+            guard flowFilter.isEmpty || ([path, String(number)] + fields).contains(where: { $0.localizedCaseInsensitiveContains(flowFilter) }) else { return nil }
+            return Connection(instance: instance, number: number, flow: flow)
+        }
+    }
     private func selection(_ flow: [String:Any]) -> String {
         let labels=model.snapshot["selection_reasons"] as? [String:String] ?? [:]
         return (flow["selection_reason"] as? String ?? "").split(separator:";").prefix(2).map { part in
@@ -123,7 +140,24 @@ private struct ToolsView: View {
         let protocolName = flow["protocol"] as? String ?? ""
         let node = flow["node_family"] as? String ?? ""
         let target = flow["target_family"] as? String ?? "未验证"
-        return protocolName + " / " + node + " → " + target
+        let carrier = flow["carrier"] as? String ?? "未知"
+        return "\(protocolName) / \(carrier) · \(node) → \(target)"
+    }
+    @ViewBuilder private func connectionRow(_ item: Connection) -> some View {
+        let flow = item.flow
+        Text(description(flow))
+        Text(selection(flow))
+        if let payload = flow["negotiated_payload"] as? Int {
+            Text("\(flow["mode"] ?? "未知") 协商载荷上限 \(payload) B")
+        }
+        if let d = flow["datagrams"] as? [String: Any] {
+            Text("提交 \(d["sent"] ?? 0) · 匹配 \(d["received"] ?? 0) · 激活前丢弃 \(d["inactive_dropped"] ?? "未知")")
+            Text("队列丢弃 \(d["queue_dropped"] ?? 0) · 应用丢弃 \(d["application_dropped"] ?? 0)")
+        }
+        Button("关闭连接") { Task {
+            guard model.snapshot["instance"] as? String == item.instance else { return }
+            await model.command("close_flow", values: ["flow_id": item.number])
+        }}.disabled(!model.confirmed).accessibilityLabel("关闭连接 \(item.number)：" + description(flow))
     }
     var body: some View {
         Form {
@@ -189,12 +223,8 @@ private struct ToolsView: View {
             ForEach((model.snapshot["events"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
                 Text(((model.snapshot["events"] as? [[String: Any]] ?? [])[index]["reason"] as? String) ?? "未知")
             }
-            ForEach(flows.indices, id: \.self) { index in
-                Text(description(flows[index]))
-                Text(selection(flows[index]))
-                Button("关闭连接") { Task { await model.command("close_flow", values: ["flow_id": flows[index]["id"] ?? 0]) } }
-                    .accessibilityLabel("关闭连接 \(flows[index]["id"] ?? 0)：" + description(flows[index]))
-            }
+            TextField("筛选路径、节点、协议或地址族", text: $flowFilter)
+            ForEach(flows) { item in connectionRow(item) }
         }.disabled(!model.connected || model.snapshot.isEmpty || model.busy)
     }
 }

@@ -174,6 +174,15 @@ async def main():
                        'passed': result['exit_code'] == 0}
                 if row['passed']:
                     row['measurement'] = json.loads(result['stdout'])
+                    samples = row['measurement'].get('samples', [])
+                    mode = ('native-dgram' if carrier == 'h3' else 'stream-dgram') if udp else 'stream'
+                    expected = (protocol, carrier, mode, 'IPv4' if i == 0 else 'IPv6')
+                    def verified(sample):
+                        path = sample.get('path') or {}
+                        return (path.get('protocol', '').lower(), path.get('carrier', '').lower(),
+                                path.get('mode'), path.get('node_family')) == expected
+                    if not samples or not all(verified(sample) for sample in samples):
+                        row.update(passed=False, error='UNVERIFIED_PATH')
                 else:
                     row['error'] = result
                 report['matrix'].append(row)

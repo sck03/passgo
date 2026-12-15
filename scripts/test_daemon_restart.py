@@ -1,5 +1,6 @@
 """Local release fixture: never changes host routes, DNS or existing services."""
 import json, os, socket, subprocess, time, uuid
+from contextlib import nullcontext
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 EXE=ROOT/'target/release'/('passgo.exe' if os.name=='nt' else 'passgo')
@@ -33,8 +34,12 @@ def main():
     process=subprocess.Popen([EXE,'client','--config',original],cwd=ROOT,env=env,stdout=log,stderr=log)
     try:
         before=wait(lambda s:s['running'])
-        call('restart',replacement,expected=before)
-        after=wait(lambda s:s['instance']!=before['instance'] and s['running'])
+        # A polling client can still hold an old pipe handle during the handoff.
+        with open(endpoint, 'r+b', buffering=0) if os.name == 'nt' else nullcontext() as reader:
+            if reader is not None:
+                reader.write(b'{"version":2,"command":{"type":"snapshot"}}\n')
+            call('restart',replacement,expected=before)
+            after=wait(lambda s:s['instance']!=before['instance'] and s['running'])
         rejected=call('stop',expected=before,check=False)
         assert rejected.returncode and 'INSTANCE_CONFLICT' in rejected.stderr
         assert call('status')['running']
