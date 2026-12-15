@@ -330,14 +330,24 @@ async fn tcp_dns_with_task(
     io.read_exact(&mut b).await?;
     Ok(b.into())
 }
-async fn bind_listeners(listen: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
-    // An ephemeral UDP reservation does not reserve the same port for TCP.
-    let mut retries = if listen.port() == 0 { 7 } else { 0 };
+async fn bind_listeners(
+    listen: SocketAddr,
+    mut bind_tcp: impl AsyncFnMut(SocketAddr) -> std::io::Result<TcpListener>,
+) -> std::io::Result<(UdpSocket, TcpListener)> {
+    const MAX_ATTEMPTS: usize = 8;
+    // Keep rejected UDP ports reserved so the allocator cannot pick them again.
+    let mut rejected = Vec::new();
     loop {
         let udp = UdpSocket::bind(listen).await?;
-        match TcpListener::bind(udp.local_addr()?).await {
+        match bind_tcp(udp.local_addr()?).await {
             Ok(tcp) => return Ok((udp, tcp)),
-            Err(e) if retries > 0 && e.kind() == std::io::ErrorKind::AddrInUse => retries -= 1,
+            Err(e)
+                if listen.port() == 0
+                    && rejected.len() + 1 < MAX_ATTEMPTS
+                    && e.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                rejected.push(udp);
+            }
             Err(e) => return Err(e),
         }
     }
@@ -349,7 +359,7 @@ pub async fn serve(
     cancel: CancellationToken,
 ) -> Result<()> {
     config.validate()?;
-    let (udp, tcp) = bind_listeners(config.listen).await?;
+    let (udp, tcp) = bind_listeners(config.listen, TcpListener::bind).await?;
     let udp = Arc::new(udp);
     let slots = Arc::new(Semaphore::new(32));
     let mut tasks = tokio::task::JoinSet::new();
@@ -372,15 +382,39 @@ mod listener_tests {
 
     #[tokio::test]
     async fn dns_requires_both_protocols_without_changing_fixed_ports() {
-        let (udp, tcp) = bind_listeners(([127, 0, 0, 1], 0).into())
+        let (udp, tcp) = bind_listeners(([127, 0, 0, 1], 0).into(), TcpListener::bind)
             .await
             .expect("pair");
         let port = tcp.local_addr().expect("TCP address");
         assert_eq!(udp.local_addr().expect("UDP address"), port);
         drop(udp);
-        assert!(bind_listeners(port).await.is_err());
+        assert!(bind_listeners(port, TcpListener::bind).await.is_err());
         let _released = UdpSocket::bind(port)
             .await
             .expect("no stranded UDP binding");
+    }
+
+    #[tokio::test]
+    async fn ephemeral_dns_reserves_distinct_candidates_only_until_binding_finishes() {
+        use std::io::ErrorKind;
+        let listen = ([127, 0, 0, 1], 0).into();
+        for (error, attempts) in [(ErrorKind::AddrInUse, 8), (ErrorKind::PermissionDenied, 1)] {
+            let mut tried = Vec::new();
+            let result = bind_listeners(listen, async |addr| {
+                for previous in &tried {
+                    assert!(UdpSocket::bind(*previous).await.is_err());
+                }
+                assert!(!tried.contains(&addr));
+                tried.push(addr);
+                assert!(tried.len() <= attempts);
+                Err(error.into())
+            })
+            .await;
+            assert_eq!(result.expect_err("injected error").kind(), error);
+            assert_eq!(tried.len(), attempts);
+            for addr in tried {
+                UdpSocket::bind(addr).await.expect("released on error");
+            }
+        }
     }
 }
