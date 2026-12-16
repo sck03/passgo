@@ -62,6 +62,15 @@ lto = "thin"
 codegen-units = 1
 strip = "symbols"
 
+# Optimize the two application entry points for size, not the shared runtime crates.
+[profile.release.package.passgo]
+opt-level = "s"
+strip = "symbols"
+
+[profile.release.package.passgo-desktop]
+opt-level = "s"
+strip = "symbols"
+
 # Keep reproducible local checks small; enable symbols explicitly when debugging.
 [profile.dev]
 debug = 0

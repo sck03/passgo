@@ -2,8 +2,14 @@
 'require rpc';
 'require ui';
 'require baseclass';
-var status = rpc.declare({ object: 'passgo', method: 'status', expect: {} });
-var statusRequest;
+var reads = new Map();
+function readStatus(name) {
+    if(!reads.has(name)) {
+        var request=method(name)().then(checked).finally(function(){if(reads.get(name)===request)reads.delete(name);});
+        reads.set(name,request);
+    }
+    return reads.get(name);
+}
 var fieldId = 0;
 function method(name, params) { return rpc.declare({ object: 'passgo', method: name, params: params || [], expect: {} }); }
 function profileRequest(action, transfer) {
@@ -13,8 +19,17 @@ function profileRequest(action, transfer) {
         checkRead();
         if(Date.now()>deadline)return Promise.reject(new Error('配置读取超时'));
         var input=JSON.stringify({version:1,action:a});
+        var writing=['put_rule','move_rule','remove_rule','save','commit_import','import_ca','clear_ca'].includes(a.type) || (a.type==='restore' && a.expected_revision);
         if(new TextEncoder().encode(JSON.stringify({text:input})).length>65536)return Promise.reject(new Error('配置改动超过 64 KiB，请分批保存'));
-        return method('profile_editor',['text'])(input).then(checked).then(function(r){if(r.version!==1)throw new Error('配置接口版本不兼容');return r;});
+        return method('profile_editor',['text'])(input).then(checked).then(function(r){
+            if(r.version!==1)throw new Error('配置接口版本不兼容');
+            if(writing && r.outcome!=='saved')throw new Error('保存回执缺失');
+            return r;
+        }).catch(function(e){
+            if(writing && !e.outcome)
+                throw new Error('写入结果未知，请只读核对，勿重复提交。');
+            throw e;
+        });
     }
     if(action.type==='export') {
         var text='',size=0,revision=null,digest=null,total=null,pages=0;
@@ -93,28 +108,50 @@ function ensureStyles() {
 return baseclass.extend({
     stageImport: stageImport,
     profile: profileRequest,
-    page: function(title, description, sections) {
+    page: function(title, description, sections, tools) {
         ensureStyles();
-        return E('div', {'class':'pg-page'}, [
-            E('header', {'class':'pg-page-header'}, [E('h2',{},title), description ? E('p',{'class':'pg-page-intro'},description) : '']),
-            E('div', {'class':'pg-page-content'}, sections || [])
-        ]);
+        var prefix='pg-view-'+(++fieldId)+'-', tabs=[], panels=[];
+        function activate(index, focus) {
+            tabs.forEach(function(tab,i){
+                tab.setAttribute('aria-selected',String(i===index));
+                tab.tabIndex=i===index ? 0 : -1;
+                panels[i].hidden=i!==index;
+            });
+            if(focus)tabs[index].focus();
+        }
+        sections.forEach(function(section,i){
+            var id=prefix+i;
+            tabs.push(E('button',{type:'button',role:'tab',id:id,'aria-controls':id+'-panel',
+                click:function(){activate(i,false);},
+                keydown:function(e){
+                    var n=tabs.length, next={ArrowLeft:(i+n-1)%n,ArrowRight:(i+1)%n,Home:0,End:n-1}[e.key];
+                    if(Number.isInteger(next)){e.preventDefault();activate(next,true);}
+                }
+            },section.title));
+            // Keep every form mounted: switching tabs must not reset unsaved fields or start RPCs.
+            var panel=E('section',{'class':'pg-section',id:id+'-panel',role:'tabpanel','aria-labelledby':id,tabindex:0});
+            if(section.description)panel.appendChild(E('p',{'class':'pg-section-description'},section.description));
+            panel.appendChild(E('div',{'class':'pg-section-content'},section.content));
+            panels.push(panel);
+        });
+        activate(0,false);
+        var header=E('div',{'class':'pg-page-header'},[E('h2',{},title)]);
+        if(tools)header.appendChild(tools);
+        var page=E('div',{'class':'pg-page'},[header]);
+        if(description)page.appendChild(E('p',{'class':'pg-page-intro'},description));
+        page.appendChild(E('div',{'class':'pg-tabs',role:'tablist','aria-label':title},tabs));
+        panels.forEach(function(panel){page.appendChild(panel);});
+        return page;
     },
     section: function(title, description, content) {
-        return E('section', {'class':'pg-section'}, [
-            E('header', {'class':'pg-section-header'}, [E('h3',{},title), description ? E('p',{'class':'pg-section-description'},description) : '']),
-            E('div', {'class':'pg-section-content'}, content || [])
-        ]);
+        return {title:title,description:description,content:content};
     },
-    grid: function(items, className) {
-        return E('div', {'class':'pg-grid' + (className ? ' ' + className : '')}, items || []);
-    },
-    field: function(label, control, hint, wide) {
+    field: function(label, control, hint) {
         if (!control.id) control.id = 'pg-control-' + (++fieldId);
-        return E('div', {'class':'pg-field' + (wide ? ' pg-field-wide' : '')}, [
-            E('label', {'class':'pg-label',for:control.id},label),
+        return E('div', {'class':'pg-field'}, [
+            E('label', {'class':'pg-label',for:control.id},[label]),
             control,
-            hint ? E('small', {'class':'pg-help'},hint) : ''
+            hint ? E('small', {'class':'pg-help'},[hint]) : ''
         ]);
     },
     setting: function(label, controls, hint) {
@@ -122,31 +159,85 @@ return baseclass.extend({
         var primary = items.find(function(item) { return item && ['SELECT','INPUT','TEXTAREA'].indexOf(item.tagName) >= 0; });
         if (primary && !primary.id) primary.id = 'pg-control-' + (++fieldId);
         return E('div', {'class':'pg-setting-row'}, [
-            primary ? E('label', {'class':'pg-setting-label',for:primary.id},label) : E('div', {'class':'pg-setting-label'},label),
-            E('div', {'class':'pg-setting-body'}, [E('div', {'class':'pg-inline-controls'},items), hint ? E('small', {'class':'pg-help'},hint) : ''])
+            primary ? E('label', {'class':'pg-setting-label',for:primary.id},[label]) : E('div', {'class':'pg-setting-label'},[label]),
+            E('div', {'class':'pg-setting-body'}, [E('div', {'class':'pg-inline-controls'},items), hint ? E('small', {'class':'pg-help'},[hint]) : ''])
         ]);
     },
-    status: function() {
-        if (!statusRequest) {
-            var request = status().then(checked).finally(function() {
-                if (statusRequest === request) statusRequest = null;
-            });
-            statusRequest = request;
+    status: function() { return readStatus('status'); },
+    summary: function() { return readStatus('summary'); },
+    confirmation: function() {
+        var pg=this, id=null, expires=0, busy=false, serial=0, timer;
+        var note=E('span',{'role':'status'});
+        function available(){return !!id && !busy && performance.now()<expires && !document.hidden;}
+        var button=pg.button('确认本次网关配置',async function(){
+            var submitted=id;
+            if(!available() || !window.confirm('确认保留当前接管？请先核对设备连通性和管理入口。'))return;
+            if(!available() || submitted!==id)return;
+            busy=true;
+            try {
+                await pg.call('confirm',[submitted],['activation']);
+                pg.notice('监督器已确认；网络路径须单独核验。');
+            } finally {
+                busy=false;reads.clear();update({});await refresh();
+            }
+        },'cbi-button-positive',available);
+        function update(g){
+            ++serial;clearTimeout(timer);
+            g=g || {};
+            id=g.phase==='active' && g.confirmation==='pending' && Number.isInteger(g.pending) && g.pending>0 && g.pending<=90 && /^[a-f0-9]{32}$/.test(g.activation || '') ? g.activation : null;
+            expires=id?performance.now()+1000*g.pending:0;
+            button.disabled=!available();
+            button.hidden=!id;
+            if(id)timer=setTimeout(function(){update({confirmation:'expired'});},1000*g.pending);
+            var text=id?'待确认 · 剩余 '+g.pending+' 秒':({confirmed:'已确认',expired:'确认已过期',none:'无待确认变更',pending_unknown:'确认期限未知'})[g.confirmation] || '确认状态未知';
+            if(note.textContent!==text)note.textContent=text;
+            note.setAttribute('data-state',id?'pending':g.confirmation || 'unknown');
         }
-        return statusRequest;
+        function refresh(){
+            if(document.hidden || busy)return Promise.resolve();
+            var ticket=++serial;
+            return pg.summary().then(function(v){if(ticket===serial)update(v.gateway);},function(){if(ticket===serial)update({});});
+        }
+        update({});
+        return {element:E('div',{'class':'pg-approval'},[note,button]),update:update,refresh:refresh};
     },
-    call: function(name, args, params) { return method(name, params).apply(null, args || []).then(checked); },
+    call: function(name, args, params) {
+        var operation=method(name, params).apply(null, args || []).then(checked);
+        if(!['confirm','credentials','save_gateway','start','stop','apply','validate'].includes(name))return operation;
+        return operation.then(function(result){
+            if(result.ok!==true)throw new Error(name==='validate'?'未取得校验结果':'未取得操作回执，请只读核对，勿重复提交。');
+            return result;
+        }).finally(function(){reads.clear();});
+    },
     button: function(label, action, style, enabled) {
-        var element=E('button', { 'class': 'cbi-button ' + (style || 'cbi-button-action'), 'click': function(ev) {
+        var element=E('button', { type:'button','class': 'cbi-button ' + (style || 'cbi-button-action'), 'click': function(ev) {
             var button = ev.currentTarget; button.disabled = true;
-            return Promise.resolve().then(function(){if(!enabled || enabled()) return action();}).catch(function(error) { ui.addNotification(null, E('p', {}, error.message), 'error'); })
+            return Promise.resolve().then(function(){if(!enabled || enabled()) return action();}).catch(function(error) { ui.addNotification(null, E('p', {}, [error.message]), 'error'); })
                 .finally(function() { button.disabled = enabled ? !enabled() : false; });
-        } }, label);
+        } }, [label]);
         element.disabled=enabled ? !enabled() : false;
         return element;
     },
-    table: function(rows) { return E('table', { 'class': 'table' }, rows.map(function(r) { return E('tr', { 'class':'tr' }, [E('th', {'class':'th'}, r[0]), E('td', {'class':'td'}, String(r[1] == null ? '—' : r[1]))]); })); },
-    select: function(values, current) { return E('select', {'class':'cbi-input-select'}, values.map(function(v) { return E('option', {value:v[0], selected:v[0] === current ? '' : null}, v[1]); })); },
+    bytes: function(value) {
+        if(!Number.isFinite(value) || value<0)return '状态未知';
+        var units=['B','KiB','MiB','GiB','TiB','PiB'],i=0;
+        while(value>=1024 && i<units.length-1){value/=1024;i++;}
+        return (i?Number(value.toFixed(2)):value)+' '+units[i];
+    },
+    table: function(rows) {
+        return E('table',{'class':'pg-data pg-facts'},rows.map(function(row){
+            return E('tr',{},[E('th',{scope:'row'},[row[0]]),E('td',{},[String(row[1] ?? '—')])]);
+        }));
+    },
+    grid: function(label,columns,rows,style) {
+        var head=E('tr',{},columns.map(title=>E('th',{scope:'col'},title)));
+        return E('table',{'class':'pg-data pg-grid '+(style || ''),'aria-label':label},[
+            E('thead',{},head),E('tbody',{},rows.map(function(row){
+                return E('tr',{},row.map((cell,i)=>E('td',{'data-label':columns[i]},[cell ?? '—'])));
+            }))
+        ]);
+    },
+    select: function(values, current) { return E('select', {'class':'cbi-input-select'}, values.map(function(v) { return E('option', {value:v[0], selected:v[0] === current ? '' : null}, [v[1]]); })); },
     strategyKey: function(value) {
         value = String(value || '').toLowerCase();
         return value === 'selector' ? 'manual' : value === 'url-test' ? 'urltest' : value;
@@ -157,12 +248,14 @@ return baseclass.extend({
         return String(value || '未知').replace(/node:/g,'节点 ').replace(/path:/g,'协议 ').replace(/;/g,'；').replace(/[A-Z_]+/g,function(key){return names[key] || key;});
     },
     mutate: function(name, args, params, snapshot) {
-        if (!snapshot || !snapshot.instance || !snapshot.generation) return Promise.reject(new Error('核心状态未知，请刷新后重试。'));
+        if (!snapshot || !snapshot.instance || !Number.isSafeInteger(snapshot.generation) || snapshot.generation<1) return Promise.reject(new Error('核心状态未知，请刷新后重试。'));
         return this.call(name, (args || []).concat([snapshot.instance, String(snapshot.generation)]), (params || []).concat(['instance','generation'])).then(function(next) {
-            statusRequest = null;
+            var core=name==='test_node'?next.snapshot:next;
+            if(!core || core.instance!==snapshot.instance || !Number.isSafeInteger(core.generation) || core.generation<snapshot.generation)
+                throw new Error('回执缺失或实例已变化，请只读核对，勿重复提交。');
             return next;
-        });
+        }).finally(function(){reads.clear();});
     },
     confirmed: function() { ui.addNotification(null, E('p', {'role':'status'}, '核心已应用；系统接管状态请在概览中单独核对。')); },
-    notice: function(text) { ui.addNotification(null, E('p', {'role':'status','aria-live':'polite'}, text)); }
+    notice: function(text) { ui.addNotification(null, E('p', {'role':'status','aria-live':'polite'}, [text])); }
 });

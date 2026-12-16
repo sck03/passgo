@@ -39,6 +39,8 @@ monotonic_seconds() {
     printf '%s\n' "$uptime"
 }
 start_confirmation() {
+    tr -d '-' < /proc/sys/kernel/random/uuid > "$STATE/activation.new" || return 1
+    mv "$STATE/activation.new" "$STATE/activation" || return 1
     boot=$(cat /proc/sys/kernel/random/boot_id) || return 1
     now=$(monotonic_seconds) || return 1
     printf '%s %s\n' "$boot" "$((now + 90))" > "$STATE/deadline.new" || return 1
@@ -56,9 +58,14 @@ confirmation_remaining() {
     printf '%s\n' "$remaining"
 }
 confirmation_open() { remaining=$(confirmation_remaining) && [ "$remaining" -gt 0 ]; }
+pending_activation() {
+    [ "${#1}" = 32 ] && [ "$1" = "$(cat "$STATE/activation")" ] &&
+        [ ! -f "$STATE/confirmed" ] && confirmation_open
+}
 commit_confirmed() {
     exec 7>/var/run/passgo-confirmation.lock
     flock -w 2 7 || return 1
+    pending_activation "${1:-}" || return 1
     [ ! -f "$STATE/stop" ] && [ ! -f /etc/passgo/restore.pending ] || return 1
     owner && [ "$(cat "$STATE/phase")" = active ] || return 1
     confirmation_owner=$tag
@@ -79,7 +86,7 @@ commit_confirmed() {
     sync || return 1
     owner && [ "$tag" = "$confirmation_owner" ] && [ "$(cat "$STATE/phase")" = active ] || return 1
     [ ! -f "$STATE/stop" ] && [ "$staged" = "$(digest)" ] || return 1
-    confirmation_open || [ -f "$STATE/confirmed" ] || return 1
+    pending_activation "$1" || return 1
     mv /etc/passgo/confirmed.slot.new /etc/passgo/confirmed.slot || return 1
     sync || return 1
     : > "$STATE/confirmed"
@@ -253,8 +260,7 @@ validate|preview)
 confirm)
     owner && [ "$(cat "$STATE/phase")" = active ] || exit 1
     [ "$(digest)" = "$(cat "$STATE/digest")" ] || exit 1
-    confirmation_open || [ -f "$STATE/confirmed" ] || exit 1
-    commit_confirmed
+    commit_confirmed "${2:-}"
     exit 0 ;;
 run|watch|recover) ;;
 *) exit 2 ;;

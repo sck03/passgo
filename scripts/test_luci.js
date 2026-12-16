@@ -10,13 +10,15 @@ class Element {
   removeChild(child){this.children.splice(this.children.indexOf(child),1);}
   replaceChildren(...nodes){this.children=[];nodes.forEach(n=>this.appendChild(n));}
   remove(){this.parent.removeChild(this);}
+  contains(node){return node===this || this.children.some(child=>child.contains(node));}
+  insertBefore(node,at){if(node.parent)node.remove();node.parent=this;this.children.splice(at?this.children.indexOf(at):this.children.length,0,node);}
   get firstChild(){return this.children[0];}
 }
 const E=(tag,attrs,children)=>new Element(tag,attrs,children);
 const calls=[];
 let current={instance:'a'.repeat(32),generation:1,node_strategy:'Fallback',protocol_strategy:'URLTest',nodes:['one'],protocol_order:['Quota'],flows:[],events:[]};
 let failStatus=false;
-const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});if(method==='status'&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(method==='status'?{core:current}:current);}};
+const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
 const ui={addNotification:()=>{}};
 const pg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(rpc,ui,{extend:x=>x},E);
 const styleLinks=[];
@@ -29,7 +31,7 @@ for(const key of ['Manual','Fallback','URLTest','Auto','Selector']) {
 function walk(node,match){if(match(node))return node;for(const c of node.children){const result=walk(c,match);if(result)return result;}}
 (async()=>{
   const view={extend:x=>x};const poll={add:fn=>poll.tick=fn};
-  const gateway=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,ui,pg,E);
+  const gateway=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,pg,E);
   const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});
   assert.equal(gatewayPage.attrs.class,'pg-page');
   assert.ok(walk(gatewayPage,n=>n.textContent==='入口与客户端'),'gateway fields are grouped into a clear section');
@@ -44,15 +46,19 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     if(name==='preview_gateway'){if(hold)await hold;return {revision:stored,preview:'candidate from planner'};}
     assert.equal(name,'save_gateway');saves++;stored=foreign;return {revision:receipt,code:'SAVED'};
   }};
-  const gatewayEditor=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,ui,gatewayRpc,E);
+  const gatewayEditor=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,gatewayRpc,E);
   gatewayEditor.render({values:{main:{}},revision:base});
   hold=new Promise(r=>postPreview=r);const outstanding=gatewayEditor.save(false);
   gatewayEditor.fields.dns.value='preserve';postPreview();await assert.rejects(outstanding,/草稿已改变/);hold=null;
   assert.equal(saves,0);await gatewayEditor.save(false);assert.equal(gatewayEditor.revision,receipt);
   await assert.rejects(gatewayEditor.save(false),/其他编辑者/);assert.equal(saves,1);assert.equal(gatewayEditor.fields.dns.value,'preserve');
   const pageStyles=fs.readFileSync('platforms/openwrt/resources/passgo.css','utf8');
-  assert.ok(pageStyles.includes('72rem') && pageStyles.includes('max-width: 48rem'),'layout stays bounded and switches to a single column on narrow screens');
-  const proxies=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,pg,E);
+  assert.ok(pageStyles.includes('max-width: 48rem') && pageStyles.includes('.pg-addresses'),'compact table layout and narrow screens');
+  const first=walk(gatewayPage,n=>n.attrs.role==='tab'), recovery=walk(gatewayPage,n=>n.attrs.role==='tab' && n.textContent==='故障恢复');
+  assert.equal(first['aria-selected'],'true');recovery.attrs.click();assert.equal(first.tabIndex,-1);
+  assert.equal(recovery['aria-selected'],'true');assert.equal(walk(gatewayPage,n=>n.tagName==='TEXTAREA'),undefined);
+  assert.deepEqual(JSON.parse(gateway.draft()).values.main.bypass_destination,['203.0.113.0/24']);
+  const proxies=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,poll,pg,E);
   const page=proxies.render({core:current});
   assert.ok(walk(page,n=>n.textContent==='协议与网络'),'proxy controls are grouped by purpose');
   assert.ok(walk(page,n=>n.textContent==='按顺序回退'),'strategy options use plain-language labels');
@@ -66,23 +72,38 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const mutation=calls.find(c=>c.method==='set');
   assert.equal(mutation.args.at(-1),'1','must submit displayed generation, not a refreshed revision');
   assert.equal(mutation.args.at(-2),'a'.repeat(32));
+  const applyNode=walk(nodeLabel.parent,n=>n.tagName==='BUTTON');
+  await applyNode.attrs.click({currentTarget:applyNode});
+  assert.equal(calls.at(-1).args.at(-1),'2','untouched controls follow the last confirmed generation');
+  nodeStrategy.value='manual';current={...current,generation:3};await apply.attrs.click({currentTarget:apply});
+  assert.equal(nodeStrategy.value,'manual');assert.equal(applyNode.disabled,true,'dirty controls cannot silently rebase');
+  let submittedId;
+  const gate=pg.confirmation.call({...pg,call:async(_,args)=>{submittedId=args[0];return {ok:true};}});
+  const gateButton=walk(gate.element,n=>n.tagName==='BUTTON');
+  const pendingGate={phase:'active',confirmation:'pending',pending:10,activation:'f'.repeat(32)};
+  for(const patch of [{pending:0},{phase:'starting'},{activation:null},...['none','expired','pending_unknown','confirmed'].map(confirmation=>({confirmation}))]){
+    gate.update({...pendingGate,...patch});assert.equal(gateButton.disabled,true);
+  }
+  gate.update(pendingGate);assert.equal(gateButton.disabled,false);
+  await gateButton.attrs.click({currentTarget:gateButton});assert.equal(submittedId,pendingGate.activation);assert.equal(gateButton.disabled,true);
   global.document={hidden:false};
   const overview=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,pg,E);
   current={...current,running:true};const overviewPage=overview.render({core:current});
-  const running=walk(overviewPage,n=>n.tagName==='TD' && n.textContent==='运行中');
+  const running=walk(overviewPage,n=>n.tagName==='DD' && n.textContent==='运行中');
   assert.ok(running);
   failStatus=true;await poll.tick();assert.equal(running.textContent,'状态未知');
-  assert.equal(walk(overviewPage,n=>n.tagName==='TD' && n.textContent==='运行中'),undefined);
-  const cell=(page,label)=>walk(page,n=>n.tagName==='TR' && n.children[0]?.textContent===label).children[1].textContent;
-  for(const label of ['待确认时间','活动连接','应用上传 / 下载','订阅更新'])assert.equal(cell(overviewPage,label),'状态未知',label);
+  assert.equal(walk(overviewPage,n=>n.tagName==='DD' && n.textContent==='运行中'),undefined);
+  const cell=(page,label)=>walk(page,n=>['TH','DT'].includes(n.tagName) && n.textContent===label).parent.children[1].textContent;
+  for(const label of ['待确认时间','活动连接','应用上传','应用下载','订阅更新'])assert.equal(cell(overviewPage,label),'状态未知',label);
   assert.equal(cell(overviewPage,'节点凭据文件'),'状态未知');
   assert.equal(cell(overviewPage,'设备配置文件'),'状态未知');
   failStatus=false;await poll.tick();assert.equal(running.textContent,'运行中','retain cell identity after recovery');
   const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
-  assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'应用上传 / 下载'),'0 / 0 B');assert.equal(cell(known,'活动连接'),'0');
+  assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'应用上传'),'0 B');assert.equal(cell(known,'应用下载'),'0 B');assert.equal(cell(known,'活动连接'),'0');
+  assert.equal(pg.bytes(1572864),'1.5 MiB');assert.equal(pg.bytes(null),'状态未知');
   let releaseProof,live={core:{...current,network_generation:1},gateway:{phase:'active',configured:true}},mismatch=false;
   let verification='verified',kernelDirect;
-  const diagPg={...pg,status:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:verification,kernel_direct:kernelDirect};await new Promise(ok=>releaseProof=ok);return r;}};
+  const diagPg={...pg,summary:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:verification,kernel_direct:kernelDirect};await new Promise(ok=>releaseProof=ok);return r;}};
   const overview2=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,diagPg,E);
   const statusPage=overview2.render(live),diag=walk(statusPage,n=>n.tagName==='BUTTON' && n.textContent==='依赖与恢复诊断');
   assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
@@ -106,12 +127,24 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   await unavailable.attrs.click({currentTarget:unavailable});
   assert.equal(calls.length,beforeMeasurement,'unavailable measurement must not send RPC');
   assert.equal(unavailable.disabled,true,'completion must preserve capability gating');
+  const savedCore=current;
+  current={...current,running:true,url_test:{samples:[{node:'one',protocol:'anchor',carrier:'h2',delay_ms:17}],total:1}};
+  await click(page,'读取当前策略与路径');
+  assert.equal(unavailable.disabled,false);
+  assert.ok(walk(page,n=>n.textContent.includes('17 ms')),'refresh must replace measurement rows');
+  current={...current,network_generation:2,url_test:null};
+  await click(page,'读取当前策略与路径');
+  assert.equal(unavailable.disabled,true);
+  assert.equal(walk(page,n=>n.textContent.includes('17 ms')),undefined);
+  current=savedCore;
   const profileText='listen:\n  - 127.0.0.1:1080\n';
   let exports=0,finishRead,delayRead=false;
   const profilesPg={...pg,profile:async(action,transfer)=>{assert.equal(action.type,'export');exports++;transfer.progress(4,8);if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},call:async name=>name==='profile'?{text:'listen=["127.0.0.1:1080"]',revision:base}:{core:current}};
-  const profiles=new Function('view','ui','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,profilesPg,E);
+  let editorLoads=0;
+  const profiles=new Function('view','ui','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,profilesPg,{load:async()=>editorLoads++,render:()=>E('div')},E);
   const callsBeforeProfile=calls.length,loaded=await profiles.load();assert.equal(exports,0);
   const profilePage=profiles.render(loaded);
+  assert.equal(editorLoads,0);await click(profilePage,'读取可视化配置');assert.equal(editorLoads,1);
   const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='PassGo YAML 或 TOML 配置');
   function click(page,label){const btn=walk(page,n=>n.tagName==='BUTTON' && n.textContent===label);return btn.attrs.click({currentTarget:btn});}
   assert.equal(exports,0,'page render must not fetch even the first config chunk');
@@ -139,7 +172,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     const old={instance:'a'.repeat(32),generation:1,network_generation:1,running:true,nodes:['one'],url_test:{samples:[],total:0},proxy_groups:[]};
     let latest={...old};
     const localPg={...pg,mutate:(method)=>method==='test_node'?new Promise(resolve=>{finish=resolve;}):Promise.resolve(latest)};
-    const viewProbe=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,localPg,E);
+    const viewProbe=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,poll,localPg,E);
     const probePage=viewProbe.render({core:old});
     const measure=walk(probePage,n=>n.tagName==='BUTTON' && n.textContent==='测量节点');
     const pending=measure.attrs.click({currentTarget:measure});await Promise.resolve();
@@ -177,12 +210,22 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const pathFilter=walk(table,n=>n.tagName==='SELECT');pathFilter.value='direct';pathFilter.onchange();
   assert.equal(walk(table,n=>n.textContent==='关闭连接 1'),undefined);
   pathFilter.value='proxy';pathFilter.onchange();assert.ok(walk(table,n=>n.textContent==='关闭连接 1'));
+  current={...current,flows:[flow,{...flow,id:2,node:'second',application_download_bytes:101}]};await poll.tick();
+  const order=walk(table,n=>n.tagName==='SELECT' && n.children.some(o=>o.value==='application_download_bytes'));
+  order.value='application_download_bytes';order.onchange();
+  assert.equal(walk(table,n=>n.tagName==='TABLE').children[1].firstChild.textContent,'2');
+  const search=walk(table,n=>n.attrs.type==='search');search.value='SECOND';search.oninput();
+  assert.equal(walk(table,n=>n.tagName==='TABLE').children.length,2);
+  const missingReceipt=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))({declare:()=>async()=>({version:1})},ui,view,E);
+  await assert.rejects(missingReceipt.profile({type:'save'}),/结果未知/);
+  await assert.rejects(missingReceipt.call('credentials'),/未取得操作回执/);
+  await assert.rejects(missingReceipt.mutate('set',[],[],current),/回执缺失/);
   const transferCalls=[];
   let wrong=false;
   const transport={declare:()=>async(input)=>{
     const a=JSON.parse(input).action;transferCalls.push(a.type);
     if(a.type==='export_chunk')return {version:1,explanation:{revision:base,sha256:require('node:crypto').createHash('sha256').update('abcd').digest('hex'),offset:a.offset,next:a.offset+2,total:4,text:a.offset===0?'ab':'cd'}};
-    return {version:1,profile:{revision:wrong && a.type==='inspect_page'?'changed':'same',offset:a.offset||0,total:2,fields:[{key:a.offset?'b':'a'}],nodes:[]}};
+    return {version:1,outcome:a.type==='save'?'saved':'read_only',profile:{revision:wrong && a.type==='inspect_page'?'changed':'same',offset:a.offset||0,total:2,fields:[{key:a.offset?'b':'a'}],nodes:[]}};
   }};
   const transfer=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(transport,ui,{extend:x=>x},E);
   assert.equal((await transfer.profile({type:'inspect'})).profile.fields.length,2);
@@ -211,8 +254,9 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     edits.push(action);
     return action.type==='preview'?{explanation:{impact:'下次启动生效',changes:[{label:'缓存',before:'0',after:'42'}]}}:{profile};
   }};
-  const editor=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/editor.js','utf8'))(view,editorPg,E);
-  const form=editor.render({profile});walk(form,n=>n.tagName==='INPUT').value='42';
+  const loadEditor=new Function('baseclass','pg','E',fs.readFileSync('platforms/openwrt/resources/passgo_editor.js','utf8'));
+  const editor=loadEditor(view,editorPg,E),cache=n=>n.id==='pg-field-dns.cache_capacity';
+  const form=editor.render({profile});walk(form,cache).value='42';
   const save=walk(form,n=>n.tagName==='BUTTON' && n.textContent==='保存配置');
   global.window={confirm:()=>false};await save.attrs.click({currentTarget:save});
   assert.deepEqual(edits.map(e=>e.type),['preview'],'cancelled preview must not save');
@@ -220,17 +264,28 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.deepEqual(edits.map(e=>e.type),['preview','preview','save']);
   assert.equal(Object.keys(edits[2].values).length,1);assert.equal(edits[2].revision,'original');assert.equal(edits[2].values['dns.cache_capacity'],'42');
   let completeSave;
-  const lateEditor=new Function('view','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/editor.js','utf8'))(view,{...editorPg,profile:async(a)=>{
+  const lateEditor=loadEditor(view,{...editorPg,profile:async(a)=>{
     if(a.type==='save')return new Promise(resolve=>{completeSave=()=>resolve({profile});});
     return editorPg.profile(a);
   }},E);
-  const lateForm=lateEditor.render({profile});const editing=walk(lateForm,n=>n.tagName==='INPUT');editing.value='42';
+  const lateForm=lateEditor.render({profile});const editing=walk(lateForm,cache);editing.value='42';
   const lateSave=walk(lateForm,n=>n.tagName==='BUTTON' && n.textContent==='保存配置');
   const inFlight=lateSave.attrs.click({currentTarget:lateSave});
   for(let i=0;i<10 && !completeSave;i++)await Promise.resolve();
   assert.ok(completeSave);editing.value='99';completeSave();await inFlight;
-  assert.equal(walk(lateForm,n=>n.tagName==='INPUT'),editing,'late confirmation must preserve the focused control');
+  assert.equal(walk(lateForm,cache),editing,'late confirmation must preserve the focused control');
   assert.equal(editing.value,'99','late confirmation must preserve the newer draft');
+  let commitRestore;
+  const history=loadEditor(view,{...pg,profile:async a=>{
+    if(a.type==='history')return {explanation:[{revision:'older'}]};
+    if(a.type==='restore' && !a.expected_revision)return {explanation:{revision:profile.revision,impact:{note:'preview'}}};
+    if(a.type==='restore')return new Promise(resolve=>commitRestore=resolve);
+    return {profile};
+  }},E).render({profile});
+  await click(history,'配置历史');const restoring=click(history,'预览历史 older');
+  for(let i=0;i<10 && !commitRestore;i++)await Promise.resolve();
+  walk(history,cache).value='99';commitRestore();await restoring;
+  assert.equal(walk(history,cache).value,'99','restore must preserve newer drafts');
   for(const file of fs.readdirSync('platforms/openwrt/resources/view/passgo'))new Function(fs.readFileSync('platforms/openwrt/resources/view/passgo/'+file,'utf8'));
   console.log('LuCI mappings, observed revisions, stable rows, restart identities and syntax passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

@@ -5,6 +5,7 @@
       "ubus": {
         "passgo": [
           "status",
+          "summary",
           "gateway",
           "profile",
           "diagnostics"

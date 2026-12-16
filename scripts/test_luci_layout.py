@@ -1,0 +1,246 @@
+"""Optional headless layout regression with local fixtures, not a live LuCI installation."""
+import argparse
+import json
+import os
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+ASSETS = ROOT / 'platforms/openwrt/resources'
+BOOT = '''async ({common, editor, source, name, titles}) => {
+  const base = {extend: x => x};
+  const E = (tag, attrs = {}, children = []) => {
+    const node = document.createElement(tag);
+    for (const [key, value] of Object.entries(attrs || {})) {
+      if (typeof value === 'function') node.addEventListener(key, value);
+      else if (value != null) node.setAttribute(key, value);
+    }
+    if (typeof children === 'string') node.innerHTML = children;
+    else node.append(...[children].flat());
+    return node;
+  };
+  const nodes=['示例节点 A','示例节点 B','示例节点 C'];
+  const flows=nodes.map((node,i)=>({id:i+1,node,protocol:['Anchor','Quota','Folio'][i],carrier:i?'H3':'H2',
+    node_family:'IPv4',target_family:i?'未验证':'IPv6',selection_reason:'node:PINNED;path:ELIGIBLE_ORDER',
+    application_upload_bytes:12500*(i+1),application_download_bytes:920000*(i+1)}));
+  const core={instance:'a'.repeat(32),generation:2,network_generation:1,running:true,nodes,flows,active_flows:3,
+    node_strategy:'manual',protocol_order:['anchor'],protocol_strategy:'manual',outbound_mode:'rule',node_family:'auto',
+    events:[{id:23,flow_id:3,reason:'FLOW_CLOSED'},{id:22,reason:'NETWORK_CHANGED'}],
+    application_upload_bytes:24202555,application_download_bytes:391824312,adaptive_upload:true,
+    subscription_configured:true,subscription_update_status:'未更新',upload_bytes_per_second:2500000,
+    proxy_groups:[{name:'日常使用',strategy:'manual',member_indices:[0,1],selected_index:1},
+      {name:'备用线路',strategy:'fallback',member_indices:[2,0]}],
+    resources:{flows_used:3,flows_limit:128,measurements_used:0,measurements_limit:4,commands_used:0,commands_limit:4,
+      capabilities:{transport:'H2 / H3'},limits:'128'},
+    url_test:{interval_secs:60,tolerance_ms:10,total:3,samples:flows.map((f,i)=>({...f,age_ms:400+i*100,delay_ms:26+i*13,
+      fresh:true,source:'HTTP',reason:'OK'}))},
+    paths:flows.map((f,i)=>({...f,protocols:[f.protocol],native_udp:i>0,reliable_payload:1200,verified_seconds_ago:1,
+      folio_repair:i===2,native_payload:i?1200:null,reason:'OK'}))};
+  const gateway={phase:'active',credentials:true,configured:true,confirmation:'pending',pending:75,activation:'e'.repeat(32)};
+  const revision='b'.repeat(64);
+  const network={getDevices:async()=>['lo','br-lan'].map(n=>({getName:()=>n})),
+    getHostHints:async()=>({getIPHints:()=>[['192.0.2.8','示例终端']],getMACHints:()=>[['02:00:00:00:00:08','示例终端']]})};
+  const fields=[['节点 1','name','节点名称','示例节点 A'],['节点 1','host','服务器','example.invalid'],['节点 1','port','端口','443'],
+    ['DNS','cache','缓存容量','512'],['TUN','tun','启用 TUN','true']].map(([group,key,label,value])=>({group,key,label,value,boolean:key==='tun'}));
+  const rpc = {declare: ({method}) => async (arg) => {
+    if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
+      include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
+    if (method==='diagnostics')return {phase:'active',network_verification:'verified',file_check:{...core,saved_file_matches:true},
+      dependencies:{'ip-full':true,'nftables':true},core_available:true,tun_available:true,fw4_ready:true};
+    if (method==='profile_editor') {
+      const a=JSON.parse(arg).action;
+      if (a.type==='rules') {
+        const names=a.kind==='dns'?['DNS 1 · route','DNS 2 · <direct>']:['局域网直连','办公域名','流媒体服务','默认出口'];
+        return {version:1,rules:{revision,items:names.map((name,index)=>({name,index})),offset:0,total:names.length}};
+      }
+      if (a.type==='inspect')return {version:1,profile:{revision,fields,total:fields.length}};
+      if (a.type==='rule')return {version:1,rule:{revision,index:a.index,selection:[],document:{},
+        rows:[{path:[],depth:0,label:'全部满足 ALL'},{path:['0'],depth:1,label:'目标域名'}],
+        fields:[{key:'name',label:'规则名称',value:'办公域名'},{key:'suffix',label:'域名后缀',value:'example.invalid',input:'lines'}]}};
+      if (a.type==='explain')return {version:1,explanation:{rule:'办公域名',host:a.host,action:'proxy',trace:[{path:'/rules/1',result:'yes'}]}};
+    }
+    if (method==='status')return {core,gateway};
+    if (method==='summary')return {core:{...core,resources:undefined,subscription_configured:undefined},gateway};
+    throw Error('unexpected RPC: '+method);
+  }};
+  const ui = {addNotification:(_, msg) => {throw new Error(msg.textContent);}};
+  const pg = new Function('rpc','ui','baseclass','E',common)(rpc,ui,base,E);
+  const form = new Function('baseclass','pg','E',editor)(base,pg,E);
+  const dom = {content:(root,items) => root.replaceChildren(...items)};
+  const view = new Function('view','poll','pg','E','ui','dom','editor','network',source)(base,{add(){}},pg,E,ui,dom,form,network);
+  const menu=E('nav',{},Object.entries(titles).map(([key,label])=>E('span',{'aria-current':key===name},label)));
+  document.body.replaceChildren(menu,view.render(await view.load()));
+  window.draft=view.draft;
+}'''
+
+SHELL = '''<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><style>
+  body{font:14px/1.5 "Microsoft YaHei",sans-serif;margin:0;padding:16px;background:#f1f3f6;color:#25324a;border-top:8px solid #5d72de}
+  button,input,select,textarea{font:inherit} input[type=text],select,textarea{width:18rem} textarea{height:14rem}
+  nav{display:flex;flex-wrap:wrap;padding:0 1rem;background:#fff;margin-bottom:16px}
+  nav span{padding:.8rem;border-bottom:3px solid transparent}
+  nav [aria-current=true]{color:#5167dc;border-color:currentColor;background:#647dec10}
+  [data-theme=dark] body{background:#161923;color:#eee} [data-theme=dark] nav{background:#222633}
+  [data-theme=dark] nav [aria-current=true]{color:#a5b4ff}
+  @media(max-width:600px){body{padding:6px} nav{padding:0;margin-bottom:6px}nav span{padding:.4rem}}
+</style><body></body></html>'''
+
+
+def exercise(page, name, index):
+    def button(label):
+        return page.get_by_role('button', name=label, exact=True)
+
+    if name == 'gateway' and index == 0:
+        table = page.get_by_role('table', name='接管设备')
+        assert page.locator('#pg-hints-interfaces option').count() == 1
+        assert page.locator('#pg-hints-ip option').count() == 1
+        assert table.locator('select').first.bounding_box()['width'] >= 125
+        field = table.get_by_label('接管设备地址').first
+        field.fill('192.0.2.33')
+        page.get_by_text('全部设备', exact=True).click()
+        assert not table.is_visible() and page.evaluate('JSON.parse(draft()).values.main.scope') == 'all'
+        page.get_by_text('仅选中设备', exact=True).click()
+        assert field.input_value() == '192.0.2.33'
+        field.evaluate('''input=>{const data=new DataTransfer();data.setData('text/plain','192.0.2.1 '.repeat(129));
+            input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,cancelable:true}));}''')
+        assert field.input_value() == '192.0.2.33'
+        assert page.get_by_text('每类最多 128 项，本次未粘贴。').is_visible()
+        button('添加接管设备').click()
+        table.get_by_label('接管设备类型').last.select_option('include_mac')
+        last = table.get_by_label('接管设备地址').last
+        assert last.get_attribute('list') == 'pg-hints-mac'
+        last.evaluate('''input=>{const data=new DataTransfer();data.setData('text/plain','02:00:00:00:00:11 02:00:00:00:00:12');
+            input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,cancelable:true}));}''')
+        assert len(page.evaluate('JSON.parse(draft()).values.main.include_mac')) == 3
+        for _ in range(5):
+            button('移除接管设备').last.click()
+        assert page.get_by_text('暂无接管设备').is_visible()
+        button('添加接管设备').click()
+        assert table.get_by_label('接管设备地址').count() == 1
+    if name in ('gateway', 'overview'):
+        assert button('确认本次网关配置').is_enabled()
+    if name == 'overview' and index:
+        button(['', '读取资源详情', '依赖与恢复诊断'][index]).click()
+    if name == 'profiles' and index == 0:
+        button('读取可视化配置').click()
+        page.get_by_label('节点名称').fill('草稿')
+        search = page.get_by_role('searchbox')
+        search.fill('缓存')
+        assert page.get_by_label('缓存容量').is_visible()
+        search.clear()
+    if name == 'profiles' and index == 3:
+        button('读取订阅状态').click()
+    if name == 'proxies' and index == 1:
+        page.get_by_role('checkbox').uncheck()
+        button('恢复核心值').click()
+        assert page.get_by_role('checkbox').is_checked()
+    if name == 'proxies' and index == 3:
+        page.locator('summary:visible').first.click()
+        assert page.get_by_text('Folio 修复', exact=True).first.is_visible()
+    if name == 'connections' and index == 0:
+        page.locator('summary:visible').first.click()
+        page.get_by_role('searchbox').fill('Quota')
+        assert page.locator('.pg-flows tr').count() == 2
+    if name == 'rules':
+        if index == 0:
+            assert button('上移').first.is_disabled()
+            page.get_by_label('规则类型').select_option('dns')
+            assert button('DNS 1 · route').is_visible()
+            assert button('DNS 2 · <direct>').inner_text() == 'DNS 2 · <direct>'
+            page.get_by_label('规则类型').select_option('route')
+            button('办公域名').click()
+            page.get_by_label('规则名称').fill('草稿')
+        else:
+            button('解释匹配结果').click()
+            page.locator('summary:visible').click()
+            assert page.get_by_text('匹配', exact=True).is_visible()
+
+
+def check(page, context):
+    assert page.locator('[role=tabpanel]:visible').count() == 1, context
+    assert page.locator('[role=tab][aria-selected=true]').count() == 1, context
+    overflow = page.evaluate('''() => Array.from(document.querySelectorAll('.pg-page, button, [role=tabpanel], table, td'))
+        .filter(n=>n.clientWidth && n.scrollWidth > n.clientWidth+2).map(n=>[n.className,n.textContent.slice(0,18)])''')
+    assert not overflow, (context, overflow)
+    assert page.evaluate('document.documentElement.scrollWidth - innerWidth') <= 1, context
+
+
+def main():
+    from playwright.sync_api import sync_playwright
+
+    tmp = ROOT / '.local/tmp'
+    tmp.mkdir(parents=True, exist_ok=True)
+    os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
+    menu = json.loads((ASSETS.parent / 'menu.json').read_text(encoding='utf-8'))
+    views = {m['action']['path'].split('/')[-1]:m['title'] for m in menu.values() if m['action']['type'] == 'view'}
+    counts = dict(overview=3, gateway=5, proxies=4, profiles=4, rules=2, connections=2)
+    assert views.keys() == counts.keys()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--screenshots', action='store_true')
+    preview = parser.parse_args().screenshots
+    output = ROOT / '.local/reports/luci-preview'
+    if preview:
+        output.mkdir(parents=True, exist_ok=True)
+    origin = 'https://fixture.invalid/'
+    assets = {origin+'luci-static/resources/'+path.relative_to(ASSETS).as_posix():path
+              for path in [ASSETS/'passgo.css', *(ASSETS/'passgo-icons').glob('*.svg')]}
+    loaded, errors = set(), []
+
+    def serve(route):
+        url = route.request.url
+        if url == origin:
+            return route.fulfill(content_type='text/html; charset=UTF-8', body=SHELL)
+        if url not in assets:
+            errors.append(url)
+            return route.abort()
+        asset = assets[url]
+        loaded.add(asset.name)
+        route.fulfill(path=asset, content_type='text/css' if asset.suffix == '.css' else 'image/svg+xml')
+
+    with sync_playwright() as p:
+        browser = p.chromium.launch()
+        page = browser.new_page()
+        page.set_default_timeout(4000)
+        page.route('**/*', serve)
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        page.on('dialog', lambda dialog: dialog.accept())
+        for width, theme in [(1280,'light'), (768,'light'), (360,'light'), (360,'dark'), (1280,'dark')]:
+            page.set_viewport_size({'width':width, 'height':800})
+            page.emulate_media(color_scheme=theme)
+            for name in views:
+                page.goto(origin)
+                page.evaluate('theme=>document.documentElement.dataset.theme=theme', theme)
+                page.evaluate(BOOT, dict(name=name,titles=views,common=(ASSETS/'passgo.js').read_text(encoding='utf-8'),
+                    editor=(ASSETS/'passgo_editor.js').read_text(encoding='utf-8'),
+                    source=(ASSETS/'view/passgo'/f'{name}.js').read_text(encoding='utf-8')))
+                page.wait_for_function('document.querySelector("#passgo-ui-styles").sheet !== null')
+                tabs = page.get_by_role('tab')
+                assert tabs.count() == counts[name]
+                tabs.first.press('ArrowLeft')
+                assert tabs.last.get_attribute('aria-selected') == 'true'
+                tabs.last.press('Home')
+                assert tabs.first.get_attribute('aria-selected') == 'true'
+                for index in range(tabs.count()):
+                    tabs.nth(index).click()
+                    context = (name, index, width, theme)
+                    check(page, context)
+                    capture = preview and (width == 1280 and theme == 'light' or width == 360 and theme == 'dark')
+                    if capture and not index and name != 'profiles':
+                        page.evaluate('document.activeElement.blur()')
+                        page.mouse.move(0, 0)
+                        page.screenshot(path=output/f'{name}-{width}.png', full_page=True)
+                    exercise(page, name, index)
+                    check(page, context)
+                    if capture and (name, index) in [('profiles',0),('rules',0),('proxies',2),('proxies',3),('overview',1)]:
+                        page.evaluate('document.activeElement.blur()')
+                        page.mouse.move(0, 0)
+                        page.screenshot(path=output/f'{name}-{index}-{width}.png', full_page=True)
+                tabs.first.click()
+                if name in ('profiles','rules'):
+                    assert page.get_by_label('节点名称' if name=='profiles' else '规则名称').input_value() == '草稿'
+                assert not errors, errors
+        assert loaded == {path.name for path in assets.values()}, set(path.name for path in assets.values()) - loaded
+        browser.close()
+    print('LuCI Chromium: 6 views, 20 tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
+
+
+if __name__ == '__main__':
+    main()

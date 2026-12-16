@@ -74,10 +74,30 @@ pub(super) async fn file_check(endpoint: &str) -> Result<()> {
     println!("{}", json!({"file_check":health,"kernel_direct":counters}));
     Ok(())
 }
-pub(super) async fn print(endpoint: &str, state: &Path) -> Result<()> {
-    let core = read_core(endpoint, Command::Snapshot)
-        .await
-        .and_then(|r| r.snapshot);
+fn activation(state: &Path) -> Option<String> {
+    let id = super::read(&state.join("activation"), 33).ok()?;
+    let id = id.trim_end();
+    (id.len() == 32
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then(|| id.to_owned())
+}
+pub(super) async fn print(endpoint: &str, state: &Path, summary: bool) -> Result<()> {
+    let before = activation(state);
+    let core = if summary {
+        json!(
+            read_core(endpoint, Command::Health)
+                .await
+                .and_then(|r| r.health)
+        )
+    } else {
+        json!(
+            read_core(endpoint, Command::Snapshot)
+                .await
+                .and_then(|r| r.snapshot)
+        )
+    };
     let phase = super::read(&state.join("phase"), 32).unwrap_or_default();
     let phase = match phase.trim() {
         "active" => "active",
@@ -93,10 +113,11 @@ pub(super) async fn print(endpoint: &str, state: &Path) -> Result<()> {
             &super::read(Path::new("/proc/uptime"), 128)?,
         )
     });
-    println!(
-        "{}",
-        json!({"core":core,"gateway":{"phase":phase,"confirmation":confirmation,"pending":pending,"configured":file_state(Path::new("/etc/passgo/client.toml")),"credentials":file_state(Path::new("/etc/passgo/environment"))}})
-    );
+    let activation =
+        before.filter(|id| phase == "active" && activation(state).as_ref() == Some(id));
+    let gateway = json!({"phase":phase,"activation":activation,"confirmation":confirmation,"pending":pending,
+        "configured":file_state(Path::new("/etc/passgo/client.toml")),"credentials":file_state(Path::new("/etc/passgo/environment"))});
+    println!("{{\"core\":{core},\"gateway\":{gateway}}}");
     Ok(())
 }
 #[cfg(test)]

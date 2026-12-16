@@ -240,7 +240,8 @@ impl App {
                         .as_ref()
                         .is_none_or(|old| old.instance != s.instance);
                     self.snapshot = Some(s);
-                    if self.page == Page::Connections {
+                    if self.page == Page::Connections || (new_instance && self.page == Page::Report)
+                    {
                         self.filter(new_instance);
                     }
                 }
@@ -326,7 +327,7 @@ impl App {
                     self.set(TITLE, "后台核心未连接");
                     self.set(DETAIL, &format!("{error} · 选择配置后启动"));
                     self.set(CONNECT, "启动核心");
-                    if self.page == Page::Connections {
+                    if matches!(self.page, Page::Connections | Page::Report) {
                         self.filter(true);
                     }
                 }

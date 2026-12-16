@@ -10,6 +10,7 @@ pub(super) enum Page {
     Profiles,
     Connections,
     Tools,
+    Report,
 }
 impl Page {
     pub const ALL: [Self; 5] = [
@@ -26,10 +27,20 @@ impl Page {
             Self::Profiles => "配置",
             Self::Connections => "连接",
             Self::Tools => "工具",
+            Self::Report => "诊断详情",
+        }
+    }
+    pub fn glyph(self) -> u16 {
+        match self {
+            Self::Dashboard => 0xe80f,
+            Self::Proxies => 0xe774,
+            Self::Profiles => 0xe8b7,
+            Self::Connections => 0xe968,
+            Self::Tools | Self::Report => 0xe713,
         }
     }
     pub fn tab(self, connections_tab: bool) -> Self {
-        if self == Self::Connections && !connections_tab {
+        if self == Self::Report || (self == Self::Connections && !connections_tab) {
             Self::Tools
         } else {
             self
@@ -85,7 +96,7 @@ impl Layout {
         self.cards.push(Area::new(x, y, w, h));
     }
     fn new(page: Page, connections_tab: bool, w: i32, h: i32) -> Self {
-        let rail = if w < 800 { 104 } else { 152 };
+        let rail = if w < 800 { 112 } else { 156 };
         let pad = if w < 800 { 14 } else { 24 };
         let x = rail + pad;
         let width = w - x - pad;
@@ -99,20 +110,26 @@ impl Layout {
             rail: Area::new(0, 0, rail, h),
             chart: None,
         };
-        l.put(BRAND, 12, 22, rail - 24, 34);
+        let brand_x = if w < 800 { 14 } else { 24 };
+        l.put(BRAND, brand_x, 22, rail - brand_x, 34);
         for (i, p) in Page::ALL
             .into_iter()
             .filter(|p| connections_tab || *p != Page::Connections)
             .enumerate()
         {
-            l.put(p as usize, 8, 84 + i as i32 * 48, rail - 16, 40);
+            l.put(p as usize, 8, 76 + i as i32 * 48, rail - 16, 40);
         }
         let editable = matches!(page, Page::Proxies | Page::Profiles | Page::Tools);
         l.put(
             PAGE_TITLE,
             x,
             20,
-            width - if editable { 164 } else { 0 },
+            width
+                - if editable || page == Page::Dashboard {
+                    164
+                } else {
+                    0
+                },
             36,
         );
         if editable {
@@ -122,17 +139,18 @@ impl Layout {
         l.put(DETAIL, x, h - 44, width, 40);
         match page {
             Page::Dashboard => {
-                l.card(x, 76, width, 82);
-                l.put(TITLE, left, 87, inner, 32);
+                l.put(DASH_FLOWS, right - 152, 20, 152, 36);
+                l.card(x, 76, width, 160);
+                l.put(TITLE, left, 87, inner - 152, 32);
+                l.put(CONNECT, right - inset - 140, 86, 140, 36);
                 l.put(STATE_SUMMARY, left, 126, inner, 20);
-                l.card(x, 172, width, 72);
-                l.put(MODE_LABEL, left, 199, 76, 22);
+                l.put(MODE_LABEL, left, 182, 76, 22);
                 let bw = (inner - 90 - 12) / 3;
                 for (i, id) in [MODE_RULE, MODE_GLOBAL, MODE_DIRECT]
                     .into_iter()
                     .enumerate()
                 {
-                    l.put(id, left + 90 + i as i32 * (bw + 6), 190, bw, 36);
+                    l.put(id, left + 90 + i as i32 * (bw + 6), 174, bw, 36);
                 }
                 let half = (width - 12) / 2;
                 for (i, ids) in [
@@ -143,18 +161,14 @@ impl Layout {
                 .enumerate()
                 {
                     let col = x + i as i32 * (half + 12);
-                    l.card(col, 258, half, 102);
-                    l.put(ids[0], col + inset, 270, half - 2 * inset, 20);
-                    l.put(ids[1], col + inset, 292, half - 2 * inset, 34);
-                    l.put(ids[2], col + inset, 334, half - 2 * inset, 20);
+                    l.card(col, 250, half, 104);
+                    l.put(ids[0], col + inset, 262, half - 2 * inset, 20);
+                    l.put(ids[1], col + inset, 285, half - 2 * inset, 34);
+                    l.put(ids[2], col + inset, 324, half - 2 * inset, 20);
                 }
-                if h >= 554 {
-                    l.card(x, 374, width, h - 474);
-                    l.put(TREND_LABEL, left, 385, inner, 22);
-                    l.chart = Some(Area::new(left, 416, inner, h - 530));
-                }
-                l.put(DASH_FLOWS, x, h - 91, 146, 36);
-                l.put(CONNECT, right - 144, h - 93, 144, 40);
+                l.card(x, 368, width, h - 424);
+                l.put(TREND_LABEL, left, 380, inner, 22);
+                l.chart = Some(Area::new(left, 412, inner, h - 484));
             }
             Page::Proxies => {
                 l.card(x, 76, width, 130);
@@ -178,17 +192,14 @@ impl Layout {
                 l.put(PROBE_RESULT, left + 134, 378, inner - 134, 48);
             }
             Page::Profiles => {
-                let compact = h < 540;
-                let config_y = if compact { 124 } else { 150 };
-                let subscription_y = if compact { 176 } else { 202 };
-                let url_y = subscription_y + if compact { 40 } else { 52 };
+                let config_y = 150;
+                let subscription_y = 202;
+                let url_y = subscription_y + 52;
                 let refresh_y = url_y + 46;
                 let template_y = refresh_y + 60;
-                l.card(x, 76, width, if compact { 88 } else { 114 });
+                l.card(x, 76, width, 114);
                 l.put(CONFIG_LABEL, left, 86, inner, 24);
-                if !compact {
-                    l.put(CONFIG_HINT, left, 113, inner, 20);
-                }
+                l.put(CONFIG_HINT, left, 113, inner, 20);
                 l.put(PATH, left, config_y, inner - 250, 184);
                 l.put(BROWSE, right - inset - 240, config_y - 4, 66, 34);
                 l.put(EDIT, right - inset - 167, config_y - 4, 62, 34);
@@ -206,13 +217,8 @@ impl Layout {
                     inner - 144,
                     24,
                 );
-                let template_row = template_y + if compact { 58 } else { 73 };
-                l.card(
-                    x,
-                    template_y,
-                    width,
-                    template_row - template_y + if compact { 36 } else { 45 },
-                );
+                let template_row = template_y + 73;
+                l.card(x, template_y, width, 118);
                 l.put(TEMPLATE_LABEL, left, template_y + 10, inner - 118, 22);
                 l.put(RULE_NOTE, left, template_y + 35, inner - 118, 21);
                 l.put(RULE_EDITOR, right - inset - 106, template_y + 10, 106, 32);
@@ -221,12 +227,17 @@ impl Layout {
             }
             Page::Connections => {
                 l.put(COUNT, x, 80, 82, 28);
-                l.put(FILTER, x + 84, 77, width - 218, 28);
+                l.put(FILTER, x + 84, 77, width - 296, 28);
+                l.put(FLOW_DETAIL, right - 202, 73, 70, 36);
                 l.put(CLOSE_FLOW, right - 124, 73, 124, 36);
                 let table = Area::new(x, 126, width, h - 186);
                 l.card(table.x, table.y, table.w, table.h);
                 l.put(FLOWS, x + 1, 127, width - 2, table.h - 2);
                 l.put(EMPTY, left, table.y + table.h / 2 - 16, inner, 52);
+            }
+            Page::Report => {
+                l.put(BACK, x, 76, 100, 34);
+                l.put(REPORT, x, 124, width, h - 180);
             }
             Page::Tools => {
                 l.card(x, 76, width, 150);
@@ -238,7 +249,7 @@ impl Layout {
                 l.put(LIMIT_LABEL, left, 180, 90, 22);
                 l.put(LIMIT, left + 100, 175, inner - 218, 28);
                 l.put(APPLY_LIMIT, right - inset - 106, 171, 106, 34);
-                l.card(x, 240, width, 110);
+                l.card(x, 240, width, 116);
                 l.put(CORE_LABEL, left, 251, inner, 22);
                 let bw = (inner - 8) / 2;
                 for (i, id) in [ADAPTIVE, UPDATE_RULES, DIAGNOSTICS, SYSTEM_PROXY]
@@ -253,12 +264,13 @@ impl Layout {
                         32,
                     );
                 }
-                l.card(x, 356, width, 88);
+                l.card(x, 368, width, 116);
+                l.put(PREFERENCES_LABEL, left, 378, inner, 22);
                 let cell = (inner - 12) / 2;
-                l.put(TOGGLE_NAV, left, 368, cell, 30);
-                l.put(TOGGLE_THEME, left + cell + 12, 368, cell, 30);
-                l.put(TOOLS_FLOWS, left, 404, cell, 30);
-                l.put(EXIT, left + cell + 12, 404, cell, 30);
+                l.put(TOGGLE_NAV, left, 404, cell, 32);
+                l.put(TOGGLE_THEME, left + cell + 12, 404, cell, 32);
+                l.put(TOOLS_FLOWS, left, 442, cell, 32);
+                l.put(EXIT, left + cell + 12, 442, cell, 32);
             }
         }
         l
@@ -271,16 +283,22 @@ impl App {
             if self.page == page {
                 return;
             }
+            let returning = self.page == Page::Report && self.report_origin == Page::Connections;
             let previous = self.page.tab(self.prefs.connections_tab);
             self.page = page;
             self.scroll = 0;
             self.set(PAGE_TITLE, page.label());
             self.layout(h);
             if page == Page::Connections {
-                self.filter(true);
+                self.filter(!returning);
             }
             let active = page.tab(self.prefs.connections_tab);
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.h(active as usize));
+            let focus = match page {
+                Page::Report => REPORT,
+                Page::Connections if returning => FLOWS,
+                _ => active as usize,
+            };
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::SetFocus(self.h(focus));
             // WS_CLIPCHILDREN excludes both buttons from the parent paint.
             for tab in [previous, active] {
                 InvalidateRect(self.h(tab as usize), null(), 0);
@@ -388,7 +406,7 @@ impl App {
                 let list = self.h(FLOWS);
                 let mut r: RECT = std::mem::zeroed();
                 GetClientRect(list, &mut r);
-                let fixed = [56, 0, 78, 58, 124, 84, 84];
+                let fixed = [54, 0, 68, 58, 114, 74, 74, 94, 94];
                 for (i, width) in fixed.iter().enumerate() {
                     let px = if i == 1 {
                         (r.right - fixed.iter().sum::<i32>() * dpi / 96 - 4).max(96 * dpi / 96)

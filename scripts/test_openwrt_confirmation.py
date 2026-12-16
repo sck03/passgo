@@ -30,9 +30,10 @@ class Confirmation(unittest.TestCase):
         self.script += '\nflock() { :; }\nsync() { :; }\nuci() { echo disabled > "$STATE/disabled"; }\n'
         (self.root / 'proc/uptime').write_text('1000.00 0.00\n', newline='\n')
         (self.root / 'proc/sys/kernel/random/boot_id').write_text('test-boot\n', newline='\n')
+        (self.root / 'proc/sys/kernel/random/uuid').write_text('a' * 32 + '\n', newline='\n')
         self.run_shell('echo passgo-00000000000000000000000000000000 > "$STATE/owner"; echo active > "$STATE/phase"; start_confirmation')
         self.candidate('old')
-        self.run_shell('commit_confirmed')
+        self.run_shell('commit_confirmed "$(cat "$STATE/activation")"')
 
     def candidate(self, value):
         (self.root / 'etc/config/passgo').write_text(value + '-uci')
@@ -55,14 +56,24 @@ mv() {{ step; command mv "$@"; }}
 sync() {{ step; }}
 '''
 
+    def test_activation_cannot_be_replayed_across_restarts_or_after_confirmation(self):
+        self.run_shell('commit_confirmed ' + 'a' * 32, 1)
+        self.candidate('new')
+        (self.root / 'proc/sys/kernel/random/uuid').write_text('b' * 32 + '\n', newline='\n')
+        self.run_shell('start_confirmation')
+        self.run_shell('commit_confirmed', 1)
+        self.run_shell('commit_confirmed ' + 'a' * 32, 1)
+        self.run_shell('commit_confirmed ' + 'b' * 32)
+        self.run_shell('commit_confirmed ' + 'b' * 32, 1)
+
     def test_confirmation_interrupted_at_every_io_boundary(self):
         # Two copies, two flushes, atomic pointer rename, final flush.
         for step in range(1, 7):
             with self.subTest(step=step):
                 self.candidate('old')
-                self.run_shell('commit_confirmed')
+                self.run_shell('commit_confirmed "$(cat "$STATE/activation")"')
                 self.candidate('new')
-                self.run_shell(self.interruption(step) + 'commit_confirmed', 97)
+                self.run_shell(self.interruption(step) + 'commit_confirmed "$(cat "$STATE/activation")"', 97)
                 self.run_shell('restore_confirmed')
                 expected = 'new' if step == 6 else 'old'
                 self.assertEqual((self.root / 'etc/config/passgo').read_text(), expected + '-uci')
@@ -91,7 +102,7 @@ sync() {{ step; }}
     def test_confirmation_clears_activation_marker_after_durable_commit(self):
         self.candidate('new')
         (self.root / 'etc/passgo/activation.pending').touch()
-        self.run_shell('commit_confirmed')
+        self.run_shell('commit_confirmed "$(cat "$STATE/activation")"')
         self.assertFalse((self.root / 'etc/passgo/activation.pending').exists())
         self.run_shell('resume_pending')
         self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'new-toml')
@@ -105,7 +116,7 @@ sync() {{ step; }}
 
     def test_partial_copy_failure_does_not_publish_a_generation(self):
         self.candidate('new')
-        self.run_shell('cp() { return 28; }; commit_confirmed', 1)
+        self.run_shell('cp() { return 28; }; commit_confirmed "$(cat "$STATE/activation")"', 1)
         self.run_shell('restore_confirmed')
         self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
 
@@ -113,7 +124,7 @@ sync() {{ step; }}
         for marker in ['var/run/passgo-owned/stop', 'etc/passgo/restore.pending']:
             self.candidate('new')
             (self.root / marker).touch()
-            self.run_shell('commit_confirmed', 1)
+            self.run_shell('commit_confirmed "$(cat "$STATE/activation")"', 1)
             (self.root / marker).unlink()
             self.assertEqual((self.root / 'etc/passgo/confirmed.slot').read_text().strip(), '0')
 
@@ -123,7 +134,7 @@ sync() {{ step; }}
         self.candidate('new')
         self.run_shell('rollback_unconfirmed')
         self.assertTrue((self.root / 'var/run/passgo-owned/stop').exists())
-        self.run_shell('commit_confirmed', 1)
+        self.run_shell('commit_confirmed "$(cat "$STATE/activation")"', 1)
 
     def test_wall_clock_changes_do_not_extend_or_expire_confirmation(self):
         self.candidate('new')
@@ -132,14 +143,14 @@ sync() {{ step; }}
             self.run_shell(f'date() {{ echo {wall}; }}; confirmation_open')
         (self.root / 'proc/uptime').write_text('1090.00 0.00\n', newline='\n')
         self.assertEqual(self.run_shell('confirmation_remaining'), '0')
-        self.run_shell('commit_confirmed', 1)
+        self.run_shell('commit_confirmed "$(cat "$STATE/activation")"', 1)
 
     def test_boot_change_corruption_and_future_deadline_fail_closed(self):
         self.candidate('new')
         for deadline in ['other-boot 1090', 'test-boot 999999999999999999999',
                          'test-boot 1090 extra', 'test-boot nope', 'test-boot 1091']:
             (self.root / 'var/run/passgo-owned/deadline').write_text(deadline + '\n', newline='\n')
-            self.run_shell('commit_confirmed', 1)
+            self.run_shell('commit_confirmed "$(cat "$STATE/activation")"', 1)
 
 
 if __name__ == '__main__':

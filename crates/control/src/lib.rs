@@ -39,6 +39,8 @@ pub struct UrlTestView {
     pub total: usize,
     pub busy: bool,
 }
+/// Shared by local snapshots; encoded as the same JSON object as an owned map.
+pub type SharedLabels = std::sync::Arc<std::collections::BTreeMap<String, String>>;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FlowView {
     #[serde(default)]
@@ -149,7 +151,7 @@ pub struct IngressView {
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ResourceView {
     #[serde(default)]
-    pub capabilities: std::collections::BTreeMap<String, String>,
+    pub capabilities: SharedLabels,
     #[serde(default)]
     pub limits: String,
     #[serde(default)]
@@ -173,7 +175,7 @@ pub struct Snapshot {
     #[serde(default)]
     pub proxy_groups: Vec<NodeGroupView>,
     #[serde(default)]
-    pub selection_reasons: std::collections::BTreeMap<String, String>,
+    pub selection_reasons: SharedLabels,
     #[serde(default)]
     pub selection_policy: String,
     #[serde(default)]
@@ -443,6 +445,12 @@ pub struct Response {
 }
 #[derive(Serialize, Deserialize)]
 pub struct HealthView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_flows: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_upload_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub application_download_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_file_matches: Option<bool>,
     pub instance: String,

@@ -187,18 +187,40 @@ impl App {
                     }
                     return;
                 }
-                DIAGNOSTICS => {
-                    let content = self
-                        .snapshot
-                        .as_ref()
-                        .map(diagnostics::describe)
-                        .unwrap_or_else(|| "核心状态未知，请刷新。".into());
-                    MessageBoxW(
-                        h,
-                        wide(&content).as_ptr(),
-                        wide("PassGo · 诊断").as_ptr(),
-                        MB_OK | MB_ICONINFORMATION,
+                BACK => {
+                    self.navigate(h, self.report_origin);
+                    return;
+                }
+                DIAGNOSTICS | FLOW_DETAIL => {
+                    let content = if id == FLOW_DETAIL {
+                        let Some(flow) = self.selected_flow() else {
+                            self.set(DETAIL, "请先选择一条活动连接");
+                            return;
+                        };
+                        connections::describe(flow)
+                    } else {
+                        self.snapshot
+                            .as_ref()
+                            .map(diagnostics::describe)
+                            .unwrap_or_else(|| "核心状态未知，请刷新。".into())
+                    };
+                    if self.page != Page::Report {
+                        self.report_origin = self.page;
+                    }
+                    SetWindowTextW(
+                        self.h(REPORT),
+                        wide(&content.replace('\n', "\r\n")).as_ptr(),
                     );
+                    self.navigate(h, Page::Report);
+                    self.set(
+                        PAGE_TITLE,
+                        if id == FLOW_DETAIL {
+                            "连接详情 · 快照"
+                        } else {
+                            "诊断详情 · 快照"
+                        },
+                    );
+                    SendMessageW(self.h(REPORT), EM_SETSEL, 0, 0);
                     return;
                 }
                 _ => {}
@@ -248,16 +270,7 @@ impl App {
                         enabled: !s.adaptive_upload,
                     },
                     CLOSE_FLOW => {
-                        let selected = SendMessageW(
-                            self.h(FLOWS),
-                            LVM_GETNEXTITEM,
-                            usize::MAX,
-                            LVNI_SELECTED as isize,
-                        );
-                        let flow = usize::try_from(selected)
-                            .ok()
-                            .and_then(|i| self.rows.get(i));
-                        let Some(flow) = flow else {
+                        let Some(flow) = self.selected_flow() else {
                             self.set(DETAIL, "请先选择一条活动连接");
                             return;
                         };

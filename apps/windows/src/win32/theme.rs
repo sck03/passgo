@@ -1,4 +1,4 @@
-use super::wide;
+use super::{pages::Page, wide};
 use std::ptr::null_mut;
 use windows_sys::Win32::{
     Foundation::*,
@@ -41,7 +41,7 @@ pub struct Theme {
     pub accent: COLORREF,
     pub on_accent: COLORREF,
     pub brushes: [HBRUSH; 2],
-    pub fonts: [HFONT; 5],
+    pub fonts: [HFONT; 6],
 }
 impl Theme {
     pub unsafe fn new(dpi: u32, dark: bool) -> Self {
@@ -62,7 +62,7 @@ impl Theme {
                 accent: rgb(42, 90, 218),
                 on_accent: rgb(255, 255, 255),
                 brushes: [null_mut(); 2],
-                fonts: [null_mut(); 5],
+                fonts: [null_mut(); 6],
             };
             if theme.dark {
                 theme.background = rgb(22, 26, 34);
@@ -86,9 +86,16 @@ impl Theme {
                 CreateSolidBrush(theme.background),
                 CreateSolidBrush(theme.surface),
             ];
-            for (i, (size, weight)) in [(14, 400), (12, 400), (15, 600), (24, 600), (24, 700)]
-                .into_iter()
-                .enumerate()
+            for (i, (size, weight)) in [
+                (14, 400),
+                (12, 400),
+                (15, 600),
+                (24, 600),
+                (24, 700),
+                (16, 400),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 theme.fonts[i] = CreateFontW(
                     -(size * dpi as i32 / 96),
@@ -104,7 +111,12 @@ impl Theme {
                     CLIP_DEFAULT_PRECIS as u32,
                     CLEARTYPE_QUALITY as u32,
                     DEFAULT_PITCH as u32,
-                    wide("Segoe UI").as_ptr(),
+                    wide(if i == 5 {
+                        "Segoe MDL2 Assets"
+                    } else {
+                        "Segoe UI"
+                    })
+                    .as_ptr(),
                 );
             }
             theme
@@ -156,6 +168,9 @@ impl Theme {
             buffered(draw.hDC, &draw.rcItem, |dc| {
                 let disabled = draw.itemState & ODS_DISABLED != 0;
                 let pressed = draw.itemState & ODS_SELECTED != 0;
+                let nav = Page::ALL
+                    .into_iter()
+                    .find(|page| *page as u32 == draw.CtlID);
                 let bg = if primary && !disabled {
                     if pressed { self.ink } else { self.accent }
                 } else if disabled {
@@ -177,7 +192,7 @@ impl Theme {
                     dc,
                     draw.rcItem,
                     bg,
-                    if primary && !disabled {
+                    if nav.is_some() || (primary && !disabled) {
                         bg
                     } else {
                         self.border
@@ -186,9 +201,28 @@ impl Theme {
                 );
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, fg);
-                let old = SelectObject(dc, self.fonts[0]);
+                let old =
+                    SelectObject(dc, self.fonts[if nav.is_some() && primary { 2 } else { 0 }]);
                 let mut text = wide(&super::text(draw.hwndItem));
                 let mut rect = draw.rcItem;
+                let mut align = DT_CENTER;
+                if let Some(page) = nav {
+                    let padding = if rect.right * 96 / dpi < 110 { 8 } else { 16 };
+                    let mut icon = rect;
+                    icon.left += padding * dpi / 96;
+                    icon.right = icon.left + 20 * dpi / 96;
+                    let label = SelectObject(dc, self.fonts[5]);
+                    DrawTextW(
+                        dc,
+                        &page.glyph(),
+                        1,
+                        &mut icon,
+                        DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                    );
+                    SelectObject(dc, label);
+                    rect.left = icon.right + 9 * dpi / 96;
+                    align = DT_LEFT;
+                }
                 if pressed {
                     rect.top += 1;
                 }
@@ -197,9 +231,10 @@ impl Theme {
                     text.as_mut_ptr(),
                     -1,
                     &mut rect,
-                    DT_SINGLELINE | DT_CENTER | DT_VCENTER,
+                    DT_SINGLELINE | align | DT_VCENTER | DT_NOPREFIX,
                 );
                 if draw.itemState & ODS_FOCUS != 0 && draw.itemState & ODS_NOFOCUSRECT == 0 {
+                    rect = draw.rcItem;
                     InflateRect(&mut rect, -4, -4);
                     DrawFocusRect(dc, &rect);
                 }

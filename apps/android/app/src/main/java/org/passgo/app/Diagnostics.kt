@@ -4,6 +4,15 @@ import org.json.JSONObject
 
 /** Presentation only. Unknown capability values remain unknown. */
 internal object Diagnostics {
+    fun traffic(state: JSONObject?, key: String, rate: Boolean = false): String {
+        val amount = (state?.opt(key) as? Number)?.toDouble() ?: return if (rate) "待采样" else "未知"
+        var value = amount
+        var index = 0
+        while (value >= 1024 && index < units.lastIndex) { value /= 1024; index++ }
+        val number = if (index == 0) value.toLong().toString() else "%.1f".format(java.util.Locale.ROOT, value)
+        return "$number ${units[index]}" + if (rate) "/s" else ""
+    }
+    private val units = listOf("B", "KiB", "MiB", "GiB", "TiB", "PiB")
     fun selection(value: String, labels: JSONObject?): String {
         if(labels==null) return selection(value)
         return value.split(';').take(2).joinToString("；") { part ->
@@ -34,7 +43,7 @@ internal object Diagnostics {
         .replace("OPEN_LATENCY", "开流延迟").replace("FIRST_BYTE_P95", "首响应 p95")
         .replace("APPLICATION_GOODPUT", "应用有效速率").replace("UDP_SEQUENCE_COVERAGE", "UDP 序列覆盖率")
     fun label(key: String) = when(key) {
-        "selector" -> "手动选择"; "fallback" -> "顺序回退"; "urltest" -> "响应延迟优选"; "auto" -> "自动"
+        "manual", "selector" -> "手动选择"; "fallback" -> "顺序回退"; "urltest" -> "响应延迟优选"; "auto" -> "自动"
         "ipv4-only" -> "仅 IPv4"; "ipv6-only" -> "仅 IPv6"
         "rule" -> "规则分流"; "global" -> "全局代理"; "direct" -> "直连"; else -> key
     }

@@ -5,11 +5,14 @@
 return view.extend({
     load:function(){return pg.status();},
     render:function(data){
-        var current=data.core, instance='', rows=new Map(), events=E('pre'), status=E('p',{'role':'status'});
+        var current=data.core, instance='', rows=new Map(), events=E('div'), priorEvents;
+        var status=E('span',{'class':'pg-count',role:'status'}), count=E('span',{'class':'pg-count'});
         var sequence=0, writing=false;
         var path=pg.select([['','全部路径'],['direct','核心直连'],['proxy','代理']],'');
         var family=pg.select([['','全部地址族'],['IPv4','IPv4'],['IPv6','IPv6'],['未验证','目标未验证']],'');
-        path.onchange=family.onchange=function(){draw({core:current});};
+        var sort=pg.select([['id','编号'],['application_download_bytes','下载量'],['application_upload_bytes','上传量']],'id');
+        var query=E('input',{type:'search',placeholder:'编号、节点、协议或承载'}), empty=E('p',{'class':'pg-empty'});
+        query.oninput=sort.onchange=path.onchange=family.onchange=function(){draw({core:current});};
         function refresh(){
             if(document.hidden || writing)return Promise.resolve();
             var ticket=++sequence;
@@ -25,35 +28,60 @@ return view.extend({
                 if(id==null)pg.confirmed();
             } finally {writing=false;}
         }
-        var update=pg.button('更新核心规则',function(){return change('update_rules');},null,function(){return !!current;});
-        var table=E('table',{'class':'table'},[E('tr',{'class':'tr'},['编号','节点','协议 / 承载','到节点 / 到目标','上传 / 下载','选择依据','原生数据报','操作'].map(function(s){return E('th',{'class':'th'},s);}))]);
+        var update=pg.button('更新核心规则',function(){return change('update_rules');},'pg-action pg-refresh',function(){return !!current;});
+        var columns=['编号','节点','协议 / 承载','到节点 / 到目标','上传 / 下载','详情','操作'];
+        var table=E('table',{'class':'pg-data pg-grid pg-flows','aria-label':'活动连接'},[E('tr',{},columns.map(s=>E('th',{scope:'col'},s)))]);
+        function familyLabel(value){return ({ipv4:'IPv4',ipv6:'IPv6',unverified:'未验证'})[value] || value || '未知';}
         function draw(value){
             current=value.core;
             update.disabled=!current;
             var c=current || {}, alive=new Set();
             status.textContent=current ? '已确认版本 '+c.generation : '核心状态未知；连接操作已停用。';
             if(instance!==c.instance){rows.forEach(function(r){r.remove();});rows.clear();instance=c.instance;}
-            (c.flows || []).forEach(function(f){
+            var term=query.value.trim().toLowerCase();
+            var visible=(c.flows || []).filter(function(f){
                 var direct=f.selection_reason==='DIRECT_RULE';
-                if(path.value && path.value!==(direct?'direct':'proxy'))return;
-                if(family.value && family.value!==f.target_family)return;
+                return (!path.value || path.value===(direct?'direct':'proxy')) &&
+                    (!family.value || family.value===familyLabel(f.target_family)) &&
+                    (!term || [f.id,f.node,f.protocol,f.carrier].join(' ').toLowerCase().includes(term));
+            }).sort((a,b)=>sort.value==='id'?a.id-b.id:b[sort.value]-a[sort.value] || a.id-b.id);
+            empty.textContent=!current?'核心状态未知':!c.flows?.length?'暂无活动连接':!visible.length?'无匹配连接':'';
+            count.textContent=current?'显示 '+visible.length+' / '+(c.flows || []).length+' 条':'';
+            empty.hidden=!!visible.length;table.hidden=!visible.length;
+            visible.forEach(function(f){
                 alive.add(f.id);var row=rows.get(f.id);
                 if(!row){
-                    row=E('tr',{'class':'tr'},Array.from({length:7},function(){return E('td',{'class':'td'});}));
-                    row.appendChild(E('td',{},pg.button('关闭连接 '+f.id,function(){if(rows.get(f.id)===row)return change('close_flow',f.id);})));
+                    row=E('tr',{},columns.map(label=>E('td',{'data-label':label})));
+                    row.children[5].appendChild(E('details',{},[E('summary',{},'选路与载荷'),E('p')]));
+                    row.children[6].appendChild(pg.button('关闭连接 '+f.id,function(){if(rows.get(f.id)===row)return change('close_flow',f.id);},'pg-action pg-danger pg-x'));
                     rows.set(f.id,row);table.appendChild(row);
                 }
                 var d=f.datagrams, packets=d ? '提交 '+d.sent+' / 匹配 '+d.received+' / 激活前丢弃 '+(d.inactive_dropped==null?'未知':d.inactive_dropped)+' / 队列丢弃 '+d.queue_dropped+' / 应用丢弃 '+d.application_dropped : '无观测';
                 packets+='；'+(f.mode || '未知')+' 协商载荷 '+(f.negotiated_payload==null?'不适用/未知':f.negotiated_payload+' B');
-                [f.id,f.node,f.protocol+' / '+f.carrier,f.node_family+' / '+f.target_family,f.application_upload_bytes+' / '+f.application_download_bytes,pg.selection(f.selection_reason,c.selection_reasons),packets].forEach(function(text,i){text=String(text);if(row.children[i].textContent!==text)row.children[i].textContent=text;});
+                var detail=row.children[5].firstChild.children[1], note=pg.selection(f.selection_reason,c.selection_reasons)+'；'+packets;
+                if(detail.textContent!==note)detail.textContent=note;
+                [f.id,f.node,f.protocol+' / '+f.carrier,familyLabel(f.node_family)+' / '+familyLabel(f.target_family),pg.bytes(f.application_upload_bytes)+' / '+pg.bytes(f.application_download_bytes)].forEach(function(text,i){text=String(text);if(row.children[i].textContent!==text)row.children[i].textContent=text;});
             });
             rows.forEach(function(row,id){if(!alive.has(id)){row.remove();rows.delete(id);}});
-            var text=(c.events || []).map(function(e){return e.id+' · '+e.reason;}).join('\n') || '无事件';
-            if(events.textContent!==text)events.textContent=text;
+            visible.forEach(function(f,i){
+                var row=rows.get(f.id), at=table.children[i+1];
+                if(row!==at){
+                    var focus=row.contains(document.activeElement)?document.activeElement:null;
+                    table.insertBefore(row,at || null);
+                    if(focus)focus.focus({preventScroll:true});
+                }
+            });
+            var items=c.events || [], key=JSON.stringify([!!current,items]);
+            if(priorEvents!==key){
+                events.replaceChildren(items.length?pg.grid('最近原因码',['事件编号','连接编号','原因码'],items.map(e=>[e.id,e.flow_id,e.reason]),'pg-events'):
+                    E('p',{'class':'pg-empty'},current?'暂无事件':'核心状态未知'));
+                priorEvents=key;
+            }
         }
         draw(data);poll.add(refresh,3);
-        return E('div',{},[E('h2',{},'连接与诊断'),E('p',{},'仅核心连接；内核直连例外不在此表。WAN 字节未测量。'),status,
-            E('label',{},['路径 ',path]),E('label',{},[' 目标地址族 ',family]),E('div',{style:'overflow-x:auto'},table),
-            E('h3',{},'最近原因码'),events,update]);
+        return pg.page('连接与诊断',null,[
+            pg.section('活动连接',null,[E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort),pg.field('搜索',query)]),
+                table,empty,E('div',{'class':'pg-actions'},[count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。')])]),
+            pg.section('最近原因码',null,events)],E('div',{'class':'pg-approval'},[status,update]));
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

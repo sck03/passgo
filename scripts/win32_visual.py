@@ -1,7 +1,9 @@
-"""Optional live pixel regression on an isolated Windows desktop. No capture is saved."""
+"""Live pixel regression on an isolated Windows desktop. Captures are opt-in."""
 import ctypes as C
 from ctypes import wintypes as W
 import hashlib
+import os
+from pathlib import Path
 import time
 
 
@@ -41,7 +43,7 @@ def verify_pixels(user32, hwnd, child, shown, click, text, wait, traffic_burst):
 
     def fill(image, bounds, i):
         x, y, right, bottom = box(child(hwnd, i))
-        return image.getpixel((x - bounds[0] + (right - x) // 8, (y + bottom) // 2 - bounds[1]))
+        return image.getpixel((x - bounds[0] + (right - x) * 7 // 8, (y + bottom) // 2 - bounds[1]))
 
     def selected(active):
         image, bounds = frame()
@@ -65,7 +67,8 @@ def verify_pixels(user32, hwnd, child, shown, click, text, wait, traffic_burst):
 
     def trace():
         image, bounds = frame()
-        title, footer = box(child(hwnd, 417)), box(child(hwnd, 120))
+        title, footer = box(child(hwnd, 417)), box(child(hwnd, 302))
+        assert title[3] < footer[1], 'traffic graph must have visible space'
         return image.crop((title[0] - bounds[0], title[3] - bounds[1],
                            title[2] - bounds[0], footer[1] - bounds[1])).tobytes()
 
@@ -84,12 +87,18 @@ def verify_pixels(user32, hwnd, child, shown, click, text, wait, traffic_burst):
         click(tab)
         confirm(tab)
     wait(lambda: '/s' in text(309) and '/s' in text(310), 'connected dashboard sampled traffic')
+    assert box(child(hwnd, 120))[3] <= box(child(hwnd, 301))[1]
+    assert box(child(hwnd, 301))[2] <= box(child(hwnd, 101))[0]
     counts = {'dashboard': idle()}
     old_totals, old_trace = (text(311), text(312)), trace()
     traffic_burst()
     wait(lambda: all(old != text(i) for old, i in zip(old_totals, (311, 312))) and
          trace() != old_trace, 'real traffic updates both totals and the graph')
     confirm(501)
+    if os.environ.get('PASSGO_PREVIEW_DASHBOARD') == '1':
+        output = Path(__file__).resolve().parents[1] / '.local/reports/windows-preview'
+        output.mkdir(parents=True, exist_ok=True)
+        frame()[0].save(output / 'dashboard.png')
     click(504)
     confirm(504)
     counts['connections'] = idle()

@@ -78,7 +78,7 @@ class RpcAdmission(unittest.TestCase):
 json_load() { :; }
 json_get_var() {
     case "$2" in
-    instance) value=00000000000000000000000000000000 ;;
+    instance|activation) value=00000000000000000000000000000000 ;;
     generation) value=1 ;; node) value=fixture ;; protocol) value=anchor ;;
     esac
     printf -v "$1" '%s' "$value"
@@ -86,7 +86,7 @@ json_get_var() {
 reply() { echo "${2:-OK}"; }
 uci() { :; }
 service() { :; }
-supervisor() { :; }
+supervisor() { [ "$1" = confirm ] && [ "$2" = 00000000000000000000000000000000 ]; }
 CORE="$TEST_ROOT/core"
 '''
             script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
@@ -113,6 +113,7 @@ CORE="$TEST_ROOT/core"
                     result = request(method)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertNotIn('BUSY', result.stdout)
+                    if method == 'confirm': self.assertEqual(result.stdout.strip(), 'OK')
                 self.assertIsNone(probe.poll(), 'measurement should still be in progress')
             finally:
                 (local / 'release').touch()

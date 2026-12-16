@@ -8,6 +8,22 @@ import NetworkExtension
     @Published var error = ""
     @Published var busy = false
     @Published var measuring = false
+    @Published var limitDraft = ""
+    private var limitBase: String?
+    private var configKey: String? {
+        guard let id = snapshot["instance"] as? String, let version = snapshot["generation"] as? NSNumber else { return nil }
+        return id + ":" + version.stringValue
+    }
+    var limitConflict: Bool { !limitDraft.isEmpty && limitBase != configKey }
+    func editLimit(_ text: String) {
+        guard text.count <= 10, text.allSatisfy({ $0.isNumber }) else { return }
+        if limitDraft.isEmpty { limitBase = configKey }
+        limitDraft = text
+    }
+    func applyLimit() async {
+        guard !limitConflict, let value = UInt64(limitDraft), (1024...1000000000).contains(value) else { return }
+        await command("upload_limit", values: ["bytes_per_second":value])
+    }
     private var readingRevision: UInt64?
     private var writeRevision: UInt64 = 0
     @Published var probe = "未测量"
@@ -67,6 +83,7 @@ import NetworkExtension
     func command(_ type: String, values: [String: Any] = [:]) async {
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
         let measurement = type == "test_node"
+        let submittedLimit = limitDraft
         let read = ["snapshot", "watch", "health"].contains(type)
         let mutation = !measurement && !read
         let reconcile = type == "snapshot" && !confirmed
@@ -90,6 +107,7 @@ import NetworkExtension
             let response = try await CoreControl.request(session, data: data)
             guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
             guard let response, let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
+            guard object["version"] as? Int == 2 else { throw ProfileStore.failure("控制接口版本不兼容") }
             if let message = object["error"] as? String { throw ProfileStore.failure(message) }
 
             if type == "health", let health = object["health"] as? [String: Any] {
@@ -101,8 +119,18 @@ import NetworkExtension
                 return
             }
 
-            let next = object["snapshot"] as? [String: Any] ?? [:]
-            let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value ?? 0
+            guard let next = object["snapshot"] as? [String: Any],
+                  let instance = next["instance"] as? String, !instance.isEmpty,
+                  let generation = next["generation"] as? NSNumber,
+                  let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value else {
+                throw ProfileStore.failure("控制回执不完整，请只读核对")
+            }
+            if !read {
+                guard instance == command["expected_instance"] as? String,
+                      let expected = command["expected_generation"] as? NSNumber,
+                      generation.uint64Value >= expected.uint64Value else { throw ProfileStore.failure("实例或版本已变化，请只读核对") }
+            }
+            if measurement && (generation != (snapshot["generation"] as? NSNumber) || (next["network_generation"] as? NSNumber) != (snapshot["network_generation"] as? NSNumber)) { return }
             let previousSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
             guard next["instance"] as? String != snapshot["instance"] as? String || nextSequence >= previousSequence else { return }
             if next["instance"] as? String != snapshot["instance"] as? String ||
@@ -111,9 +139,10 @@ import NetworkExtension
                 probe = "未测量（配置或网络已变化）"
             }
             snapshot = next
-            confirmed = !next.isEmpty
+            if type == "upload_limit" && limitDraft == submittedLimit { limitDraft = ""; limitBase = nil }
+            confirmed = true
             lastSnapshot = Date()
-            status = next.isEmpty ? "核心状态未知" : (next["running"] as? Bool == true ? "运行中" : "已停止")
+            status = next["running"] as? Bool == true ? "运行中" : "已停止"
             if let measured = object["probe"] as? [String: Any] {
                 let source = measured["cached"] as? Bool == true ? "缓存结果" : "本次测量"
                 probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "") / \(measured["carrier"] ?? "")：\(measured["delay_ms"] ?? 0) ms（\(source)，来源：\(measured["source"] ?? "未知")，返回时样本年龄 \(measured["age_ms"] ?? 0) ms；HTTP 响应，UDP 质量另计）"

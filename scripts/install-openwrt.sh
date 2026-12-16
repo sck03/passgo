@@ -10,7 +10,7 @@ else
     arch=$(apk --print-arch)
 fi
 case "$arch" in ''|*[!A-Za-z0-9_-]*) exit 1 ;; esac
-package="./passgo-0.1.0-r1-$arch.apk"
+package="./passgo-0.1.0-r2-$arch.apk"
 [ -f "$package" ] || { echo 'Build again with OPENWRT_ARCH matching /etc/apk/arch (or apk --print-arch when absent).' >&2; exit 1; }
 # Workflow artifacts are locally built packages; no repository trust store is changed.
 apk add --allow-untrusted "$package"

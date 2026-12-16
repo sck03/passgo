@@ -39,7 +39,7 @@
     }
   },
   "admin/services/passgo/profiles": {
-    "title": "核心配置",
+    "title": "配置管理",
     "order": 40,
     "action": {
       "type": "view",
@@ -47,7 +47,7 @@
     }
   },
   "admin/services/passgo/rules": {
-    "title": "规则与 DNS / TUN",
+    "title": "路由与 DNS 规则",
     "order": 45,
     "action": {
       "type": "view",
@@ -60,14 +60,6 @@
     "action": {
       "type": "view",
       "path": "passgo/connections"
-    }
-  },
-  "admin/services/passgo/editor": {
-    "title": "节点与网络配置",
-    "order": 45,
-    "action": {
-      "type": "view",
-      "path": "passgo/editor"
     }
   }
 }

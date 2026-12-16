@@ -8,6 +8,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(3);
 pub(super) enum Action {
     /// Compose the existing core snapshot and bounded gateway status in one process.
     Status,
+    /// Poll health without serializing flow, event or path details.
+    Summary,
     /// Compare the saved profile to the running daemon, only on explicit request.
     FileStatus,
     /// Monitor core health and owned networking without starting another proxy runtime.
@@ -21,7 +23,9 @@ pub(super) async fn run(action: Action) -> super::Result<()> {
     let state = PathBuf::from("/var/run/passgo-owned");
     let endpoint = "/var/run/passgo/control.sock";
     match action {
-        Action::Status => status::print(endpoint, &state).await,
+        Action::Status | Action::Summary => {
+            status::print(endpoint, &state, matches!(action, Action::Summary)).await
+        }
         Action::FileStatus => status::file_check(endpoint).await,
         Action::Policy => network::policy().await,
         Action::Verify => {

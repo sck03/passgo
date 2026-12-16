@@ -226,6 +226,8 @@ async fn stop_then_start_cancels_in_progress_connection_and_releases_slot() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn h3_connection_churn_keeps_new_streams_alive_without_business_retries() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let stages = Arc::new([const { AtomicUsize::new(0) }; 4]);
     let fixture = support::Fixture::new(false).await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -246,11 +248,13 @@ async fn h3_connection_churn_keeps_new_streams_alive_without_business_retries() 
     });
     let mut workers = tokio::task::JoinSet::new();
     for worker in 0..4 {
+        let progress = stages.clone();
         let config = fixture.config(Protocol::Quota, Carrier::H3);
         let token = fixture.token.clone();
         let target = target.clone();
         workers.spawn(async move {
             for round in 0..24 {
+                progress[worker].store(round * 4, Relaxed);
                 let mut config = config.clone();
                 config.protocols = vec![Protocol::ALL[round % 3]];
                 let token = token.clone();
@@ -261,16 +265,20 @@ async fn h3_connection_churn_keeps_new_streams_alive_without_business_retries() 
                     .open_tcp(target.clone(), FlowOptions::tcp())
                     .await
                     .unwrap_or_else(|e| panic!("open worker={worker} round={round}: {e:?}"));
+                progress[worker].store(round * 4 + 1, Relaxed);
                 let (mut app, io) = tokio::io::duplex(128);
                 let flow = tokio::spawn(tunnel.forward_io(Box::new(io)));
                 let data = [worker as u8, round as u8];
                 app.write_all(&data).await.unwrap();
                 app.shutdown().await.unwrap();
+                progress[worker].store(round * 4 + 2, Relaxed);
                 let mut result = Vec::new();
                 app.read_to_end(&mut result).await.unwrap();
                 assert_eq!(result, data);
+                progress[worker].store(round * 4 + 3, Relaxed);
                 flow.await.unwrap().unwrap();
             }
+            progress[worker].store(96, Relaxed);
         });
     }
     tokio::time::timeout(Duration::from_secs(45), async {
@@ -280,6 +288,20 @@ async fn h3_connection_churn_keeps_new_streams_alive_without_business_retries() 
         peers.await.unwrap();
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        let progress = stages
+            .iter()
+            .map(|v| {
+                let n = v.load(Relaxed);
+                let stage = if n == 96 {
+                    "done"
+                } else {
+                    ["open", "write", "read EOF", "forward shutdown"][n % 4]
+                };
+                (n / 4, stage)
+            })
+            .collect::<Vec<_>>();
+        panic!("H3 churn deadline: worker (round, stage) {progress:?}; all done means peer drain");
+    });
     fixture.server.shutdown().await;
 }

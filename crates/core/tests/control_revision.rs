@@ -17,6 +17,31 @@ token_env="TOKEN"
     .unwrap()
 }
 #[tokio::test]
+async fn health_is_bounded_and_labels_are_shared_without_changing_json() {
+    let client = Client::with_credentials(config(), Arc::new(|_| Some("11".repeat(32)))).unwrap();
+    let a = client.snapshot();
+    let b = client.snapshot();
+    assert!(Arc::ptr_eq(
+        &a.resources.capabilities,
+        &b.resources.capabilities
+    ));
+    assert!(Arc::ptr_eq(&a.selection_reasons, &b.selection_reasons));
+    let health = client.command(Command::Health).await;
+    assert!(health.snapshot.is_none());
+    assert!(serde_json::to_vec(&health).unwrap().len() < 512);
+    let h = health.health.unwrap();
+    assert_eq!(h.active_flows, Some(a.flows.len()));
+    assert_eq!(h.application_upload_bytes, Some(a.application_upload_bytes));
+    assert_eq!(
+        h.application_download_bytes,
+        Some(a.application_download_bytes)
+    );
+    let old: passgo_control::HealthView =
+        serde_json::from_value(json!({"instance":"legacy","generation":1,"running":true})).unwrap();
+    assert!(old.application_upload_bytes.is_none() && old.active_flows.is_none());
+    assert!(json!(a)["resources"]["capabilities"].is_object());
+}
+#[tokio::test]
 async fn every_stale_mutation_is_rejected_across_daemon_restart_before_side_effects() {
     let old = Client::with_credentials(config(), Arc::new(|_| Some("11".repeat(32)))).unwrap();
     let new = Client::with_credentials(config(), Arc::new(|_| Some("11".repeat(32)))).unwrap();

@@ -1,6 +1,8 @@
 //! Static adapter capability descriptions, shared with snapshot size checks.
 
-pub fn ingress_capabilities() -> std::collections::BTreeMap<String, String> {
+pub fn ingress_capabilities() -> crate::SharedLabels {
+    static LABELS: std::sync::LazyLock<crate::SharedLabels> = std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(
     [
                     ("tcp_udp", "已实现：三协议共用 TCP/UDP 核心；实际载荷受协商限制"),
                     ("icmp", "部分：仅本地 MTU 错误反馈；不支持通用 ICMP 转发或远端 ping"),
@@ -12,5 +14,7 @@ pub fn ingress_capabilities() -> std::collections::BTreeMap<String, String> {
                     ("ipv6_ah_esp", "分别拒绝 AH 和 ESP；不跳过认证头、不解密载荷"),
                     ("ipv6_other", "拒绝：No Next Header、Mobility 及其他不支持的 Next Header；不猜测载荷类型"),
                     ("process_identity", if cfg!(windows) { "受限：仅 Windows TUN TCP 按需采集完整进程路径；100 ms、并发 2、无 PID 缓存；核对完整元组和进程生存期；UDP/应用身份及其他平台未实现" } else { "未实现：本平台的系统进程/应用身份采集；未知身份不命中应用规则，VPN 应用接管设置独立" }),
-                ].into_iter().map(|(key, text)| (key.into(), text.into())).collect()
+                ].into_iter().map(|(key, text)| (key.into(), text.into())).collect())
+    });
+    LABELS.clone()
 }

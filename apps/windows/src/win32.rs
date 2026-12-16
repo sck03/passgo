@@ -113,8 +113,12 @@ const ADVANCED: usize = 126;
 const RULE_EDITOR: usize = 129;
 const SYSTEM_PROXY: usize = 130;
 const RESET_DRAFT: usize = 131;
+const REPORT: usize = 132;
+const BACK: usize = 133;
+const FLOW_DETAIL: usize = 134;
 const UPDATE_SUBSCRIPTION: usize = 127;
 const SUBSCRIPTION_STATUS: usize = 419;
+const PREFERENCES_LABEL: usize = 420;
 
 struct Control {
     id: usize,
@@ -134,6 +138,8 @@ struct App {
     snapshot: Option<Snapshot>,
     controls: Vec<Control>,
     rows: Vec<FlowView>,
+    sort: connections::Sort,
+    report_origin: Page,
     chart: Option<RECT>,
     theme: Theme,
     tray: NOTIFYICONDATAW,
@@ -205,6 +211,8 @@ pub fn run() {
             snapshot: None,
             controls: vec![],
             rows: vec![],
+            sort: Default::default(),
+            report_origin: Page::Tools,
             chart: None,
             tray: std::mem::zeroed(),
             small_icon,
@@ -425,8 +433,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             }
             WM_NOTIFY => {
                 let header = &*(l as *const NMHDR);
-                if header.hwndFrom == app.h(FLOWS) && header.code == LVN_GETDISPINFOW {
-                    app.cell(l as *mut NMLVDISPINFOW);
+                if header.hwndFrom == app.h(FLOWS) {
+                    match header.code {
+                        LVN_GETDISPINFOW => app.cell(l as *mut NMLVDISPINFOW),
+                        LVN_COLUMNCLICK => {
+                            app.sort.toggle((*(l as *const NMLISTVIEW)).iSubItem);
+                            app.filter(false);
+                        }
+                        LVN_ITEMACTIVATE => {
+                            PostMessageW(hwnd, WM_COMMAND, FLOW_DETAIL, 0);
+                        }
+                        _ => {}
+                    }
                 }
                 0
             }
@@ -440,7 +458,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
                         ShowWindow(hwnd, SW_RESTORE);
                         SetForegroundWindow(hwnd);
                     }
-                    WM_RBUTTONUP => app.menu(hwnd),
+                    WM_RBUTTONUP => {
+                        let command = app.menu(hwnd);
+                        if command != 0 {
+                            if command != EXIT && command != CONNECT {
+                                ShowWindow(hwnd, SW_RESTORE);
+                                SetForegroundWindow(hwnd);
+                            }
+                            PostMessageW(hwnd, WM_COMMAND, command, 0);
+                        }
+                    }
                     _ => {}
                 }
                 0
@@ -539,8 +566,8 @@ impl App {
                 (TITLE, "正在连接后台核心", 3, false),
                 (STATE_SUMMARY, "等待状态快照", 0, true),
                 (MODE_LABEL, "出站模式", 2, false),
-                (UP_LABEL, "上传", 2, true),
-                (DOWN_LABEL, "下载", 2, true),
+                (UP_LABEL, "应用上传", 2, true),
+                (DOWN_LABEL, "应用下载", 2, true),
                 (UP_RATE, "—", 3, false),
                 (DOWN_RATE, "—", 3, false),
                 (UP_TOTAL, "累计 —", 1, true),
@@ -554,7 +581,7 @@ impl App {
                 (CONFIG_LABEL, "本地配置", 2, false),
                 (
                     CONFIG_HINT,
-                    "选择配置并应用；节点/路由影响新连接，限额即时生效，监听变化需重启",
+                    "节点与路由仅影响新连接，限额即时生效，监听变化需重启。",
                     0,
                     true,
                 ),
@@ -564,6 +591,7 @@ impl App {
                 (FAMILY_LABEL, "到节点地址族", 0, true),
                 (LIMIT_LABEL, "上行 Mbit/s", 0, true),
                 (CORE_LABEL, "内核与诊断", 2, false),
+                (PREFERENCES_LABEL, "界面与快捷操作", 2, false),
             ] {
                 self.label(h, id, title, font, true, muted);
             }
@@ -664,6 +692,15 @@ impl App {
             self.button(h, RESET_DRAFT, "重置本页草稿");
             self.label(h, COUNT, "0 条", 1, false, true);
             self.button(h, CLOSE_FLOW, "关闭所选连接");
+            self.button(h, FLOW_DETAIL, "详情");
+            self.button(h, BACK, "返回");
+            self.add(
+                h,
+                REPORT,
+                "EDIT",
+                "",
+                WS_TABSTOP | WS_VSCROLL | (ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL) as u32,
+            );
             self.add(h, FILTER, "EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL as u32);
             SendMessageW(
                 self.h(FILTER),
@@ -676,7 +713,7 @@ impl App {
                 FLOWS,
                 "SysListView32",
                 "",
-                WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS,
+                WS_TABSTOP | LVS_REPORT | LVS_OWNERDATA | LVS_SHOWSELALWAYS | LVS_SINGLESEL,
             );
             for (i, title) in [
                 "连接",
@@ -686,6 +723,8 @@ impl App {
                 "交付模式",
                 "到节点",
                 "到目标",
+                "上传",
+                "下载",
             ]
             .iter()
             .enumerate()
@@ -877,9 +916,14 @@ impl App {
             self.enable_forms();
         }
     }
-    unsafe fn menu(&self, h: HWND) {
+    unsafe fn menu(&self, h: HWND) -> usize {
         unsafe {
             let menu = CreatePopupMenu();
+            for page in [Page::Dashboard, Page::Proxies, Page::Connections] {
+                AppendMenuW(menu, MF_STRING, page as usize, wide(page.label()).as_ptr());
+            }
+            AppendMenuW(menu, MF_STRING, DIAGNOSTICS, wide("诊断").as_ptr());
+            AppendMenuW(menu, MF_SEPARATOR, 0, null());
             AppendMenuW(
                 menu,
                 MF_STRING,
@@ -901,8 +945,17 @@ impl App {
             let mut point: POINT = std::mem::zeroed();
             GetCursorPos(&mut point);
             SetForegroundWindow(h);
-            TrackPopupMenu(menu, TPM_RIGHTBUTTON, point.x, point.y, 0, h, null());
+            let command = TrackPopupMenu(
+                menu,
+                TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+                point.x,
+                point.y,
+                0,
+                h,
+                null(),
+            );
             DestroyMenu(menu);
+            command as usize
         }
     }
 }

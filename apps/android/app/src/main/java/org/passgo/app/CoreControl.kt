@@ -18,6 +18,13 @@ class CoreControl {
         }
         check(gate.tryLock()) { "同类操作正在进行，请稍后重试" }
         try {
+            return exchange(command)
+        } finally {
+            gate.unlock()
+        }
+    }
+
+    private suspend fun exchange(command: JSONObject): JSONObject {
         val handle = TunnelService.handle
         check(handle > 0) { "服务未连接" }
         val result = withContext(Dispatchers.IO) {
@@ -25,13 +32,19 @@ class CoreControl {
                 JSONObject().put("version", 2).put("command", command).toString().toByteArray())))
         }
         check(handle == TunnelService.handle) { "服务已经重新连接，请刷新状态" }
+        check(result.optInt("version") == 2) { "控制接口版本不兼容" }
         check(result.isNull("error")) { result.optString("error") }
         if (command.optString("type") == "health") return result.getJSONObject("health")
         val snapshot = result.getJSONObject("snapshot")
+        check(snapshot.getString("instance").isNotEmpty() && snapshot.has("generation") && snapshot.has("sequence")) { "控制快照不完整" }
+        if (command.has("expected_instance")) {
+            check(snapshot.getString("instance") == command.getString("expected_instance") &&
+                snapshot.getLong("generation") >= command.getLong("expected_generation")) { "实例或版本已变化，请只读核对" }
+        }
         if (!result.isNull("probe")) snapshot.put("last_probe", result.getJSONObject("probe"))
         return snapshot
-        } finally { gate.unlock() }
     }
+
     suspend fun poll(current: JSONObject?, full: Boolean): JSONObject? {
         if (current == null || full || current.optJSONObject("resources")?.optInt("flows_used", 0) != 0)
             return request(JSONObject().put("type", "snapshot"))

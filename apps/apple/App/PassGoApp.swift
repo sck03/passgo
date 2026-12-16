@@ -11,12 +11,48 @@ private struct ContentView: View {
     @StateObject private var model = Model()
     @Environment(\.scenePhase) private var scene
     @State private var secrets = ""
+    @State private var selection = 0
+    @State private var showConnections = false
+    @State private var flowFilter = ""
+    @State private var tools = ToolSelection()
+    private let titles = ["仪表盘", "代理", "配置", "工具"]
+    private let symbols = ["gauge", "network", "doc.text", "wrench.and.screwdriver"]
+    #if os(iOS)
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    private var wide: Bool { sizeClass == .regular }
+    #else
+    private var wide: Bool { true }
+    #endif
+    @ViewBuilder private func page(_ index: Int) -> some View {
+        switch index {
+        case 0: DashboardView(model: model, openConnections: { showConnections = true })
+        case 1: ProxiesView(model: model)
+        case 2: profiles
+        default: ToolsView(selection: $tools, model: model, openConnections: { showConnections = true })
+        }
+    }
     var body: some View {
-        TabView {
-            DashboardView(model: model).tabItem { Label("仪表盘", systemImage: "gauge") }
-            ProxiesView(model: model).tabItem { Label("代理", systemImage: "network") }
-            profiles.tabItem { Label("配置", systemImage: "doc") }
-            ToolsView(model: model).tabItem { Label("工具", systemImage: "wrench") }
+        Group {
+            if wide {
+                NavigationSplitView {
+                    List(titles.indices, id: \.self, selection: Binding<Int?>(get: { selection }, set: { selection = $0 ?? selection })) { index in
+                        Label(titles[index], systemImage: symbols[index]).tag(index)
+                    }.navigationTitle("PassGo")
+                } detail: {
+                    page(selection).navigationTitle(titles[selection])
+                }
+            } else {
+                TabView(selection: $selection) {
+                    ForEach(titles.indices, id: \.self) { index in
+                        NavigationStack {
+                            page(index).navigationTitle(index == 0 ? "PassGo" : titles[index])
+                        }.tabItem { Label(titles[index], systemImage: symbols[index]) }.tag(index)
+                    }
+                }
+            }
+        }
+        .sheet(isPresented: $showConnections) {
+            ConnectionsView(model: model, flowFilter: $flowFilter)
         }
         .frame(minWidth: 320, minHeight: 440)
         .task { await model.load() }
@@ -29,37 +65,87 @@ private struct ContentView: View {
     }
     private var profiles: some View {
         Form {
-            Text("订阅更新：" + (model.snapshot["subscription_update_status"] as? String ?? "未连接"))
-            Button("刷新订阅节点") { Task { await model.command("update_subscription") } }
-                .disabled(!model.connected || model.snapshot["subscription_configured"] as? Bool != true || model.snapshot["subscription_update_running"] as? Bool == true)
-            ProfileImport(active: model.active)
+            Section("订阅") {
+                LabeledContent("更新状态", value: model.snapshot["subscription_update_status"] as? String ?? "未连接")
+                Button("刷新订阅节点") { Task { await model.command("update_subscription") } }
+                    .disabled(!model.confirmed || model.busy || model.snapshot["subscription_configured"] as? Bool != true || model.snapshot["subscription_update_running"] as? Bool == true)
+            }
+            Section("配置文件与备份") { ProfileImport(active: model.active) }
             ProfileEditor(active: model.active)
             RuleEditor(active: model.active)
-            SecureField("凭据 JSON", text: $secrets).disabled(model.active)
-            Button("保存凭据") {
-                do { try ProfileStore.saveSecrets(secrets); secrets = ""; model.error = "凭据已保存" }
-                catch { model.error = error.localizedDescription }
+            Section("节点凭据") {
+                SecureField("凭据 JSON", text: $secrets)
+                Button("保存凭据") {
+                    do { try ProfileStore.saveSecrets(secrets); secrets = ""; model.error = "凭据已保存" }
+                    catch { model.error = error.localizedDescription }
+                }.disabled(secrets.isEmpty)
             }.disabled(model.active)
-            Text(model.error)
-        }
+            if !model.error.isEmpty { Text(model.error) }
+        }.formStyle(.grouped)
     }
 }
 
 private struct DashboardView: View {
     @ObservedObject var model: Model
+    let openConnections: () -> Void
+    private let modes = ["rule", "global", "direct"]
+    private var mode: Binding<String> {
+        Binding(get: { model.snapshot["outbound_mode"] as? String ?? "" }, set: { value in
+            guard modes.contains(value), value != model.snapshot["outbound_mode"] as? String else { return }
+            Task { await model.command("outbound_mode", values: ["mode": value]) }
+        })
+    }
+    private var traffic: some View {
+        HStack(spacing: 16) {
+            metric("应用上传", key: "upload", symbol: "arrow.up")
+            metric("应用下载", key: "download", symbol: "arrow.down")
+        }.padding(.vertical, 5)
+    }
+    private func metric(_ title: String, key: String, symbol: String) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Label(title, systemImage: symbol).font(.subheadline).foregroundStyle(.secondary)
+            Text(trafficText(model.snapshot, "application_" + key + "_rate", rate: true)).font(.title3.bold())
+            Text("累计 " + trafficText(model.snapshot, "application_" + key + "_bytes")).font(.caption)
+        }.monospacedDigit().frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
+    }
     var body: some View {
         Form {
-            Text(model.status)
-            Text("本地文件：\((try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath:$0.path) } == true ? "已保存" : "未保存")；核心应用：\(model.snapshot["generation"] ?? "未确认")；系统 VPN 接管：\(model.connected ? "已确认" : "未确认")")
-            Text("上传 " + String(describing: model.snapshot["application_upload_bytes"] ?? 0) + " B")
-            Text("下载 " + String(describing: model.snapshot["application_download_bytes"] ?? 0) + " B")
-            Text("应用速率 ↑ \((model.snapshot["application_upload_rate"] as? NSNumber)?.stringValue ?? "待采样") / ↓ \((model.snapshot["application_download_rate"] as? NSNumber)?.stringValue ?? "待采样") B/s")
-            if let fake = model.snapshot["fake_ip"] as? [String: Any] {
-                Text("FakeIP \(String(describing: fake["used"] ?? "未知")) / \(String(describing: fake["capacity"] ?? "未知")) · \(String(describing: fake["state"] ?? "未知"))")
+            Section {
+                HStack {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("系统 VPN").font(.caption).foregroundStyle(.secondary)
+                        Text(model.status).font(.headline)
+                    }
+                    Spacer()
+                    Button(model.active ? "断开" : "连接") { Task { await model.toggle() } }
+                        .buttonStyle(.borderedProminent).disabled(model.busy && !model.active)
+                }
+                if model.connected && !model.confirmed { Button("只读核对") { Task { await model.command("snapshot") } } }
+                if modes.contains(mode.wrappedValue) {
+                    Picker("出站模式", selection: mode) {
+                        Text("规则").tag("rule")
+                        Text("全局").tag("global")
+                        Text("直连").tag("direct")
+                    }.pickerStyle(.segmented).disabled(!model.confirmed || model.busy)
+                } else { LabeledContent("出站模式", value: "未确认") }
             }
-            Button(model.active ? "断开" : "连接") { Task { await model.toggle() } }.disabled(model.busy && !model.active)
+            Section {
+                traffic
+                Button(action: openConnections) {
+                    LabeledContent("活动连接", value: (model.snapshot["flows"] as? [[String: Any]]).map { String($0.count) } ?? "未知")
+                }
+            }
+            Section("配置状态") {
+                let saved = (try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath: $0.path) }
+                LabeledContent("本机文件", value: saved.map { $0 ? "已保存" : "未保存" } ?? "未知")
+                LabeledContent("核心版本", value: model.confirmed ? (model.snapshot["generation"] as? NSNumber)?.stringValue ?? "未确认" : "未确认")
+                LabeledContent("系统接管", value: model.connected ? "已确认" : "未确认")
+                if let fake = model.snapshot["fake_ip"] as? [String: Any] {
+                    LabeledContent("FakeIP", value: "\(fake["used"] ?? "未知") / \(fake["capacity"] ?? "未知") · \(fake["state"] ?? "未知")")
+                }
+            }
             if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
-        }
+        }.formStyle(.grouped)
     }
 }
 
@@ -68,26 +154,44 @@ private struct ProxiesView: View {
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
 
     private var groups: [[String:Any]] { model.snapshot["proxy_groups"] as? [[String:Any]] ?? [] }
+    private let strategies = ["manual":"手动选择", "fallback":"顺序回退", "urltest":"响应延迟优选", "auto":"自动"]
+    private func strategyMenu(_ key: String, title: String, member: String?) -> some View {
+        let strategy = model.snapshot[key + "_strategy"] as? String ?? ""
+        return Menu(title + " · " + (strategies[strategy] ?? "未知")) {
+            ForEach(["manual", "fallback", "urltest", "auto"], id: \.self) { choice in
+                Button(strategies[choice] ?? choice) {
+                    guard let member else { return }
+                    Task {
+                        if key == "node" { await model.command("select_node", values: ["name":member, "strategy":choice]) }
+                        else { await model.command("select", values: ["protocol":member, "strategy":choice]) }
+                    }
+                }
+            }
+        }.disabled(member == nil)
+    }
     var body: some View {
         Form {
-            Text("协议策略：" + (model.snapshot["protocol_strategy"] as? String ?? "未连接"))
-            ForEach(["anchor", "quota", "folio"], id: \.self) { name in
-                Button(name) { Task { await model.command("select", values: ["protocol": name, "strategy": "selector"]) } }
+            let firstProtocol = (model.snapshot["protocol_order"] as? [String])?.first
+            Section("默认节点") {
+                strategyMenu("node", title: "节点策略", member: nodes.first)
+                Menu("手动节点 · " + (nodes.first ?? "未知")) {
+                    ForEach(nodes, id: \.self) { name in
+                        Button(name) { Task { await model.command("select_node", values: ["name": name, "strategy": "manual"]) } }
+                    }
+                }
             }
-            ForEach(["selector", "fallback", "urltest", "auto"], id: \.self) { strategy in
-                Button("协议组 · " + strategy) { Task { await model.command("select", values: ["protocol": (model.snapshot["protocol_order"] as? [String])?.first ?? "anchor", "strategy": strategy]) } }
-            }
-            Text("节点策略：" + (model.snapshot["node_strategy"] as? String ?? "未连接"))
-            ForEach(["selector", "fallback", "urltest", "auto"], id: \.self) { strategy in
-                Button("节点组 · " + strategy) { if let name = nodes.first { Task { await model.command("select_node", values: ["name": name, "strategy": strategy]) } } }.disabled(nodes.isEmpty)
-            }
-            ForEach(nodes, id: \.self) { name in
-                Button(name) { Task { await model.command("select_node", values: ["name": name, "strategy": "selector"]) } }
+            Section("默认协议") {
+                strategyMenu("protocol", title: "协议策略", member: firstProtocol)
+                Menu("手动协议 · " + (firstProtocol ?? "未知")) {
+                    ForEach(["anchor", "quota", "folio"], id: \.self) { name in
+                        Button(name) { Task { await model.command("select", values: ["protocol": name, "strategy": "manual"]) } }
+                    }
+                }
             }
             ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
                 let name = group["name"] as? String ?? ""
                 let strategy = group["strategy"] as? String ?? ""
-                Section(name + " · " + strategy) {
+                Section(name + " · " + (strategies[strategy] ?? strategy)) {
                     ForEach(group["member_indices"] as? [Int] ?? [], id: \.self) { index in
                         if nodes.indices.contains(index) {
                             let member = nodes[index]
@@ -99,18 +203,101 @@ private struct ProxiesView: View {
                     }
                 }
             }
-        }.disabled(!model.connected || model.busy)
+        }.formStyle(.grouped).disabled(!model.connected || !model.confirmed || model.busy)
     }
 }
 
+private struct ToolSelection {
+    var panel = 0
+    var testNode = ""
+    var testProtocol = ""
+}
+
 private struct ToolsView: View {
-    @State private var uploadLimit = ""
-    @State private var testNode = ""
-    @State private var testProtocol = ""
-    @State private var flowFilter = ""
+    @Binding var selection: ToolSelection
     @ObservedObject var model: Model
+    let openConnections: () -> Void
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
     private var protocols: [String] { (model.snapshot["protocol_order"] as? [String] ?? []).map { $0.lowercased() } }
+    var body: some View {
+        Form {
+            Picker("工具分类", selection: $selection.panel) {
+                Text("网络").tag(0)
+                Text("测量").tag(1)
+                Text("诊断").tag(2)
+            }.pickerStyle(.segmented)
+            switch selection.panel {
+            case 0: network
+            case 1: Section("按需测量") { measurement }.disabled(!model.confirmed || model.busy)
+            default:
+                Button("活动连接", action: openConnections)
+                Section("资源与诊断") { diagnostics }
+            }
+            if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
+        }.formStyle(.grouped)
+    }
+    private var network: some View {
+        Section("网络与带宽") {
+            let families = ["auto": "自动", "ipv4-only": "仅 IPv4", "ipv6-only": "仅 IPv6"]
+            let current = model.snapshot["node_family"] as? String ?? ""
+            Menu("到节点地址族 · " + (families[current] ?? "未知")) {
+                ForEach(["auto", "ipv4-only", "ipv6-only"], id: \.self) { family in
+                    Button(families[family] ?? family) { Task { await model.command("family", values: ["family": family]) } }
+                }
+            }
+            LabeledContent("共享上限", value: trafficText(model.snapshot, "upload_bytes_per_second", rate: true))
+            LabeledContent("已计预算", value: trafficText(model.snapshot, "upload_bytes"))
+            TextField("新共享上限 B/s", text: Binding(get: { model.limitDraft }, set: model.editLimit))
+            if model.limitConflict { Button("版本已变化，放弃草稿") { model.editLimit("") } }
+            Button("应用共享上限") { Task { await model.applyLimit() } }
+                .disabled(model.limitConflict || !(1024...1000000000).contains(UInt64(model.limitDraft) ?? 0))
+            if let enabled = model.snapshot["adaptive_upload"] as? Bool {
+                Toggle("大流退让", isOn: Binding(get: { enabled }, set: { value in
+                    Task { await model.command("adaptive_upload", values: ["enabled": value]) }
+                }))
+            }
+            Button("更新规则") { Task { await model.command("update_rules") } }
+                .disabled(model.snapshot["rule_update_running"] as? Bool == true)
+            LabeledContent("规则更新", value: model.snapshot["rule_update_status"] as? String ?? "未知")
+        }.disabled(!model.confirmed || model.busy)
+    }
+}
+
+private func trafficText(_ snapshot: [String: Any], _ field: String, rate: Bool = false) -> String {
+    guard let value = snapshot[field] as? NSNumber else { return rate ? "待采样" : "未知" }
+    let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+    var amount = value.doubleValue, index = 0
+    while amount >= 1024 && index < units.count - 1 { amount /= 1024; index += 1 }
+    let number = index == 0 ? value.stringValue : String(format: "%.1f", amount)
+    return number + " " + units[index] + (rate ? "/s" : "")
+}
+
+private struct ConnectionsView: View {
+    @ObservedObject var model: Model
+    @Binding var flowFilter: String
+    @Environment(\.dismiss) private var dismiss
+    var body: some View {
+        NavigationStack {
+            List {
+                let visible = flows
+                if !model.confirmed { Text("核心状态待核对") }
+                else if visible.isEmpty { Text(flowFilter.isEmpty ? "暂无活动连接" : "无匹配连接") }
+                ForEach(visible) { item in
+                    DisclosureGroup {
+                        connectionRow(item)
+                    } label: {
+                        VStack(alignment: .leading) {
+                            Text("#\(item.number) · \(item.flow["node"] as? String ?? "未知")").font(.headline)
+                            Text("\(item.flow["protocol"] ?? "未知") / \(item.flow["carrier"] ?? "未知")").font(.caption).foregroundStyle(.secondary)
+                            Text("↑ \(trafficText(item.flow, "application_upload_bytes"))   ↓ \(trafficText(item.flow, "application_download_bytes"))").monospacedDigit()
+                        }
+                    }
+                }
+            }.searchable(text: $flowFilter, prompt: "路径、节点、协议或地址族")
+            .navigationTitle("活动连接")
+            .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
+        }.frame(minWidth: 300, minHeight: 360)
+    }
     private struct Connection: Identifiable {
         let instance: String
         let number: UInt64
@@ -157,40 +344,47 @@ private struct ToolsView: View {
         Button("关闭连接") { Task {
             guard model.snapshot["instance"] as? String == item.instance else { return }
             await model.command("close_flow", values: ["flow_id": item.number])
-        }}.disabled(!model.confirmed).accessibilityLabel("关闭连接 \(item.number)：" + description(flow))
+        }}.disabled(!model.confirmed || model.busy).accessibilityLabel("关闭连接 \(item.number)：" + description(flow))
     }
-    var body: some View {
-        Form {
-            Text("到节点地址族：" + (model.snapshot["node_family"] as? String ?? "未连接"))
-            ForEach(["auto", "ipv4-only", "ipv6-only"], id: \.self) { family in
-                Button(family) { Task { await model.command("family", values: ["family": family]) } }
+}
+
+private extension ToolsView {
+    @ViewBuilder var measurement: some View {
+        let measurements = model.snapshot["url_test"] as? [String: Any]
+        Picker("测试节点", selection: $selection.testNode) {
+            Text("请选择节点").tag("")
+            ForEach(nodes, id: \.self) { Text($0).tag($0) }
+        }
+        Picker("测试协议", selection: $selection.testProtocol) {
+            Text("请选择协议").tag("")
+            ForEach(protocols, id: \.self) { Text($0).tag($0) }
+        }
+        Button(model.measuring ? "正在测量" : "测试所选节点与协议") {
+            let target = selection
+            Task { await model.command("test_node", values: ["name": target.testNode, "protocol": target.testProtocol]) }
+        }.disabled(model.measuring || measurements == nil || !nodes.contains(selection.testNode) || !protocols.contains(selection.testProtocol))
+        Text(model.probe)
+        if let measurements {
+            let samples = measurements["samples"] as? [[String: Any]] ?? []
+            DisclosureGroup("测量记录 · \(samples.count)/\(measurements["total"] ?? 0)") {
+                Text("有效期 \(measurements["interval_secs"] ?? 0) 秒 · 容差 \(measurements["tolerance_ms"] ?? 0) ms")
+                ForEach(samples.indices, id: \.self) { index in
+                    let sample = samples[index]
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(sample["node"] ?? "") / \(sample["protocol"] ?? "") / \(sample["carrier"] ?? "")")
+                        Text("\(sample["delay_ms"] ?? "未知") ms · \(sample["age_ms"] ?? "未知") ms 前 · \(sample["fresh"] as? Bool == true ? "有效" : "已过期或未测量")").monospacedDigit()
+                        Text("\(sample["reason"] ?? "") · 来源：\(sample["source"] ?? "未知")").font(.caption).foregroundStyle(.secondary)
+                    }
+                }
             }
-            Text("出口模式：" + (model.snapshot["outbound_mode"] as? String ?? "未连接"))
-            ForEach(["rule", "global", "direct"], id: \.self) { mode in
-                Button(mode) { Task { await model.command("outbound_mode", values: ["mode": mode]) } }
-            }
-            Text("共享上限：\(model.snapshot["upload_bytes_per_second"] ?? 0) B/s；预算：\(model.snapshot["upload_bytes"] ?? 0) B。WAN 未测量。")
-            TextField("共享上限 B/s", text: $uploadLimit)
-            Button("应用共享上限") { if let value = UInt64(uploadLimit) { Task { await model.command("upload_limit", values: ["bytes_per_second":value]) } } }.disabled(!(1024...1000000000).contains(UInt64(uploadLimit) ?? 0))
-            Button(model.snapshot["adaptive_upload"] as? Bool == true ? "关闭大流退让" : "开启大流退让") { Task { await model.command("adaptive_upload", values:["enabled": !(model.snapshot["adaptive_upload"] as? Bool ?? false)]) } }
-            Button("更新规则") { Task { await model.command("update_rules") } }
-            Text("规则更新：" + (model.snapshot["rule_update_status"] as? String ?? "未知"))
-            Picker("测试节点", selection: $testNode) {
-                Text("请选择节点").tag("")
-                ForEach(nodes, id: \.self) { Text($0).tag($0) }
-            }
-            Picker("测试协议", selection: $testProtocol) {
-                Text("请选择协议").tag("")
-                ForEach(protocols, id: \.self) { Text($0).tag($0) }
-            }
-            Button(model.measuring ? "正在测量，仍可断开" : "测试所选节点与协议") {
-                Task { await model.command("test_node", values:["name":testNode, "protocol":testProtocol]) }
-            }.disabled(model.measuring || model.snapshot["url_test"] as? [String: Any] == nil || !nodes.contains(testNode) || !protocols.contains(testProtocol))
-            if model.snapshot["url_test"] as? [String: Any] == nil { Text("测速不可用：请先在配置编辑器启用 URLTest 并设置测试地址。") }
-            Text(model.snapshot["selection_policy"] as? String ?? "请刷新核心以查看选路说明")
-            Text("测量不修改策略；活动连接的实际路径在连接详情中显示。")
-            Text(model.probe)
-            if let r = model.snapshot["resources"] as? [String: Any] {
+        } else { Text(model.confirmed ? "URLTest 未配置" : "核心状态待核对") }
+        if let policy = model.snapshot["selection_policy"] as? String { Text(policy).font(.footnote) }
+    }
+
+    @ViewBuilder var diagnostics: some View {
+        if !model.confirmed { Text("核心状态待核对") }
+        if let r = model.snapshot["resources"] as? [String: Any] {
+            DisclosureGroup("资源占用") {
                 Text(r["limits"] as? String ?? "")
                 if let capabilities = r["capabilities"] as? [String: String] {
                     ForEach(capabilities.keys.sorted(), id: \.self) { key in Text(capabilities[key] ?? "") }
@@ -201,30 +395,28 @@ private struct ToolsView: View {
                 }
                 Text("资源占用：业务 \(r["flows_used"] ?? 0)/\(r["flows_limit"] ?? 0)（含建连），测速 \(r["measurements_used"] ?? 0)/\(r["measurements_limit"] ?? 0)，配置操作 \(r["commands_used"] ?? 0)/\(r["commands_limit"] ?? 0)")
             }
-            if let measurements = model.snapshot["url_test"] as? [String: Any] {
-                Text("按需测量有效期 \(measurements["interval_secs"] ?? 0) 秒，容差 \(measurements["tolerance_ms"] ?? 0) ms。仅影响新连接；空闲时不探测，已有连接保持原路径。")
-                let samples = measurements["samples"] as? [[String: Any]] ?? []
-                Text("测量摘要显示 \(samples.count)/\(measurements["total"] ?? 0)；其余节点可单独测量。")
-                ForEach(samples.indices, id: \.self) { index in
-                    let sample = samples[index]
-                    Text("\(sample["node"] ?? "") / \(sample["protocol"] ?? "") / \(sample["carrier"] ?? "") · \(sample["delay_ms"] ?? "未知") ms · \(sample["age_ms"] ?? "未知") ms 前 · \(sample["fresh"] as? Bool == true ? "有效" : "已过期或未测量") · \(sample["reason"] ?? "") · 来源：\(sample["source"] ?? "未知")")
-                }
-            }
-            ForEach((model.snapshot["paths"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
-                let path = (model.snapshot["paths"] as? [[String: Any]] ?? [])[index]
+        }
+        let paths = model.snapshot["paths"] as? [[String: Any]] ?? []
+        DisclosureGroup("路径能力 · \(paths.count)") {
+            ForEach(paths.indices, id: \.self) { index in
+                let path = paths[index]
                 Text("\(path["node"] ?? "") / \(path["carrier"] ?? "")：\(path["reason"] ?? "未知")")
                 Text("原生载荷上限 \((path["native_payload"] as? Int).map(String.init) ?? "未知") B；可靠载包本地上限 \((path["reliable_payload"] as? Int).map(String.init) ?? "未知") B（未知/过期见原因，关联以协商值为准）；\(path["udp_reason"] ?? "未测量")")
                 Text("对端协议 \((path["protocols"] as? [String] ?? []).joined(separator: " / "))；原生 UDP \((path["native_udp"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，修复 \((path["folio_repair"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，续接 \((path["anchor_resume"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")")
             }
-            ForEach((model.snapshot["cooldowns"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
-                let item = (model.snapshot["cooldowns"] as? [[String: Any]] ?? [])[index]
+        }.disabled(paths.isEmpty)
+        let cooldowns = model.snapshot["cooldowns"] as? [[String: Any]] ?? []
+        DisclosureGroup("作用域冷却 · \(cooldowns.count)") {
+            ForEach(cooldowns.indices, id: \.self) { index in
+                let item = cooldowns[index]
                 Text("\(item["layer"] ?? "")：冷却 \(item["cooling_scopes"] ?? 0) 个业务作用域，等待确认 \(item["awaiting_confirmation_scopes"] ?? 0)；不代表节点整体不可用")
             }
-            ForEach((model.snapshot["events"] as? [[String: Any]] ?? []).indices, id: \.self) { index in
-                Text(((model.snapshot["events"] as? [[String: Any]] ?? [])[index]["reason"] as? String) ?? "未知")
+        }.disabled(cooldowns.isEmpty)
+        let events = model.snapshot["events"] as? [[String: Any]] ?? []
+        DisclosureGroup("最近原因码 · \(events.count)") {
+            ForEach(events.indices, id: \.self) { index in
+                Text(events[index]["reason"] as? String ?? "未知")
             }
-            TextField("筛选路径、节点、协议或地址族", text: $flowFilter)
-            ForEach(flows) { item in connectionRow(item) }
-        }.disabled(!model.connected || model.snapshot.isEmpty || model.busy)
+        }.disabled(events.isEmpty)
     }
 }

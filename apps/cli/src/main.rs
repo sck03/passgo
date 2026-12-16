@@ -426,22 +426,61 @@ async fn control(
     expected_instance: Option<String>,
     expected_generation: Option<u64>,
 ) -> Result<()> {
-    if matches!(action, Control::Health | Control::Monitor) {
-        return health::monitor(endpoint, matches!(action, Control::Monitor)).await;
+    match action {
+        Control::Health | Control::Monitor => {
+            return health::monitor(endpoint, matches!(action, Control::Monitor)).await;
+        }
+        Control::Status | Control::Watch => {
+            let mut snapshot = request(endpoint, ControlCommand::Snapshot).await?;
+            if matches!(action, Control::Status) {
+                println!("{}", serde_json::to_string_pretty(&snapshot)?);
+                return Ok(());
+            }
+            loop {
+                println!("{}", serde_json::to_string(&snapshot)?);
+                let watch = ControlCommand::Watch {
+                    after_instance: snapshot.instance,
+                    after_sequence: snapshot.sequence,
+                };
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => return Ok(()),
+                    result = request(endpoint, watch) => snapshot = result?,
+                }
+            }
+        }
+        _ => {}
     }
-    let snapshot = request(endpoint, ControlCommand::Snapshot).await?;
-    let expected_generation = expected_generation.unwrap_or(snapshot.generation);
-    let expected_instance = expected_instance.unwrap_or_else(|| snapshot.instance.clone());
+    let (expected_instance, expected_generation) = match (expected_instance, expected_generation) {
+        (Some(instance), Some(generation)) => (instance, generation),
+        (instance, generation) => {
+            let health = ipc::request(
+                endpoint,
+                Request {
+                    version: VERSION,
+                    command: ControlCommand::Health,
+                },
+            )
+            .await?
+            .health
+            .ok_or("missing health")?;
+            (
+                instance.unwrap_or(health.instance),
+                generation.unwrap_or(health.generation),
+            )
+        }
+    };
     let command = match action {
-        Control::Health | Control::Monitor => unreachable!("handled above"),
+        Control::Health | Control::Monitor | Control::Status | Control::Watch => {
+            unreachable!("read-only commands handled above")
+        }
         Control::SelectGroup { group, member } => ControlCommand::SelectGroup {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             group,
             member,
         },
         Control::Mode { mode } => ControlCommand::OutboundMode {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             mode,
         },
@@ -451,7 +490,7 @@ async fn control(
                 Request {
                     version: VERSION,
                     command: ControlCommand::TestNode {
-                        expected_instance: expected_instance.clone(),
+                        expected_instance,
                         expected_generation,
                         name,
                         protocol,
@@ -469,92 +508,77 @@ async fn control(
             return Ok(());
         }
         Control::Adaptive { enabled } => ControlCommand::AdaptiveUpload {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             enabled,
         },
         Control::CloseFlow { flow_id } => ControlCommand::CloseFlow {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             flow_id,
         },
         Control::NetworkChanged => ControlCommand::NetworkChanged {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
         },
         Control::Family { family } => ControlCommand::Family {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             family,
         },
         Control::SelectNode { name, strategy } => ControlCommand::SelectNode {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             name,
             strategy: strategy.key().into(),
         },
         Control::Limit { bytes_per_second } => ControlCommand::UploadLimit {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             bytes_per_second,
         },
         Control::UpdateRules => ControlCommand::UpdateRules {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
         },
         Control::UpdateSubscription => ControlCommand::UpdateSubscription {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
         },
         Control::Routing { profile } => ControlCommand::Routing {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             profile,
         },
-        Control::Status => {
-            println!("{}", serde_json::to_string_pretty(&snapshot)?);
-            return Ok(());
-        }
         Control::Start => ControlCommand::Start {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
         },
         Control::SystemProxy { enabled } => ControlCommand::SystemProxy {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             enabled,
         },
         Control::Stop => ControlCommand::Stop {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
         },
         Control::Select { protocol, strategy } => ControlCommand::Select {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             protocol,
             strategy: strategy.key().into(),
         },
         Control::Restart { config } => ControlCommand::RestartFile {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             path: config.canonicalize()?.to_string_lossy().into_owned(),
         },
         Control::Apply { config } => ControlCommand::ApplyFile {
-            expected_instance: expected_instance.clone(),
+            expected_instance,
             expected_generation,
             path: config.canonicalize()?.to_string_lossy().into_owned(),
         },
-        Control::Watch => {
-            let mut sequence = snapshot.sequence;
-            let mut instance = snapshot.instance.clone();
-            println!("{}", serde_json::to_string(&snapshot)?);
-            loop {
-                tokio::select! {
-                    _=tokio::signal::ctrl_c()=>return Ok(()),
-                    result=request(endpoint,ControlCommand::Watch{after_instance:instance.clone(),after_sequence:sequence})=>{let next=result?;sequence=next.sequence;instance=next.instance.clone();println!("{}",serde_json::to_string(&next)?);}
-                }
-            }
-        }
     };
     println!(
         "{}",

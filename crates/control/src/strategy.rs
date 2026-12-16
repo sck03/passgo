@@ -6,24 +6,29 @@ pub const AUTO_MIN_SAMPLES: usize = 5;
 pub const AUTO_HOLD_SECS: u64 = 30;
 pub const AUTO_COST_RATIO: f64 = 0.8;
 
-pub fn selection_reasons() -> std::collections::BTreeMap<String, String> {
-    [
-        "DIRECT_RULE",
-        "RULE_PIN",
-        "PINNED",
-        "ELIGIBLE_ORDER",
-        "INSUFFICIENT_SAMPLES",
-        "PASSIVE_BOOTSTRAP",
-        "STABILITY_HOLD",
-        "HTTP_DELAY_TOLERANCE",
-        "OPEN_LATENCY",
-        "FIRST_BYTE_P95",
-        "APPLICATION_GOODPUT",
-        "UDP_SEQUENCE_COVERAGE",
-    ]
-    .into_iter()
-    .map(|code| (code.into(), selection_explanation(code)))
-    .collect()
+pub fn selection_reasons() -> crate::SharedLabels {
+    static LABELS: std::sync::LazyLock<crate::SharedLabels> = std::sync::LazyLock::new(|| {
+        std::sync::Arc::new(
+            [
+                "DIRECT_RULE",
+                "RULE_PIN",
+                "PINNED",
+                "ELIGIBLE_ORDER",
+                "INSUFFICIENT_SAMPLES",
+                "PASSIVE_BOOTSTRAP",
+                "STABILITY_HOLD",
+                "HTTP_DELAY_TOLERANCE",
+                "OPEN_LATENCY",
+                "FIRST_BYTE_P95",
+                "APPLICATION_GOODPUT",
+                "UDP_SEQUENCE_COVERAGE",
+            ]
+            .into_iter()
+            .map(|code| (code.into(), selection_explanation(code)))
+            .collect(),
+        )
+    });
+    LABELS.clone()
 }
 
 /// Presentation of core reason codes. Unknown codes never imply a successful choice.

@@ -2,6 +2,69 @@
 use super::*;
 use std::ops::Range;
 
+#[derive(Default)]
+pub(super) struct Sort {
+    column: i32,
+    descending: bool,
+}
+impl Sort {
+    pub fn toggle(&mut self, column: i32) {
+        self.descending = if self.column == column {
+            !self.descending
+        } else {
+            column >= 7
+        };
+        self.column = column;
+    }
+    fn compare(&self, a: &FlowView, b: &FlowView) -> std::cmp::Ordering {
+        let order = match self.column {
+            1..=6 => {
+                let i = self.column as usize - 1;
+                fields(a)[i].cmp(fields(b)[i])
+            }
+            7 => a.application_upload_bytes.cmp(&b.application_upload_bytes),
+            8 => a
+                .application_download_bytes
+                .cmp(&b.application_download_bytes),
+            _ => a.id.cmp(&b.id),
+        };
+        (if self.descending {
+            order.reverse()
+        } else {
+            order
+        })
+        .then_with(|| a.id.cmp(&b.id))
+    }
+}
+
+pub(super) fn describe(f: &FlowView) -> String {
+    let mut report = format!(
+        "连接 #{} · {}\n{} / {} · {}\n到节点 {} · 到目标 {}\n应用上传 {} B · 下载 {} B\n配置版本 {} · 网络版本 {}\n{}",
+        f.id,
+        f.node,
+        f.protocol,
+        f.carrier,
+        f.mode,
+        f.node_family,
+        f.target_family,
+        f.application_upload_bytes,
+        f.application_download_bytes,
+        f.configuration_generation,
+        f.network_generation,
+        passgo_control::selection_explanation(&f.selection_reason)
+    );
+    if let Some(n) = f.negotiated_payload {
+        report.push_str(&format!("\n协商载荷 {n} B"));
+    }
+    if let Some(d) = &f.datagrams {
+        report.push_str(&format!(
+            "\n提交 {} · 匹配 {} · 队列丢弃 {} · 应用丢弃 {} · 超限 {} · 发送失败 {}",
+            d.sent, d.received, d.queue_dropped, d.application_dropped, d.too_large, d.send_failed
+        ));
+    }
+    report
+}
+
 fn fields(f: &FlowView) -> [&str; 6] {
     [
         &f.node,
@@ -39,7 +102,15 @@ fn update_rows<'a>(
         let i = len;
         len += 1;
         match rows.get_mut(i) {
-            Some(old) if old.id == f.id && fields(old) == fields(f) => continue,
+            Some(old) if old.id == f.id && fields(old) == fields(f) => {
+                if old.application_upload_bytes == f.application_upload_bytes
+                    && old.application_download_bytes == f.application_download_bytes
+                {
+                    continue;
+                }
+                old.application_upload_bytes = f.application_upload_bytes;
+                old.application_download_bytes = f.application_download_bytes;
+            }
             Some(old) => old.clone_from(f),
             None => rows.push(f.clone()),
         }
@@ -51,6 +122,18 @@ fn update_rows<'a>(
 }
 
 impl App {
+    pub(super) unsafe fn selected_flow(&self) -> Option<&FlowView> {
+        let index = unsafe {
+            SendMessageW(
+                self.h(FLOWS),
+                LVM_GETNEXTITEM,
+                usize::MAX,
+                LVNI_SELECTED as isize,
+            )
+        };
+        let id = self.rows.get(index as usize)?.id;
+        self.snapshot.as_ref()?.flows.iter().find(|f| f.id == id)
+    }
     pub(super) unsafe fn filter(&mut self, reset_selection: bool) {
         unsafe {
             let query = text(self.h(FILTER)).to_lowercase();
@@ -58,12 +141,14 @@ impl App {
             let selected = SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize);
             let selected_id = self.rows.get(selected as usize).map(|f| f.id);
             let old_count = self.rows.len();
-            let flows = self
+            let mut flows: Vec<_> = self
                 .snapshot
                 .iter()
                 .flat_map(|s| &s.flows)
-                .filter(|f| matches(f, &query));
-            let dirty = update_rows(&mut self.rows, flows);
+                .filter(|f| matches(f, &query))
+                .collect();
+            flows.sort_unstable_by(|a, b| self.sort.compare(a, b));
+            let dirty = update_rows(&mut self.rows, flows.into_iter());
             let count = self.rows.len();
             if count != old_count {
                 SendMessageW(
@@ -94,7 +179,14 @@ impl App {
                     SendMessageW(list, LVM_SETITEMSTATE, i, &state as *const _ as isize);
                 }
             }
-            self.set(COUNT, &format!("{count} 条"));
+            self.set(
+                COUNT,
+                &if self.snapshot.is_some() {
+                    format!("{count} 条")
+                } else {
+                    "未知".into()
+                },
+            );
             self.set(
                 EMPTY,
                 if self.snapshot.is_none() {
@@ -141,6 +233,8 @@ impl App {
                     4 => f.mode.clone(),
                     5 => f.node_family.clone(),
                     6 => f.target_family.clone(),
+                    7 => quantity(f.application_upload_bytes as f64),
+                    8 => quantity(f.application_download_bytes as f64),
                     _ => String::new(),
                 })
                 .unwrap_or_default();
@@ -164,6 +258,8 @@ mod tests {
         let mut rows = Vec::new();
         assert_eq!(update_rows(&mut rows, [&f].into_iter()), 0..1);
         f.application_download_bytes = 999;
+        assert_eq!(update_rows(&mut rows, [&f].into_iter()), 0..1);
+        assert_eq!(rows[0].application_download_bytes, 999);
         assert!(update_rows(&mut rows, [&f].into_iter()).is_empty());
         f.target_family = "IPv6".into();
         assert!(matches(&f, "ipv6"));
@@ -177,5 +273,26 @@ mod tests {
         assert_eq!(rows[0].id, 9);
         assert!(update_rows(&mut rows, std::iter::empty()).is_empty());
         assert!(rows.is_empty());
+    }
+    #[test]
+    fn traffic_order_is_numeric_and_stable() {
+        let a = FlowView {
+            id: 1,
+            application_download_bytes: 9,
+            ..Default::default()
+        };
+        let mut b = FlowView {
+            id: 2,
+            application_download_bytes: 100,
+            ..Default::default()
+        };
+        let mut sort = Sort::default();
+        sort.toggle(8);
+        assert!(sort.compare(&a, &b).is_gt());
+        sort.toggle(8);
+        assert!(sort.compare(&a, &b).is_lt());
+        b.application_download_bytes = 9;
+        sort.toggle(8);
+        assert!(sort.compare(&a, &b).is_lt());
     }
 }

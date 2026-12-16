@@ -24,10 +24,11 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
+    summary) "$CORE" openwrt summary ;;
     diagnostics)
         evidence=$("$CORE" openwrt file-status 2>/dev/null) && json_load "$evidence" || json_init
         json_add_boolean ok 1; json_add_object dependencies
@@ -139,7 +140,10 @@ call)
             /etc/init.d/passgo stop >/dev/null 2>&1
             /usr/libexec/passgo-supervisor recover >/dev/null 2>&1 || true
             reply 1 STOP_REQUESTED ;;
-        confirm) /usr/libexec/passgo-supervisor confirm >/dev/null 2>&1 && reply 1 || reply 0 CONFIRM_REJECTED ;;
+        confirm)
+            load_input; json_get_var activation activation
+            [ "${#activation}" = 32 ] && printf '%s' "$activation" | grep -Eq '^[a-f0-9]{32}$' &&
+                /usr/libexec/passgo-supervisor confirm "$activation" >/dev/null 2>&1 && reply 1 || reply 0 CONFIRM_REJECTED ;;
         profile_editor)
             load_input; json_get_var value text
             json_load "$value"; json_select action; json_get_var output output || output=''
