@@ -16,6 +16,8 @@ jobs:
         run: python scripts/build_version.py --github
       - uses: dtolnay/rust-toolchain@1.98.1
       - run: brew install xcodegen
+      - name: Check native UI driver under the system Bash before compiling
+        run: bash scripts/test_apple_ui_shell.sh
       - run: bash scripts/test_apple_lifecycle.sh
       - run: bash scripts/build-apple.sh
       - uses: actions/upload-artifact@v4
