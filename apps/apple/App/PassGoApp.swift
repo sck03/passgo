@@ -157,7 +157,30 @@ private struct ProxiesView: View {
     @ObservedObject var model: Model
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
 
-    private var groups: [[String:Any]] { model.snapshot["proxy_groups"] as? [[String:Any]] ?? [] }
+    private struct Member: Identifiable {
+        let id: Int
+        let name: String
+        let selected: Bool
+    }
+    private struct Group: Identifiable {
+        let id: Int
+        let name: String
+        let strategy: String
+        let members: [Member]
+    }
+    private var groups: [Group] {
+        let available = nodes
+        let records = model.snapshot["proxy_groups"] as? [[String: Any]] ?? []
+        return records.enumerated().map { index, record in
+            let selected = record["selected_index"] as? Int
+            let members = (record["member_indices"] as? [Int] ?? []).compactMap { member -> Member? in
+                guard available.indices.contains(member) else { return nil }
+                return Member(id: member, name: available[member], selected: selected == member)
+            }
+            return Group(id: index, name: record["name"] as? String ?? "", strategy: record["strategy"] as? String ?? "", members: members)
+        }
+    }
+    private var firstProtocol: String? { (model.snapshot["protocol_order"] as? [String])?.first }
     private let strategies = ["manual":"手动选择", "fallback":"顺序回退", "urltest":"响应延迟优选", "auto":"自动"]
     private func strategyMenu(_ key: String, title: String, member: String?) -> some View {
         let strategy = model.snapshot[key + "_strategy"] as? String ?? ""
@@ -175,39 +198,41 @@ private struct ProxiesView: View {
     }
     var body: some View {
         Form {
-            let firstProtocol = (model.snapshot["protocol_order"] as? [String])?.first
-            Section("默认节点") {
-                strategyMenu("node", title: "节点策略", member: nodes.first)
-                Menu("手动节点 · " + (nodes.first ?? "未知")) {
-                    ForEach(nodes, id: \.self) { name in
-                        Button(name) { Task { await model.command("select_node", values: ["name": name, "strategy": "manual"]) } }
-                    }
-                }
-            }
-            Section("默认协议") {
-                strategyMenu("protocol", title: "协议策略", member: firstProtocol)
-                Menu("手动协议 · " + (firstProtocol ?? "未知")) {
-                    ForEach(["anchor", "quota", "folio"], id: \.self) { name in
-                        Button(name) { Task { await model.command("select", values: ["protocol": name, "strategy": "manual"]) } }
-                    }
-                }
-            }
-            ForEach(Array(groups.enumerated()), id: \.offset) { _, group in
-                let name = group["name"] as? String ?? ""
-                let strategy = group["strategy"] as? String ?? ""
-                Section(name + " · " + (strategies[strategy] ?? strategy)) {
-                    ForEach(group["member_indices"] as? [Int] ?? [], id: \.self) { index in
-                        if nodes.indices.contains(index) {
-                            let member = nodes[index]
-                            let selected = group["selected_index"] as? Int == index
-                            if strategy == "manual" {
-                                Button(member + (selected ? "（已确认）" : "")) { Task { await model.command("select_group", values:["group":name,"member":member]) } }.disabled(selected)
-                            } else { Text(member) }
-                        }
-                    }
-                }
-            }
+            nodeSection
+            protocolSection
+            ForEach(groups) { group in groupSection(group) }
         }.formStyle(.grouped).disabled(!model.connected || !model.confirmed || model.busy)
+    }
+    private var nodeSection: some View {
+        Section("默认节点") {
+            strategyMenu("node", title: "节点策略", member: nodes.first)
+            Menu("手动节点 · " + (nodes.first ?? "未知")) {
+                ForEach(nodes, id: \.self) { name in
+                    Button(name) { Task { await model.command("select_node", values: ["name": name, "strategy": "manual"]) } }
+                }
+            }
+        }
+    }
+    private var protocolSection: some View {
+        Section("默认协议") {
+            strategyMenu("protocol", title: "协议策略", member: firstProtocol)
+            Menu("手动协议 · " + (firstProtocol ?? "未知")) {
+                ForEach(["anchor", "quota", "folio"], id: \.self) { name in
+                    Button(name) { Task { await model.command("select", values: ["protocol": name, "strategy": "manual"]) } }
+                }
+            }
+        }
+    }
+    private func groupSection(_ group: Group) -> some View {
+        Section(group.name + " · " + (strategies[group.strategy] ?? group.strategy)) {
+            ForEach(group.members) { member in
+                if group.strategy == "manual" {
+                    Button(member.name + (member.selected ? "（已确认）" : "")) {
+                        Task { await model.command("select_group", values: ["group": group.name, "member": member.name]) }
+                    }.disabled(member.selected)
+                } else { Text(member.name) }
+            }
+        }
     }
 }
 
