@@ -8,6 +8,8 @@ final class NavigationLayoutTests: XCTestCase {
         XCTAssertTrue(version.waitForExistence(timeout: 10))
         #if os(iOS)
         if !version.isHittable { app.swipeUp() }
+        #else
+        if !version.isHittable { app.scrollViews.firstMatch.scroll(byDeltaX: 0, deltaY: 600) }
         #endif
         XCTAssertTrue(version.isHittable)
         XCTAssertTrue(app.frame.contains(version.frame))

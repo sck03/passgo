@@ -18,11 +18,11 @@ jobs:
       - run: brew install xcodegen
       - run: bash scripts/test_apple_lifecycle.sh
       - run: bash scripts/build-apple.sh
-      - name: Exercise compiled iOS and macOS navigation and version layout
-        run: bash scripts/test_apple_ui.sh
       - uses: actions/upload-artifact@v4
         with:
           name: apple-unsigned-archives-and-xcframework-${{ env.PASSGO_ARTIFACT }}
           path: dist/apple
           if-no-files-found: error
           retention-days: 7
+      - name: Exercise compiled iOS and macOS navigation and version layout
+        run: bash scripts/test_apple_ui.sh
