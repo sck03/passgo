@@ -26,10 +26,13 @@ coverage/
 /examples/
 **/build/
 **/.gradle/
+**/.cxx/
 **/local.properties
 **/jniLibs/
 **/*.xcodeproj/
 **/*.xcworkspace/
+/apps/apple/App/PassGo.entitlements
+/apps/apple/Tunnel/PassGo.entitlements
 **/__pycache__/
 **/*.pyc
 *.keystore
