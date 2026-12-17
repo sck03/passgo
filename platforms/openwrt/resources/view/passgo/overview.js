@@ -29,7 +29,7 @@ return view.extend({
             cells[label]=E('dd');metrics.appendChild(E('div',{},[E('dt',{},label),cells[label]]));
         });
         var content=E('div',{},[metrics,E('div',{'class':'pg-split'},[
-            group('运行配置',['核心实际配置','设备配置文件','节点凭据文件','订阅更新','最近读取时间']),
+            group('运行配置',['插件版本','核心实际配置','设备配置文件','节点凭据文件','订阅更新','最近读取时间']),
             group('网关接管',['监督器阶段','待确认时间','系统接管核验','内核直连例外命中'])
         ])]);
         var last, identity=null, epoch=0, receipt=null, details=null, ticket=0;
@@ -50,7 +50,7 @@ return view.extend({
             var fileMatch=receipt ? flag(receipt.matches,'与保存文件一致','与保存文件不一致')+'（'+receipt.time+' 核对）':'与保存文件是否一致：未核对';
             var rows=[
                 ['核心状态', flag(c.running,'运行中','已停止')], ['监督器阶段', ({active:'活动中',starting:'启动中',blocked:'已阻断',stopped:'已停止'})[g.phase] || '状态未知'],
-                ['最近读取时间', lastConfirmed],
+                ['插件版本',g.version || '未知'], ['最近读取时间', lastConfirmed],
                 ['设备配置文件',flag(g.configured,'已保存','未找到')],
                 ['核心实际配置',c.running===true && Number.isSafeInteger(c.generation) ? '运行代数 '+c.generation+'；'+fileMatch : flag(c.running,'运行版本未知','核心已停止')],
                 ['系统接管核验', receipt ? receipt.network+'（'+receipt.time+'；不代表实测业务路径）' : '尚无本次实例的核验结果'],

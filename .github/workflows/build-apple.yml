@@ -7,16 +7,22 @@ permissions:
 jobs:
   apple:
     runs-on: macos-15
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Identify source version and date
+        run: python scripts/build_version.py --github
       - uses: dtolnay/rust-toolchain@1.98.1
       - run: brew install xcodegen
       - run: bash scripts/test_apple_lifecycle.sh
       - run: bash scripts/build-apple.sh
+      - name: Exercise compiled iOS and macOS navigation and version layout
+        run: bash scripts/test_apple_ui.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: apple-unsigned-archives-and-xcframework
+          name: apple-unsigned-archives-and-xcframework-${{ env.PASSGO_ARTIFACT }}
           path: dist/apple
           if-no-files-found: error
           retention-days: 7

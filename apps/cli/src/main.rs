@@ -17,8 +17,13 @@ use std::{path::PathBuf, process::ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 const STRATEGY_HELP: &str = "Selector (pin a member, alias: manual), Fallback (configured order), URLTest (lowest latency to [url_test].url), or Auto (observed traffic).";
+const BUILD_LABEL: &str = match option_env!("PASSGO_LABEL") {
+    Some(label) => label,
+    None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
+
 #[derive(Parser)]
-#[command(version, about = "PassGo shared Rust proxy core")]
+#[command(version = BUILD_LABEL, about = "PassGo shared Rust proxy core")]
 struct Args {
     #[command(subcommand)]
     command: Command,

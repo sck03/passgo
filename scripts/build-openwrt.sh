@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+eval "$(python3 scripts/build_version.py --shell)"
 target=${1:?Rust target required}
 case "$target" in
     aarch64-unknown-linux-musl) arch=aarch64_generic ;;
@@ -35,8 +36,9 @@ arches=("${OPENWRT_ARCH:-$arch}")
 if [[ "$target" == aarch64-unknown-linux-musl && -z "${OPENWRT_ARCH:-}" ]]; then arches+=(aarch64); fi
 for package_arch in "${arches[@]}"; do
     [[ "$package_arch" =~ ^[A-Za-z0-9_-]+$ ]] || exit 2
-    fakeroot "$apk_tool" mkpkg --info 'name:passgo' --info 'version:0.1.0-r2' --info "arch:$package_arch" --info 'description:PassGo' --info 'license:MIT OR Apache-2.0' --info 'origin:passgo' --info 'maintainer:PassGo contributors' --info 'depends:kmod-tun ip-full nftables firewall4 rpcd luci-base jsonfilter flock' --files "$data" --script "post-install:$package/post-install" --script "post-upgrade:$package/post-install" --script "pre-upgrade:$package/pre-deinstall" --script "pre-deinstall:$package/pre-deinstall" --output "$PWD/dist/openwrt/passgo-0.1.0-r2-$package_arch.apk"
+    fakeroot "$apk_tool" mkpkg --info 'name:passgo' --info "version:$PASSGO_PACKAGE" --info "arch:$package_arch" --info "description:PassGo $PASSGO_LABEL" --info 'license:MIT OR Apache-2.0' --info 'origin:passgo' --info 'maintainer:PassGo contributors' --info 'depends:kmod-tun ip-full nftables firewall4 rpcd luci-base jsonfilter flock' --files "$data" --script "post-install:$package/post-install" --script "post-upgrade:$package/post-install" --script "pre-upgrade:$package/pre-deinstall" --script "pre-deinstall:$package/pre-deinstall" --output "$PWD/dist/openwrt/passgo-$PASSGO_PACKAGE-$package_arch.apk"
 done
 cp "target/$target/release/passgo" "dist/openwrt/passgo-$target"
 cp scripts/install-openwrt.sh dist/openwrt/
-(cd dist/openwrt && sha256sum ./*.apk ./passgo-*-linux-* ./install-openwrt.sh > SHA256SUMS)
+python3 scripts/build_version.py --write-manifest dist/openwrt/BUILD.json
+(cd dist/openwrt && sha256sum ./*.apk ./passgo-*-linux-* ./install-openwrt.sh ./BUILD.json > SHA256SUMS)

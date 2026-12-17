@@ -25,6 +25,10 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Identify source version and date
+        run: python scripts/build_version.py --github
       - uses: dtolnay/rust-toolchain@1.98.1
         with:
           components: rustfmt, clippy
@@ -48,7 +52,7 @@ jobs:
           python3 scripts/package-vps.py "target/$target/release/passgo" '${{ matrix.arch }}' dist/vps
           "target/$target/release/passgo" --version
       - name: Validate the complete published archive through the installer
-        run: bash scripts/install-vps.sh --verify-archive "dist/vps/passgo-vps-${{ matrix.arch }}.tar.gz" --version "vps-${GITHUB_SHA:0:12}"
+        run: bash scripts/install-vps.sh --verify-archive "dist/vps/passgo-vps-${{ matrix.arch }}.tar.gz" --version "vps-${PASSGO_ARTIFACT}"
         env:
           TMPDIR: ${{ github.workspace }}/.local/tmp
       - name: Verify actual static core and local sustained traffic
@@ -57,7 +61,7 @@ jobs:
           TMPDIR: ${{ github.workspace }}/.local/tmp
       - uses: actions/upload-artifact@v4
         with:
-          name: vps-${{ matrix.arch }}
+          name: vps-${{ matrix.arch }}-${{ env.PASSGO_ARTIFACT }}
           path: |
             dist/vps/*.tar.gz
             dist/vps/*.sha256
@@ -71,9 +75,13 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Identify source version and date
+        run: python scripts/build_version.py --github
       - uses: actions/download-artifact@v4
         with:
-          pattern: vps-*
+          pattern: vps-*-${{ env.PASSGO_ARTIFACT }}
           path: dist/vps
           merge-multiple: true
       - name: Publish immutable preview assets only
@@ -88,5 +96,5 @@ jobs:
             echo 'Build verified; a newer main exists, so this revision is not published.'
             exit 0
           fi
-          tag="vps-${GITHUB_SHA:0:12}"
-          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "PassGo VPS preview ${GITHUB_SHA:0:12}" --notes '' ./*.tar.gz ./*.sha256
+          tag="vps-${PASSGO_ARTIFACT}"
+          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "PassGo VPS v${PASSGO_PACKAGE} · ${PASSGO_DATE} (UTC+8) · ${GITHUB_SHA:0:8}" --notes '' ./*.tar.gz ./*.sha256

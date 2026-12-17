@@ -37,6 +37,7 @@ private struct ContentView: View {
                 NavigationSplitView {
                     List(titles.indices, id: \.self, selection: Binding<Int?>(get: { selection }, set: { selection = $0 ?? selection })) { index in
                         Label(titles[index], systemImage: symbols[index]).tag(index)
+                            .accessibilityIdentifier("navigation-\(index)")
                     }.navigationTitle("PassGo")
                 } detail: {
                     page(selection).navigationTitle(titles[selection])
@@ -138,11 +139,14 @@ private struct DashboardView: View {
             Section("配置状态") {
                 let saved = (try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath: $0.path) }
                 LabeledContent("本机文件", value: saved.map { $0 ? "已保存" : "未保存" } ?? "未知")
-                LabeledContent("核心版本", value: model.confirmed ? (model.snapshot["generation"] as? NSNumber)?.stringValue ?? "未确认" : "未确认")
+                LabeledContent("配置代数", value: model.confirmed ? (model.snapshot["generation"] as? NSNumber)?.stringValue ?? "未确认" : "未确认")
                 LabeledContent("系统接管", value: model.connected ? "已确认" : "未确认")
                 if let fake = model.snapshot["fake_ip"] as? [String: Any] {
                     LabeledContent("FakeIP", value: "\(fake["used"] ?? "未知") / \(fake["capacity"] ?? "未知") · \(fake["state"] ?? "未知")")
                 }
+                LabeledContent("客户端版本", value: Bundle.main.object(forInfoDictionaryKey: "PassGoBuildLabel") as? String ?? "未知")
+                    .font(.footnote).textSelection(.enabled)
+                    .accessibilityIdentifier("build-version")
             }
             if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
         }.formStyle(.grouped)

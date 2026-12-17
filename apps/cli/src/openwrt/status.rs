@@ -115,7 +115,7 @@ pub(super) async fn print(endpoint: &str, state: &Path, summary: bool) -> Result
     });
     let activation =
         before.filter(|id| phase == "active" && activation(state).as_ref() == Some(id));
-    let gateway = json!({"phase":phase,"activation":activation,"confirmation":confirmation,"pending":pending,
+    let gateway = json!({"version":crate::BUILD_LABEL,"phase":phase,"activation":activation,"confirmation":confirmation,"pending":pending,
         "configured":file_state(Path::new("/etc/passgo/client.toml")),"credentials":file_state(Path::new("/etc/passgo/environment"))});
     println!("{{\"core\":{core},\"gateway\":{gateway}}}");
     Ok(())

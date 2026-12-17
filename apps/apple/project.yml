@@ -10,7 +10,8 @@ settings:
     DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
     CODE_SIGN_STYLE: Automatic
     CURRENT_PROJECT_VERSION: 1
-    MARKETING_VERSION: 0.1.0
+    MARKETING_VERSION: 0.2.0
+    PASSGO_LABEL: "$(MARKETING_VERSION)-dev"
 targetTemplates:
   App:
     type: application
@@ -36,6 +37,9 @@ targetTemplates:
       path: build/App-${target_name}.plist
       properties:
         CFBundleDisplayName: PassGo
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        PassGoBuildLabel: $(PASSGO_LABEL)
         NSCameraUsageDescription: 扫描配置二维码；识别后由您确认下载和导入。
         PassGoAppGroup: group.org.passgo.shared
         PassGoKeychainGroup: $(AppIdentifierPrefix)org.passgo.shared
@@ -68,6 +72,8 @@ targetTemplates:
     info:
       path: build/Tunnel-${target_name}.plist
       properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         PassGoAppGroup: group.org.passgo.shared
         PassGoKeychainGroup: $(AppIdentifierPrefix)org.passgo.shared
         NSExtension:
@@ -105,12 +111,34 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.passgo.PassGo-macOS.Tunnel
+  UI-iOS:
+    type: bundle.ui-testing
+    platform: iOS
+    sources: [UITests]
+    dependencies:
+      - target: PassGo-iOS
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+  UI-macOS:
+    type: bundle.ui-testing
+    platform: macOS
+    sources: [UITests]
+    dependencies:
+      - target: PassGo-macOS
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
 schemes:
   PassGo-iOS:
     build:
       targets:
         PassGo-iOS: all
+    test:
+      targets: [UI-iOS]
   PassGo-macOS:
     build:
       targets:
         PassGo-macOS: all
+    test:
+      targets: [UI-macOS]

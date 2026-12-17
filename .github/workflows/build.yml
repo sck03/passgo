@@ -11,6 +11,10 @@ on:
         description: Run device/network acceptance in addition to building
         type: boolean
         default: true
+      publish:
+        description: Create a draft preview release after all builds pass
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -33,3 +37,28 @@ jobs:
     uses: ./.github/workflows/build-linux.yml
     with:
       verify: ${{ inputs.verify }}
+  publish:
+    needs: [android, apple, openwrt, windows, linux]
+    if: inputs.publish && inputs.platform == 'all' && inputs.verify && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Identify source version and date
+        run: python scripts/build_version.py --github
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: '*-${{ env.PASSGO_ARTIFACT }}'
+          path: .local/release-bundles
+      - run: python scripts/package_release.py .local/release-bundles dist/release
+      - name: Create a dated draft preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          current=$(gh api repos/$GITHUB_REPOSITORY/git/ref/heads/main --jq .object.sha)
+          test "$current" = "$GITHUB_SHA"
+          gh release create "$PASSGO_ARTIFACT" --target "$GITHUB_SHA" --draft --prerelease --title "PassGo v${PASSGO_PACKAGE} · ${PASSGO_DATE} (UTC+8) · ${GITHUB_SHA:0:8}" --notes '' dist/release/*.zip dist/release/SHA256SUMS

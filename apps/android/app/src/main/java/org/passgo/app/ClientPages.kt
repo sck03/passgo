@@ -159,10 +159,12 @@ internal fun Dashboard(state: JSONObject?, service: String, active: Boolean, fre
         HorizontalDivider()
         SectionTitle("配置状态")
         Text("本机文件 · ${if (saved) "已保存" else "尚未导入"}")
-        Text("核心版本 · ${if (fresh) state?.opt("generation") ?: "未确认" else "未确认"}")
+        Text("配置代数 · ${if (fresh) state?.opt("generation") ?: "未确认" else "未确认"}")
         state?.optJSONObject("fake_ip")?.let {
             Text("FakeIP · ${it.opt("used")} / ${it.optInt("capacity")} · ${it.optString("state")}")
         }
+        Text("客户端 v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }
 

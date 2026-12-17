@@ -1,0 +1,82 @@
+"""Exercise release identity across Git history, UTC+8 and source mismatches."""
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+import hashlib
+import json
+import zipfile
+from unittest.mock import patch
+import build_version
+
+ROOT = Path(__file__).resolve().parents[1]
+
+class BuildVersionTest(unittest.TestCase):
+    def test_release_bundles_verify_content_and_exact_source(self):
+        parent = ROOT / '.local/tests'
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as directory:
+            root = Path(directory)
+            source = root / 'source'
+            source.mkdir()
+            version = build_version.identity()
+            for index in range(7):
+                bundle = source / f'platform-{index}-{version["PASSGO_ARTIFACT"]}'
+                bundle.mkdir()
+                payload = bundle / 'program'
+                payload.write_bytes(b'fixture')
+                (bundle / 'BUILD.json').write_text(json.dumps({'commit': version['PASSGO_COMMIT'], 'artifact': version['PASSGO_ARTIFACT']}), encoding='utf-8')
+                (bundle / 'SHA256SUMS').write_text(f'{hashlib.sha256(payload.read_bytes()).hexdigest()}  program\n', encoding='ascii')
+            command = [os.sys.executable, str(ROOT / 'scripts/package_release.py'), str(source)]
+            success = subprocess.run(command + [str(root / 'output')], capture_output=True, text=True)
+            self.assertEqual(0, success.returncode, success.stderr)
+            archives = list((root / 'output').glob('*.zip'))
+            self.assertEqual(7, len(archives))
+            with zipfile.ZipFile(archives[0]) as archive:
+                self.assertEqual(b'fixture', archive.read('program'))
+            payload.write_bytes(b'tampered')
+            failed = subprocess.run(command + [str(root / 'tampered')], capture_output=True, text=True)
+            self.assertNotEqual(0, failed.returncode)
+            self.assertIn('checksum mismatch', failed.stderr)
+            payload.write_bytes(b'fixture')
+            (bundle / 'BUILD.json').write_text(json.dumps({'commit': '0'*40, 'artifact': version['PASSGO_ARTIFACT']}), encoding='utf-8')
+            failed = subprocess.run(command + [str(root / 'wrong-source')], capture_output=True, text=True)
+            self.assertNotEqual(0, failed.returncode)
+            self.assertIn('source mismatch', failed.stderr)
+
+    def test_commit_identity_is_stable_and_dirty_or_shallow_sources_fail_ci(self):
+        parent = ROOT / '.local/tests'
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as directory:
+            root = Path(directory)
+            def git(*args):
+                return subprocess.check_output(['git', '-C', str(root), *args], text=True).strip()
+            git('init', '-q')
+            git('config', 'user.email', 'fixture@example.invalid')
+            git('config', 'user.name', 'Fixture')
+            (root / 'Cargo.toml').write_text('[workspace.package]\nversion = "0.2.0"\n', encoding='utf-8')
+            git('add', 'Cargo.toml')
+            subprocess.run(['git', '-C', str(root), 'commit', '-qm', 'fixture'], check=True,
+                env={**os.environ, 'GIT_AUTHOR_DATE': '2026-12-16T20:00:00Z', 'GIT_COMMITTER_DATE': '2026-12-16T20:00:00Z'})
+            commit = git('rev-parse', 'HEAD')
+            with patch.object(build_version, 'ROOT', root), patch.object(build_version.os, 'environ', {**os.environ, 'GITHUB_ACTIONS': 'true', 'GITHUB_SHA': commit}):
+                first = build_version.identity()
+                self.assertEqual(first, build_version.identity())
+                self.assertEqual('2026-12-17', first['PASSGO_DATE'])
+                self.assertEqual('0.2.0-r1', first['PASSGO_PACKAGE'])
+                with patch.object(build_version.os, 'environ', {**os.environ, 'GITHUB_SHA': '0' * 40}):
+                    with self.assertRaises(SystemExit):
+                        build_version.identity()
+                (root / 'Cargo.toml').write_text('[workspace.package]\nversion = "0.3.0"\n', encoding='utf-8')
+                with self.assertRaises(SystemExit):
+                    build_version.identity()
+                with patch.object(build_version.os, 'environ', {**os.environ, 'GITHUB_ACTIONS': 'false'}):
+                    self.assertIn('-dev', build_version.identity()['PASSGO_LABEL'])
+                git('checkout', '--', 'Cargo.toml')
+                (root / '.git/shallow').write_text(commit + '\n', encoding='ascii')
+                with self.assertRaises(SystemExit):
+                    build_version.identity()
+
+if __name__ == '__main__':
+    unittest.main()

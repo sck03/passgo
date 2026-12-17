@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+from build_version import identity
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -22,8 +23,11 @@ for path in (ROOT / "scripts/vps").iterdir():
         shutil.copy2(path, staging / "vps" / path.name)
 shutil.copy2(ROOT / "scripts/install-vps.sh", staging / "install-vps.sh")
 subprocess.run([sys.executable, str(ROOT / "scripts/package-notices.py"), str(staging)], check=True)
-commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
-(staging / "BUILD.json").write_text(json.dumps({"schema": 1, "commit": commit, "arch": arch}) + "\n")
+version = identity()
+commit = version['PASSGO_COMMIT']
+(staging / "BUILD.json").write_text(json.dumps({"schema": 1, "commit": commit, "arch": arch,
+    "version": version['PASSGO_VERSION'], "build": int(version['PASSGO_BUILD']),
+    "date": version['PASSGO_DATE'], "label": version['PASSGO_LABEL']}) + "\n", encoding="utf-8")
 entries = []
 for path in sorted(staging.rglob("*")):
     if path.is_file():

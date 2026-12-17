@@ -10,12 +10,16 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Identify source version and date
+        run: python scripts/build_version.py --github
       - uses: dtolnay/rust-toolchain@1.98.1
       - run: ./scripts/build-windows.ps1
         shell: pwsh
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-x86_64
+          name: windows-x86_64-${{ env.PASSGO_ARTIFACT }}
           path: dist/windows
           if-no-files-found: error
           retention-days: 7

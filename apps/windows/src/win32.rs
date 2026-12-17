@@ -84,6 +84,11 @@ const NODE_CURRENT: usize = 313;
 const PROTOCOL_CURRENT: usize = 314;
 const PROBE_RESULT: usize = 315;
 const BRAND: usize = 400;
+const BUILD_VERSION: usize = 401;
+const BUILD_LABEL: &str = match option_env!("PASSGO_LABEL") {
+    Some(label) => label,
+    None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
+};
 const CONFIG_LABEL: usize = 403;
 const CONFIG_HINT: usize = 404;
 const NODE_GROUP: usize = 405;
@@ -231,7 +236,7 @@ pub fn run() {
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
-            wide("PassGo · 代理控制台").as_ptr(),
+            wide(&format!("PassGo · 代理控制台 · v{BUILD_LABEL}")).as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VSCROLL,
             work.left + (work.right - work.left - width) / 2,
             work.top + (work.bottom - work.top - height) / 2,
@@ -557,6 +562,8 @@ impl App {
     unsafe fn create(&mut self, h: HWND) {
         unsafe {
             self.label(h, BRAND, "PassGo", 4, true, false);
+            let version = BUILD_LABEL.split(' ').next().unwrap_or(BUILD_LABEL);
+            self.label(h, BUILD_VERSION, &format!("v{version}"), 1, true, true);
             for page in Page::ALL {
                 self.button(h, page as usize, page.label());
             }

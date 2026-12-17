@@ -112,6 +112,7 @@ impl Layout {
         };
         let brand_x = if w < 800 { 14 } else { 24 };
         l.put(BRAND, brand_x, 22, rail - brand_x, 34);
+        l.put(BUILD_VERSION, brand_x, h - 41, rail - brand_x - 4, 24);
         for (i, p) in Page::ALL
             .into_iter()
             .filter(|p| connections_tab || *p != Page::Connections)

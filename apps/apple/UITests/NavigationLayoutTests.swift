@@ -1,0 +1,28 @@
+import XCTest
+
+final class NavigationLayoutTests: XCTestCase {
+    func testNativeNavigationAndBuildIdentity() {
+        let app = XCUIApplication()
+        app.launch()
+        let version = app.descendants(matching: .any)["build-version"].firstMatch
+        XCTAssertTrue(version.waitForExistence(timeout: 10))
+        #if os(iOS)
+        if !version.isHittable { app.swipeUp() }
+        #endif
+        XCTAssertTrue(version.isHittable)
+        XCTAssertTrue(app.frame.contains(version.frame))
+        for (index, title) in ["仪表盘", "代理", "配置", "工具"].enumerated() {
+            #if os(macOS)
+            let navigation = app.descendants(matching: .any)["navigation-\(index)"].firstMatch
+            XCTAssertTrue(navigation.waitForExistence(timeout: 5))
+            navigation.click()
+            #else
+            let navigation = app.tabBars.buttons[title]
+            XCTAssertTrue(navigation.waitForExistence(timeout: 5))
+            navigation.tap()
+            XCTAssertTrue(navigation.isSelected)
+            #endif
+        }
+        app.terminate()
+    }
+}

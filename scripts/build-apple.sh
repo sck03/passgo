@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+eval "$(python3 scripts/build_version.py --shell)"
 export CARGO_TARGET_DIR="$PWD/target"
 export TMPDIR="$PWD/.local/tmp"
 export DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-}"
@@ -20,8 +21,11 @@ signing=(CODE_SIGNING_ALLOWED=NO)
 if [[ -n "$DEVELOPMENT_TEAM" ]]; then signing=("DEVELOPMENT_TEAM=$DEVELOPMENT_TEAM"); fi
 for entry in 'PassGo-iOS:generic/platform=iOS' 'PassGo-macOS:generic/platform=macOS'; do
     IFS=: read -r scheme destination <<< "$entry"
-    xcodebuild -project apps/apple/PassGo.xcodeproj -scheme "$scheme" -configuration Release -destination "$destination" -archivePath "$PWD/dist/apple/$scheme.xcarchive" "${signing[@]}" archive
+    xcodebuild -project apps/apple/PassGo.xcodeproj -scheme "$scheme" -configuration Release -destination "$destination" -archivePath "$PWD/dist/apple/$scheme.xcarchive" "MARKETING_VERSION=$PASSGO_VERSION" "CURRENT_PROJECT_VERSION=$PASSGO_BUILD" "PASSGO_LABEL=$PASSGO_LABEL" "${signing[@]}" archive
+    ditto -c -k --keepParent "dist/apple/$scheme.xcarchive" "dist/apple/$scheme-$PASSGO_ARTIFACT.xcarchive.zip"
+    mv "dist/apple/$scheme.xcarchive" "$build/$scheme-$PASSGO_ARTIFACT.xcarchive"
 done
 ditto -c -k --keepParent "$build/PassGoCore.xcframework" dist/apple/PassGoCore.xcframework.zip
 python3 scripts/package-notices.py dist/apple
+python3 scripts/build_version.py --write-manifest dist/apple/BUILD.json
 python3 scripts/package-checksums.py dist/apple
