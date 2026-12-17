@@ -94,6 +94,8 @@ pub struct ClientConfig {
     pub protocol_strategy: Strategy,
     pub url_test: Option<UrlTestConfig>,
     pub subscription: Option<crate::subscription::Settings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_source: Option<ProfileSource>,
     #[serde(default = "path")]
     pub path: String,
     #[serde(default = "rate")]
@@ -107,6 +109,11 @@ pub struct ClientConfig {
     pub control: Option<String>,
     pub dns: Option<crate::dns::DnsConfig>,
     pub tun: Option<TunConfig>,
+}
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileSource {
+    pub url: String,
 }
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -265,6 +272,9 @@ impl ClientConfig {
     }
     pub fn validate(&self) -> Result<()> {
         check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
+        if let Some(source) = &self.profile_source {
+            crate::subscription::source(&source.url)?;
+        }
         if let Some(subscription) = &self.subscription {
             subscription.validate()?;
             if self

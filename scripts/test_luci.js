@@ -22,7 +22,7 @@ const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,a
 const ui={addNotification:()=>{}};
 const pg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(rpc,ui,{extend:x=>x},E);
 const styleLinks=[];
-global.L={resource:path=>'/luci-static/resources/'+path};
+global.L={resource:path=>'/luci-static/resources/'+path,url:(...paths)=>'/cgi-bin/luci/'+paths.join('/')};
 global.document={hidden:false,head:{appendChild:link=>styleLinks.push(link)},createElement:tag=>new Element(tag),getElementById:id=>styleLinks.find(link=>link.id===id)};
 for(const key of ['Manual','Fallback','URLTest','Auto','Selector']) {
   const select=pg.select(['manual','fallback','urltest','auto'].map(x=>[x,x]),pg.strategyKey(key));
@@ -144,7 +144,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const profiles=new Function('view','ui','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,profilesPg,{load:async()=>editorLoads++,render:()=>E('div')},E);
   const callsBeforeProfile=calls.length,loaded=await profiles.load();assert.equal(exports,0);
   const profilePage=profiles.render(loaded);
-  assert.equal(editorLoads,0);await click(profilePage,'读取可视化配置');assert.equal(editorLoads,1);
+  assert.equal(editorLoads,0);await click(profilePage,'读取入站与 DNS');assert.equal(editorLoads,1);
   const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='PassGo YAML 或 TOML 配置');
   function click(page,label){const btn=walk(page,n=>n.tagName==='BUTTON' && n.textContent===label);return btn.attrs.click({currentTarget:btn});}
   assert.equal(exports,0,'page render must not fetch even the first config chunk');
@@ -154,6 +154,17 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const previousConfirm=window.confirm;window.confirm=message=>{confirmGeneration=message;return false;};
   await click(profilePage,'刷新订阅节点');assert.equal(observed,undefined);assert.match(confirmGeneration,/第 8 代/);
   window.confirm=()=>true;await click(profilePage,'刷新订阅节点');assert.equal(observed.generation,8);window.confirm=previousConfirm;
+  const online=walk(profilePage,n=>n.attrs['aria-label']==='完整配置在线地址');
+  let imports=0,aborts=0,finishDownload;
+  profilesPg.call=async(name,args)=>name==='fetch_profile'?new Promise(resolve=>{finishDownload=()=>resolve({version:1,explanation:{upload:'d'.repeat(32),preview:{valid:true,nodes:['one'],rules:1,dns_rules:0,revision:base,candidate_sha256:receipt,impact:{note:'candidate'}}}});}):{core:current};
+  profilesPg.profile=async(action)=>{if(action.type==='commit_import'){imports++;return {notice:'saved'};}if(action.type==='abort_import'){aborts++;return {};}throw Error('unexpected online action');};
+  online.value='https://source.invalid/old';const oldDownload=click(profilePage,'下载并预览完整配置');await Promise.resolve();await Promise.resolve();
+  online.value='https://source.invalid/new';online.attrs.input();finishDownload();await oldDownload;
+  assert.equal(imports,0,'a stale download must never replace the config');assert.equal(aborts,1);
+  const newDownload=click(profilePage,'下载并预览完整配置');await Promise.resolve();await Promise.resolve();finishDownload();await newDownload;
+  assert.equal(imports,1);assert.equal(aborts,2);
+  profilesPg.profile=async(action,transfer)=>{assert.equal(action.type,'export');exports++;transfer.progress(4,8);if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};};
+  profilesPg.call=async name=>name==='profile'?{text:'listen=["127.0.0.1:1080"]',revision:base}:{core:current};
   await click(profilePage,'读取已保存的 YAML');assert.equal(codeEditor.value,profileText);assert.equal(exports,1);
   delayRead=true;let late=click(profilePage,'读取已保存的 YAML');await Promise.resolve();await click(profilePage,'取消读取');
   codeEditor.value='my draft';finishRead();await late;assert.equal(codeEditor.value,'my draft');
@@ -167,6 +178,11 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(pg.selection('node:PINNED;path:UDP_SEQUENCE_COVERAGE'),'节点 手动固定；协议 UDP 序列覆盖率');
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"test_node":{"node":"","protocol":"","instance":"","generation":""}'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));
+  assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('fetch_profile'));
+  const maintenance=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,pg,{load:async()=>({}),render:()=>E('div')},E);
+  const paused=maintenance.render({gateway:{version:'0.2.0-test'}});
+  assert.equal(walk(paused,n=>n.tagName==='BUTTON'&&n.textContent==='更新 PGR 数据集').disabled,true);
+  assert.ok(walk(paused,n=>n.textContent.includes('不提供自动核心安装')));
   for(const change of ['generation','instance','network_generation']) {
     let finish;
     const old={instance:'a'.repeat(32),generation:1,network_generation:1,running:true,nodes:['one'],url_test:{samples:[],total:0},proxy_groups:[]};
@@ -255,7 +271,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     return action.type==='preview'?{explanation:{impact:'下次启动生效',changes:[{label:'缓存',before:'0',after:'42'}]}}:{profile};
   }};
   const loadEditor=new Function('baseclass','pg','E',fs.readFileSync('platforms/openwrt/resources/passgo_editor.js','utf8'));
-  const editor=loadEditor(view,editorPg,E),cache=n=>n.id==='pg-field-dns.cache_capacity';
+  const editor=loadEditor(view,editorPg,E),cache=n=>n.id?.endsWith('-dns.cache_capacity');
   const form=editor.render({profile});walk(form,cache).value='42';
   const save=walk(form,n=>n.tagName==='BUTTON' && n.textContent==='保存配置');
   global.window={confirm:()=>false};await save.attrs.click({currentTarget:save});

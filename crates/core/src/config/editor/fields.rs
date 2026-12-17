@@ -2,6 +2,12 @@
 use super::*;
 
 const FIELDS: &[(&str, &str, &str, bool)] = &[
+    (
+        "inbound.listen",
+        "SOCKS5 / HTTP 混合监听（每行 IP:端口，最多 4 个）",
+        "入站监听",
+        false,
+    ),
     ("dns.enabled", "启用 DNS", "DNS", true),
     ("dns.listen", "监听地址（本机 IP:端口）", "DNS", false),
     ("dns.direct_resolver", "直连解析器（IP:端口）", "DNS", false),
@@ -52,14 +58,46 @@ const FIELDS: &[(&str, &str, &str, bool)] = &[
         "TUN",
         false,
     ),
+    (
+        "profile_source.enabled",
+        "保存完整配置在线来源",
+        "在线配置来源",
+        true,
+    ),
+    (
+        "profile_source.url",
+        "完整配置 HTTPS 地址",
+        "在线配置来源",
+        false,
+    ),
+    ("subscription.enabled", "启用节点订阅", "节点订阅", true),
+    ("subscription.url", "节点订阅 HTTPS 地址", "节点订阅", false),
+    (
+        "subscription.interval_hours",
+        "自动更新间隔（0 仅手动，1–8760 小时）",
+        "节点订阅",
+        false,
+    ),
+    (
+        "updates.cache_dir",
+        "PGR 数据集缓存目录",
+        "规则数据集",
+        false,
+    ),
+    (
+        "updates.interval_hours",
+        "自动更新间隔（0 仅手动，6–8760 小时）",
+        "规则数据集",
+        false,
+    ),
 ];
 
 fn document(config: &ClientConfig) -> Result<serde_json::Value> {
     serde_json::to_value(config).map_err(|_| invalid())
 }
 pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
-    let json =
-        serde_json::json!({"dns": config.dns, "tun": config.tun, "url_test": config.url_test});
+    let json = serde_json::json!({"inbound":{"listen":config.listen},"dns": config.dns, "tun": config.tun, "url_test": config.url_test,
+            "profile_source":config.profile_source,"subscription":config.subscription,"updates":config.routing.updates});
     let fields: Vec<Field> = FIELDS
         .iter()
         .map(|&(key, label, group, boolean)| {
@@ -73,6 +111,7 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                         "url_test.tolerance_ms" => "50".into(),
                         "tun.mtu" => "1500".into(),
                         "dns.cache_capacity" => "0".into(),
+                        "subscription.interval_hours" => "0".into(),
                         _ if boolean => "false".into(),
                         _ => String::new(),
                     },
@@ -93,15 +132,23 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                 boolean,
                 input: if boolean {
                     "boolean"
-                } else if key.contains("real_ip_") {
+                } else if key.contains("real_ip_") || key == "inbound.listen" {
                     "lines"
-                } else if matches!(key, "tun.mtu" | "dns.cache_capacity") {
+                } else if matches!(key, "tun.mtu" | "dns.cache_capacity" | "subscription.interval_hours" | "updates.interval_hours") {
                     "number"
                 } else {
                     "text"
                 }
                 .into(),
-                hint: if key == "tun.enabled" {
+                hint: if key == "inbound.listen" {
+                    "同一 TCP 端口同时接受 SOCKS5、HTTP CONNECT 和 HTTP 转发；仅允许本机回环地址。0 为启动时自动分配；节点订阅须使用固定的首个监听端口。LAN 接管接口、TUN 与远端节点端口在各自分组配置。"
+                } else if section == "profile_source" {
+                    "完整配置下载先预览，再确认替换；只保存来源，不自动覆盖运行配置。链接可能含私密查询参数，仅保存在私有配置和显式编辑页中。"
+                } else if section == "subscription" {
+                    "定时或手动更新只合并最多 16 个节点，保留本地 DNS、TUN、路由、凭据和信任。完整文件替换使用在线配置下载入口；0 关闭定时更新。"
+                } else if section == "updates" {
+                    "sites.pgr 与 ip.pgr 成对校验和激活；失败保留旧数据集。自动或手动更新复用运行核心的路由与共享预算；修改目录不删除原缓存。"
+                } else if key == "tun.enabled" {
                     "支持单播 TCP/UDP；基础头分片有界重组（全局 16 组、每来源 4 组、15 秒），扩展头仅纯填充 HBH/Destination；无通用远端 ICMP、AH/ESP/路由头或输出分片。保存不代表系统接管成功；接管范围由平台单独确认。停用须确认。"
                 } else if name == "enabled" {
                     "停用会移除此配置节，保存前须确认；DNS 条件及例外也会移除"
@@ -114,7 +161,7 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
         .collect();
     let mut expanded = Vec::new();
     for field in fields {
-        if field.input != "lines" {
+        if field.input != "lines" || field.key == "inbound.listen" {
             expanded.push(field);
             continue;
         }
@@ -267,7 +314,41 @@ pub(super) fn edit(
     merged.extend(values);
     let values = merged;
     let mut json = document(config)?;
-    for section in ["dns", "tun", "url_test"] {
+    let mut listeners = Vec::new();
+    for line in values["inbound.listen"]
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let address: std::net::SocketAddr = line
+            .parse()
+            .map_err(|_| field_error("inbound.listen", "应为 IP:端口，IPv6 使用 [地址]:端口"))?;
+        if !address.ip().is_loopback()
+            || listeners.len() == 4
+            || address.port() != 0 && listeners.contains(&address)
+        {
+            return Err(field_error(
+                "inbound.listen",
+                "须为 1–4 个本机回环监听，固定端口不能重复",
+            ));
+        }
+        listeners.push(address);
+    }
+    if listeners.is_empty() {
+        return Err(field_error("inbound.listen", "至少保留一个混合监听"));
+    }
+    json["listen"] = serde_json::to_value(listeners).map_err(|_| invalid())?;
+    let interval = values["updates.interval_hours"].trim();
+    validate_field("updates.interval_hours", interval)?;
+    let cache = values["updates.cache_dir"].trim();
+    if cache.is_empty() || cache.chars().any(char::is_control) {
+        return Err(field_error(
+            "updates.cache_dir",
+            "缓存目录不能为空或包含控制字符",
+        ));
+    }
+    json["routing"]["updates"] = serde_json::json!({"cache_dir":cache,"interval_hours":interval.parse::<u32>().map_err(|_|field_error("updates.interval_hours","应为非负整数"))?});
+    for section in ["dns", "tun", "url_test", "subscription", "profile_source"] {
         let enabled = values
             .get(&format!("{section}.enabled"))
             .ok_or_else(invalid)?;
@@ -308,7 +389,7 @@ pub(super) fn edit(
                 )
             } else if matches!(
                 name,
-                "mtu" | "cache_capacity" | "interval_secs" | "tolerance_ms"
+                "mtu" | "cache_capacity" | "interval_secs" | "tolerance_ms" | "interval_hours"
             ) {
                 serde_json::Value::from(
                     text.parse::<u64>()
@@ -482,11 +563,28 @@ pub(super) fn edit(
 }
 
 fn validate_field(key: &str, value: &str) -> Result<()> {
+    if matches!(key, "subscription.url" | "profile_source.url") {
+        crate::subscription::source(value).map_err(|_| {
+            field_error(
+                key,
+                "须为有效 HTTPS 地址，不含用户名、密码或片段，最多 4096 字节",
+            )
+        })?;
+    }
+    if key == "updates.interval_hours" {
+        let hours = value
+            .parse::<u32>()
+            .map_err(|_| field_error(key, "应为非负整数"))?;
+        if hours != 0 && !(6..=8760).contains(&hours) {
+            return Err(field_error(key, "须为 0 或 6–8760 小时"));
+        }
+    }
     let range = match key {
         "tun.mtu" => Some((1280, 9000)),
         "dns.cache_capacity" => Some((0, 512)),
         "url_test.interval_secs" => Some((10, 86400)),
         "url_test.tolerance_ms" => Some((0, 5000)),
+        "subscription.interval_hours" => Some((0, 8760)),
         _ => None,
     };
     if let Some((min, max)) = range {

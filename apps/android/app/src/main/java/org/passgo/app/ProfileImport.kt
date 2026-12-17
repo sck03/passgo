@@ -74,6 +74,17 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
         } }
         Button(onClick={file.launch(arrayOf("*/*"))},enabled=enabled && !busy){Text("导入 YAML / TOML 配置")}
         OutlinedButton(onClick={urlDialog=true},enabled=enabled && !busy){Text("从 HTTPS URL 导入")}
+        OutlinedButton(onClick={
+            val before=url;busy=true;scope.launch {
+                try {
+                    val fields=ProfileApi.request(store,JSONObject().put("type","inspect")).getJSONObject("profile").getJSONArray("fields")
+                    val source=(0 until fields.length()).map { fields.getJSONObject(it) }.firstOrNull { it.optString("key")=="profile_source.url" }?.optString("value").orEmpty()
+                    if(url!=before)status="在线地址草稿已改变，保留新输入。"
+                    else if(source.isBlank())status="尚未保存完整配置在线来源；可从 HTTPS URL 导入。"
+                    else {url=source;urlDialog=true}
+                } catch(e:Exception){status=e.message ?: "读取在线来源失败"} finally {busy=false}
+            }
+        },enabled=enabled && !busy){Text("从已保存在线来源更新")}
         Row {
             TextButton(onClick={permission.launch(Manifest.permission.CAMERA)},enabled=enabled && !busy){Text("摄像头扫码")}
             TextButton(onClick={image.launch(arrayOf("image/*"))},enabled=enabled && !busy){Text("二维码图片")}
@@ -84,7 +95,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
     restoring?.let { p -> AlertDialog(onDismissRequest={if(!busy)restoring=null},title={Text("确认恢复历史配置")},text={Text("恢复仍校验文件版本与所有权。凭据不随历史恢复。\n"+p.getJSONObject("impact").getString("note"))},confirmButton={TextButton(onClick={busy=true;scope.launch {try{ProfileApi.request(store,JSONObject().put("type","restore").put("revision",p.getString("history_revision")).put("expected_revision",p.getString("revision")));restoring=null;history=null;status="历史配置已恢复，下次连接生效"}catch(e:Exception){status=e.message ?: "恢复失败"}finally{busy=false}}},enabled=enabled && !busy && p.optBoolean("valid",true)){Text("恢复")}},dismissButton={TextButton(onClick={restoring=null}){Text("取消")}}) }
     if(camera && enabled) QrScanner(onResult={url=it;camera=false;urlDialog=true},onClose={camera=false})
     if(urlDialog) AlertDialog(onDismissRequest={urlDialog=false},title={Text("确认下载来源")},text={Column {
-        Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒；不跟随跳转。下载后先预览，不会自动连接。订阅地址可能包含令牌，请勿分享。")
+        Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒；不跟随跳转。下载后先预览，确认保存时记住此在线来源，不会自动连接或自动替换运行配置。地址可能包含令牌，请勿分享。")
         OutlinedTextField(url,{if(it.toByteArray().size<=4096)url=it},label={Text("HTTPS URL")},maxLines=4)
     }},confirmButton={TextButton(onClick={urlDialog=false;prepare { withContext(Dispatchers.IO){ Native.fetchProfile(url.trim().toByteArray()) } }},enabled=enabled && !busy){Text("下载并预览")}},dismissButton={TextButton(onClick={urlDialog=false}){Text("取消")}})
     preview?.let { p -> AlertDialog(onDismissRequest={if(!busy){preview=null;data=null}},title={Text("确认替换完整配置")},text={Text(

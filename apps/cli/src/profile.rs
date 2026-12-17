@@ -52,8 +52,37 @@ fn client_builder() -> reqwest::ClientBuilder {
         .timeout(Duration::from_secs(15))
 }
 async fn download(http: &reqwest::Client, url: reqwest::Url, output: &Path) -> Result<()> {
-    let bytes = passgo_core::subscription::download(http, url).await?;
-    stage(output, &bytes)
+    let bytes = passgo_core::subscription::download(http, url.clone()).await?;
+    let text = passgo_core::config::document::with_source(&bytes, url.as_str())?;
+    stage(output, text.as_bytes())
+}
+pub async fn fetch_import(config: &Path) -> Result<()> {
+    let mut input = String::new();
+    std::io::stdin().take(4097).read_to_string(&mut input)?;
+    let data = passgo_core::subscription::bootstrap(&input).await?;
+    let text = passgo_core::config::document::with_source(&data, &input)?;
+    let response = passgo_core::config::editor::stage_import(config, &text)?;
+    let encoded = serde_json::to_vec(&response)?;
+    if encoded.len() > passgo_control::profile::MAX_MESSAGE {
+        if let Some(upload) = response
+            .explanation
+            .as_ref()
+            .and_then(|e| e["upload"].as_str())
+        {
+            let _ = passgo_core::config::editor::request(
+                config,
+                &serde_json::to_vec(&passgo_control::profile::Request {
+                    version: 1,
+                    action: passgo_control::profile::Action::AbortImport {
+                        upload: upload.into(),
+                    },
+                })?,
+            );
+        }
+        return Err("profile preview exceeds control message limit".into());
+    }
+    std::io::stdout().write_all(&encoded)?;
+    Ok(())
 }
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -125,8 +154,10 @@ mod tests {
         assert!(!path.exists());
         assert!(download(&client, url.clone(), &path).await.is_err());
         assert!(!path.exists());
-        download(&client, url, &path).await.unwrap();
-        let saved = passgo_core::config::document::decode(&std::fs::read(&path).unwrap()).unwrap();
+        download(&client, url.clone(), &path).await.unwrap();
+        let mut saved =
+            passgo_core::config::document::decode(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.profile_source.take().unwrap().url, url.as_str());
         let source = passgo_core::config::document::decode(data).unwrap();
         assert_eq!(
             serde_json::to_value(saved).unwrap(),

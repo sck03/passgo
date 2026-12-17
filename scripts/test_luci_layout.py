@@ -40,7 +40,10 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
   const network={getDevices:async()=>['lo','br-lan'].map(n=>({getName:()=>n})),
     getHostHints:async()=>({getIPHints:()=>[['192.0.2.8','示例终端']],getMACHints:()=>[['02:00:00:00:00:08','示例终端']]})};
   const fields=[['节点 1','name','节点名称','示例节点 A'],['节点 1','host','服务器','example.invalid'],['节点 1','port','端口','443'],
-    ['DNS','cache','缓存容量','512'],['TUN','tun','启用 TUN','true']].map(([group,key,label,value])=>({group,key,label,value,boolean:key==='tun'}));
+    ['入站监听','inbound.listen','混合监听','127.0.0.1:1080'],['DNS','dns.listen','DNS 监听','127.0.0.1:5353'],
+    ['DNS','cache','缓存容量','512'],['TUN','tun','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
+    ['在线配置来源','profile_source.url','完整配置 HTTPS 地址','https://example.invalid/profile'],['规则数据集','updates.interval_hours','自动更新间隔','24']]
+    .map(([group,key,label,value])=>({group,key,label,value,boolean:key==='tun'}));
   const rpc = {declare: ({method}) => async (arg) => {
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
@@ -66,7 +69,8 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
   const pg = new Function('rpc','ui','baseclass','E',common)(rpc,ui,base,E);
   const form = new Function('baseclass','pg','E',editor)(base,pg,E);
   const dom = {content:(root,items) => root.replaceChildren(...items)};
-  const view = new Function('view','poll','pg','E','ui','dom','editor','network',source)(base,{add(){}},pg,E,ui,dom,form,network);
+  const L={url:(...parts)=>'/cgi-bin/luci/'+parts.join('/')};
+  const view = new Function('view','poll','pg','E','ui','dom','editor','network','L',source)(base,{add(){}},pg,E,ui,dom,form,network,L);
   const menu=E('nav',{},Object.entries(titles).map(([key,label])=>E('span',{'aria-current':key===name},label)));
   document.body.replaceChildren(menu,view.render(await view.load()));
   window.draft=view.draft;
@@ -120,14 +124,23 @@ def exercise(page, name, index):
     if name == 'overview' and index:
         button(['', '读取资源详情', '依赖与恢复诊断'][index]).click()
     if name == 'profiles' and index == 0:
-        button('读取可视化配置').click()
-        page.get_by_label('节点名称').fill('草稿')
+        button('读取入站与 DNS').click()
+        page.get_by_label('DNS 监听').fill('127.0.0.1:5355')
         search = page.get_by_role('searchbox')
         search.fill('缓存')
         assert page.get_by_label('缓存容量').is_visible()
         search.clear()
-    if name == 'profiles' and index == 3:
+    if name == 'profiles' and index == 1:
+        button('读取节点与 TUN').click()
+        page.get_by_label('节点名称').fill('草稿')
+    if name == 'profiles' and index == 2:
+        button('读取已保存来源').click()
+        assert page.get_by_label('完整配置在线地址').input_value() == 'https://example.invalid/profile'
+    if name == 'profiles' and index == 5:
         button('读取订阅状态').click()
+        button('读取节点订阅设置').click()
+    if name == 'maintenance' and index == 1:
+        button('配置数据集缓存与更新周期').click()
     if name == 'proxies' and index == 1:
         page.get_by_role('checkbox').uncheck()
         button('恢复核心值').click()
@@ -171,7 +184,7 @@ def main():
     os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
     menu = json.loads((ASSETS.parent / 'menu.json').read_text(encoding='utf-8'))
     views = {m['action']['path'].split('/')[-1]:m['title'] for m in menu.values() if m['action']['type'] == 'view'}
-    counts = dict(overview=3, gateway=5, proxies=4, profiles=4, rules=2, connections=2)
+    counts = dict(overview=3, gateway=5, proxies=4, profiles=6, rules=2, connections=2, maintenance=3)
     assert views.keys() == counts.keys()
     parser = argparse.ArgumentParser()
     parser.add_argument('--screenshots', action='store_true')
@@ -239,7 +252,7 @@ def main():
                 assert not errors, errors
         assert loaded == {path.name for path in assets.values()}, set(path.name for path in assets.values()) - loaded
         browser.close()
-    print('LuCI Chromium: 6 views, 20 tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
+    print('LuCI Chromium: 7 views, 25 tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
 
 
 if __name__ == '__main__':

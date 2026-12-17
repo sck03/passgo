@@ -40,6 +40,7 @@ struct ProfileImport: View {
             }
             Button("导入 YAML / TOML 配置") { image = false; picking = true }.disabled(active || busy)
             Button("从 HTTPS URL 导入") { urlDialog = true }.disabled(active || busy)
+            Button("从已保存在线来源更新") { loadOnlineSource() }.disabled(active || busy)
             Button("摄像头扫码") { camera = true }.disabled(active || busy)
             Button("二维码图片") { image = true; picking = true }.disabled(active || busy)
             if busy { ProgressView() }
@@ -76,7 +77,7 @@ struct ProfileImport: View {
         .sheet(isPresented: $urlDialog) {
             Form {
                 Text("确认下载来源").font(.headline)
-                Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒，不跟随跳转。下载后预览，不会自动连接。地址可能含令牌，请勿分享。")
+                Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒，不跟随跳转。确认保存时记住此在线来源，不会自动连接或自动覆盖运行配置。地址可能含令牌，请勿分享。")
                 TextField("HTTPS URL", text: $url, axis: .vertical).lineLimit(1...5)
                 Button("下载并预览") { let source = url; urlDialog = false; prepare { try ProfileAPI.fetch(source) } }.disabled(active || busy)
                 Button("取消") { urlDialog = false }
@@ -104,6 +105,22 @@ struct ProfileImport: View {
                 guard let value=result["explanation"] as? [String:Any], let text=value["text"] as? String else { throw ProfileStore.failure("备份未确认") }
                 backup=ProfileBackup(data:Data(text.utf8));status=value["note"] as? String ?? "";exporting=true
             } catch { status=error.localizedDescription;busy=false }
+        }
+    }
+    private func loadOnlineSource() {
+        guard !active, !busy else { return }; busy = true
+        let before = url
+        Task {
+            do {
+                let result = try await Task.detached { try ProfileAPI.request(["type":"inspect"]) }.value
+                let profile = result["profile"] as? [String:Any]
+                let fields = profile?["fields"] as? [[String:Any]] ?? []
+                let source = fields.first { $0["key"] as? String == "profile_source.url" }?["value"] as? String ?? ""
+                if url != before { status = "在线地址草稿已改变，保留新输入。" }
+                else if source.isEmpty { status = "尚未保存完整配置在线来源；可从 HTTPS URL 导入。" }
+                else { url = source; urlDialog = true }
+            } catch { status = error.localizedDescription }
+            busy = false
         }
     }
     private func historyAction(_ action: [String:Any]) {

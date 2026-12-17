@@ -28,6 +28,7 @@
           "preview_profile",
           "save_profile",
           "profile_editor",
+          "fetch_profile",
           "credentials",
           "set",
           "close_flow",

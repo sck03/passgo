@@ -13,6 +13,7 @@ private struct ProfileField: Decodable, Identifiable {
     let group: String
     let value: String
     let boolean: Bool
+    let input: String?
     let hint: String?
 }
 private struct ProfileNode: Decodable, Identifiable {
@@ -115,7 +116,7 @@ struct ProfileEditor: View {
     private var groups: [String] { (profile?.fields ?? []).reduce(into: [String]()) { result, field in if !result.contains(field.group) { result.append(field.group) } } }
     private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
     var body: some View {
-        Button("高级 DNS / TUN 与私有 CA") { visible = true }
+        Button("入站 / DNS / TUN / 订阅与私有 CA") { visible = true }
             .disabled(active)
             .sheet(isPresented: $visible) { editor }
     }
@@ -140,7 +141,7 @@ struct ProfileEditor: View {
                             } else {
                                 VStack(alignment: .leading) {
                                     Text(field.label)
-                                    TextField(field.label, text: Binding(get: { values[field.key] ?? "" }, set: { if $0.utf8.count <= 8192 { values[field.key] = $0 } }), axis: field.key.contains("real_ip_") ? .vertical : .horizontal)
+                                    TextField(field.label, text: Binding(get: { values[field.key] ?? "" }, set: { if $0.utf8.count <= 8192 { values[field.key] = $0 } }), axis: field.input == "lines" ? .vertical : .horizontal)
                                         .accessibilityLabel(field.label)
                                         .lineLimit(1...5)
                                 }

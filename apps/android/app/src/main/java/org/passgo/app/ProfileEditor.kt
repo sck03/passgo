@@ -118,7 +118,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         }
     }
     Button(onClick = { visible = true; if(profile == null) request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) {
-        Text("节点、网络配置与私有 CA")
+        Text("入站、DNS、TUN、在线来源、订阅、数据集与私有 CA")
     }
     if (visible) Dialog(onDismissRequest = { if (!busy) visible = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
@@ -143,7 +143,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                                 modifier = Modifier.semantics { contentDescription = label })
                         } else OutlinedTextField(value = values[key] ?: "", onValueChange = { if (it.length <= 8192) values[key] = it },
                             label = { Text(label) }, isError=errorField==key, supportingText={if(errorField==key) Text("请按字段约束修正；配置未提交")}, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(),
-                            singleLine = !key.contains("real_ip_"), maxLines = if (key.contains("real_ip_")) 5 else 1)
+                            singleLine = f.optString("input") != "lines", maxLines = if (f.optString("input") == "lines") 5 else 1)
                         if (f.optString("hint").isNotEmpty()) Text(f.optString("hint"), style = MaterialTheme.typography.bodySmall)
                     }
                     item { Text("节点私有 CA", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }

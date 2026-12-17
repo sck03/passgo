@@ -2,10 +2,11 @@
 'require baseclass';
 'require passgo as pg';
 function request(action){return pg.profile(action);}
+var editorId=0;
 return baseclass.extend({
     load:function(){return request({type:'inspect'});},
-    render:function(data){
-        var profile=data.profile, inputs={}, output=E('div'), message=E('p',{'class':'pg-status-note',role:'status'}), history=E('div',{'class':'pg-actions'});
+    render:function(data,visibleGroup){
+        var profile=data.profile, inputs={},prefix='pg-editor-'+(++editorId)+'-', output=E('div'), message=E('p',{'class':'pg-status-note',role:'status'}), history=E('div',{'class':'pg-actions'});
         var count=E('span',{'class':'pg-count',role:'status'});
         var pending=false, filter=E('input',{type:'search',placeholder:'搜索字段、节点或分组','aria-label':'搜索配置字段'}), sections=[];
         function search(){
@@ -16,9 +17,9 @@ return baseclass.extend({
                     item.row.hidden=!!term && !item.text.includes(term);
                     if(!item.row.hidden)visible++;
                 });
-                total+=visible;
                 s.count.textContent=String(visible);
-                s.panel.hidden=!visible;
+                s.panel.hidden=!visible || !!visibleGroup && !visibleGroup(s.name);
+                if(!s.panel.hidden)total+=visible;
                 if(term && visible){
                     if(s.beforeSearch==null)s.beforeSearch=s.panel.open;
                     s.panel.open=true;
@@ -27,19 +28,21 @@ return baseclass.extend({
             count.textContent=total?'显示 '+total+' / '+profile.fields.length+' 个字段':'无匹配字段';
         }
         filter.oninput=search;
-        function capture(){var values={};profile.fields.forEach(function(f){values[f.key]=f.boolean?String(inputs[f.key].checked):inputs[f.key].value;});return JSON.stringify(values);}
+        function valueOf(f){var input=inputs[f.key];return input?f.boolean?String(input.checked):input.value:f.value;}
+        function capture(){var values={};profile.fields.forEach(function(f){values[f.key]=valueOf(f);});return JSON.stringify(values);}
         function draw(next){
             profile=next;message.textContent='';inputs={};output.replaceChildren();
             var groups=new Map();sections=[];(profile.fields || []).forEach(function(f){
+                if(visibleGroup && !visibleGroup(f.group))return;
                 if(!groups.has(f.group)){
                     var badge=E('span',{'class':'pg-count'});
-                    var panel=E('details',{'class':'pg-fold'},[E('summary',{},[f.group,badge])]),section={panel:panel,items:[],count:badge};
-                    panel.open=!groups.size;
+                    var panel=E('details',{'class':'pg-fold'},[E('summary',{},[f.group,badge])]),section={name:f.group,panel:panel,items:[],count:badge};
+                    panel.open=visibleGroup?visibleGroup(f.group):!groups.size;
                     groups.set(f.group,section);sections.push(section);output.appendChild(panel);
                 }
-                var control=f.boolean?E('input',{type:'checkbox',checked:f.value==='true'?'':null}):E('input',{type:'text',value:f.value,maxlength:8192,'class':'cbi-input-text'});
+                var control=f.boolean?E('input',{type:'checkbox',checked:f.value==='true'?'':null}):E('input',{type:f.input==='number'?'number':'text',value:f.value,maxlength:8192,'class':'cbi-input-text'});
                 if(f.input==='lines')control=E('textarea',{rows:4,maxlength:8192},[f.value]);
-                control.id='pg-field-'+f.key;inputs[f.key]=control;
+                control.id=prefix+f.key;inputs[f.key]=control;
                 var row=pg.setting(f.label,control,f.hint), group=groups.get(f.group);
                 group.items.push({row:row,text:[f.group,f.label,f.key].join(' ').toLowerCase()});
                 group.panel.appendChild(row);
@@ -79,7 +82,7 @@ return baseclass.extend({
             pg.button('保存配置',function(){
                 if(pending)return;
                 var submitted=capture();pending=true;
-                var values={},removed=[];profile.fields.forEach(function(f){var value=f.boolean?String(inputs[f.key].checked):inputs[f.key].value;if(value!==f.value)values[f.key]=value;if(f.key.endsWith('.enabled') && f.value==='true' && values[f.key]==='false')removed.push(f.key.split('.')[0]);});
+                var values={},removed=[];profile.fields.forEach(function(f){var value=valueOf(f);if(value!==f.value)values[f.key]=value;if(f.key.endsWith('.enabled') && f.value==='true' && values[f.key]==='false')removed.push(f.key.split('.')[0]);});
                 if(removed.length && !window.confirm('停用将删除配置段 '+removed.join(', ')+'。确认？')){pending=false;return;}
                 var action={type:'save',revision:profile.revision,values:values,confirm_remove:removed};
                 return request(Object.assign({},action,{type:'preview'})).then(function(r){

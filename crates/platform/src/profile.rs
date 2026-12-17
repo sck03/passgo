@@ -53,7 +53,11 @@ pub unsafe extern "C" fn pg_fetch_profile(
             };
             runtime.block_on(passgo_core::subscription::bootstrap(url))
         };
-        result.map_or(ERROR, |data| unsafe { copy(&data, out, capacity) })
+        result
+            .and_then(|data| passgo_core::config::document::with_source(&data, url))
+            .map_or(ERROR, |text| unsafe {
+                copy(text.as_bytes(), out, capacity)
+            })
     })
 }
 

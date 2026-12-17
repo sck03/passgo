@@ -24,7 +24,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
@@ -71,7 +71,9 @@ call)
         json_init; json_add_string text "$value"; json_add_string revision "$revision"; json_dump ;;
     *)
         # A slow measurement must not block stop or configuration confirmation.
-        if [ "$2" = test_node ]; then
+        if [ "$2" = fetch_profile ]; then
+            exec 8>/var/run/passgo-profile-fetch.lock
+        elif [ "$2" = test_node ]; then
             exec 8>/var/run/passgo-measurement.lock
         elif [ "$2" = preview_gateway ]; then
             exec 8>/var/run/passgo-gateway-preview.lock
@@ -80,6 +82,11 @@ call)
         fi
         flock -n 8 || { reply 0 BUSY; exit 0; }
         case "$2" in
+        fetch_profile)
+            load_input; json_get_var url url
+            [ -n "$url" ] && [ "${#url}" -le 4096 ] || { reply 0 PROFILE_SOURCE_INVALID; exit 0; }
+            if control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
+            printf '%s' "$url" | "$CORE" fetch-profile-import --config /etc/passgo/client.toml 2>/dev/null || reply 0 PROFILE_DOWNLOAD_OR_VALIDATION_FAILED ;;
         preview_gateway|save_gateway)
             load_input; json_get_var value text; json_get_var revision revision
             [ "${#revision}" = 64 ] && [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }

@@ -66,6 +66,139 @@ fn values(view: &View) -> BTreeMap<String, String> {
 }
 
 #[test]
+fn listeners_sources_and_update_schedules_share_sparse_cas_validation() {
+    let path = fixture();
+    let original = std::fs::read(&path).unwrap();
+    let before = inspect(&path);
+    for (key, value) in [
+        ("inbound.listen", "0.0.0.0:1080"),
+        ("inbound.listen", "127.0.0.1:1080\n127.0.0.1:1080"),
+        ("inbound.listen", ""),
+        ("updates.interval_hours", "1"),
+        ("subscription.interval_hours", "8761"),
+    ] {
+        let mut overlay = BTreeMap::from([(key.into(), value.into())]);
+        if key.starts_with("subscription.") {
+            overlay.extend([
+                ("subscription.enabled".into(), "true".into()),
+                (
+                    "subscription.url".into(),
+                    "https://source.invalid/nodes".into(),
+                ),
+                ("inbound.listen".into(), "127.0.0.1:1080".into()),
+            ]);
+        }
+        let response = call(
+            &path,
+            Action::Save {
+                revision: before.revision.clone(),
+                values: overlay,
+                output: None,
+                confirm_remove: vec![],
+            },
+        );
+        assert!(response.error.is_some(), "{key}");
+        assert_eq!(response.error_field.as_deref(), Some(key));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    let mut next = BTreeMap::from([
+        ("inbound.listen".into(), "127.0.0.1:1081\n[::1]:1082".into()),
+        ("dns.listen".into(), "127.0.0.1:5355".into()),
+        ("profile_source.enabled".into(), "true".into()),
+        (
+            "profile_source.url".into(),
+            "https://source.invalid/full?secret=private".into(),
+        ),
+        ("subscription.enabled".into(), "true".into()),
+        (
+            "subscription.url".into(),
+            "https://source.invalid/nodes".into(),
+        ),
+        ("subscription.interval_hours".into(), "24".into()),
+        ("updates.interval_hours".into(), "24".into()),
+    ]);
+    next.insert(
+        "updates.cache_dir".into(),
+        path.parent().unwrap().join("rules").display().to_string(),
+    );
+    let result = call(
+        &path,
+        Action::Save {
+            revision: before.revision.clone(),
+            values: next,
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let config = ClientConfig::load(&path).unwrap();
+    assert_eq!(config.listen.len(), 2);
+    assert_eq!(config.dns.unwrap().listen.port(), 5355);
+    assert_eq!(
+        config.profile_source.unwrap().url,
+        "https://source.invalid/full?secret=private"
+    );
+    assert_eq!(config.subscription.unwrap().interval_hours, 24);
+    assert_eq!(config.routing.updates.interval_hours, 24);
+    let saved = std::fs::read(&path).unwrap();
+    let stale = call(
+        &path,
+        Action::Save {
+            revision: before.revision,
+            values: BTreeMap::from([("dns.listen".into(), "127.0.0.1:5356".into())]),
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert!(stale.error.is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), saved);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn full_online_import_remembers_source_without_enabling_node_updates() {
+    let path = fixture();
+    let original = std::fs::read(&path).unwrap();
+    for url in [
+        "http://source.invalid/full",
+        "https://name:secret@source.invalid/full",
+        "https://source.invalid/full#part",
+    ] {
+        assert!(passgo_core::config::document::with_source(&original, url).is_err());
+    }
+    let text = passgo_core::config::document::with_source(
+        &original,
+        "https://source.invalid/full?private=query",
+    )
+    .unwrap();
+    let candidate = passgo_core::config::document::decode(text.as_bytes()).unwrap();
+    assert!(candidate.subscription.is_none());
+    assert_eq!(
+        candidate.profile_source.unwrap().url,
+        "https://source.invalid/full?private=query"
+    );
+    let staged = editor::stage_import(&path, &text)
+        .unwrap()
+        .explanation
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let preview = &staged["preview"];
+    let result = call(
+        &path,
+        Action::CommitImport {
+            upload: staged["upload"].as_str().unwrap().into(),
+            revision: preview["revision"].as_str().unwrap().into(),
+            candidate: preview["candidate_sha256"].as_str().unwrap().into(),
+        },
+    );
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let config = ClientConfig::load(&path).unwrap();
+    assert!(config.subscription.is_none());
+    assert!(config.profile_source.is_some());
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn restore_dependencies_are_read_only_and_missing_rules_cannot_commit() {
     use passgo_core::config::import;
     let path = fixture();

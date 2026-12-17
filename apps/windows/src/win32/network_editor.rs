@@ -209,9 +209,9 @@ impl Editor {
             place(HISTORY, width - 130, 12, 110, 28);
             place(STATUS, 20, 50, width - 40, 54);
             let multiline = self.view.as_ref().is_some_and(|v| {
-                v.fields.iter().any(|f| {
-                    self.groups.get(self.group) == Some(&f.group) && f.key.contains("real_ip_")
-                })
+                v.fields
+                    .iter()
+                    .any(|f| self.groups.get(self.group) == Some(&f.group) && f.input == "lines")
             });
             let row_height = if multiline { 92 } else { 46 };
             let capacity = ((height - 202) / row_height).max(1) as usize;
@@ -299,7 +299,7 @@ impl Editor {
             let multiline = view
                 .fields
                 .iter()
-                .any(|f| f.group == group && f.key.contains("real_ip_"));
+                .any(|f| f.group == group && f.input == "lines");
             let mut rect: RECT = std::mem::zeroed();
             GetClientRect(h, &mut rect);
             let height = rect.bottom * 96 / GetDpiForWindow(h) as i32;
@@ -342,7 +342,7 @@ impl Editor {
                     WS_TABSTOP
                         | if field.boolean {
                             BS_AUTOCHECKBOX as u32
-                        } else if field.key.contains("real_ip_") {
+                        } else if field.input == "lines" {
                             ES_MULTILINE as u32
                                 | ES_AUTOVSCROLL as u32
                                 | ES_WANTRETURN as u32

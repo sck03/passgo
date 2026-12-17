@@ -22,6 +22,43 @@ use fields::{edit, view};
 fn invalid() -> Error {
     Error::Config("PROFILE_FIELDS_INVALID")
 }
+/// Stage one complete, bounded UTF-8 candidate through the existing upload transaction.
+pub fn stage_import(path: &Path, text: &str) -> Result<Response> {
+    if text.is_empty() || text.len() > super::MAX_CONFIG {
+        return Err(invalid());
+    }
+    let mut offset = 0;
+    let mut id = None;
+    let result = (|| {
+        loop {
+            let mut end = (offset + 8192).min(text.len());
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            let response = upload::execute(
+                path,
+                Action::ImportChunk {
+                    upload: id.clone(),
+                    offset,
+                    total: text.len(),
+                    text: text[offset..end].into(),
+                },
+            )?;
+            let value = response.explanation.as_ref().ok_or_else(invalid)?;
+            id = Some(value["upload"].as_str().ok_or_else(invalid)?.to_owned());
+            offset = end;
+            if offset == text.len() {
+                return Ok(response);
+            }
+        }
+    })();
+    if result.is_err()
+        && let Some(upload) = id
+    {
+        let _ = upload::execute(path, Action::AbortImport { upload });
+    }
+    result
+}
 
 pub(super) fn load(path: &Path) -> Result<(ClientConfig, String)> {
     if !path.try_exists()? {

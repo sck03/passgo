@@ -61,5 +61,13 @@
       "type": "view",
       "path": "passgo/connections"
     }
+  },
+  "admin/services/passgo/maintenance": {
+    "title": "核心与数据集",
+    "order": 60,
+    "action": {
+      "type": "view",
+      "path": "passgo/maintenance"
+    }
   }
 }

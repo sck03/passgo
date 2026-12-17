@@ -6,7 +6,7 @@
 return view.extend({
     load:function(){return {};},
     render:function(){
-        var reader=null,epoch=0,base=null;
+        var reader=null,epoch=0,base=null,onlineEpoch=0;
         function invalidate(){epoch++;if(reader){reader.abort();formatStatus.textContent='读取已取消；草稿未被替换。';}}
         var profile=E('textarea',{'class':'cbi-input-textarea pg-control pg-code-editor',rows:24,spellcheck:'false',autocomplete:'off','input':invalidate,'aria-label':'PassGo YAML 或 TOML 配置'});
         var secrets=E('textarea',{'class':'cbi-input-textarea pg-control',rows:3,autocomplete:'off',spellcheck:'false','aria-label':'PassGo 节点凭据','placeholder':'{"PASSGO_NODE_TOKEN":"64 位十六进制令牌"}'});
@@ -82,11 +82,42 @@ return view.extend({
             subscription.replaceChildren(E('p',{'class':'pg-status-note'},'更新已提交，结果待读取。'));
         }
 
-        var form=E('div'), open=pg.button('读取可视化配置',async function(){
-            var data=await editor.load();
-            form.replaceChildren(editor.render(data));
-        },'pg-action pg-open pg-primary');
-        form.appendChild(open);
+        var onlineUrl=E('input',{type:'url',maxlength:4096,'class':'pg-control',autocomplete:'off',spellcheck:'false',placeholder:'https://…/profile.yaml','aria-label':'完整配置在线地址',input:function(){onlineEpoch++;}});
+        var onlineStatus=E('p',{'class':'pg-status-note',role:'status'},'完整配置按需下载并预览；确认后才保存，运行核心和系统接管须另外确认。');
+        async function readOnlineSource(){
+            var started=onlineEpoch,result=await editor.load();
+            var source=result.profile.fields.find(f=>f.key==='profile_source.url');
+            if(started!==onlineEpoch)return;
+            onlineUrl.value=source?.value || '';
+            onlineStatus.textContent=onlineUrl.value?'已读取保存的在线来源；尚未下载或修改配置。':'尚未保存完整配置在线来源。';
+        }
+        async function downloadOnline(){
+            var url=onlineUrl.value.trim(),version=onlineEpoch;
+            if(!url)throw new Error('请填写完整配置 HTTPS 地址。');
+            if(!window.confirm('从此 HTTPS 地址下载完整配置并生成预览？链接会作为在线来源保存在确认后的私有配置中。最多 1 MiB；不会直接应用网络。'))return;
+            onlineStatus.textContent='正在下载与校验候选配置…';
+            var result=await pg.call('fetch_profile',[url],['url']),p=result.explanation,upload=p?.upload;
+            if(result.version!==1 || !/^[a-f0-9]{32}$/.test(upload || '') || !p?.preview)throw new Error('未取得有效下载预览；原配置保持不变。');
+            try {
+                if(version!==onlineEpoch || onlineUrl.value.trim()!==url)throw new Error('下载期间在线地址已改变，未保存。');
+                var preview=p.preview;
+                if(preview.valid===false){onlineStatus.textContent=preview.impact.note;return;}
+                if(!window.confirm('完整替换设备配置：节点 '+preview.nodes.length+'、路由规则 '+preview.rules+'、DNS 规则 '+preview.dns_rules+'。\n'+preview.impact.note+'\n候选 SHA-256：'+preview.candidate_sha256+'\n当前原文编辑区草稿不会被提交或清除。确认保存？')){onlineStatus.textContent='下载候选已取消；配置未改动。';return;}
+                var saved=await pg.profile({type:'commit_import',upload:upload,revision:preview.revision,candidate:preview.candidate_sha256});
+                onlineStatus.textContent=saved.notice || '在线配置文件已保存；下次启动生效，系统接管须另外确认。';
+                invalidate();
+            } finally {await pg.profile({type:'abort_import',upload:upload}).catch(function(){});}
+        }
+
+        function focused(title,groups){
+            var host=E('div');
+            host.appendChild(pg.button('读取'+title,async function(){var data=await editor.load();host.replaceChildren(editor.render(data,groups));},'pg-action pg-open pg-primary'));
+            return host;
+        }
+        var listeners=focused('入站与 DNS',g=>['入站监听','DNS','DNS 例外'].includes(g));
+        var nodeForm=focused('节点与 TUN',g=>g.startsWith('节点 ') || g.startsWith('节点组 ') || ['TUN','URLTest'].includes(g));
+        var subscriptionForm=focused('节点订阅设置',g=>g==='节点订阅');
+
         async function saveSecrets(){
             var submitted=secrets.value;
             await pg.call('credentials',[submitted],['text']);
@@ -94,7 +125,10 @@ return view.extend({
             credentials.textContent='凭据文件已保存；核心尚未应用，下次启动读取。';
         }
         return pg.page('配置管理',null,[
-            pg.section('节点、DNS 与 TUN','可视化编辑与源码各自保留草稿。停止核心后保存，历史版本不含凭据。',form),
+            pg.section('入站与 DNS','混合监听同时接受 SOCKS5/HTTP；DNS 监听使用独立的 IP:端口。停用或监听修改须停止核心后保存、再启动。',listeners),
+            pg.section('节点与 TUN','节点、协议测量和 TUN 采用共享核心字段；接口接管范围在网关页设置。',nodeForm),
+            pg.section('在线配置','完整 YAML/TOML 来源与节点订阅分开；每次完整替换均须预览确认。',[pg.setting('HTTPS 地址',onlineUrl,'下载失败、证书错误或重定向均保留原配置；来源保存在确认后的私有配置中。'),E('div',{'class':'pg-actions'},[
+                pg.button('读取已保存来源',readOnlineSource,'pg-action pg-check'),pg.button('下载并预览完整配置',downloadOnline,'pg-action pg-download pg-primary')]),onlineStatus]),
             pg.section('配置文件',null,[pg.setting('设备配置',[pg.button('读取已保存的 YAML',()=>loadSaved(false),'pg-action pg-open'),
                 pg.button('读取原文（修复）',()=>loadSaved(true),'pg-action pg-open'),cancel]),uploadField,formatStatus,profileField,
                 E('div',{'class':'pg-actions'},[
@@ -103,7 +137,7 @@ return view.extend({
                     pg.button('校验网关与核心配置',function(){return pg.call('validate').then(function(){pg.notice('只读校验通过；未应用配置或改变系统接管。');});},'pg-action pg-check')
                 ])]),
             pg.section('节点凭据',null,[credentialField,E('div',{'class':'pg-actions'},[pg.button('保存凭据',saveSecrets,'pg-action pg-save pg-primary'),credentials])]),
-            pg.section('订阅','仅针对当前运行版本，不提交编辑区草稿。',[E('div',{'class':'pg-toolbar'},[
+            pg.section('节点订阅','定时更新仅合并节点，保留本地 DNS、TUN、路由、凭据与信任。完整文件替换使用在线配置标签。',[subscriptionForm,E('div',{'class':'pg-toolbar'},[
                 pg.button('读取订阅状态',readSubscription,'pg-action pg-check'),pg.button('刷新订阅节点',refreshSubscription,'pg-action pg-refresh pg-primary')]),subscription])
         ]);
     },handleSaveApply:null,handleSave:null,handleReset:null

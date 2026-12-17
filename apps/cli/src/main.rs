@@ -100,6 +100,11 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
+    /// Download and stage a full HTTPS profile for explicit import confirmation. URL on stdin.
+    FetchProfileImport {
+        #[arg(short, long)]
+        config: PathBuf,
+    },
     /// Read/edit a local profile through the versioned, bounded editor API on stdin.
     EditProfile {
         #[arg(short, long)]
@@ -317,6 +322,7 @@ async fn run(args: Args) -> Result<()> {
             Ok(())
         }
         Command::FetchProfile { output } => profile::fetch(&output).await,
+        Command::FetchProfileImport { config } => profile::fetch_import(&config).await,
         Command::EditProfile { config } => {
             use std::io::{Read, Write};
             let mut request = Vec::new();

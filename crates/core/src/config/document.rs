@@ -64,6 +64,13 @@ pub fn decode(bytes: &[u8]) -> Result<ClientConfig> {
 pub fn encode(config: &ClientConfig) -> Result<String> {
     encode_for_path(std::path::Path::new("profile.yaml"), config)
 }
+/// Remember an explicitly downloaded full-profile source without enabling a scheduler.
+pub fn with_source(bytes: &[u8], url: &str) -> Result<String> {
+    let url = crate::subscription::source(url)?.to_string();
+    let mut config = decode(bytes)?;
+    config.profile_source = Some(super::ProfileSource { url });
+    encode(&config)
+}
 /// Persist using the destination format, including when editing an existing TOML profile.
 pub fn encode_for_path(path: &std::path::Path, config: &ClientConfig) -> Result<String> {
     let mut raw = serde_json::to_value(config).map_err(|_| invalid())?;

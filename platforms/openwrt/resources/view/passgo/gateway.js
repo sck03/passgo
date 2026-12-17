@@ -4,7 +4,7 @@
 'require network';
 'require passgo as pg';
 
-function suggestions(page) {
+function suggestions(page,selected,feedback) {
     function options(name, items, limit){
         var list=E('datalist',{id:'pg-hints-'+name});
         items.slice(0,limit).forEach(function(pair){
@@ -14,7 +14,12 @@ function suggestions(page) {
     }
     // Optional LuCI context; an unavailable hints service must not block editing.
     if(typeof network==='undefined')return;
-    network.getDevices?.().then(devices=>options('interfaces',devices.map(d=>[d.getName()]).filter(d=>d[0]!=='lo'),64)).catch(()=>{});
+    network.getDevices?.().then(devices=>{
+        var names=devices.map(d=>d.getName()).filter(n=>n!=='lo');
+        options('interfaces',names.map(n=>[n]),64);
+        var missing=selected.filter(n=>!names.includes(n));
+        feedback.textContent=missing.length?'已保存但当前不存在：'+missing.join('、')+'。请按实际 LAN 设备核对；未自动替换接口。':'接口提示来自当前内核设备；已保存名称保持不变。';
+    }).catch(()=>{feedback.textContent='未能读取当前设备；保留已保存接口，请手动核对。';});
     network.getHostHints?.().then(hosts=>{
         options('ip',hosts.getIPHints(),256);
         options('mac',hosts.getMACHints(),128);
@@ -100,7 +105,7 @@ return view.extend({
             control.id='pg-'+key;
             return pg.setting(label,control,hint);
         }
-        var interfaces=entries(settings,'接口',[['interfaces']],8,true);
+        var interfaces=entries(settings,'接口',[['interfaces']],8,true),interfaceStatus=E('p',{'class':'pg-status-note',role:'status'},'正在核对已保存接口与当前设备…');
         function devices(kind,title){return entries(settings,title,[[kind+'_ip','IP / 网段'],[kind+'_mac','MAC 地址']],128);}
         var include=devices('include','接管设备'), exclude=devices('exclude','排除设备');
         var bypass=entries(settings,'目的地址',[['bypass_destination']],128);
@@ -133,14 +138,14 @@ return view.extend({
         this.revision=data.revision;
         var page=pg.page('网关与设备',null,[
             pg.section('入口与客户端',null,[
-                pg.setting('入站接口',interfaces.element,'仅处理所选 LAN 接口的转发流量，最多 8 个接口。'),
+                pg.setting('LAN 接管接口',interfaces.element,'这是转发流量的内核入接口，如 br-lan；不是 SOCKS/HTTP 或 DNS 监听。最多 8 个接口。'),interfaceStatus,
                 pg.setting('客户端范围',modes,'排除设备优先，默认保留 LAN 管理地址和私网。'),include.element,all]),
             pg.section('排除设备','排除项优先于接管清单。MAC 仅匹配同一二层网络内的设备。',exclude.element),
             pg.section('内核直连例外','仅支持静态目的 IP 或网段。命中后不进入 TUN，不计核心上行预算或流量统计。',bypass.element),
             pg.section('DNS 与 IPv6','仅影响已接管的设备，不会修改 DHCP 或 RA。',dns),
             pg.section('故障恢复','仅在核心意外退出时生效。',recovery)
         ],confirmation.element);
-        suggestions(page);
+        suggestions(page,Array.isArray(settings.interfaces)?settings.interfaces:settings.interfaces?[settings.interfaces]:[],interfaceStatus);
         return page;
     },
     save:async function(apply){
