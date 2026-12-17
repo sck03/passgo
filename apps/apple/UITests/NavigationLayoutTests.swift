@@ -14,7 +14,11 @@ final class NavigationLayoutTests: XCTestCase {
         }
         #endif
         XCTAssertTrue(version.isHittable)
+        #if os(macOS)
+        XCTAssertTrue(app.windows.firstMatch.frame.contains(version.frame))
+        #else
         XCTAssertTrue(app.frame.contains(version.frame))
+        #endif
         for (index, title) in ["仪表盘", "代理", "配置", "工具"].enumerated() {
             #if os(macOS)
             let navigation = app.descendants(matching: .any)["navigation-\(index)"].firstMatch
