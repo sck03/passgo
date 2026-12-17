@@ -43,6 +43,9 @@ if __name__ == '__main__':
     args = parser.parse_args()
     values = identity()
     if args.write_manifest:
+        captured = os.getenv('PASSGO_ARTIFACT')
+        if captured is not None and captured != values['PASSGO_ARTIFACT']:
+            raise SystemExit('Source changed during the build; rebuild before packaging')
         args.write_manifest.write_text(json.dumps({'schema': 1, 'commit': values['PASSGO_COMMIT'],
             'version': values['PASSGO_VERSION'], 'build': int(values['PASSGO_BUILD']),
             'date': values['PASSGO_DATE'], 'timezone': 'UTC+8', 'label': values['PASSGO_LABEL'],

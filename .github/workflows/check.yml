@@ -22,6 +22,8 @@ jobs:
       TMP: ${{ github.workspace }}/.local/tmp
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Create project-local test directory
         shell: bash
         run: mkdir -p .local/tmp .local/tests .local/logs
