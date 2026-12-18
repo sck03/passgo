@@ -51,7 +51,7 @@ impl Publication {
 pub struct PublishedPacks {
     pub sites: Vec<u8>,
     pub ip: Vec<u8>,
-    pub publication: Publication,
+    pub publication: Option<Publication>,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -83,6 +83,140 @@ pub async fn fetch_packs(proxy: Option<&str>) -> Result<PublishedPacks> {
     tokio::time::timeout(Duration::from_secs(90), fetch(proxy))
         .await
         .map_err(|_| Error::Config("rule release timed out"))?
+}
+pub async fn fetch_configured_packs(
+    proxy: Option<&str>,
+    settings: &super::update::Settings,
+    current: (&[u8], &[u8]),
+) -> Result<PublishedPacks> {
+    tokio::time::timeout(Duration::from_secs(90), async {
+        if let Some(url) = settings.source_url.as_deref() {
+            let url = crate::subscription::source(url)?;
+            let http = super::update::custom_http(proxy)?;
+            fetch_custom(&http, url.as_str(), settings.verify_sha256).await
+        } else if settings.sites_url.is_some() || settings.ip_url.is_some() {
+            let http = super::update::custom_http(proxy)?;
+            let sites = fetch_direct(
+                &http,
+                settings.sites_url.as_deref(),
+                settings.sites_sha256.as_deref(),
+                settings.verify_sha256,
+                current.0,
+            )
+            .await?;
+            let ip = fetch_direct(
+                &http,
+                settings.ip_url.as_deref(),
+                settings.ip_sha256.as_deref(),
+                settings.verify_sha256,
+                current.1,
+            )
+            .await?;
+            Packs::decode(sites.clone(), ip.clone())?;
+            Ok(PublishedPacks {
+                sites,
+                ip,
+                publication: None,
+            })
+        } else {
+            fetch(proxy).await
+        }
+    })
+    .await
+    .map_err(|_| Error::Config("rule release timed out"))?
+}
+#[derive(Deserialize)]
+struct CustomManifest {
+    packages: BTreeMap<String, CustomPackage>,
+}
+#[derive(Deserialize)]
+struct CustomPackage {
+    url: Option<String>,
+    sha256: Option<String>,
+}
+fn custom_manifest(bytes: &[u8]) -> Result<CustomManifest> {
+    let manifest: CustomManifest =
+        serde_json::from_slice(bytes).map_err(|_| Error::Config("invalid custom rule manifest"))?;
+    if manifest.packages.len() > 16
+        || !["sites.pgr", "ip.pgr"]
+            .iter()
+            .all(|name| manifest.packages.contains_key(*name))
+    {
+        return Err(Error::Config(
+            "custom source requires one PGC1/PGR1 package pair",
+        ));
+    }
+    for package in manifest.packages.values() {
+        if let Some(url) = &package.url {
+            crate::subscription::source(url)?;
+        }
+    }
+    Ok(manifest)
+}
+async fn fetch_direct(
+    http: &reqwest::Client,
+    url: Option<&str>,
+    hash: Option<&str>,
+    strict: bool,
+    current: &[u8],
+) -> Result<Vec<u8>> {
+    let Some(url) = url else {
+        return Ok(current.to_vec());
+    };
+    crate::subscription::source(url)?;
+    if strict
+        && !hash.is_some_and(|h| {
+            h.len() == 64
+                && h.bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+    {
+        return Err(Error::Config("custom SHA-256 missing or malformed"));
+    }
+    let bytes = download(http, url, passgo_rules::catalog::MAX_CATALOG).await?;
+    if strict && hash.is_none_or(|h| hex::encode(Sha256::digest(&bytes)) != h) {
+        return Err(Error::Config("custom SHA-256 mismatch or missing"));
+    }
+    Ok(bytes)
+}
+async fn fetch_custom(http: &reqwest::Client, url: &str, strict: bool) -> Result<PublishedPacks> {
+    let manifest = custom_manifest(&download(http, url, 1024 * 1024).await?)?;
+    let site = &manifest.packages["sites.pgr"];
+    let address = &manifest.packages["ip.pgr"];
+    let base = crate::subscription::source(url)?;
+    let endpoint = |p: &CustomPackage, name: &str| -> Result<String> {
+        let value = match &p.url {
+            Some(url) => url.clone(),
+            None => base
+                .join(name)
+                .map_err(|_| Error::Config("custom package URL invalid"))?
+                .to_string(),
+        };
+        crate::subscription::source(&value)?;
+        Ok(value)
+    };
+    let sites = fetch_direct(
+        http,
+        Some(&endpoint(site, "sites.pgr")?),
+        site.sha256.as_deref(),
+        strict,
+        &[],
+    )
+    .await?;
+    let ip = fetch_direct(
+        http,
+        Some(&endpoint(address, "ip.pgr")?),
+        address.sha256.as_deref(),
+        strict,
+        &[],
+    )
+    .await?;
+    Packs::decode(sites.clone(), ip.clone())?;
+    Ok(PublishedPacks {
+        sites,
+        ip,
+        publication: None,
+    })
 }
 async fn fetch(proxy: Option<&str>) -> Result<PublishedPacks> {
     let http = release_http(proxy)?;
@@ -143,9 +277,12 @@ async fn fetch(proxy: Option<&str>) -> Result<PublishedPacks> {
     Ok(PublishedPacks {
         sites,
         ip,
-        publication,
+        publication: Some(publication),
     })
 }
+#[cfg(test)]
+#[path = "release_tests.rs"]
+mod custom_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

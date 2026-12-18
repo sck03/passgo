@@ -112,8 +112,11 @@ pub async fn run(action: Rules) -> Result<()> {
                 catalogs::prepare(&cache_dir, &sites, &ip)?
             } else {
                 let published = release::fetch_packs(proxy.as_deref()).await?;
-                catalogs::prepare(&cache_dir, &published.sites, &published.ip)?
-                    .with_publication(published.publication)?
+                catalogs::prepare(&cache_dir, &published.sites, &published.ip)?.with_publication(
+                    published
+                        .publication
+                        .ok_or("official publication required")?,
+                )?
             };
             let packs = prepared.commit()?;
             let (sites, ip) = packs.source_counts();

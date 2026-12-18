@@ -75,6 +75,7 @@ fn listeners_sources_and_update_schedules_share_sparse_cas_validation() {
         ("inbound.listen", "127.0.0.1:1080\n127.0.0.1:1080"),
         ("inbound.listen", ""),
         ("updates.interval_hours", "1"),
+        ("updates.sites_url", "http://source.invalid/sites.pgr"),
         ("subscription.interval_hours", "8761"),
     ] {
         let mut overlay = BTreeMap::from([(key.into(), value.into())]);
@@ -116,6 +117,11 @@ fn listeners_sources_and_update_schedules_share_sparse_cas_validation() {
         ),
         ("subscription.interval_hours".into(), "24".into()),
         ("updates.interval_hours".into(), "24".into()),
+        (
+            "updates.sites_url".into(),
+            "https://source.invalid/sites.pgr".into(),
+        ),
+        ("updates.verify_sha256".into(), "false".into()),
     ]);
     next.insert(
         "updates.cache_dir".into(),
@@ -140,6 +146,11 @@ fn listeners_sources_and_update_schedules_share_sparse_cas_validation() {
     );
     assert_eq!(config.subscription.unwrap().interval_hours, 24);
     assert_eq!(config.routing.updates.interval_hours, 24);
+    assert_eq!(
+        config.routing.updates.sites_url.as_deref(),
+        Some("https://source.invalid/sites.pgr")
+    );
+    assert!(!config.routing.updates.verify_sha256);
     let saved = std::fs::read(&path).unwrap();
     let stale = call(
         &path,

@@ -79,6 +79,13 @@ pub struct Routing {
     packs: Option<Arc<super::catalogs::Packs>>,
 }
 impl Routing {
+    pub(crate) fn encoded_packs(&self) -> (Arc<[u8]>, Arc<[u8]>) {
+        let packs = self
+            .packs
+            .clone()
+            .unwrap_or_else(super::catalogs::Packs::bundled);
+        (packs.sites.encoded(), packs.ip.encoded())
+    }
     pub fn load(&mut self, root: &Path) -> Result<()> {
         if self.rule_sets.len() > 8 {
             return Err(Error::Config("too many rule sets"));

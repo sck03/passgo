@@ -41,7 +41,7 @@ return view.extend({
             var ticket=++epoch,value=await pg.status();
             if(ticket===epoch)draw(value);
         }
-        var configure=pg.button('配置数据集缓存与更新周期',async function(){
+        var configure=pg.button('配置下载地址、校验、缓存与周期',async function(){
             var value=await editor.load();settings.replaceChildren(editor.render(value,g=>g==='规则数据集'));
         },'pg-action pg-settings');
         settings.appendChild(configure);
@@ -52,7 +52,7 @@ return view.extend({
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','system','package-manager')},'系统软件包管理'),
                     E('a',{'class':'pg-action pg-download',href:'https://github.com/sck03/passgo/releases',target:'_blank',rel:'noopener noreferrer'},'官方版本与软件包')
                 ]),E('p',{'class':'pg-status-note'},'本页尚不提供自动核心安装。请使用匹配设备架构、附带校验清单的完整包升级；文件版本、运行实例与接管确认分别核对。')]),
-            pg.section('规则数据集','规则下载、校验和激活由共享核心完成。停止状态可配置下次启动使用的更新周期。',[rulesInfo,E('div',{'class':'pg-actions'},[
+            pg.section('规则数据集','可分别设置自编 sites.pgr/ip.pgr 的 HTTPS 下载地址；单项留空沿用当前对应数据，全部来源为空使用官方源。自定义默认检查格式、类型和大小，外部 SHA-256 核验可选，不要求官方发布标签或日期。',[rulesInfo,E('div',{'class':'pg-actions'},[
                 update,pg.button('刷新核心与数据集状态',refresh,'pg-action pg-check')]),feedback,settings]),
             pg.section('连接排查','先区分节点链路、目标拒绝、DNS 和交付能力；读取诊断不会生成外网探测。',[
                 pg.table([

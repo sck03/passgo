@@ -186,6 +186,9 @@ impl Catalog {
     pub fn encoded_bytes(&self) -> usize {
         self.data.len()
     }
+    pub fn encoded(&self) -> Arc<[u8]> {
+        self.data.clone()
+    }
     pub fn contains(&self, name: &str) -> bool {
         self.entry(name).is_some()
     }

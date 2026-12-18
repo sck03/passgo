@@ -85,8 +85,44 @@ const FIELDS: &[(&str, &str, &str, bool)] = &[
         false,
     ),
     (
+        "updates.source_url",
+        "自定义清单 HTTPS 地址（可选；与直链二选一）",
+        "规则数据集",
+        false,
+    ),
+    (
         "updates.interval_hours",
         "自动更新间隔（0 仅手动，6–8760 小时）",
+        "规则数据集",
+        false,
+    ),
+    (
+        "updates.sites_url",
+        "自定义域名数据集 HTTPS 地址（空沿用当前）",
+        "规则数据集",
+        false,
+    ),
+    (
+        "updates.ip_url",
+        "自定义 IP 数据集 HTTPS 地址（空沿用当前）",
+        "规则数据集",
+        false,
+    ),
+    (
+        "updates.verify_sha256",
+        "核验自定义来源的外部 SHA-256（可选）",
+        "规则数据集",
+        true,
+    ),
+    (
+        "updates.sites_sha256",
+        "域名数据集 SHA-256（摘要核验时填写）",
+        "规则数据集",
+        false,
+    ),
+    (
+        "updates.ip_sha256",
+        "IP 数据集 SHA-256（摘要核验时填写）",
         "规则数据集",
         false,
     ),
@@ -147,7 +183,7 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                 } else if section == "subscription" {
                     "定时或手动更新只合并最多 16 个节点，保留本地 DNS、TUN、路由、凭据和信任。完整文件替换使用在线配置下载入口；0 关闭定时更新。"
                 } else if section == "updates" {
-                    "sites.pgr 与 ip.pgr 成对校验和激活；失败保留旧数据集。自动或手动更新复用运行核心的路由与共享预算；修改目录不删除原缓存。"
+                    "可直接下载自编 sites.pgr/ip.pgr，或填写清单地址；全部来源留空使用官方源。自定义默认检查大小、格式、类型并成对切换，不强制发布标签、日期或外部摘要；启用摘要核验后才检查填写的 SHA-256。单项直链留空沿用当前对应数据。失败保留旧数据；文件须为 PGR 数据格式，不能直接用 GeoSite/GeoIP .dat。"
                 } else if key == "tun.enabled" {
                     "支持单播 TCP/UDP；基础头分片有界重组（全局 16 组、每来源 4 组、15 秒），扩展头仅纯填充 HBH/Destination；无通用远端 ICMP、AH/ESP/路由头或输出分片。保存不代表系统接管成功；接管范围由平台单独确认。停用须确认。"
                 } else if name == "enabled" {
@@ -348,6 +384,29 @@ pub(super) fn edit(
         ));
     }
     json["routing"]["updates"] = serde_json::json!({"cache_dir":cache,"interval_hours":interval.parse::<u32>().map_err(|_|field_error("updates.interval_hours","应为非负整数"))?});
+    for name in [
+        "source_url",
+        "sites_url",
+        "ip_url",
+        "sites_sha256",
+        "ip_sha256",
+    ] {
+        let key = format!("updates.{name}");
+        let value = values[&key].trim();
+        if !value.is_empty() && name.ends_with("url") {
+            validate_field(&key, value)?;
+        }
+        json["routing"]["updates"][name] = if value.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(value)
+        };
+    }
+    json["routing"]["updates"]["verify_sha256"] = serde_json::json!(
+        values["updates.verify_sha256"]
+            .parse::<bool>()
+            .map_err(|_| field_error("updates.verify_sha256", "应为 true 或 false"))?
+    );
     for section in ["dns", "tun", "url_test", "subscription", "profile_source"] {
         let enabled = values
             .get(&format!("{section}.enabled"))
@@ -563,7 +622,14 @@ pub(super) fn edit(
 }
 
 fn validate_field(key: &str, value: &str) -> Result<()> {
-    if matches!(key, "subscription.url" | "profile_source.url") {
+    if matches!(
+        key,
+        "subscription.url"
+            | "profile_source.url"
+            | "updates.source_url"
+            | "updates.sites_url"
+            | "updates.ip_url"
+    ) {
         crate::subscription::source(value).map_err(|_| {
             field_error(
                 key,

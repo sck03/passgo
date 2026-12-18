@@ -16,6 +16,19 @@ pub struct Settings {
     /// Zero disables periodic fetching; manual updates remain available.
     #[serde(default)]
     pub interval_hours: u32,
+    /// Optional custom manifest. Without custom URLs the official release is used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sites_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_url: Option<String>,
+    #[serde(default)]
+    pub verify_sha256: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sites_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_sha256: Option<String>,
 }
 fn cache_dir() -> PathBuf {
     PathBuf::from(".local/rules")
@@ -25,11 +38,46 @@ impl Default for Settings {
         Self {
             cache_dir: cache_dir(),
             interval_hours: 0,
+            source_url: None,
+            sites_url: None,
+            ip_url: None,
+            verify_sha256: false,
+            sites_sha256: None,
+            ip_sha256: None,
         }
     }
 }
 impl Settings {
     pub fn resolve(&mut self, root: &Path) -> Result<()> {
+        for url in [&self.source_url, &self.sites_url, &self.ip_url]
+            .into_iter()
+            .flatten()
+        {
+            crate::subscription::source(url)?;
+        }
+        if self.source_url.is_some() && (self.sites_url.is_some() || self.ip_url.is_some()) {
+            return Err(Error::Config(
+                "choose direct data URLs or a manifest source",
+            ));
+        }
+        if self.verify_sha256 && self.source_url.is_none() {
+            for (url, hash) in [
+                (&self.sites_url, &self.sites_sha256),
+                (&self.ip_url, &self.ip_sha256),
+            ] {
+                if url.is_some()
+                    && !hash.as_ref().is_some_and(|h| {
+                        h.len() == 64
+                            && h.bytes()
+                                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    })
+                {
+                    return Err(Error::Config(
+                        "custom SHA-256 verification requires a 64-digit checksum",
+                    ));
+                }
+            }
+        }
         if self.interval_hours != 0 && !(6..=8760).contains(&self.interval_hours) {
             return Err(Error::Config(
                 "rule update interval must be 0 or 6..8760 hours",
@@ -45,12 +93,20 @@ impl Settings {
     }
 }
 pub(crate) fn http(proxy: Option<&str>) -> Result<reqwest::Client> {
-    client(proxy, false)
+    client(proxy, Redirects::None)
 }
 pub(crate) fn release_http(proxy: Option<&str>) -> Result<reqwest::Client> {
-    client(proxy, true)
+    client(proxy, Redirects::Release)
 }
-fn client(proxy: Option<&str>, releases: bool) -> Result<reqwest::Client> {
+pub(crate) fn custom_http(proxy: Option<&str>) -> Result<reqwest::Client> {
+    client(proxy, Redirects::Custom)
+}
+enum Redirects {
+    None,
+    Release,
+    Custom,
+}
+fn client(proxy: Option<&str>, redirects: Redirects) -> Result<reqwest::Client> {
     if passgo_socket::managed() && proxy.is_none() {
         return Err(Error::Config(
             "managed host requires a socks5h proxy for rule updates",
@@ -59,7 +115,17 @@ fn client(proxy: Option<&str>, releases: bool) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
-        .redirect(if releases {
+        .redirect(if matches!(redirects, Redirects::Custom) {
+            reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 3
+                    || crate::subscription::source(attempt.url().as_str()).is_err()
+                {
+                    attempt.stop()
+                } else {
+                    attempt.follow()
+                }
+            })
+        } else if matches!(redirects, Redirects::Release) {
             reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 3
                     || attempt.url().scheme() != "https"
@@ -115,6 +181,11 @@ pub(crate) async fn download(http: &reqwest::Client, url: &str, limit: usize) ->
         .await
         .and_then(reqwest::Response::error_for_status)
         .map_err(|_| Error::Config("rule source unavailable; retained previous rules"))?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err(Error::Config(
+            "rule source did not return a complete response",
+        ));
+    }
     if response
         .content_length()
         .is_some_and(|len| len > limit as u64)

@@ -42,8 +42,11 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
   const fields=[['节点 1','name','节点名称','示例节点 A'],['节点 1','host','服务器','example.invalid'],['节点 1','port','端口','443'],
     ['入站监听','inbound.listen','混合监听','127.0.0.1:1080'],['DNS','dns.listen','DNS 监听','127.0.0.1:5353'],
     ['DNS','cache','缓存容量','512'],['TUN','tun','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
-    ['在线配置来源','profile_source.url','完整配置 HTTPS 地址','https://example.invalid/profile'],['规则数据集','updates.interval_hours','自动更新间隔','24']]
-    .map(([group,key,label,value])=>({group,key,label,value,boolean:key==='tun'}));
+    ['在线配置来源','profile_source.url','完整配置 HTTPS 地址','https://example.invalid/profile'],['规则数据集','updates.interval_hours','自动更新间隔','24'],
+    ['规则数据集','updates.sites_url','自定义域名数据集 HTTPS 地址','https://example.invalid/sites.pgr'],
+    ['规则数据集','updates.ip_url','自定义 IP 数据集 HTTPS 地址','https://example.invalid/ip.pgr'],
+    ['规则数据集','updates.verify_sha256','外部摘要核验','false']]
+    .map(([group,key,label,value])=>({group,key,label,value,boolean:key==='tun'||key==='updates.verify_sha256'}));
   const rpc = {declare: ({method}) => async (arg) => {
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
@@ -140,7 +143,9 @@ def exercise(page, name, index):
         button('读取订阅状态').click()
         button('读取节点订阅设置').click()
     if name == 'maintenance' and index == 1:
-        button('配置数据集缓存与更新周期').click()
+        button('配置下载地址、校验、缓存与周期').click()
+        assert page.get_by_label('自定义域名数据集 HTTPS 地址').is_visible()
+        assert page.get_by_label('自定义 IP 数据集 HTTPS 地址').is_visible()
     if name == 'proxies' and index == 1:
         page.get_by_role('checkbox').uncheck()
         button('恢复核心值').click()

@@ -132,7 +132,8 @@ fn missing_expired_future_publications_and_legacy_mmdb_are_rejected() {
     fixture.publish(false, false);
     assert!(Policy::new(fixture.config()).is_err());
     let (sites, ip) = packs(false);
-    for published_at in [1, publication().published_at + 86401] {
+    // Leave a full day beyond the allowed skew; disk staging can cross a second.
+    for published_at in [1, publication().published_at + 2 * 86400] {
         assert!(
             catalogs::prepare(&fixture.0, &sites, &ip)
                 .expect("prepare")

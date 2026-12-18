@@ -37,12 +37,17 @@ impl Client {
         self.rule_status("正在下载并验证开源规则");
         let client = self.clone();
         let stop = state.cancel;
+        let custom = config.routing.updates.source_url.is_some()
+            || config.routing.updates.sites_url.is_some()
+            || config.routing.updates.ip_url.is_some();
+        let strict = config.routing.updates.verify_sha256;
         tokio::spawn(async move {
             let result = async {
                 let proxy = format!("socks5h://{address}");
+                let current=config.routing.encoded_packs();
                 let published = tokio::select! {
                     _ = stop.cancelled() => return Err(Error::Cancelled),
-                    result = release::fetch_packs(Some(&proxy)) => result?,
+                    result = release::fetch_configured_packs(Some(&proxy), &config.routing.updates,(&current.0,&current.1)) => result?,
                 };
                 if expected != client.state().generation {
                     return Err(Error::Config("configuration changed"));
@@ -52,8 +57,8 @@ impl Client {
                 let rules = config.rules.clone();
                 let dns = config.dns.clone();
                 let (prepared, routing) = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let prepared = catalogs::prepare(&path, &published.sites, &published.ip)?
-                        .with_publication(published.publication)?;
+                    let mut prepared = catalogs::prepare(&path, &published.sites, &published.ip)?;
+                    if let Some(publication)=published.publication {prepared=prepared.with_publication(publication)?;}
                     routing.install(prepared.packs.clone(), &rules, dns.as_ref())?;
                     Ok((prepared, routing))
                 })
@@ -65,7 +70,11 @@ impl Client {
             }
             .await;
             client.rule_updates.running.store(false, Ordering::Release);
-            client.rule_status(if result.is_ok() {
+            client.rule_status(if result.is_ok() && custom && !strict {
+                "自定义规则已更新，格式/类型已检查；未核验外部 SHA-256"
+            } else if result.is_ok() && custom {
+                "自定义规则已更新，外部 SHA-256 与格式/类型已核验"
+            } else if result.is_ok() {
                 "规则已更新，新连接立即生效"
             } else {
                 "更新未应用，继续使用当前规则（源不可达、校验失败或配置已变更）"

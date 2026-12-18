@@ -27,7 +27,11 @@ impl Server {
         let published = release::fetch_packs(None).await?;
         let (prepared, policy) = tokio::task::spawn_blocking(move || -> Result<_> {
             let prepared = catalogs::prepare(&cache, &published.sites, &published.ip)?
-                .with_publication(published.publication)?;
+                .with_publication(
+                    published
+                        .publication
+                        .ok_or(Error::Config("official publication required"))?,
+                )?;
             let policy = Policy::prepare_packs(config, &prepared.packs)?;
             Ok((prepared, policy))
         })
