@@ -28,8 +28,15 @@ final class NavigationLayoutTests: XCTestCase {
             let navigation = app.tabBars.buttons[title]
             XCTAssertTrue(navigation.waitForExistence(timeout: 5))
             navigation.tap()
-            XCTAssertTrue(navigation.isSelected)
             #endif
+            // SwiftUI's tab selection trait can lag behind the tap. Verify the
+            // displayed destination on both platforms instead of that trait.
+            let page = app.descendants(matching: .any)["page-\(index)"].firstMatch
+            let visible = XCTNSPredicateExpectation(
+                predicate: NSPredicate(format: "exists == true AND hittable == true"),
+                object: page
+            )
+            XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed)
         }
         app.terminate()
     }

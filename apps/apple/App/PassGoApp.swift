@@ -41,12 +41,14 @@ private struct ContentView: View {
                     }.navigationTitle("PassGo")
                 } detail: {
                     page(selection).navigationTitle(titles[selection])
+                        .accessibilityIdentifier("page-\(selection)")
                 }
             } else {
                 TabView(selection: $selection) {
                     ForEach(titles.indices, id: \.self) { index in
                         NavigationStack {
                             page(index).navigationTitle(index == 0 ? "PassGo" : titles[index])
+                                .accessibilityIdentifier("page-\(index)")
                         }.tabItem { Label(titles[index], systemImage: symbols[index]) }.tag(index)
                     }
                 }

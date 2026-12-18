@@ -5,6 +5,8 @@ use crate::{
 use futures_util::future::poll_fn;
 use passgo_protocol::wire::Decoder;
 use tokio::{net::TcpListener, sync::Semaphore};
+#[cfg(test)]
+mod tests;
 
 pub(crate) async fn connect(
     addr: SocketAddr,
@@ -125,7 +127,17 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
                 let mut started = false;
                 while !b.is_empty() {
                     send.reserve_capacity(b.len());
-                    let capacity = poll_fn(|cx| send.poll_capacity(cx));
+                    let capacity = poll_fn(|cx| {
+                        // poll_capacity only reports changes. A previous poll
+                        // may have consumed the notification while capacity
+                        // remains available for this record.
+                        let available = send.capacity();
+                        if available > 0 {
+                            std::task::Poll::Ready(Some(Ok(available)))
+                        } else {
+                            send.poll_capacity(cx)
+                        }
+                    });
                     let n = if let Some(deadline) = message.deadline.filter(|_| !started) {
                         match tokio::time::timeout_at(deadline, capacity).await {
                             Ok(n) => n,
