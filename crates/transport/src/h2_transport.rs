@@ -185,10 +185,14 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
         let result: Result<()> = async {
             while let Some(b) = recv.data().await {
                 let b = b.map_err(|_| Error::Closed)?;
-                channel::deliver(&mut decoder, &b, &incoming).await?;
+                // The H2 bytes are already held in this bounded DATA chunk.
+                // Return transport credit before waiting on the application
+                // queue, which may be blocked on an opposite-direction send.
+                // Protocol ACK/GRANT still comes only from core socket writes.
                 recv.flow_control()
                     .release_capacity(b.len())
                     .map_err(|_| Error::Closed)?;
+                channel::deliver(&mut decoder, &b, &incoming).await?;
             }
             decoder.finish()?;
             Ok(())
