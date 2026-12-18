@@ -10,7 +10,7 @@ return view.extend({
         var update=pg.button('更新 PGR 数据集',async function(){
             var observed=current;
             if(!observed?.running || pending)return;
-            if(!window.confirm('从官方 PGR 发布下载并验证 sites.pgr 与 ip.pgr？失败保留旧数据集；成功只影响新业务。下载使用当前核心路由和共享预算。'))return;
+            if(!window.confirm('按照当前配置的数据源与校验设置更新 PGR 数据集？失败保留旧数据集；成功只影响新业务。下载使用当前核心路由和共享预算。'))return;
             pending=true;++epoch;
             try {
                 var next=await pg.mutate('update_rules',[],[],observed);

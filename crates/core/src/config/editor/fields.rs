@@ -183,7 +183,15 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                 } else if section == "subscription" {
                     "定时或手动更新只合并最多 16 个节点，保留本地 DNS、TUN、路由、凭据和信任。完整文件替换使用在线配置下载入口；0 关闭定时更新。"
                 } else if section == "updates" {
-                    "可直接下载自编 sites.pgr/ip.pgr，或填写清单地址；全部来源留空使用官方源。自定义默认检查大小、格式、类型并成对切换，不强制发布标签、日期或外部摘要；启用摘要核验后才检查填写的 SHA-256。单项直链留空沿用当前对应数据。失败保留旧数据；文件须为 PGR 数据格式，不能直接用 GeoSite/GeoIP .dat。"
+                    match name {
+                        "cache_dir" => "保存下载与激活的数据；更新失败保留当前数据集。",
+                        "source_url" => "与域名/IP 直链二选一；自定义清单无需官方标签或发布日期。全部来源留空使用官方源。",
+                        "interval_hours" => "0 关闭定时更新；手动更新仍可用。下载使用当前核心路由与共享预算。",
+                        "sites_url" => "填写 sites.pgr 的 HTTPS 直链；仅 IP 地址有值时，域名数据沿用当前版本。自编源数据须编译为 PGR，不能直接使用 GeoSite .dat。",
+                        "ip_url" => "填写 ip.pgr 的 HTTPS 直链；仅域名地址有值时，IP 数据沿用当前版本。自编源数据须编译为 PGR，不能直接使用 GeoIP .dat。",
+                        "verify_sha256" => "默认关闭，仅检查格式、类型和大小。开启后须提供匹配的外部 SHA-256；官方源仍执行完整发布核验。",
+                        _ => "仅开启外部摘要核验时需要；填写对应文件的 64 位小写十六进制 SHA-256，或在自定义清单中提供。",
+                    }
                 } else if key == "tun.enabled" {
                     "支持单播 TCP/UDP；基础头分片有界重组（全局 16 组、每来源 4 组、15 秒），扩展头仅纯填充 HBH/Destination；无通用远端 ICMP、AH/ESP/路由头或输出分片。保存不代表系统接管成功；接管范围由平台单独确认。停用须确认。"
                 } else if name == "enabled" {
