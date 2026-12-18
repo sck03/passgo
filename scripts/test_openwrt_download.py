@@ -18,7 +18,8 @@ class Verification(unittest.TestCase):
     def tearDown(self):self.temp.cleanup()
     def manifest(self,value):(self.path/'SHA256SUMS').write_text(value,encoding='ascii')
     def run_verify(self,arch='aarch64'):
-        shell=ROOT/'.local/tools/git/usr/bin/sh.exe' if os.name=='nt' else Path(shutil.which('sh'))
+        local_shell=ROOT/'.local/tools/git/usr/bin/sh.exe'
+        shell=local_shell if os.name=='nt' and local_shell.exists() else Path(shutil.which('bash') or shutil.which('sh'))
         env=os.environ.copy()
         if os.name=='nt':env['PATH']=str(shell.parent)+os.pathsep+env['PATH']
         return subprocess.run([str(shell),(ROOT/'scripts/install-openwrt.sh').as_posix(),'--verify-package',self.path.as_posix(),arch],capture_output=True,text=True,env=env)
@@ -33,4 +34,8 @@ class Verification(unittest.TestCase):
         other='passgo-0.2.0-r2-aarch64.apk';(self.path/other).write_bytes(b'fixture package')
         self.manifest(f'{self.digest}  {self.name}\n{self.digest}  {other}\n')
         self.assertNotEqual(self.run_verify().returncode,0)
+    def test_old_unlisted_apk_does_not_replace_manifest_selection(self):
+        (self.path/'passgo-0.2.0-r0-aarch64.apk').write_bytes(b'old rollback package')
+        result=self.run_verify()
+        self.assertEqual(result.returncode,0,result.stderr)
 if __name__=='__main__':unittest.main()

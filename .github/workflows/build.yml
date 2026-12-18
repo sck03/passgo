@@ -6,52 +6,71 @@ on:
         description: Platform to build
         type: choice
         default: all
-        options: [all, android, apple, openwrt, windows, linux]
+        options: [all, installers, android, apple, openwrt, windows, linux, vps]
       verify:
         description: Run device/network acceptance in addition to building
         type: boolean
         default: true
       publish:
-        description: Create a draft preview release after all builds pass
+        description: Publish verified installer packages and create the all-platform draft
         type: boolean
         default: false
 permissions:
   contents: read
 jobs:
+  checks:
+    uses: ./.github/workflows/check.yml
   android:
+    needs: checks
     if: inputs.platform == 'all' || inputs.platform == 'android'
     uses: ./.github/workflows/build-android.yml
     with:
       verify: ${{ inputs.verify }}
   apple:
+    needs: checks
     if: inputs.platform == 'all' || inputs.platform == 'apple'
     uses: ./.github/workflows/build-apple.yml
   openwrt:
-    if: inputs.platform == 'all' || inputs.platform == 'openwrt'
+    needs: checks
+    if: inputs.platform == 'all' || inputs.platform == 'openwrt' || inputs.platform == 'installers'
     uses: ./.github/workflows/build-openwrt.yml
+    permissions:
+      contents: write
+    with:
+      publish: ${{ inputs.publish && (inputs.platform == 'all' || inputs.platform == 'openwrt' || inputs.platform == 'installers') }}
   windows:
+    needs: checks
     if: inputs.platform == 'all' || inputs.platform == 'windows'
     uses: ./.github/workflows/build-windows.yml
   linux:
+    needs: checks
     if: inputs.platform == 'all' || inputs.platform == 'linux'
     uses: ./.github/workflows/build-linux.yml
     with:
       verify: ${{ inputs.verify }}
+  vps:
+    needs: checks
+    if: inputs.platform == 'all' || inputs.platform == 'vps' || inputs.platform == 'installers'
+    uses: ./.github/workflows/build-vps.yml
+    permissions:
+      contents: write
+    with:
+      publish: ${{ inputs.publish }}
   publish:
-    needs: [android, apple, openwrt, windows, linux]
+    needs: [android, apple, openwrt, windows, linux, vps]
     if: inputs.publish && inputs.platform == 'all' && inputs.verify && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - name: Identify source version and date
         run: python scripts/build_version.py --github
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8.0.2
         with:
-          pattern: '*-${{ env.PASSGO_ARTIFACT }}'
+          pattern: '@(android-*|apple-*|linux-*|windows-*|openwrt-*)-${{ env.PASSGO_ARTIFACT }}'
           path: .local/release-bundles
       - run: python scripts/package_release.py .local/release-bundles dist/release
       - name: Create a dated draft preview

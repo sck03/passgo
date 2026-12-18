@@ -101,9 +101,8 @@ if [ ! -s "$directory/SHA256SUMS" ]; then
 else
     verify_package "$directory" "$arch"
 fi
-set -- "$directory"/passgo-*"-$arch.apk"
-[ "$#" = 1 ] && [ -f "$1" ] || { echo 'Exactly one matching APK is required.' >&2; exit 1; }
-package=$1
+package="$directory/$verify_selected"
+[ -f "$package" ] || { echo 'The verified package is missing.' >&2; exit 1; }
 # These are the package's private configuration files, not network objects.
 mkdir "$work/backup"
 for path in /etc/config/passgo /etc/passgo/client.toml /etc/passgo/environment; do

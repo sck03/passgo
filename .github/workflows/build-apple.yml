@@ -1,6 +1,5 @@
 name: Build Apple
 on:
-  workflow_dispatch:
   workflow_call:
 permissions:
   contents: read
@@ -9,7 +8,7 @@ jobs:
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - name: Identify source version and date
@@ -20,7 +19,7 @@ jobs:
         run: bash scripts/test_apple_ui_shell.sh
       - run: bash scripts/test_apple_lifecycle.sh
       - run: bash scripts/build-apple.sh
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: apple-unsigned-archives-and-xcframework-${{ env.PASSGO_ARTIFACT }}
           path: dist/apple

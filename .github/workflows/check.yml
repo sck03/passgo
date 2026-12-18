@@ -2,12 +2,14 @@ name: Rust checks
 on:
   push:
   pull_request:
-  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
 jobs:
   apple-lifecycle:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
       - run: bash scripts/test_apple_lifecycle.sh
   check:
     strategy:
@@ -21,7 +23,7 @@ jobs:
       TEMP: ${{ github.workspace }}/.local/tmp
       TMP: ${{ github.workspace }}/.local/tmp
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
       - name: Create project-local test directory
@@ -40,6 +42,7 @@ jobs:
       - run: python -B scripts/test_openwrt_startup.py
       - run: python -B scripts/test_openwrt_confirmation.py
       - run: python -B scripts/test_openwrt_rpc.py
+      - run: python -B scripts/test_openwrt_download.py
       - run: python -B scripts/test_network_acceptance.py
       - name: Prepare disposable Linux network tests
         if: runner.os == 'Linux'
