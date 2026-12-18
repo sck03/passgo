@@ -2,6 +2,7 @@
 mod files;
 mod manager;
 mod service;
+mod settings;
 #[cfg(test)]
 mod tests;
 
@@ -10,7 +11,7 @@ use clap::{Subcommand, ValueEnum};
 use manager::Manager;
 use std::{
     fs::OpenOptions,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, IsTerminal, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
@@ -35,12 +36,16 @@ pub enum Action {
     Check,
     Configure,
     Edit,
+    /// Interactive common settings; keeps credentials and uses the owned draft transaction.
+    Settings,
     Save,
     DiscardDraft,
     Start,
     Stop,
     Rules,
     Update,
+    /// Stop and remove owned service entries; retain private configuration and data.
+    Uninstall,
     Backup {
         path: PathBuf,
     },
@@ -129,12 +134,12 @@ async fn configure(manager: &Manager) -> Result<()> {
     }
     let dual = prompt("同时监听 IPv6？[y/N]: ")?.eq_ignore_ascii_case("y");
     println!("1 导入已有证书  2 生成自签证书（客户端必须导入公开 CA，不能关闭 TLS 校验）");
-    let cert = match prompt("证书方式 [1]: ")?.as_str() {
-        "" | "1" => Some((
+    let cert = match prompt("证书方式 [2]: ")?.as_str() {
+        "1" => Some((
             PathBuf::from(prompt("证书 PEM 完整路径: ")?),
             PathBuf::from(prompt("私钥 PEM 完整路径: ")?),
         )),
-        "2" => None,
+        "" | "2" => None,
         _ => return Err("请选择 1 或 2".into()),
     };
     println!("将创建独立设备身份并按需下载规则库；CN 和未知公网出口保持拒绝。");
@@ -171,7 +176,16 @@ async fn configure(manager: &Manager) -> Result<()> {
     if !manager.data.join("rules").exists() {
         manager.update_rules().await?;
     }
-    manager.save()
+    manager.save()?;
+    offer_restart(manager)
+}
+fn offer_restart(manager: &Manager) -> Result<()> {
+    if io::stdin().is_terminal()
+        && prompt("现在启动/重启并设开机启动？[y/N]: ")?.eq_ignore_ascii_case("y")
+    {
+        manager.start(true)?;
+    }
+    Ok(())
 }
 fn edit(manager: &Manager) -> Result<()> {
     let draft = manager.config.join("draft");
@@ -227,12 +241,22 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
         }
         Action::Configure => configure(manager).await,
         Action::Edit => edit(manager),
+        Action::Settings => settings::run(manager),
         Action::Save => manager.save(),
         Action::DiscardDraft => manager.discard(),
         Action::Start => manager.start(true),
         Action::Stop => manager.stop(),
         Action::Rules => manager.update_rules().await,
         Action::Update => update(manager),
+        Action::Uninstall => {
+            if confirm(
+                "UNINSTALL",
+                "停止并移除 PassGo 服务入口；私有配置、密钥和规则保留。",
+            )? {
+                manager.uninstall()?;
+            }
+            Ok(())
+        }
         Action::Backup { path } => manager.backup(&path),
         Action::Restore { path } => manager.restore(&path),
         Action::Rollback { kind } => manager.rollback(matches!(kind, Rollback::Program)),
@@ -245,7 +269,7 @@ async fn menu(manager: &Manager) -> Result<()> {
             println!("状态读取失败: {error}");
         }
         println!(
-            "\n1 首次配置向导    2 编辑/继续草稿    3 只读配置检查\n4 启动/重启并设开机启动    5 停止并关闭开机启动    6 只读状态核对\n7 查看日志    8 升级程序    9 更新规则库\n10 备份配置    11 恢复备份    12 客户端连接资料路径\n13 回退上一配置    14 回退上一程序    15 丢弃草稿    16 卸载服务    0 退出"
+            "\n── 安装与配置 ──\n1 首次配置向导    2 常用参数向导    3 只读配置检查\n4 启动/重启并设开机启动    5 停止并关闭开机启动    6 只读状态核对\n── 更新与维护 ──\n7 查看日志    8 升级程序    9 更新规则库    17 高级原文/继续草稿\n── 资料与恢复 ──\n10 备份配置    11 恢复备份    12 客户端连接资料路径\n13 回退上一配置    14 回退上一程序    15 丢弃草稿    16 卸载服务（保留配置）\n0 退出"
         );
         println!(
             "能力: 三协议共用一个 Rust 核心；H2 可靠载包不是原生 UDP；原生 UDP 有效载荷至多 1000 B，实际协商可更小。"
@@ -253,7 +277,7 @@ async fn menu(manager: &Manager) -> Result<()> {
         let step = async {
             let action = match prompt("选择: ")?.as_str() {
                 "0" => return Ok(false),
-                "1" => Some(Action::Configure), "2" => Some(Action::Edit), "3" => Some(Action::Check),
+                "1" => Some(Action::Configure), "2" => Some(Action::Settings), "3" => Some(Action::Check),
                 "4" if confirm("YES", "重启会中断已有连接。")? => Some(Action::Start),
                 "5" if confirm("YES", "停止服务。")? => Some(Action::Stop),
                 "6" => Some(Action::Status),
@@ -267,7 +291,8 @@ async fn menu(manager: &Manager) -> Result<()> {
                 "13" if confirm("ROLLBACK", "回退配置文件后需要重启。")? => Some(Action::Rollback {kind: Rollback::Config}),
                 "14" if confirm("ROLLBACK", "回退程序文件后需要重启。")? => Some(Action::Rollback {kind: Rollback::Program}),
                 "15" if confirm("DISCARD", "永久丢弃当前草稿。")? => Some(Action::DiscardDraft),
-                "16" if confirm("UNINSTALL", "停止并移除服务入口；保留配置、密钥、规则及程序以便恢复。")? => {manager.uninstall()?; return Ok(false);},
+                "16" => { execute(manager, Action::Uninstall).await?; if !manager.shortcut.exists() {return Ok(false);} None },
+                "17" => Some(Action::Edit),
                 _ => { println!("已取消或选项无效"); None },
             };
             if let Some(action) = action { execute(manager, action).await?; }

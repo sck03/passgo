@@ -40,7 +40,7 @@ jobs:
       - run: cargo test --locked --workspace
         env:
           TMPDIR: ${{ github.workspace }}/.local/tmp
-      - run: bash -n scripts/install-vps.sh scripts/vps/launcher.sh scripts/vps/server.sh
+      - run: bash -n pg.sh scripts/install-vps.sh scripts/vps/launcher.sh scripts/vps/server.sh
       - run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build static VPS binary
         shell: bash

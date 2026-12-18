@@ -308,7 +308,11 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                 value,
                 boolean: false,
                 input: if name == "port" { "number" } else { "text" }.into(),
-                hint: "由核心校验；修改影响新连接，凭据仍须单独保存".into(),
+                hint: if name == "bootstrap_resolver" {
+                    "只解析 VPS 节点域名，独立于代理 DNS 和 FakeIP；节点 IP 无需解析。可填独立本机或 LAN DNS，不能指向 PassGo 自己的 DNS/TUN。托管模式的域名节点须显式设置。"
+                } else {
+                    "由核心校验；修改影响新连接，凭据仍须单独保存"
+                }.into(),
             });
         }
     }

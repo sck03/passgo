@@ -357,6 +357,50 @@ fn private_backup_integrity_and_uninstall_preserve_credentials() {
             .any(|s| s.contains("userdel"))
     );
 }
+
+#[test]
+fn common_settings_keep_identity_and_active_profile_until_confirmed_commit() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let active = fixture.profile();
+    let old_file = files::read(&active.join("server.toml"), 1024 * 1024).unwrap();
+    let old_token = files::read(&active.join("device-token.hex"), 128).unwrap();
+    let draft = fixture.manager.draft(false).unwrap();
+    let mut config: passgo_core::config::ServerConfig =
+        toml::from_str(&String::from_utf8(old_file.clone()).unwrap()).unwrap();
+    let device_ids: Vec<_> = config
+        .devices
+        .iter()
+        .map(|d| (d.id.clone(), d.token_sha256.clone()))
+        .collect();
+    config.listen = super::settings::listeners(24443, 8443, true).unwrap();
+    config.upload_bytes_per_second = 2 * 1024 * 1024;
+    super::settings::write_candidate(&draft.join("server.toml"), &config).unwrap();
+    let candidate: passgo_core::config::ServerConfig =
+        toml::from_str(&files::text(&draft.join("server.toml"), 1024 * 1024).unwrap()).unwrap();
+    assert_eq!(
+        candidate
+            .devices
+            .iter()
+            .map(|d| (d.id.clone(), d.token_sha256.clone()))
+            .collect::<Vec<_>>(),
+        device_ids
+    );
+    assert_eq!(candidate.listen.len(), 4);
+    assert_eq!(fixture.manager.active().unwrap(), Some(active.clone()));
+    assert_eq!(
+        files::read(&active.join("server.toml"), 1024 * 1024).unwrap(),
+        old_file
+    );
+    assert_eq!(
+        files::read(&draft.join("device-token.hex"), 128).unwrap(),
+        old_token
+    );
+    // A failed validation cannot publish even this candidate or destroy its draft.
+    assert!(fixture.manager.save().is_err());
+    assert_eq!(fixture.manager.active().unwrap(), Some(active));
+    assert!(draft.exists());
+}
 #[test]
 fn actual_process_and_tcp_udp_listener_identity() {
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();

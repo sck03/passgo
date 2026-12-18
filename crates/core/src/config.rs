@@ -327,10 +327,15 @@ impl ClientConfig {
             if let Some(peer) = n.bootstrap_resolver {
                 let ip = peer.ip().to_canonical();
                 let synthetic = crate::dns::FakeIp::synthetic(ip);
+                let recursive = n.host.parse::<std::net::IpAddr>().is_err()
+                    && self.dns.as_ref().is_some_and(|dns| {
+                        dns.listen.port() == peer.port() && dns.listen.ip().to_canonical() == ip
+                    });
                 if peer.port() == 0
                     || ip.is_unspecified()
                     || ip.is_multicast()
                     || synthetic
+                    || recursive
                     || self.tun.as_ref().is_some_and(|tun| match ip {
                         std::net::IpAddr::V4(ip) => tun.ipv4.contains(&ip),
                         std::net::IpAddr::V6(ip) => tun.ipv6.is_some_and(|net| net.contains(&ip)),
@@ -338,7 +343,7 @@ impl ClientConfig {
                 {
                     return Err(Error::ConfigField {
                         key: format!("nodes.{i}.bootstrap_resolver"),
-                        reason: "引导解析器必须是隧道和 FakeIP 范围外的有效数值 IP:端口",
+                        reason: "引导 DNS 须为隧道/FakeIP 范围外的数值 IP:端口，不能指向 PassGo 自己的 DNS 监听",
                     });
                 }
             }
