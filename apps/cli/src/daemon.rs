@@ -220,8 +220,41 @@ async fn run_client(
     while tasks.join_next().await.is_some() {}
     result
 }
+pub(crate) const SERVER_STARTUP_HINTS: [&str; 7] = [
+    "核心启动失败：配置的 TCP/UDP 监听端口已被占用。选择 2 修改端口，或核对并处理占用该端口的服务，再选择 4 启动。客户端端口需与服务端一致。",
+    "核心启动失败：文件或监听权限不足。选择 7 查看日志，核对服务账户的配置、证书和规则库读取权限；低端口还需要绑定权限。",
+    "核心启动失败：配置的监听 IP 不属于本机或当前不可用。选择 2 修改监听设置，再选择 4 启动。",
+    "核心启动失败：所需文件不存在。选择 3 检查配置，核对配置、证书、私钥及规则库文件，再选择 4 启动。",
+    "核心启动失败：配置内容不符合要求。选择 3 检查具体字段，选择 2 或 17 修改并保存，再选择 4 启动。",
+    "核心启动失败：规则库加载失败。选择 7 查看日志，选择 9 更新规则库，再选择 4 启动。",
+    "核心启动失败：证书或私钥校验失败。选择 19 检查并更换证书，保存后选择 4 启动。",
+];
+fn server_startup_error(error: passgo_core::Error) -> Box<dyn std::error::Error + Send + Sync> {
+    let hint = match &error {
+        passgo_core::Error::Io(io)
+        | passgo_core::Error::Transport(passgo_transport::Error::Io(io)) => match io.kind() {
+            std::io::ErrorKind::AddrInUse => Some(0),
+            std::io::ErrorKind::PermissionDenied => Some(1),
+            std::io::ErrorKind::AddrNotAvailable => Some(2),
+            std::io::ErrorKind::NotFound => Some(3),
+            _ => None,
+        },
+        passgo_core::Error::Config(_) | passgo_core::Error::ConfigField { .. } => Some(4),
+        passgo_core::Error::Rules(_) => Some(5),
+        passgo_core::Error::Transport(passgo_transport::Error::Tls) => Some(6),
+        _ => None,
+    };
+    if let Some(hint) = hint {
+        SERVER_STARTUP_HINTS[hint].into()
+    } else {
+        error.into()
+    }
+}
+async fn start_server(config: ServerConfig) -> Result<passgo_core::server::RunningServer> {
+    Server::start(config).await.map_err(server_startup_error)
+}
 pub async fn server(path: PathBuf, reload: bool) -> Result<()> {
-    let server = Server::start(ServerConfig::load(&path)?).await?;
+    let server = start_server(ServerConfig::load(&path).map_err(server_startup_error)?).await?;
     for address in &server.addresses {
         println!("TLS H2/TCP + H3/UDP {address}");
     }
@@ -247,4 +280,62 @@ async fn shutdown_signal() {
         }
     }
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    struct Directory(PathBuf);
+    impl Drop for Directory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    #[tokio::test]
+    async fn occupied_tcp_or_udp_reports_the_conflict_and_releases_partial_bindings() {
+        let root = std::env::temp_dir().join(format!(
+            "passgo-listen-test-{}",
+            hex::encode(rand::random::<[u8; 16]>())
+        ));
+        let directory = Directory(root);
+        crate::tools::certificate(&directory.0, vec!["localhost".into()]).expect("certificate");
+        for tcp in [true, false] {
+            let tcp_owner =
+                tcp.then(|| std::net::TcpListener::bind("127.0.0.1:0").expect("TCP owner"));
+            let udp_owner =
+                (!tcp).then(|| std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP owner"));
+            let address = tcp_owner
+                .as_ref()
+                .map(|s| s.local_addr().expect("TCP address"))
+                .or_else(|| {
+                    udp_owner
+                        .as_ref()
+                        .map(|s| s.local_addr().expect("UDP address"))
+                })
+                .expect("one listener owner");
+            let config = ServerConfig {
+                listen: vec![address],
+                certificate: directory.0.join("server.pem"),
+                private_key: directory.0.join("server-key.pem"),
+                devices: Vec::new(),
+                egress: Default::default(),
+                protocols: passgo_protocol::Protocol::ALL.to_vec(),
+                path: "/passgo".into(),
+                upload_bytes_per_second: 1024 * 1024,
+            };
+            let error = start_server(config)
+                .await
+                .err()
+                .expect("occupied port must fail");
+            assert_eq!(error.to_string(), SERVER_STARTUP_HINTS[0]);
+            if tcp {
+                assert!(std::net::UdpSocket::bind(address).is_ok());
+            } else {
+                assert!(std::net::TcpListener::bind(address).is_ok());
+            }
+            drop((tcp_owner, udp_owner));
+            assert!(std::net::TcpListener::bind(address).is_ok());
+            assert!(std::net::UdpSocket::bind(address).is_ok());
+        }
+    }
 }

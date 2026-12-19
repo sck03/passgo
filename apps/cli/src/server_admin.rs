@@ -97,26 +97,38 @@ fn status(manager: &Manager) -> Result<()> {
     println!("版本: {}", crate::BUILD_LABEL);
     println!("系统: Linux · 架构: {}", std::env::consts::ARCH);
     println!(
-        "程序: {}",
-        files::pointer(&manager.base.join("current"))?.unwrap_or_else(|| "尚未安装".into())
+        "程序文件: {}",
+        if manager.binary()?.is_file() {
+            "已安装"
+        } else {
+            "尚未安装"
+        }
     );
     let state = service::info()?;
     service::ownership(&manager.unit, manager.installed()?, &state)?;
-    println!(
-        "系统服务: {} / {}",
-        state
-            .get("ActiveState")
-            .map(String::as_str)
-            .unwrap_or("unknown"),
-        state
-            .get("SubState")
-            .map(String::as_str)
-            .unwrap_or("unknown")
-    );
+    println!("系统服务: {}", service::description(&state));
     if manager.active()?.is_none() {
         println!("配置阶段: 尚未创建");
     } else if state.get("ActiveState").is_none_or(|s| s != "active") {
-        println!("配置阶段: 文件已保存；核心未运行");
+        if service::startup_failed(&state) {
+            println!("配置阶段: 文件已保存；核心启动失败。");
+            match service::failure_hint(&manager.platform, &state) {
+                Ok(Some(hint)) => println!("启动原因: {hint}"),
+                Ok(None) => println!("启动原因: 尚无核心错误记录；选择 7 查看系统服务日志。"),
+                Err(_) => println!("启动原因: 日志读取失败；选择 7 手动查看，不要重复盲目启动。"),
+            }
+        } else {
+            match state.get("ActiveState").map(String::as_str) {
+                Some("inactive") => println!("配置阶段: 文件已保存；核心未运行。选择 4 启动。"),
+                Some("activating") => {
+                    println!("配置阶段: 文件已保存；正在启动。稍后选择 6 刷新状态。")
+                }
+                Some("deactivating") => {
+                    println!("配置阶段: 文件已保存；正在停止。稍后选择 6 刷新状态。")
+                }
+                _ => println!("配置阶段: 文件已保存；核心状态未知。选择 6 重新读取或 7 查看日志。"),
+            }
+        }
     } else {
         match manager.ready() {
             Ok(true) => println!("配置阶段: 核心已加载当前文件；本机 TCP/UDP 监听已确认"),
@@ -127,7 +139,7 @@ fn status(manager: &Manager) -> Result<()> {
     println!("公网可达性、云安全组和 WAN PMTU 仍需实际验证。");
     if manager.config.join("draft").exists() {
         println!(
-            "有未提交草稿；使用 17 继续编辑、3 检查或 18 更新规则后提交。草稿尚未成为已保存配置。"
+            "有尚未保存的修改；选择 17 继续编辑、3 检查、18 检查并保存，或 15 放弃。运行中的配置不会自动改变。"
         );
     }
     connection::summary(manager)?;
@@ -135,7 +147,7 @@ fn status(manager: &Manager) -> Result<()> {
 }
 async fn configure(manager: &Manager) -> Result<()> {
     if manager.active()?.is_some() {
-        return Err("配置已存在；请使用草稿编辑以保留身份".into());
+        return Err("配置已存在；请选择 2 修改参数或 17 编辑配置，保留原设备身份".into());
     }
     let host = prompt("客户端用于证书校验的域名或 IP: ")?;
     if host.is_empty()
@@ -290,7 +302,7 @@ fn acme_settings(domain: &str) -> Result<acme::Settings> {
 }
 async fn certificate(manager: &Manager) -> Result<()> {
     if manager.config.join("draft").exists() {
-        return Err("已有草稿，请先处理以避免覆盖".into());
+        return Err("已有未保存的配置副本，请先处理以避免覆盖".into());
     }
     let profile = manager.active()?.ok_or("先完成首次配置")?;
     let host = prompt("客户端连接域名或 IP: ")?;
@@ -336,7 +348,7 @@ async fn certificate(manager: &Manager) -> Result<()> {
     if manager.active()?.as_ref() != Some(&profile)
         || before != files::pointer(&manager.config.join("current"))?
     {
-        return Err("配置冲突；草稿保留".into());
+        return Err("配置冲突；未保存的配置副本保留".into());
     }
     files::atomic(&draft.join("server.pem"), certificate.as_bytes(), 0o600)?;
     files::atomic(&draft.join("server-key.pem"), key.as_bytes(), 0o600)?;
@@ -433,7 +445,7 @@ async fn renew_certificate(manager: &Manager) -> Result<()> {
         return Ok(());
     }
     if manager.config.join("draft").exists() {
-        return Err("已有草稿，续期保留当前证书，待下次检查".into());
+        return Err("已有未保存的配置副本，续期保留当前证书，待下次检查".into());
     }
     let running = manager.ready()?;
     let (certificate, key) = acme::issue(manager, &settings.server_name, acme).await?;
@@ -472,12 +484,13 @@ fn edit(manager: &Manager) -> Result<()> {
         .arg(draft.join("server.toml"))
         .status()?;
     if !result.success() {
-        return Err("编辑器失败；草稿已保留".into());
+        return Err("编辑器失败；未保存的配置副本已保留".into());
     }
     println!(
-        "配置影响: 监听/端口、证书、设备授权、出口规则均需要重启。证书与私钥放到草稿的 server.pem/server-key.pem。"
+        "正在编辑尚未保存的配置副本。监听/端口、证书、设备授权、出口规则均需要重启才生效。证书与私钥放到该副本目录的 server.pem/server-key.pem。"
     );
-    if confirm("SAVE", "校验并保存；其他输入保留草稿。")? {
+    if confirm("SAVE", "检查并保存；其他输入保留本次修改，稍后可继续编辑。")?
+    {
         manager.save()?;
     }
     Ok(())
@@ -556,7 +569,7 @@ async fn menu(manager: &Manager) -> Result<()> {
             "\n============================================================\n  PassGo · Anchor / Quota / Folio · 快捷命令 pg\n============================================================"
         );
         println!(
-            "  1. 首次配置：自动证书与设备身份\n  2. 修改常用参数\n  3. 只读配置检查\n------------------------------------------------------------\n  4. 启动 / 重启并设开机启动\n  5. 停止并关闭开机启动\n  6. 刷新运行状态\n  7. 查看日志\n------------------------------------------------------------\n  8. 升级程序\n  9. 更新规则库\n 12. 查看 / 复制客户端配置与连接资料\n 19. 管理证书与 ACME 自动续期\n------------------------------------------------------------\n 10. 备份配置\n 11. 恢复备份\n 13. 回退上一配置\n 14. 回退上一程序\n 15. 丢弃草稿\n 16. 卸载服务（保留配置）\n 17. 高级原文 / 继续草稿\n 18. 更新规则并提交保留的草稿\n  0. 退出\n============================================================"
+            "  1. 首次配置：自动证书与设备身份\n  2. 修改常用参数\n  3. 检查配置（不保存）\n------------------------------------------------------------\n  4. 启动 / 重启并设开机启动\n  5. 停止并关闭开机启动\n  6. 刷新运行状态\n  7. 查看日志与启动失败原因\n------------------------------------------------------------\n  8. 升级程序\n  9. 更新规则库\n 12. 查看 / 复制客户端配置与连接资料\n 19. 管理证书与 ACME 自动续期\n------------------------------------------------------------\n 10. 备份配置\n 11. 恢复备份\n 13. 恢复上一次保存的配置\n 14. 恢复上一个程序版本\n 15. 放弃尚未保存的修改\n 16. 卸载服务（保留配置）\n 17. 手动编辑配置文件 / 继续上次修改\n 18. 更新规则库，检查并保存上次修改\n  0. 退出\n============================================================"
         );
         if let Err(error) = status(manager) {
             println!("状态读取失败: {error}");
@@ -575,15 +588,15 @@ async fn menu(manager: &Manager) -> Result<()> {
                 "8" if confirm("YES", "升级会重启正在运行的服务。")? => Some(Action::Update),
                 "9" => Some(Action::Rules),
                 "10" => { println!("备份包含设备令牌及 TLS 私钥，请选择私有目录。"); Some(Action::Backup { path: prompt("新备份目录绝对路径: ")?.into() }) },
-                "11" => { println!("恢复需要已安装程序和有效规则库；缺少依赖会保留草稿。备份会覆盖当前配置文件选择，随后需要重启。");
+                "11" => { println!("恢复需要已安装程序和有效规则库；缺少依赖会保留未保存的配置副本。备份会覆盖当前配置文件选择，随后需要重启。");
                     let path = prompt("备份目录路径: ")?.into(); if confirm("RESTORE", "恢复配置。")? {Some(Action::Restore {path})} else {None} },
                 "12" => Some(Action::ConnectionInfo {show_token: true}),
                 "13" if confirm("ROLLBACK", "回退配置文件后需要重启。")? => Some(Action::Rollback {kind: Rollback::Config}),
                 "14" if confirm("ROLLBACK", "回退程序文件后需要重启。")? => Some(Action::Rollback {kind: Rollback::Program}),
-                "15" if confirm("DISCARD", "永久丢弃当前草稿。")? => Some(Action::DiscardDraft),
+                "15" if confirm("DISCARD", "放弃尚未保存的修改，已保存配置保持不变。")? => Some(Action::DiscardDraft),
                 "16" => { execute(manager, Action::Uninstall).await?; if !manager.shortcut.exists() {return Ok(false);} None },
                 "17" => Some(Action::Edit),
-                "18" if confirm("SAVE", "更新规则库，检查并提交保留的草稿。")? => { manager.update_rules().await?; manager.save()?; certificate_timer(manager)?; connection::summary(manager)?; offer_restart(manager)?; None },
+                "18" if confirm("SAVE", "更新规则库，检查并保存上次修改；重启后才生效。")? => { manager.update_rules().await?; manager.save()?; certificate_timer(manager)?; connection::summary(manager)?; offer_restart(manager)?; None },
                 "19" => Some(Action::Certificate),
                 _ => { println!("已取消或选项无效"); None },
             };
@@ -600,7 +613,7 @@ async fn menu(manager: &Manager) -> Result<()> {
                 {
                     return Ok(());
                 }
-                println!("操作未确认成功: {error}；未提交草稿保留。");
+                println!("操作未确认成功: {error}；尚未保存的修改保留，可选择 17 继续编辑。");
             }
         }
     }

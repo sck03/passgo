@@ -75,9 +75,8 @@ pub(super) fn summary(manager: &Manager) -> Result<()> {
         );
     }
     println!(
-        "共享上行: {} KiB/秒 · 配置目录: {}",
-        config.upload_bytes_per_second / 1024,
-        profile.display()
+        "共享上行: {} KiB/秒 · 配置文件已保存（选择 17 手动编辑）",
+        config.upload_bytes_per_second / 1024
     );
     Ok(())
 }

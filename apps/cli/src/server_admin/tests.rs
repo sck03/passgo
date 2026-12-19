@@ -1,6 +1,38 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 #[test]
+fn startup_hint_uses_the_current_attempt_and_the_last_core_error() {
+    let platform = service::Platform {
+        runner: Box::new(|command, _| {
+            let args: Vec<_> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(args.contains(&format!("_SYSTEMD_INVOCATION_ID={}", "a".repeat(32))));
+            Ok(Output {
+                status: ExitStatus::from_raw(0),
+                stdout: format!(
+                    "passgo: {}\npassgo: {}\n",
+                    crate::daemon::SERVER_STARTUP_HINTS[0],
+                    crate::daemon::SERVER_STARTUP_HINTS[1]
+                )
+                .into_bytes(),
+                stderr: Vec::new(),
+            })
+        }),
+    };
+    assert!(
+        service::failure_hint(&platform, &BTreeMap::new())
+            .unwrap()
+            .is_none()
+    );
+    let state = BTreeMap::from([("InvocationID".into(), "a".repeat(32))]);
+    assert_eq!(
+        service::failure_hint(&platform, &state).unwrap().as_deref(),
+        Some(crate::daemon::SERVER_STARTUP_HINTS[1])
+    );
+}
+#[test]
 #[ignore = "explicit VPS terminal and official rule-download acceptance"]
 fn isolated_terminal_wizard_and_menu() {
     let fixture = Fixture::new();

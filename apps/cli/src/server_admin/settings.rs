@@ -63,7 +63,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
         let first_port = config
             .listen
             .first()
-            .ok_or("草稿缺少监听；请用高级编辑修复或丢弃草稿")?
+            .ok_or("未保存的配置副本缺少监听；请用高级编辑修复或丢弃未保存的配置副本")?
             .port();
         println!(
             "当前监听：{:?}；共享上行 {} 字节/秒；路径 {}",
@@ -112,7 +112,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                 let key = PathBuf::from(prompt("私钥 PEM 完整路径: ")?);
                 let certificate = files::read(&certificate, 16384)?;
                 let key = files::read(&key, 16384)?;
-                if !confirm("YES", "把证书和私钥写入私有草稿。")? {
+                if !confirm("YES", "把证书和私钥写入私有未保存的配置副本。")? {
                     continue;
                 }
                 files::atomic(&draft.join("server.pem"), &certificate, 0o600)?;
@@ -133,7 +133,8 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
             "候选监听：{:?}；共享上行 {} 字节/秒；路径 {}。节点端口/路径/证书变化须同步客户端。",
             config.listen, config.upload_bytes_per_second, config.path
         );
-        if confirm("SAVE", "检查并保存候选；其他输入保留草稿。")? {
+        if confirm("SAVE", "检查并保存候选；其他输入保留未保存的配置副本。")?
+        {
             manager.save()?;
             super::certificate_timer(manager)?;
             offer_restart(manager)?;

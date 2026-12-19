@@ -290,10 +290,7 @@ impl Manager {
             files::atomic(&self.base.join("previous"), old.as_bytes(), 0o644)?;
         }
         self.prune(&self.base, "releases")?;
-        println!(
-            "程序安装已确认：{}；输入 sudo pg 打开菜单。",
-            &revision[..12]
-        );
+        println!("程序安装已确认；输入 sudo pg 打开菜单查看版本。");
         Ok(())
     }
     pub async fn update_rules(&self) -> Result<()> {
@@ -317,7 +314,7 @@ impl Manager {
     pub fn draft(&self, empty: bool) -> Result<PathBuf> {
         let draft = self.config.join("draft");
         if draft.try_exists()? {
-            return Err("已有草稿，请继续编辑或明确丢弃".into());
+            return Err("已有未保存的配置副本，请继续编辑或明确丢弃".into());
         }
         if !empty && let Some(active) = self.active()? {
             files::copy(&active, &draft)?;
@@ -362,7 +359,7 @@ impl Manager {
         self.allowed_profile(&draft)?;
         let before = files::text(&self.config.join("draft-base"), 80)?;
         if before != files::pointer(&self.config.join("current"))?.unwrap_or_default() {
-            return Err("配置冲突；草稿保留".into());
+            return Err("配置冲突；未保存的配置副本保留".into());
         }
         let config: ServerConfig =
             toml::from_str(&files::text(&draft.join("server.toml"), 1024 * 1024)?)?;
@@ -370,7 +367,9 @@ impl Manager {
             || config.private_key != Path::new("server-key.pem")
             || config.egress.rule_cache.as_deref() != Some(self.data.join("rules").as_path())
         {
-            return Err("证书须在草稿目录中，规则库须使用受管路径；备份不能遗漏外部依赖".into());
+            return Err(
+                "证书须在未保存的配置副本目录中，规则库须使用受管路径；备份不能遗漏外部依赖".into(),
+            );
         }
         Self::check(&draft)?;
         super::connection::read(&draft)?;
@@ -381,7 +380,7 @@ impl Manager {
         self.profile_permissions(&destination)?;
         self.check_as_service(&self.binary()?, &destination)?;
         if before != files::pointer(&self.config.join("current"))?.unwrap_or_default() {
-            return Err("校验期间配置改变；草稿保留".into());
+            return Err("校验期间配置改变；未保存的配置副本保留".into());
         }
         if !before.is_empty() {
             files::atomic(&self.config.join("previous"), before.as_bytes(), 0o640)?;

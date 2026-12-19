@@ -39,7 +39,7 @@ impl Platform {
             Command::new("systemctl").args([
                 "show",
                 UNIT,
-                "--property=ActiveState,SubState,MainPID,FragmentPath,DropInPaths",
+                "--property=ActiveState,SubState,MainPID,FragmentPath,DropInPaths,Result,UnitFileState,InvocationID",
             ]),
             15,
         )?;
@@ -108,6 +108,59 @@ pub fn run(command: &mut Command, seconds: u64) -> Result<Output> {
 }
 pub fn info() -> Result<BTreeMap<String, String>> {
     Platform::default().info()
+}
+pub fn failure_hint(
+    platform: &Platform,
+    state: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    let Some(invocation) = state.get("InvocationID").filter(|id| {
+        id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0')
+    }) else {
+        return Ok(None);
+    };
+    let output = platform.run(
+        Command::new("journalctl")
+            .args(["--unit", UNIT, "--lines=40", "--no-pager", "--output=cat"])
+            .arg(format!("_SYSTEMD_INVOCATION_ID={invocation}")),
+        3,
+    )?;
+    if !output.status.success() {
+        return Err("启动日志读取失败".into());
+    }
+    let text = String::from_utf8(output.stdout)?;
+    let Some(message) = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("passgo: "))
+    else {
+        return Ok(None);
+    };
+    // Only show known, fixed startup explanations. Raw journal text stays in the explicit log view.
+    Ok(Some(
+        crate::daemon::SERVER_STARTUP_HINTS
+            .iter()
+            .find(|hint| **hint == message)
+            .copied()
+            .unwrap_or("启动原因尚未识别。选择 7 查看本机日志中的具体错误，再选择 3 检查配置。")
+            .to_string(),
+    ))
+}
+pub fn startup_failed(state: &BTreeMap<String, String>) -> bool {
+    state.get("SubState").is_some_and(|s| s == "auto-restart")
+        || state.get("ActiveState").is_some_and(|s| s == "failed")
+}
+pub fn description(state: &BTreeMap<String, String>) -> &'static str {
+    let active = state.get("ActiveState").map(String::as_str);
+    let sub = state.get("SubState").map(String::as_str);
+    match (active, sub) {
+        (_, Some("auto-restart")) => "启动失败，正在自动重试",
+        (Some("failed"), _) => "启动失败",
+        (Some("active"), _) => "运行中（是否加载当前配置见下方）",
+        (Some("activating"), _) => "正在启动",
+        (Some("deactivating"), _) => "正在停止",
+        (Some("inactive"), _) => "已停止",
+        _ => "状态未知，请重新读取",
+    }
 }
 pub fn ownership(unit: &Path, installed: bool, state: &BTreeMap<String, String>) -> Result<()> {
     let fragment = state
