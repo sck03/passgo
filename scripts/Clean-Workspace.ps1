@@ -49,6 +49,12 @@ $relativeTargets = @(
     'apps/android/app/build', 'apps/android/build', 'apps/android/.gradle',
     'apps/android/app/src/main/jniLibs', 'apps/apple/build'
 )
+function PackageGroup([string]$name) {
+    if ($name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|vps-(x86_64|aarch64)|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))(?:-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8})?$') {
+        return $Matches[1]
+    }
+    return $null
+}
 if ($PruneOldArtifacts -or $PruneDownloadedArchives) {
     $verifiedPackages = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $head = (git -C $project rev-parse --short=12 HEAD).Trim()
@@ -73,7 +79,8 @@ if ($PruneOldArtifacts -or $PruneDownloadedArchives) {
             }
         }
         $packageName = ([IO.Path]::GetRelativePath($currentArtifacts, $manifest.FullName) -split '[/\\]')[0]
-        [void]$verifiedPackages.Add($packageName)
+        $group = PackageGroup $packageName
+        if ($group) { [void]$verifiedPackages.Add($group) }
     }
 }
 if ($PruneOldArtifacts) {
@@ -89,7 +96,8 @@ if ($PruneOldArtifacts) {
             }
             # Only obsolete packages, never acceptance logs or failed-run evidence.
             foreach ($package in (Get-ChildItem -LiteralPath $directory.FullName -Directory -Force)) {
-                if ($package.Name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))$' -and $verifiedPackages.Contains($package.Name)) {
+                $group = PackageGroup $package.Name
+                if ($group -and $verifiedPackages.Contains($group)) {
                     $relativeTargets += [IO.Path]::GetRelativePath($project, $package.FullName)
                 }
             }

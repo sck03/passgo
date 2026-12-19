@@ -29,15 +29,17 @@ function Archive([string]$path, [string]$name, [string]$text) {
     } finally { $zip.Dispose(); $stream.Dispose() }
 }
 
-$package = "dist/ci/$head/windows-x86_64"
+$package = "dist/ci/$head/windows-x86_64-v0.2.0-r83-2026-12-19-12345678"
 $current = Join-Path $fixture "$package/passgo.exe"
 $archive = Join-Path $fixture "$package/artifact.zip"
 $old = 'dist/ci/000000000000/windows-x86_64'
+$oldDated = 'dist/ci/000000000000/windows-x86_64-v0.2.0-r81-2026-12-18-12345678'
 $evidence = 'dist/ci/000000000000/linux-release-acceptance/failure.log'
 Put "$package/passgo.exe" 'current'
 $hash = (Get-FileHash -LiteralPath $current -Algorithm SHA256).Hash.ToLowerInvariant()
 Put "$package/SHA256SUMS" "$hash  passgo.exe`n"
 Put "$old/passgo.exe" 'old'
+Put "$oldDated/passgo.exe" 'old dated package'
 Put 'dist/ci/000000000000/linux-x86_64/passgo' 'last working Linux build'
 Put 'dist/ci/000000000000/linux-release-acceptance/target/release/passgo' 'historical binary'
 Put 'target/x86_64-unknown-linux-gnu/release/passgo' 'obsolete local Linux build'
@@ -54,6 +56,7 @@ Require (Test-Path -LiteralPath (Join-Path $fixture $old)) 'Preview removed an o
 & $cleaner -Apply -KeepTools -PruneOldArtifacts -PruneDownloadedArchives | Out-Null
 Require (!(Test-Path -LiteralPath $archive)) 'Identical archive was not removed.'
 Require (!(Test-Path -LiteralPath (Join-Path $fixture $old))) 'Old package was not removed.'
+Require (!(Test-Path -LiteralPath (Join-Path $fixture $oldDated))) 'Old dated package was not removed after current package validation.'
 Require (!(Test-Path -LiteralPath (Join-Path $fixture 'vendor/netstack-smoltcp-0.2.5/target/debug/deps/cache'))) 'Vendored compilation cache was not removed.'
 Require (!(Test-Path -LiteralPath (Join-Path $fixture 'target/x86_64-unknown-linux-musl/debug/deps/fixture-cache'))) 'Cross test cache was not removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture 'vendor/netstack-smoltcp-0.2.5/src/lib.rs')) 'Vendored source was removed.'

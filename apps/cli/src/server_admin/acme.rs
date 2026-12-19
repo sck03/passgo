@@ -145,7 +145,16 @@ fn challenge_file(root: &Path, token: &str, value: &str) -> Result<ChallengeFile
     if folder.ancestors().any(Path::is_symlink) {
         return Err("challenge symlink refused".into());
     }
-    std::fs::create_dir_all(&folder)?;
+    for directory in [root.join(".well-known"), folder.clone()] {
+        match std::fs::create_dir(&directory) {
+            Ok(()) => files::mode(&directory, 0o755)?,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::AlreadyExists
+                    && directory.is_dir()
+                    && !directory.is_symlink() => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
     let path = folder.join(token);
     let mut file = std::fs::OpenOptions::new()
         .write(true)
@@ -371,10 +380,33 @@ mod tests {
     }
     #[test]
     fn webroot_preserves_foreign_files_and_cleans_only_its_challenge() {
+        const CHILD: &str = "PASSGO_WEBROOT_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("/bin/sh")
+                .args(["-c", "umask 077; exec \"$1\" --exact server_admin::acme::tests::webroot_preserves_foreign_files_and_cleans_only_its_challenge --nocapture", "passgo-webroot-test"])
+                .arg(std::env::current_exe().expect("current test executable"))
+                .env(CHILD, "1").status().expect("umask child");
+            assert!(status.success());
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
         let root =
             std::env::temp_dir().join(format!("passgo-acme-{:032x}", rand::random::<u128>()));
         std::fs::create_dir(&root).expect("root");
         let owner = challenge_file(&root, "token", "proof").expect("challenge");
+        for directory in [
+            root.join(".well-known"),
+            root.join(".well-known/acme-challenge"),
+        ] {
+            assert_eq!(
+                std::fs::metadata(directory)
+                    .expect("public challenge directory")
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+        }
         assert!(challenge_file(&root, "token", "replacement").is_err());
         let path = owner.path.clone();
         drop(owner);
