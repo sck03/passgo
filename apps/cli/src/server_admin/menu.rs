@@ -12,6 +12,8 @@ async fn group(manager: &Manager, category: &str) -> Result<()> {
                     "\n配置向导与参数\n 1. 首次配置\n 2. 修改常用参数\n 3. 手动编辑 / 继续上次修改\n 4. 检查配置（不保存）\n 5. 检查并保存修改\n 6. 放弃尚未保存的修改\n 0. 返回首页",
                 "2" =>
                     "\n服务启停与状态\n 1. 启动 / 重启并设开机启动\n 2. 停止并关闭开机启动\n 3. 刷新详细状态\n 4. 查看日志与启动失败原因\n 0. 返回首页",
+                "4" =>
+                    "\n证书与自动续期\n 1. 申请 / 更换证书\n 2. 执行 ACME 续期检查\n 0. 返回首页",
                 "5" => "\n程序与规则更新\n 1. 升级程序\n 2. 更新规则库\n 0. 返回首页",
                 "6" =>
                     "\n备份、回退与卸载\n 1. 备份配置\n 2. 恢复备份\n 3. 恢复上一次保存的配置\n 4. 恢复上一个程序版本\n 5. 卸载服务（保留配置）\n 0. 返回首页",
@@ -48,6 +50,8 @@ async fn group(manager: &Manager, category: &str) -> Result<()> {
                 }
                 None
             }
+            ("4", "1") => Some(Action::Certificate),
+            ("4", "2") => Some(Action::RenewCertificate),
             ("5", "1") if confirm("YES", "升级会重启正在运行的服务。")? => {
                 Some(Action::Update)
             }
@@ -106,9 +110,8 @@ pub(super) async fn run(manager: &Manager) -> Result<()> {
             let choice = prompt("选择: ")?;
             match choice.as_str() {
                 "0" => return Ok(false),
-                "1" | "2" | "5" | "6" => group(manager, &choice).await?,
+                "1" | "2" | "4" | "5" | "6" => group(manager, &choice).await?,
                 "3" => super::subscription::run(manager, None).await?,
-                "4" => execute(manager, Action::Certificate).await?,
                 _ => println!("请选择 0-6"),
             }
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>(manager.shortcut.exists())

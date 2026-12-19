@@ -256,7 +256,7 @@ async fn configure(manager: &Manager) -> Result<()> {
     certificate_timer(manager)?;
     println!("\n配置已完成并保存。");
     connection::summary(manager)?;
-    println!("选择 12 查看可复制的客户端配置与设备令牌。");
+    println!("进入“订阅链接与客户端 → 查看连接资料”复制客户端配置与设备令牌。");
     offer_restart(manager)
 }
 fn acme_settings(domain: &str) -> Result<acme::Settings> {
