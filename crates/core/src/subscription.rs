@@ -90,7 +90,10 @@ pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig
         return Err(Error::Config("invalid subscription nodes"));
     }
     for node in &mut nodes {
-        if node.ca_file.is_some() || !current.nodes.iter().any(|n| n.token_env == node.token_env) {
+        if node.ca_file.is_some()
+            || node.ca_pem.is_some()
+            || !current.nodes.iter().any(|n| n.token_env == node.token_env)
+        {
             return Err(Error::Config(
                 "subscription cannot introduce trust files or credentials",
             ));
@@ -100,6 +103,11 @@ pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig
             .iter()
             .find(|n| n.name == node.name)
             .and_then(|n| n.ca_file.clone());
+        node.ca_pem = current
+            .nodes
+            .iter()
+            .find(|n| n.name == node.name)
+            .and_then(|n| n.ca_pem.clone());
     }
     if current.node_strategy == Strategy::Manual {
         let selected = &current.nodes[0].name;
@@ -170,6 +178,17 @@ token_env = "TOKEN"
             next.subscription.as_ref().expect("subscription").url,
             current.subscription.as_ref().expect("subscription").url
         );
+    }
+    #[test]
+    fn subscriptions_preserve_inline_trust_and_cannot_inject_a_new_certificate() {
+        let mut current = config();
+        let certificate =
+            rcgen::generate_simple_self_signed(vec!["example.com".into()]).expect("certificate");
+        current.nodes[0].ca_pem = Some(certificate.cert.pem());
+        let next = merge(&current, feed("primary").as_bytes()).expect("preserve trust");
+        assert_eq!(next.nodes[0].ca_pem, current.nodes[0].ca_pem);
+        let injected = toml::to_string(&current).expect("feed");
+        assert!(merge(&current, injected.as_bytes()).is_err());
     }
     #[test]
     fn invalid_feeds_cannot_remove_pins_rules_or_introduce_local_files() {

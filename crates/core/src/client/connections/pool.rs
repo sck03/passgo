@@ -19,7 +19,7 @@ impl Client {
         let ca = if let Some(path) = &node.ca_file {
             Some(passgo_transport::tls::load_ca_async(path).await?)
         } else {
-            None
+            node.ca_pem.as_ref().map(|pem| pem.as_bytes().to_vec())
         };
         let tls = passgo_transport::ClientTls::new(ca.as_deref(), carrier)?;
         let mut cache = self.tls_configs.lock().await;

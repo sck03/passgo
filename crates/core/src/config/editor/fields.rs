@@ -300,6 +300,11 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                     .map(|p| p.to_string_lossy().into_owned())
                     .unwrap_or_default(),
             ),
+            (
+                "ca_pem",
+                "内嵌公开证书（自签节点可免单独上传）",
+                node.and_then(|n| n.ca_pem.clone()).unwrap_or_default(),
+            ),
         ] {
             fields.push(Field {
                 key: format!("nodes.{index}.{name}"),
@@ -307,7 +312,7 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                 group: group.clone(),
                 value,
                 boolean: false,
-                input: if name == "port" { "number" } else { "text" }.into(),
+                input: if name == "port" { "number" } else if name == "ca_pem" { "lines" } else { "text" }.into(),
                 hint: if name == "bootstrap_resolver" {
                     "只解析 VPS 节点域名，独立于代理 DNS 和 FakeIP；节点 IP 无需解析。可填独立本机或 LAN DNS，不能指向 PassGo 自己的 DNS/TUN。托管模式的域名节点须显式设置。"
                 } else {
@@ -327,7 +332,7 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
             .iter()
             .map(|n| Node {
                 name: n.name.clone(),
-                private_ca: n.ca_file.is_some(),
+                private_ca: n.ca_file.is_some() || n.ca_pem.is_some(),
             })
             .collect(),
     })
@@ -599,6 +604,11 @@ pub(super) fn edit(
                 None
             } else {
                 Some(field("ca_file")?.into())
+            },
+            ca_pem: if field("ca_pem")?.is_empty() {
+                None
+            } else {
+                Some(field("ca_pem")?.into())
             },
         });
     }

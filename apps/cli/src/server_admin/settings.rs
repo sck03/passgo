@@ -117,6 +117,13 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                 }
                 files::atomic(&draft.join("server.pem"), &certificate, 0o600)?;
                 files::atomic(&draft.join("server-key.pem"), &key, 0o600)?;
+                if let Some(mut settings) = super::connection::read(&draft)? {
+                    settings.acme = None;
+                    settings.private_ca =
+                        prompt("该证书是自签/私有 CA？[y/N]: ")?.eq_ignore_ascii_case("y");
+                    settings.issued_at = super::acme::now()?;
+                    super::connection::write(&draft, &settings)?;
+                }
             }
             _ => unreachable!(),
         }
@@ -128,6 +135,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
         );
         if confirm("SAVE", "检查并保存候选；其他输入保留草稿。")? {
             manager.save()?;
+            super::certificate_timer(manager)?;
             offer_restart(manager)?;
         }
     }

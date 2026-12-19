@@ -1,0 +1,127 @@
+//! Explicit connection exports; routine status never prints device secrets.
+use super::{Manager, Result, acme, files};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Settings {
+    pub host: String,
+    pub server_name: String,
+    pub private_ca: bool,
+    pub issued_at: u64,
+    pub acme: Option<acme::Settings>,
+}
+
+pub(super) fn read(profile: &Path) -> Result<Option<Settings>> {
+    let path = profile.join("connection.toml");
+    if !path.try_exists()? {
+        return Ok(None);
+    }
+    let settings: Settings = toml::from_str(&files::text(&path, 8192)?)?;
+    passgo_protocol::Target::new(settings.host.clone(), 1)?;
+    if settings.server_name.is_empty() || settings.server_name.len() > 253 {
+        return Err("无效 TLS 名称".into());
+    }
+    Ok(Some(settings))
+}
+
+pub(super) fn write(profile: &Path, settings: &Settings) -> Result<()> {
+    files::atomic(
+        &profile.join("connection.toml"),
+        toml::to_string(settings)?.as_bytes(),
+        0o600,
+    )
+}
+
+pub(super) fn summary(manager: &Manager) -> Result<()> {
+    let Some(profile) = manager.active()? else {
+        return Ok(());
+    };
+    let config = passgo_core::config::ServerConfig::load(&profile.join("server.toml"))?;
+    println!(
+        "监听: {}",
+        config
+            .listen
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    println!(
+        "协议: {} · 路径: {}",
+        config
+            .protocols
+            .iter()
+            .map(|p| format!("{p:?}"))
+            .collect::<Vec<_>>()
+            .join(" / "),
+        config.path
+    );
+    if let Some(settings) = read(&profile)? {
+        println!(
+            "连接地址: {} · TLS 名称: {}",
+            settings.host, settings.server_name
+        );
+        println!(
+            "证书: {}",
+            if settings.private_ca {
+                "自签；客户端配置内嵌公开证书"
+            } else if settings.acme.is_some() {
+                "ACME 公信证书；自动续期"
+            } else {
+                "已导入；按原证书信任方式使用"
+            }
+        );
+    }
+    println!(
+        "共享上行: {} KiB/秒 · 配置目录: {}",
+        config.upload_bytes_per_second / 1024,
+        profile.display()
+    );
+    Ok(())
+}
+
+pub(super) fn profile(manager: &Manager) -> Result<String> {
+    let directory = manager.active()?.ok_or("先完成配置")?;
+    let settings = read(&directory)?.ok_or("旧配置缺少连接名称；请使用证书/连接向导补充")?;
+    let server = passgo_core::config::ServerConfig::load(&directory.join("server.toml"))?;
+    let mut node = serde_json::json!({
+        "name": "my-vps", "host": settings.host,
+        "port": server.listen.first().ok_or("缺少监听")?.port(),
+        "server_name": settings.server_name, "token_env": "PASSGO_TOKEN"
+    });
+    if settings.private_ca {
+        node["ca_pem"] = files::text(&server.certificate, 8192)?.into();
+    }
+    let config: passgo_core::config::ClientConfig = serde_json::from_value(serde_json::json!({
+        "listen": ["127.0.0.1:1080"], "nodes": [node], "path": server.path,
+        "protocols": server.protocols, "carriers": ["h2", "h3"],
+        "routing": {"profile": "proxy-all"}
+    }))?;
+    config.validate()?;
+    Ok(passgo_core::config::document::encode(&config)?)
+}
+
+pub(super) fn show(manager: &Manager, show_token: bool) -> Result<()> {
+    summary(manager)?;
+    println!(
+        "\n以下配置可导入 PassGo 客户端（普通本机混合代理入口）：\n{}",
+        profile(manager)?
+    );
+    let directory = manager.active()?.ok_or("先完成配置")?;
+    if show_token {
+        let token = files::text(&directory.join("device-token.hex"), 64)?;
+        if hex::decode(token.trim()).map_or(true, |v| v.len() != 32) {
+            return Err("设备令牌无效".into());
+        }
+        println!("设备令牌（仅交给自己的客户端）: {}", token.trim());
+    }
+    println!(
+        "凭据名称: PASSGO_TOKEN。移动端/路由器填入自己的私有凭据入口；Windows 设置同名环境变量。自签证书已内嵌，不需要上传证书文件。服务端私钥不要交给客户端。"
+    );
+    println!(
+        "TUN/移动全隧道需按平台配置双栈与 DNS；此示例不改变系统接管设置。Cloudflare 普通橙云不支持本服务，应使用仅 DNS。"
+    );
+    Ok(())
+}

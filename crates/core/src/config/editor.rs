@@ -204,6 +204,7 @@ fn execute(path: &Path, action: Action) -> Result<View> {
         .find(|n| n.name == node)
         .ok_or_else(invalid)?;
     let mut created = None;
+    node.ca_pem = None;
     node.ca_file = if let Some(certificate) = certificate {
         if certificate.len() > 32768 {
             return Err(invalid());

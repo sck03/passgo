@@ -25,6 +25,12 @@ sha2.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 toml.workspace = true
+[target.'cfg(target_os = "linux")'.dependencies]
+serde.workspace = true
+instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
+http.workspace = true
+http-body-util = "0.1"
+socket2.workspace = true
 [lints]
 workspace = true
 [dev-dependencies]

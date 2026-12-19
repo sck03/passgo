@@ -19,6 +19,7 @@ const PROFILE_FILES: &[&str] = &[
     "server-key.pem",
     "device-token.hex",
     "device.toml",
+    "connection.toml",
     "SHA256SUMS",
 ];
 const LAUNCHER: &[u8] = include_bytes!("../../../../scripts/vps/launcher.sh");
@@ -372,6 +373,7 @@ impl Manager {
             return Err("证书须在草稿目录中，规则库须使用受管路径；备份不能遗漏外部依赖".into());
         }
         Self::check(&draft)?;
+        super::connection::read(&draft)?;
         files::manifest(&draft)?;
         let revision = hex::encode(rand::random::<[u8; 16]>());
         let destination = self.config.join("profiles").join(&revision);
@@ -555,6 +557,7 @@ impl Manager {
         if files::read(&self.shortcut, 4096)? != LAUNCHER {
             return Err("pg 已被修改，拒绝删除".into());
         }
+        super::remove_certificate_timer(self)?;
         self.stop()?;
         fs::remove_file(&self.shortcut)?;
         fs::remove_file(&self.unit)?;

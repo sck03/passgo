@@ -70,6 +70,9 @@ pub struct Node {
     pub port: u16,
     pub server_name: String,
     pub ca_file: Option<PathBuf>,
+    /// Public trust material embedded in an imported profile, never a private key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_pem: Option<String>,
     pub token_env: String,
     /// Explicit numeric DNS peer for node bootstrap; never uses tunneled DNS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -308,6 +311,12 @@ impl ClientConfig {
             return Err(Error::Config("invalid local listeners/nodes/carriers"));
         }
         for (i, n) in self.nodes.iter().enumerate() {
+            if let Some(pem) = &n.ca_pem {
+                if n.ca_file.is_some() || pem.len() > 8192 {
+                    return Err(Error::Config("use one bounded node trust source"));
+                }
+                passgo_transport::tls::client(Some(pem.as_bytes()), b"h2")?;
+            }
             if n.name.trim() != n.name
                 || groups::reserved(&n.name)
                 || n.name.is_empty()

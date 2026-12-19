@@ -1,5 +1,194 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+#[test]
+#[ignore = "explicit VPS terminal and official rule-download acceptance"]
+fn isolated_terminal_wizard_and_menu() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime.block_on(fixture.manager.update_rules()).unwrap();
+    runtime.block_on(configure(&fixture.manager)).unwrap();
+    let profile = fixture
+        .manager
+        .active()
+        .unwrap()
+        .expect("lowercase yes must save");
+    assert!(!fixture.manager.config.join("draft").exists());
+    Manager::check(&profile).unwrap();
+    let text = connection::profile(&fixture.manager).unwrap();
+    let mut config = passgo_core::config::document::decode(text.as_bytes()).unwrap();
+    config.validate().unwrap();
+    // Independent loopback peer uses the same saved identity and certificate.
+    // Its explicit private exception is fixture-only; saved egress policy is unchanged.
+    let mut server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
+    server.egress.allow_private = vec!["127.0.0.0/8".parse().unwrap()];
+    let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
+    runtime.block_on(async {
+        let running = passgo_core::server::Server::start(server).await.unwrap();
+        config.nodes[0].host = "127.0.0.1".into();
+        for carrier in [passgo_transport::Carrier::H2, passgo_transport::Carrier::H3] {
+            for protocol in passgo_protocol::Protocol::ALL {
+                config.carriers = vec![carrier];
+                config.protocols = vec![protocol];
+                let token = token.clone();
+                let client = passgo_core::client::Client::with_credentials(
+                    config.clone(),
+                    Arc::new(move |_| Some(token.clone())),
+                )
+                .unwrap();
+                let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let address = socket.local_addr().unwrap();
+                let mut tunnel = client
+                    .open_udp(
+                        passgo_protocol::Target::new(address.ip().to_string(), address.port())
+                            .unwrap(),
+                        passgo_core::client::FlowOptions::udp(false),
+                    )
+                    .await
+                    .unwrap();
+                tunnel
+                    .send(bytes::Bytes::from_static(b"verified-inline-trust"))
+                    .await
+                    .unwrap();
+                let mut bytes = [0; 64];
+                let (count, peer) = tokio::time::timeout(
+                    std::time::Duration::from_secs(3),
+                    socket.recv_from(&mut bytes),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(&bytes[..count], b"verified-inline-trust");
+                socket.send_to(&bytes[..count], peer).await.unwrap();
+                assert_eq!(
+                    tunnel.recv().await.unwrap(),
+                    bytes::Bytes::from_static(b"verified-inline-trust")
+                );
+                tunnel.close().await;
+            }
+        }
+        running.shutdown().await;
+    });
+    runtime.block_on(menu(&fixture.manager)).unwrap();
+}
+#[test]
+fn dns_hook_failure_retains_durable_cleanup_intent() {
+    let mut fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let executable = fixture.root.join("dns-hook");
+    fs::write(&executable, "fixture hook").unwrap();
+    let settings = acme_dns::Settings::Hook { executable };
+    let previous = std::mem::replace(
+        &mut fixture.manager.platform.runner,
+        Box::new(|_, _| Err("simulated hook interruption".into())),
+    );
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    assert!(
+        runtime
+            .block_on(acme_dns::present(
+                &fixture.manager,
+                &settings,
+                "test.invalid",
+                "proof".into()
+            ))
+            .is_err()
+    );
+    let pending = fixture.manager.config.join("acme/pending-dns.json");
+    assert!(pending.exists());
+    fixture.manager.platform.runner = previous;
+    runtime
+        .block_on(acme_dns::cleanup(&fixture.manager))
+        .unwrap();
+    assert!(!pending.exists());
+    assert!(
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| event.contains("cleanup _acme-challenge.test.invalid proof"))
+    );
+}
+#[test]
+fn certificate_timer_owns_only_its_two_units_and_fresh_renewal_is_idle() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let profile = fixture.profile();
+    connection::write(
+        &profile,
+        &connection::Settings {
+            host: "localhost.invalid".into(),
+            server_name: "localhost.invalid".into(),
+            private_ca: false,
+            issued_at: acme::now().unwrap(),
+            acme: Some(acme::Settings {
+                email: "test@example.invalid".into(),
+                webroot: None,
+                dns: None,
+            }),
+        },
+    )
+    .unwrap();
+    files::manifest(&profile).unwrap();
+    certificate_timer(&fixture.manager).unwrap();
+    let before = fixture.events.lock().unwrap().len();
+    tokio::runtime::Runtime::new()
+        .unwrap()
+        .block_on(renew_certificate(&fixture.manager))
+        .unwrap();
+    assert_eq!(fixture.events.lock().unwrap().len(), before);
+    let timer = fixture
+        .manager
+        .unit
+        .with_file_name("passgo-certificate.timer");
+    fs::write(&timer, "foreign timer").unwrap();
+    assert!(certificate_timer(&fixture.manager).is_err());
+    assert!(remove_certificate_timer(&fixture.manager).is_err());
+    assert_eq!(fs::read_to_string(timer).unwrap(), "foreign timer");
+}
+#[test]
+fn confirmation_accepts_case_and_reports_only_matching_words() {
+    for input in ["YES", "yes", "Yes", " yes "] {
+        assert!(confirmation(input, "YES"));
+    }
+    for input in ["", "y", "no", "yes please"] {
+        assert!(!confirmation(input, "YES"));
+    }
+    assert!(confirmation("save", "SAVE"));
+}
+#[test]
+fn client_export_contains_public_inline_trust_and_preserves_device_secrets() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let profile = fixture.profile();
+    connection::write(
+        &profile,
+        &connection::Settings {
+            host: "localhost".into(),
+            server_name: "localhost".into(),
+            private_ca: true,
+            issued_at: 1,
+            acme: None,
+        },
+    )
+    .unwrap();
+    let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
+    let key = files::text(&profile.join("server-key.pem"), 16384).unwrap();
+    let text = connection::profile(&fixture.manager).unwrap();
+    let config = passgo_core::config::document::decode(text.as_bytes()).unwrap();
+    config.validate().unwrap();
+    assert!(config.nodes[0].ca_file.is_none());
+    assert!(
+        config.nodes[0]
+            .ca_pem
+            .as_ref()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE")
+    );
+    assert!(!text.contains(&token));
+    assert!(!text.contains(&key));
+    assert!(!text.contains("PRIVATE KEY"));
+}
 use std::{
     collections::BTreeMap,
     fs,

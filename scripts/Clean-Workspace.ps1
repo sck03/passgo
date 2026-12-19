@@ -29,6 +29,7 @@ function SafeTarget([string]$relative) {
 # persistent FakeIP journals, current rules, licenses or the data publisher repo.
 $relativeTargets = @(
     'target/debug', 'target/tooling', 'target/tmp', 'target/vendor',
+    'target/x86_64-unknown-linux-musl/debug', 'target/aarch64-unknown-linux-musl/debug',
     'vendor/netstack-smoltcp-0.2.5/target',
     'target/release/deps', 'target/release/build', 'target/release/incremental',
     'target/release/.fingerprint', 'target/release/examples',
