@@ -124,6 +124,7 @@ impl Server {
         let (incoming, mut rx) = mpsc::channel(32);
         let auth = server.clone();
         let caps = server.clone();
+        let downloads = server.clone();
         let gateway = Gateway {
             authenticate: Arc::new(move |token| auth.authenticate(token)),
             capabilities: Arc::new(move |_| {
@@ -131,6 +132,15 @@ impl Server {
                     .map(Bytes::from)
                     .unwrap_or_default()
             }),
+            download: Some(Arc::new(move |path| {
+                let config = downloads.config.read().ok()?;
+                let published = config.subscription.as_ref()?;
+                // Reload/revocation and exports observe the same configuration.
+                if !config.devices.iter().any(|d| d.id == published.device_id) {
+                    return None;
+                }
+                published.download(path)
+            })),
             incoming,
             path: config.path,
         };

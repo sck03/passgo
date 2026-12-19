@@ -4,6 +4,8 @@ use crate::{
     config::{ClientConfig, MAX_CONFIG, Strategy},
 };
 use serde::{Deserialize, Serialize};
+mod published;
+pub use published::{Published, TEMPLATES};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

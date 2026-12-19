@@ -64,6 +64,11 @@ pub fn decode(bytes: &[u8]) -> Result<ClientConfig> {
 pub fn encode(config: &ClientConfig) -> Result<String> {
     encode_for_path(std::path::Path::new("profile.yaml"), config)
 }
+/// Node-only subscriptions use the same canonical YAML field spelling.
+pub fn encode_nodes(nodes: &[super::Node]) -> Result<String> {
+    let raw = serde_json::json!({"proxies": nodes});
+    serde_yaml_ng::to_string(&keys(raw, true, 0)?).map_err(|_| invalid())
+}
 /// Remember an explicitly downloaded full-profile source without enabling a scheduler.
 pub fn with_source(bytes: &[u8], url: &str) -> Result<String> {
     let url = crate::subscription::source(url)?.to_string();

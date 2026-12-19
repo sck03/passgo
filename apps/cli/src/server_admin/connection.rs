@@ -75,8 +75,16 @@ pub(super) fn summary(manager: &Manager) -> Result<()> {
         );
     }
     println!(
-        "共享上行: {} KiB/秒 · 配置文件已保存（选择 17 手动编辑）",
+        "共享上行: {} KiB/秒 · 配置文件已保存（配置向导与参数 → 手动编辑）",
         config.upload_bytes_per_second / 1024
+    );
+    println!(
+        "订阅: {}（订阅链接与客户端）",
+        if config.subscription.is_some() {
+            "已启用"
+        } else {
+            "尚未发布"
+        }
     );
     Ok(())
 }

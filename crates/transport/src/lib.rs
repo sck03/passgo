@@ -4,6 +4,8 @@ mod channel;
 mod datagram;
 #[cfg(test)]
 mod datagram_tests;
+#[cfg(test)]
+mod download_tests;
 mod h2_transport;
 mod h3_transport;
 #[cfg(test)]
@@ -67,10 +69,26 @@ pub struct Incoming {
 pub struct Gateway {
     pub authenticate: Authenticator,
     pub capabilities: Arc<dyn Fn(&Identity) -> Bytes + Send + Sync>,
+    /// Owner-authorized, bounded YAML exports; no proxy identity or target allocation.
+    pub download: Option<Downloader>,
     pub incoming: mpsc::Sender<Incoming>,
     pub path: String,
 }
 pub type Authenticator = Arc<dyn Fn(&str) -> Option<Identity> + Send + Sync>;
+pub type Downloader = Arc<dyn Fn(&str) -> Option<Bytes> + Send + Sync>;
+fn download_response(length: usize) -> http::Response<()> {
+    http::Response::builder()
+        .header(
+            http::header::CONTENT_TYPE,
+            "application/yaml; charset=utf-8",
+        )
+        .header(http::header::CONTENT_LENGTH, length)
+        .header(http::header::CACHE_CONTROL, "no-store")
+        .header("x-content-type-options", "nosniff")
+        .header("referrer-policy", "no-referrer")
+        .body(())
+        .expect("constant download headers")
+}
 impl Gateway {
     pub(crate) fn authorize(&self, headers: &http::HeaderMap) -> Option<Identity> {
         if headers.get_all(http::header::AUTHORIZATION).iter().count() != 1 {

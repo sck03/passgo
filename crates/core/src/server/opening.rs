@@ -49,6 +49,7 @@ mod tests {
             let (incoming, mut requests) = tokio::sync::mpsc::channel(1);
             let stop = CancellationToken::new();
             let gateway = Gateway {
+                download: None,
                 authenticate: Arc::new(|_| {
                     Some(Identity {
                         id: "fixture".into(),

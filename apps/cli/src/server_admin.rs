@@ -4,8 +4,10 @@ mod acme_dns;
 mod connection;
 mod files;
 mod manager;
+mod menu;
 mod service;
 mod settings;
+mod subscription;
 #[cfg(test)]
 mod tests;
 
@@ -47,6 +49,11 @@ pub enum Action {
     ConnectionInfo {
         #[arg(long)]
         show_token: bool,
+    },
+    /// Publish and manage private HTTPS subscription URLs on the existing server listener.
+    Subscription {
+        #[command(subcommand)]
+        action: Option<subscription::Action>,
     },
     /// Renew an ACME certificate when due, preserving the device identity.
     RenewCertificate,
@@ -114,19 +121,27 @@ fn status(manager: &Manager) -> Result<()> {
             println!("配置阶段: 文件已保存；核心启动失败。");
             match service::failure_hint(&manager.platform, &state) {
                 Ok(Some(hint)) => println!("启动原因: {hint}"),
-                Ok(None) => println!("启动原因: 尚无核心错误记录；选择 7 查看系统服务日志。"),
-                Err(_) => println!("启动原因: 日志读取失败；选择 7 手动查看，不要重复盲目启动。"),
+                Ok(None) => println!(
+                    "启动原因: 尚无核心错误记录；进入“服务启停与状态 → 查看日志” 查看系统服务日志。"
+                ),
+                Err(_) => println!(
+                    "启动原因: 日志读取失败；进入“服务启停与状态 → 查看日志” 手动查看，不要重复盲目启动。"
+                ),
             }
         } else {
             match state.get("ActiveState").map(String::as_str) {
-                Some("inactive") => println!("配置阶段: 文件已保存；核心未运行。选择 4 启动。"),
+                Some("inactive") => {
+                    println!("配置阶段: 文件已保存；核心未运行。进入“服务启停与状态”启动。")
+                }
                 Some("activating") => {
-                    println!("配置阶段: 文件已保存；正在启动。稍后选择 6 刷新状态。")
+                    println!("配置阶段: 文件已保存；正在启动。稍后进入“服务启停与状态” 刷新状态。")
                 }
                 Some("deactivating") => {
-                    println!("配置阶段: 文件已保存；正在停止。稍后选择 6 刷新状态。")
+                    println!("配置阶段: 文件已保存；正在停止。稍后进入“服务启停与状态” 刷新状态。")
                 }
-                _ => println!("配置阶段: 文件已保存；核心状态未知。选择 6 重新读取或 7 查看日志。"),
+                _ => println!(
+                    "配置阶段: 文件已保存；核心状态未知。进入“服务启停与状态” 重新读取或 7 查看日志。"
+                ),
             }
         }
     } else {
@@ -139,7 +154,7 @@ fn status(manager: &Manager) -> Result<()> {
     println!("公网可达性、云安全组和 WAN PMTU 仍需实际验证。");
     if manager.config.join("draft").exists() {
         println!(
-            "有尚未保存的修改；选择 17 继续编辑、3 检查、18 检查并保存，或 15 放弃。运行中的配置不会自动改变。"
+            "有尚未保存的修改；进入“配置向导与参数”继续编辑、检查、保存或放弃。运行中的配置不会自动改变。"
         );
     }
     connection::summary(manager)?;
@@ -147,7 +162,7 @@ fn status(manager: &Manager) -> Result<()> {
 }
 async fn configure(manager: &Manager) -> Result<()> {
     if manager.active()?.is_some() {
-        return Err("配置已存在；请选择 2 修改参数或 17 编辑配置，保留原设备身份".into());
+        return Err("配置已存在；请进入“配置向导与参数”修改参数或编辑配置，保留原设备身份".into());
     }
     let host = prompt("客户端用于证书校验的域名或 IP: ")?;
     if host.is_empty()
@@ -538,6 +553,7 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
         Action::Settings => settings::run(manager),
         Action::Certificate => certificate(manager).await,
         Action::ConnectionInfo { show_token } => connection::show(manager, show_token),
+        Action::Subscription { action } => subscription::run(manager, action).await,
         Action::RenewCertificate => renew_certificate(manager).await,
         Action::Save => {
             manager.save()?;
@@ -564,59 +580,7 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
     }
 }
 async fn menu(manager: &Manager) -> Result<()> {
-    loop {
-        println!(
-            "\n============================================================\n  PassGo · Anchor / Quota / Folio · 快捷命令 pg\n============================================================"
-        );
-        println!(
-            "  1. 首次配置：自动证书与设备身份\n  2. 修改常用参数\n  3. 检查配置（不保存）\n------------------------------------------------------------\n  4. 启动 / 重启并设开机启动\n  5. 停止并关闭开机启动\n  6. 刷新运行状态\n  7. 查看日志与启动失败原因\n------------------------------------------------------------\n  8. 升级程序\n  9. 更新规则库\n 12. 查看 / 复制客户端配置与连接资料\n 19. 管理证书与 ACME 自动续期\n------------------------------------------------------------\n 10. 备份配置\n 11. 恢复备份\n 13. 恢复上一次保存的配置\n 14. 恢复上一个程序版本\n 15. 放弃尚未保存的修改\n 16. 卸载服务（保留配置）\n 17. 手动编辑配置文件 / 继续上次修改\n 18. 更新规则库，检查并保存上次修改\n  0. 退出\n============================================================"
-        );
-        if let Err(error) = status(manager) {
-            println!("状态读取失败: {error}");
-        }
-        println!(
-            "能力: 三协议共用一个 Rust 核心；H2 可靠载包不是原生 UDP；原生 UDP 有效载荷至多 1000 B，实际协商可更小。"
-        );
-        let step = async {
-            let action = match prompt("选择: ")?.as_str() {
-                "0" => return Ok(false),
-                "1" => Some(Action::Configure), "2" => Some(Action::Settings), "3" => Some(Action::Check),
-                "4" if confirm("YES", "重启会中断已有连接。")? => Some(Action::Start),
-                "5" if confirm("YES", "停止服务。")? => Some(Action::Stop),
-                "6" => Some(Action::Status),
-                "7" => { Command::new("journalctl").args(["--unit", service::UNIT, "--lines=80", "--no-pager"]).status()?; None },
-                "8" if confirm("YES", "升级会重启正在运行的服务。")? => Some(Action::Update),
-                "9" => Some(Action::Rules),
-                "10" => { println!("备份包含设备令牌及 TLS 私钥，请选择私有目录。"); Some(Action::Backup { path: prompt("新备份目录绝对路径: ")?.into() }) },
-                "11" => { println!("恢复需要已安装程序和有效规则库；缺少依赖会保留未保存的配置副本。备份会覆盖当前配置文件选择，随后需要重启。");
-                    let path = prompt("备份目录路径: ")?.into(); if confirm("RESTORE", "恢复配置。")? {Some(Action::Restore {path})} else {None} },
-                "12" => Some(Action::ConnectionInfo {show_token: true}),
-                "13" if confirm("ROLLBACK", "回退配置文件后需要重启。")? => Some(Action::Rollback {kind: Rollback::Config}),
-                "14" if confirm("ROLLBACK", "回退程序文件后需要重启。")? => Some(Action::Rollback {kind: Rollback::Program}),
-                "15" if confirm("DISCARD", "放弃尚未保存的修改，已保存配置保持不变。")? => Some(Action::DiscardDraft),
-                "16" => { execute(manager, Action::Uninstall).await?; if !manager.shortcut.exists() {return Ok(false);} None },
-                "17" => Some(Action::Edit),
-                "18" if confirm("SAVE", "更新规则库，检查并保存上次修改；重启后才生效。")? => { manager.update_rules().await?; manager.save()?; certificate_timer(manager)?; connection::summary(manager)?; offer_restart(manager)?; None },
-                "19" => Some(Action::Certificate),
-                _ => { println!("已取消或选项无效"); None },
-            };
-            if let Some(action) = action { execute(manager, action).await?; }
-            Ok::<bool, Box<dyn std::error::Error + Send + Sync>>(true)
-        }.await;
-        match step {
-            Ok(false) => return Ok(()),
-            Ok(true) => {}
-            Err(error) => {
-                if error
-                    .downcast_ref::<io::Error>()
-                    .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
-                {
-                    return Ok(());
-                }
-                println!("操作未确认成功: {error}；尚未保存的修改保留，可选择 17 继续编辑。");
-            }
-        }
-    }
+    menu::run(manager).await
 }
 pub async fn run(action: Option<Action>) -> Result<()> {
     if matches!(action, Some(Action::VerifyPackage { .. })) {

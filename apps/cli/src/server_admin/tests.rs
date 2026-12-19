@@ -221,6 +221,60 @@ fn client_export_contains_public_inline_trust_and_preserves_device_secrets() {
     assert!(!text.contains(&key));
     assert!(!text.contains("PRIVATE KEY"));
 }
+
+#[test]
+fn portable_subscription_templates_load_and_exclude_private_material() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    fixture.profile();
+    let profile = fixture.manager.active().unwrap().unwrap();
+    connection::write(
+        &profile,
+        &connection::Settings {
+            host: "192.0.2.1".into(),
+            server_name: "localhost".into(),
+            private_ca: true,
+            issued_at: 0,
+            acme: None,
+        },
+    )
+    .unwrap();
+    let server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
+    let settings = connection::read(&profile).unwrap().unwrap();
+    let templates = subscription::templates(&server, &settings, None).unwrap();
+    let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
+    assert_eq!(templates.len(), 4);
+    for name in passgo_core::subscription::TEMPLATES {
+        let yaml = &templates[name];
+        assert!(!yaml.contains(&token));
+        assert!(!yaml.contains("PRIVATE KEY"));
+        if name == "nodes.yaml" {
+            assert!(!yaml.contains("ca-pem"));
+            assert!(!yaml.contains("routing:"));
+            continue;
+        }
+        let path = fixture.root.join(name);
+        files::atomic(&path, yaml.as_bytes(), 0o600).unwrap();
+        let config = passgo_core::config::ClientConfig::load(&path).unwrap();
+        config.validate_runtime(name != "desktop.yaml").unwrap();
+        assert_eq!(
+            config.routing.profile,
+            passgo_core::route::Profile::BypassCn
+        );
+        assert_eq!(config.protocols, server.protocols);
+        assert_eq!(config.path, server.path);
+        assert_eq!(config.tun.is_some(), name != "desktop.yaml");
+        assert!(config.nodes[0].bootstrap_resolver.is_some());
+    }
+    // Self-signed source URLs must fail before a draft or service change is made.
+    assert!(
+        passgo_transport::tls::verify_public_certificate(
+            &files::read(&profile.join("server.pem"), 16384).unwrap(),
+            &settings.server_name
+        )
+        .is_err()
+    );
+}
 use std::{
     collections::BTreeMap,
     fs,

@@ -1,0 +1,285 @@
+//! Private subscriptions reuse the existing server listener and profile transaction.
+use super::{Manager, Result, confirm, connection, files, prompt};
+use clap::{Subcommand, ValueEnum};
+use passgo_core::{
+    config::{ClientConfig, ServerConfig},
+    subscription::{Published, TEMPLATES},
+};
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, path::Path};
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum Template {
+    Desktop,
+    Mobile,
+    Openwrt,
+    Nodes,
+}
+impl Template {
+    fn name(self) -> &'static str {
+        TEMPLATES[match self {
+            Self::Desktop => 0,
+            Self::Mobile => 1,
+            Self::Openwrt => 2,
+            Self::Nodes => 3,
+        }]
+    }
+}
+#[derive(Subcommand)]
+pub enum Action {
+    Publish,
+    Show,
+    Rotate,
+    Disable,
+    Export {
+        #[arg(value_enum)]
+        template: Template,
+    },
+}
+fn token(profile: &Path) -> Result<String> {
+    let text = files::text(&profile.join("subscription-token.hex"), 64)?;
+    if text.len() != 64 || !text.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("订阅访问密钥无效".into());
+    }
+    Ok(text)
+}
+fn base(server: &ServerConfig, settings: &connection::Settings) -> Result<String> {
+    let host = if settings.server_name.contains(':') {
+        format!("[{}]", settings.server_name)
+    } else {
+        settings.server_name.clone()
+    };
+    let port = server.listen.first().ok_or("缺少监听")?.port();
+    if port == 0 {
+        return Err("订阅需要固定端口".into());
+    }
+    let url = format!("https://{host}:{port}");
+    Ok(passgo_core::subscription::source(&url)?
+        .to_string()
+        .trim_end_matches('/')
+        .to_string())
+}
+pub(super) fn templates(
+    server: &ServerConfig,
+    settings: &connection::Settings,
+    secret: Option<&str>,
+) -> Result<BTreeMap<String, String>> {
+    let mut node = serde_json::json!({
+        "name": "my-vps", "host": settings.host, "port": server.listen.first().ok_or("缺少监听")?.port(),
+        "server_name": settings.server_name, "token_env": "PASSGO_TOKEN",
+        "bootstrap_resolver": "223.5.5.5:53"
+    });
+    if settings.private_ca {
+        node["ca_pem"] = files::text(&server.certificate, 8192)?.into();
+    }
+    let mut profiles = BTreeMap::new();
+    for (index, name) in TEMPLATES.iter().enumerate() {
+        if index == 3 {
+            // A node feed carries no trust material, credentials, or local policy.
+            let mut feed = node.clone();
+            feed.as_object_mut().ok_or("node object")?.remove("ca_pem");
+            let config: ClientConfig = serde_json::from_value(
+                serde_json::json!({"listen":["127.0.0.1:1080"], "nodes":[feed]}),
+            )?;
+            profiles.insert(
+                name.to_string(),
+                passgo_core::config::document::encode_nodes(&config.nodes)?,
+            );
+            continue;
+        }
+        let mut raw = serde_json::json!({
+            "listen": ["127.0.0.1:1080"], "nodes": [node.clone()], "path": server.path,
+            "protocols": server.protocols, "carriers": ["h3", "h2"],
+            "node_strategy": "fallback", "protocol_strategy": "fallback",
+            "routing": {"profile": "bypass-cn"},
+            "dns": {"listen":"127.0.0.1:5353", "direct_resolver":"223.5.5.5:53", "proxy_resolver":"1.1.1.1:53",
+                "fake_ip":true, "cache_capacity":0, "real_ip_suffixes":["lan","local"]}
+        });
+        if index != 0 {
+            raw["tun"] = serde_json::json!({"name":"passgo0", "ipv4":"172.19.0.1/30", "ipv6":"fdfe:dcba:9876::1/126", "mtu":1500, "dns_hijack":true});
+        }
+        if let Some(secret) = secret {
+            let root = format!("{}/subscription/{secret}", base(server, settings)?);
+            raw["subscription"] =
+                serde_json::json!({"url":format!("{root}/nodes.yaml"), "interval_hours":24});
+            raw["profile_source"] = serde_json::json!({"url":format!("{root}/{name}")});
+        }
+        let mut config: ClientConfig = serde_json::from_value(raw)?;
+        config.routing.load(Path::new("."))?;
+        config.routing.prepare(&config.rules, config.dns.as_ref())?;
+        config.validate()?;
+        config.validate_runtime(index != 0)?;
+        let yaml = passgo_core::config::document::encode(&config)?;
+        let notes = "# PassGo 通用模板：内置 CN 分流；其他目标代理；三协议按需回退。\n# PASSGO_TOKEN 填入客户端私有凭据入口；在线来源仅记录，不自动覆盖整份配置。\n# DNS/节点引导使用独立数值解析器；不产生空闲测速流量。\n# H2 为可靠载包；H3 原生 UDP 的协商上限至多 1000 B。\n";
+        profiles.insert(name.to_string(), format!("{notes}{yaml}"));
+    }
+    Ok(profiles)
+}
+pub(super) fn refresh(profile: &Path, server: &mut ServerConfig) -> Result<()> {
+    let Some(published) = &server.subscription else {
+        return Ok(());
+    };
+    let device_id = published.device_id.clone();
+    let settings = connection::read(profile)?.ok_or("订阅缺少连接设置")?;
+    passgo_transport::tls::verify_public_certificate(
+        &files::read(&profile.join("server.pem"), 16384)?,
+        &settings.server_name,
+    )
+    .map_err(|_| "订阅要求有效公信证书；请先在证书菜单申请 ACME，或停用订阅后改用自签")?;
+    let secret = token(profile)?;
+    let mut resolved = server.clone();
+    resolved.certificate = profile.join("server.pem");
+    let hash = hex::encode(Sha256::digest(hex::decode(&secret)?));
+    let profiles = templates(&resolved, &settings, Some(&secret))?;
+    server.subscription = Some(Published {
+        device_id,
+        token_sha256: hash,
+        profiles,
+    });
+    server.validate()?;
+    files::atomic(
+        &profile.join("server.toml"),
+        toml::to_string_pretty(server)?.as_bytes(),
+        0o600,
+    )
+}
+fn show(manager: &Manager) -> Result<()> {
+    let profile = manager.active()?.ok_or("先完成配置")?;
+    let server = ServerConfig::load(&profile.join("server.toml"))?;
+    if server.subscription.is_none() {
+        return Err("尚未发布订阅；选择生成订阅链接".into());
+    }
+    let settings = connection::read(&profile)?.ok_or("缺少连接设置")?;
+    let root = format!(
+        "{}/subscription/{}",
+        base(&server, &settings)?,
+        token(&profile)?
+    );
+    println!("私有订阅链接（仅交给自己的设备）：");
+    for (label, name) in [
+        "桌面完整配置",
+        "Android / Apple 全隧道",
+        "OpenWrt 完整配置",
+        "仅节点更新",
+    ]
+    .iter()
+    .zip(TEMPLATES)
+    {
+        println!("{label}: {root}/{name}");
+    }
+    println!(
+        "完整链接用于首次在线导入；仅节点链接用于现有配置的订阅更新。设备令牌仍为 PASSGO_TOKEN，选择连接资料查看。"
+    );
+    println!(
+        "OpenWrt 导入后须按实际接口配置网关并确认接管。订阅只更新节点，保留本地 DNS、规则、信任与凭据。保存后的订阅需重启生效；公网可达性请从客户端验证。"
+    );
+    Ok(())
+}
+async fn execute(manager: &Manager, action: Action) -> Result<()> {
+    match action {
+        Action::Show => show(manager),
+        Action::Export { template } => {
+            let profile = manager.active()?.ok_or("先完成配置")?;
+            let server = ServerConfig::load(&profile.join("server.toml"))?;
+            let settings = connection::read(&profile)?.ok_or("缺少连接设置")?;
+            let profiles = templates(&server, &settings, None)?;
+            print!("{}", profiles.get(template.name()).ok_or("模板缺失")?);
+            Ok(())
+        }
+        action => {
+            if manager.config.join("draft").exists() {
+                return Err("有尚未保存的修改；先保存或放弃，再管理订阅".into());
+            }
+            let active = manager.active()?.ok_or("先完成配置")?;
+            let mut config: ServerConfig =
+                toml::from_str(&files::text(&active.join("server.toml"), 1024 * 1024)?)?;
+            let disable = matches!(action, Action::Disable);
+            if !disable {
+                let settings = connection::read(&active)?.ok_or("缺少连接设置")?;
+                passgo_transport::tls::verify_public_certificate(&files::read(&active.join("server.pem"), 16384)?, &settings.server_name)
+                    .map_err(|_| "当前证书不能供首次在线导入验证。请先进入证书菜单申请 ACME 公信证书；也可导出本地模板")?;
+            }
+            if !confirm(
+                "YES",
+                if disable {
+                    "停用全部订阅链接并重启服务；会中断现有连接。"
+                } else {
+                    "保存私有订阅并重启服务；会中断现有连接。链接持有者可读取节点配置。"
+                },
+            )? {
+                return Ok(());
+            }
+            let draft = manager.draft(false)?;
+            if disable {
+                config.subscription = None;
+                let path = draft.join("subscription-token.hex");
+                if path.try_exists()? {
+                    std::fs::remove_file(path)?;
+                }
+            } else {
+                if config.subscription.is_none() || matches!(action, Action::Rotate) {
+                    files::atomic(
+                        &draft.join("subscription-token.hex"),
+                        hex::encode(rand::random::<[u8; 32]>()).as_bytes(),
+                        0o600,
+                    )?;
+                }
+                config.subscription = Some(Published {
+                    device_id: config.devices.first().ok_or("缺少授权设备")?.id.clone(),
+                    token_sha256: String::new(),
+                    profiles: BTreeMap::new(),
+                });
+            }
+            files::atomic(
+                &draft.join("server.toml"),
+                toml::to_string_pretty(&config)?.as_bytes(),
+                0o600,
+            )?;
+            manager.save()?;
+            manager.start(false)?;
+            if disable {
+                println!("订阅已停用；原链接失效。客户端配置和设备令牌保持不变。");
+                Ok(())
+            } else {
+                show(manager)
+            }
+        }
+    }
+}
+pub async fn run(manager: &Manager, action: Option<Action>) -> Result<()> {
+    if let Some(action) = action {
+        return execute(manager, action).await;
+    }
+    loop {
+        println!(
+            "\n订阅与客户端\n 1. 生成 / 更新订阅链接\n 2. 查看 / 复制订阅链接\n 3. 更换订阅访问密钥（旧链接失效）\n 4. 停用订阅\n 5. 导出桌面模板\n 6. 导出移动端模板\n 7. 导出 OpenWrt 模板\n 8. 查看连接资料与设备令牌\n 0. 返回首页"
+        );
+        let action = match prompt("选择: ")?.as_str() {
+            "0" => return Ok(()),
+            "1" => Action::Publish,
+            "2" => Action::Show,
+            "3" => Action::Rotate,
+            "4" => Action::Disable,
+            "5" => Action::Export {
+                template: Template::Desktop,
+            },
+            "6" => Action::Export {
+                template: Template::Mobile,
+            },
+            "7" => Action::Export {
+                template: Template::Openwrt,
+            },
+            "8" => {
+                connection::show(manager, true)?;
+                continue;
+            }
+            _ => {
+                println!("请选择 0-8");
+                continue;
+            }
+        };
+        if let Err(error) = execute(manager, action).await {
+            println!("订阅操作未确认成功: {error}");
+        }
+    }
+}

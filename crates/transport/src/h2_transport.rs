@@ -274,6 +274,22 @@ async fn handle(
         .map_err(|_| Error::Http)?;
     while let Some(accepted) = admission.wait(conn.accept()).await? {
         let (request, mut response) = accepted.map_err(|_| Error::Closed)?;
+        if request.method() == http::Method::GET
+            && request.body().is_end_stream()
+            && let Some(body) = gateway
+                .download
+                .as_ref()
+                .and_then(|download| download(request.uri().path_and_query()?.as_str()))
+            && body.len() <= 16 * 1024
+        {
+            let headers = crate::download_response(body.len());
+            if let Ok(mut stream) = response.send_response(headers, false) {
+                let _ = stream.send_data(body, true);
+            }
+            // Keep the original unauthenticated connection deadline. Download
+            // access never grants an unlimited proxy transport lifetime.
+            continue;
+        }
         let Some(identity) = admission.authorize(&gateway, request.headers()) else {
             let _ = response.send_response(
                 http::Response::builder()

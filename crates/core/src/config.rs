@@ -45,6 +45,7 @@ pub struct ServerConfig {
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub devices: Vec<Device>,
+    pub subscription: Option<crate::subscription::Published>,
     #[serde(default)]
     pub egress: EgressConfig,
     #[serde(default = "protocols")]
@@ -199,6 +200,12 @@ fn check_common(path: &str, rate: u64, protocols: &[Protocol]) -> Result<()> {
 }
 impl ServerConfig {
     pub fn validate(&self) -> Result<()> {
+        if let Some(subscription) = &self.subscription {
+            subscription.validate()?;
+            if !self.devices.iter().any(|d| d.id == subscription.device_id) {
+                return Err(Error::Config("subscription device is not authorized"));
+            }
+        }
         if self.egress.update_interval_hours != 0
             && (!(6..=8760).contains(&self.egress.update_interval_hours)
                 || self.egress.rule_cache.is_none())

@@ -126,3 +126,32 @@ pub fn server(cert: &[u8], key: &[u8], alpn: &[u8]) -> Result<Arc<ServerConfig>>
     config.alpn_protocols = vec![alpn.to_vec()];
     Ok(Arc::new(config))
 }
+
+/// Offline check for URLs consumed by a fresh client using the built-in public roots.
+pub fn verify_public_certificate(pem: &[u8], name: &str) -> Result<()> {
+    use rustls::client::danger::ServerCertVerifier;
+    if pem.len() > MAX_TRUST_BYTES {
+        return Err(Error::Tls);
+    }
+    let chain = certificates(pem)?;
+    let (leaf, intermediates) = chain.split_first().ok_or(Error::Tls)?;
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+        Arc::new(roots),
+        Arc::new(rustls::crypto::ring::default_provider()),
+    )
+    .build()
+    .map_err(|_| Error::Tls)?;
+    let name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Error::Tls)?;
+    verifier
+        .verify_server_cert(
+            leaf,
+            intermediates,
+            &name,
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )
+        .map_err(|_| Error::Tls)?;
+    Ok(())
+}

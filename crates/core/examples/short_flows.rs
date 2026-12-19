@@ -41,6 +41,7 @@ async fn main() {
         listener,
         tls,
         Gateway {
+            download: None,
             authenticate: Arc::new(|_| {
                 Some(Identity {
                     id: "bench".into(),

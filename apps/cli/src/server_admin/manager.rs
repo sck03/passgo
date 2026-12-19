@@ -20,6 +20,7 @@ const PROFILE_FILES: &[&str] = &[
     "device-token.hex",
     "device.toml",
     "connection.toml",
+    "subscription-token.hex",
     "SHA256SUMS",
 ];
 const LAUNCHER: &[u8] = include_bytes!("../../../../scripts/vps/launcher.sh");
@@ -133,7 +134,10 @@ impl Manager {
                 } else {
                     0o644
                 }
-            } else if path.file_name().is_some_and(|n| n == "device-token.hex") {
+            } else if path
+                .file_name()
+                .is_some_and(|n| n == "device-token.hex" || n == "subscription-token.hex")
+            {
                 0o600
             } else {
                 0o640
@@ -361,8 +365,9 @@ impl Manager {
         if before != files::pointer(&self.config.join("current"))?.unwrap_or_default() {
             return Err("配置冲突；未保存的配置副本保留".into());
         }
-        let config: ServerConfig =
+        let mut config: ServerConfig =
             toml::from_str(&files::text(&draft.join("server.toml"), 1024 * 1024)?)?;
+        super::subscription::refresh(&draft, &mut config)?;
         if config.certificate != Path::new("server.pem")
             || config.private_key != Path::new("server-key.pem")
             || config.egress.rule_cache.as_deref() != Some(self.data.join("rules").as_path())

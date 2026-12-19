@@ -29,6 +29,7 @@ pub(crate) async fn harness(protocol: Protocol, mut options: session::Options) -
     let address = listener.local_addr().unwrap();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
+        download: None,
         authenticate: Arc::new(|_| {
             Some(Identity {
                 id: "test".into(),

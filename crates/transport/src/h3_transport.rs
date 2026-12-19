@@ -311,6 +311,30 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
             .await?
             .map_err(|_| Error::Timeout)?
             .map_err(|_| Error::Http)?;
+        if request.method() == http::Method::GET
+            && let Some(body) = gateway
+                .download
+                .as_ref()
+                .and_then(|download| download(request.uri().path_and_query()?.as_str()))
+            && body.len() <= 16 * 1024
+        {
+            match tokio::time::timeout(Duration::from_secs(5), stream.recv_data()).await {
+                Ok(Ok(None)) => {}
+                _ => return Err(Error::Http),
+            }
+            // The shared pre-authentication deadline also bounds slow readers.
+            admission
+                .wait(async {
+                    stream
+                        .send_response(crate::download_response(body.len()))
+                        .await
+                        .map_err(|_| Error::Closed)?;
+                    stream.send_data(body).await.map_err(|_| Error::Closed)?;
+                    stream.finish().await.map_err(|_| Error::Closed)
+                })
+                .await??;
+            continue;
+        }
         let Some(identity) = admission.authorize(&gateway, request.headers()) else {
             let _ = stream
                 .send_response(

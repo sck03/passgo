@@ -92,6 +92,7 @@ mod tests {
             listener,
             tls,
             Gateway {
+                download: None,
                 authenticate: Arc::new(|_| {
                     Some(Identity {
                         id: "retention".into(),

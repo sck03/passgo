@@ -19,6 +19,7 @@ async fn authenticated_native_window_survives_delayed_consumer() {
     let serving = tokio::spawn(serve_h3(
         endpoint,
         Gateway {
+            download: None,
             authenticate: Arc::new(move |value| {
                 (value == expected).then(|| Identity {
                     id: "test".into(),

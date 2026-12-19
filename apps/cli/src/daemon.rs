@@ -318,6 +318,7 @@ mod tests {
                 certificate: directory.0.join("server.pem"),
                 private_key: directory.0.join("server-key.pem"),
                 devices: Vec::new(),
+                subscription: None,
                 egress: Default::default(),
                 protocols: passgo_protocol::Protocol::ALL.to_vec(),
                 path: "/passgo".into(),
