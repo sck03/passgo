@@ -155,3 +155,151 @@ pub fn verify_public_certificate(pem: &[u8], name: &str) -> Result<()> {
         .map_err(|_| Error::Tls)?;
     Ok(())
 }
+
+/// Exact leaf-certificate pin supplied through a trusted subscription link.
+/// Pins retain certificate names, validity periods and handshake signatures.
+#[derive(Debug)]
+struct PinnedVerifier {
+    fingerprint: [u8; 32],
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+impl rustls::client::danger::ServerCertVerifier for PinnedVerifier {
+    fn verify_server_cert(
+        &self,
+        certificate: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::{Digest, Sha256};
+        use subtle::ConstantTimeEq;
+        if certificate.len() > MAX_TRUST_BYTES
+            || intermediates.len() >= MAX_TRUST_CERTIFICATES
+            || intermediates.iter().map(|c| c.len()).sum::<usize>() > MAX_TRUST_BYTES
+            || !bool::from(
+                Sha256::digest(certificate.as_ref())
+                    .as_slice()
+                    .ct_eq(&self.fingerprint),
+            )
+        {
+            return Err(rustls::Error::General(
+                "certificate pin mismatch or limit".into(),
+            ));
+        }
+        // Trust only the exact pinned leaf. WebPKI still checks its name,
+        // server authentication purpose and validity period.
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(certificate.clone())
+            .map_err(|_| rustls::Error::General("invalid pinned certificate".into()))?;
+        let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
+            Arc::new(roots),
+            self.provider.clone(),
+        )
+        .build()
+        .map_err(|_| rustls::Error::General("invalid pinned trust anchor".into()))?;
+        verifier.verify_server_cert(certificate, intermediates, name, ocsp, now)
+    }
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            certificate,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &rustls::DigitallySignedStruct,
+    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            certificate,
+            signature,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+fn pinned_verifier(pin: &str) -> Result<Arc<PinnedVerifier>> {
+    let fingerprint: [u8; 32] = hex::decode(pin)
+        .map_err(|_| Error::Tls)?
+        .try_into()
+        .map_err(|_| Error::Tls)?;
+    Ok(Arc::new(PinnedVerifier {
+        fingerprint,
+        provider: Arc::new(rustls::crypto::ring::default_provider()),
+    }))
+}
+pub fn client_pinned(pin: &str) -> Result<Arc<ClientConfig>> {
+    let verifier = pinned_verifier(pin)?;
+    let mut config = ClientConfig::builder_with_provider(verifier.provider.clone())
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|_| Error::Tls)?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    config.enable_early_data = false;
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(Arc::new(config))
+}
+pub fn certificate_pin(pem: &[u8]) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    if pem.is_empty() || pem.len() > MAX_TRUST_BYTES {
+        return Err(Error::Tls);
+    }
+    let chain = certificates(pem)?;
+    let leaf = chain.first().ok_or(Error::Tls)?;
+    Ok(hex::encode(Sha256::digest(leaf.as_ref())))
+}
+pub fn verify_pinned_certificate(pem: &[u8], name: &str) -> Result<()> {
+    use rustls::client::danger::ServerCertVerifier;
+    let verifier = pinned_verifier(&certificate_pin(pem)?)?;
+    let chain = certificates(pem)?;
+    let (leaf, intermediates) = chain.split_first().ok_or(Error::Tls)?;
+    let name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Error::Tls)?;
+    verifier
+        .verify_server_cert(
+            leaf,
+            intermediates,
+            &name,
+            &[],
+            rustls::pki_types::UnixTime::now(),
+        )
+        .map_err(|_| Error::Tls)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod pin_tests {
+    use super::*;
+    #[test]
+    fn pins_retain_name_time_and_server_purpose_checks() {
+        let cert =
+            rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("certificate");
+        verify_pinned_certificate(cert.cert.pem().as_bytes(), "localhost").expect("valid pin");
+        assert!(verify_pinned_certificate(cert.cert.pem().as_bytes(), "other.invalid").is_err());
+        let key = rcgen::KeyPair::generate().expect("key");
+        let mut expired = rcgen::CertificateParams::new(vec!["localhost".into()]).expect("params");
+        expired.not_before = rcgen::date_time_ymd(2018, 1, 1);
+        expired.not_after = rcgen::date_time_ymd(2020, 1, 1);
+        let cert = expired.self_signed(&key).expect("expired cert");
+        assert!(verify_pinned_certificate(cert.pem().as_bytes(), "localhost").is_err());
+        let mut client = rcgen::CertificateParams::new(vec!["localhost".into()]).expect("params");
+        client.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        let cert = client.self_signed(&key).expect("client cert");
+        assert!(verify_pinned_certificate(cert.pem().as_bytes(), "localhost").is_err());
+    }
+}

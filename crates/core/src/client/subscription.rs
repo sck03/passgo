@@ -25,7 +25,7 @@ impl Client {
             return Response::error("INVALID_SUBSCRIPTION");
         };
         let proxy = format!("socks5h://{}", state.config.listen[0]);
-        let Ok(http) = crate::route::update::http(Some(&proxy)) else {
+        let Ok(http) = crate::subscription::http(&url, Some(&proxy)) else {
             return Response::error("SUBSCRIPTION_CLIENT");
         };
         if self

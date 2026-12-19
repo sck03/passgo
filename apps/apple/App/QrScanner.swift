@@ -22,7 +22,11 @@ enum QrImage {
     }
     static func valid(_ value: String) -> Bool {
         guard value.utf8.count <= 4096, let url = URLComponents(string: value) else { return false }
-        return url.scheme?.lowercased() == "https" && url.host != nil && url.user == nil && url.password == nil && url.fragment == nil
+        let allowedFragment = url.fragment.map { fragment in
+            fragment.hasPrefix("pin-sha256=") && fragment.count == 76 &&
+                fragment.dropFirst(12).allSatisfy { "0123456789abcdefABCDEF".contains($0) }
+        } ?? true
+        return url.scheme?.lowercased() == "https" && url.host != nil && url.user == nil && url.password == nil && allowedFragment
     }
 }
 

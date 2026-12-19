@@ -1,10 +1,11 @@
 //! User-initiated, out-of-band profile bootstrap. Stage inert text for review.
 use crate::Result;
+#[cfg(test)]
+use std::time::Duration;
 use std::{
     fs::OpenOptions,
     io::{Read, Write},
     path::Path,
-    time::Duration,
 };
 fn source(input: &str) -> Result<reqwest::Url> {
     Ok(passgo_core::subscription::source(input)?)
@@ -41,9 +42,11 @@ pub async fn fetch(output: &Path) -> Result<()> {
     if input.len() > 4096 {
         return Err("subscription URL too long".into());
     }
-    let client = client_builder().build()?;
-    download(&client, source(&input)?, output).await
+    let url = source(&input)?;
+    let client = passgo_core::subscription::http(&url, None)?;
+    download(&client, url, output).await
 }
+#[cfg(test)]
 fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .https_only(true)

@@ -59,6 +59,25 @@ fn base(server: &ServerConfig, settings: &connection::Settings) -> Result<String
         .trim_end_matches('/')
         .to_string())
 }
+fn pin_suffix(server: &ServerConfig, settings: &connection::Settings) -> Result<String> {
+    if settings.private_ca {
+        Ok(format!(
+            "#pin-sha256={}",
+            passgo_transport::tls::certificate_pin(&files::read(&server.certificate, 16384)?)?
+        ))
+    } else {
+        Ok(String::new())
+    }
+}
+fn check_source_certificate(profile: &Path, settings: &connection::Settings) -> Result<()> {
+    let pem = files::read(&profile.join("server.pem"), 16384)?;
+    if settings.private_ca {
+        passgo_transport::tls::verify_pinned_certificate(&pem, &settings.server_name)?;
+    } else {
+        passgo_transport::tls::verify_public_certificate(&pem, &settings.server_name)?;
+    }
+    Ok(())
+}
 pub(super) fn templates(
     server: &ServerConfig,
     settings: &connection::Settings,
@@ -73,6 +92,7 @@ pub(super) fn templates(
         node["ca_pem"] = files::text(&server.certificate, 8192)?.into();
     }
     let mut profiles = BTreeMap::new();
+    let pin = pin_suffix(server, settings)?;
     for (index, name) in TEMPLATES.iter().enumerate() {
         if index == 3 {
             // A node feed carries no trust material, credentials, or local policy.
@@ -101,8 +121,8 @@ pub(super) fn templates(
         if let Some(secret) = secret {
             let root = format!("{}/subscription/{secret}", base(server, settings)?);
             raw["subscription"] =
-                serde_json::json!({"url":format!("{root}/nodes.yaml"), "interval_hours":24});
-            raw["profile_source"] = serde_json::json!({"url":format!("{root}/{name}")});
+                serde_json::json!({"url":format!("{root}/nodes.yaml{pin}"), "interval_hours":24});
+            raw["profile_source"] = serde_json::json!({"url":format!("{root}/{name}{pin}")});
         }
         let mut config: ClientConfig = serde_json::from_value(raw)?;
         config.routing.load(Path::new("."))?;
@@ -121,11 +141,9 @@ pub(super) fn refresh(profile: &Path, server: &mut ServerConfig) -> Result<()> {
     };
     let device_id = published.device_id.clone();
     let settings = connection::read(profile)?.ok_or("订阅缺少连接设置")?;
-    passgo_transport::tls::verify_public_certificate(
-        &files::read(&profile.join("server.pem"), 16384)?,
-        &settings.server_name,
-    )
-    .map_err(|_| "订阅要求有效公信证书；请先在证书菜单申请 ACME，或停用订阅后改用自签")?;
+    check_source_certificate(profile, &settings).map_err(
+        |_| "订阅证书的名称、有效期或内容无效；请在证书菜单检查。自签证书可使用指纹订阅",
+    )?;
     let secret = token(profile)?;
     let mut resolved = server.clone();
     resolved.certificate = profile.join("server.pem");
@@ -150,6 +168,7 @@ fn show(manager: &Manager) -> Result<()> {
         return Err("尚未发布订阅；选择生成订阅链接".into());
     }
     let settings = connection::read(&profile)?.ok_or("缺少连接设置")?;
+    let pin = pin_suffix(&server, &settings)?;
     let root = format!(
         "{}/subscription/{}",
         base(&server, &settings)?,
@@ -165,11 +184,16 @@ fn show(manager: &Manager) -> Result<()> {
     .iter()
     .zip(TEMPLATES)
     {
-        println!("{label}: {root}/{name}");
+        println!("{label}: {root}/{name}{pin}");
     }
     println!(
         "完整链接用于首次在线导入；仅节点链接用于现有配置的订阅更新。设备令牌仍为 PASSGO_TOKEN，选择连接资料查看。"
     );
+    if settings.private_ca {
+        println!(
+            "自签订阅已附证书指纹；复制完整链接到新版 PassGo，首次下载即可核验，无需换公信证书。更换自签证书后需同步新链接。"
+        );
+    }
     println!(
         "OpenWrt 导入后须按实际接口配置网关并确认接管。订阅只更新节点，保留本地 DNS、规则、信任与凭据。保存后的订阅需重启生效；公网可达性请从客户端验证。"
     );
@@ -182,7 +206,12 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
             let profile = manager.active()?.ok_or("先完成配置")?;
             let server = ServerConfig::load(&profile.join("server.toml"))?;
             let settings = connection::read(&profile)?.ok_or("缺少连接设置")?;
-            let profiles = templates(&server, &settings, None)?;
+            let secret = server
+                .subscription
+                .as_ref()
+                .map(|_| token(&profile))
+                .transpose()?;
+            let profiles = templates(&server, &settings, secret.as_deref())?;
             print!("{}", profiles.get(template.name()).ok_or("模板缺失")?);
             Ok(())
         }
@@ -196,8 +225,9 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
             let disable = matches!(action, Action::Disable);
             if !disable {
                 let settings = connection::read(&active)?.ok_or("缺少连接设置")?;
-                passgo_transport::tls::verify_public_certificate(&files::read(&active.join("server.pem"), 16384)?, &settings.server_name)
-                    .map_err(|_| "当前证书不能供首次在线导入验证。请先进入证书菜单申请 ACME 公信证书；也可导出本地模板")?;
+                check_source_certificate(&active, &settings).map_err(
+                    |_| "证书名称、有效期或内容无效；请在证书菜单检查。自签与公信证书均可发布订阅",
+                )?;
             }
             if !confirm(
                 "YES",

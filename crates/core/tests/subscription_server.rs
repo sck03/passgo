@@ -83,6 +83,23 @@ async fn subscription_uses_verified_https_and_rotation_revokes_old_urls() {
             .await
             .is_err()
     );
+    let pem = std::fs::read(&f.ca).unwrap();
+    let pin = passgo_transport::tls::certificate_pin(&pem).unwrap();
+    let pinned_url = format!("{root}/desktop.yaml#pin-sha256={pin}");
+    assert_eq!(
+        passgo_core::subscription::bootstrap(&pinned_url)
+            .await
+            .unwrap(),
+        profiles["desktop.yaml"].as_bytes()
+    );
+    assert!(
+        passgo_core::subscription::bootstrap(&format!(
+            "{root}/desktop.yaml#pin-sha256={}",
+            "0".repeat(64)
+        ))
+        .await
+        .is_err()
+    );
     assert!(
         passgo_transport::tls::verify_public_certificate(
             &std::fs::read(&f.ca).unwrap(),

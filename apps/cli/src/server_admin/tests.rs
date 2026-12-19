@@ -266,7 +266,7 @@ fn portable_subscription_templates_load_and_exclude_private_material() {
         assert_eq!(config.tun.is_some(), name != "desktop.yaml");
         assert!(config.nodes[0].bootstrap_resolver.is_some());
     }
-    // Self-signed source URLs must fail before a draft or service change is made.
+    // Public roots alone reject this certificate; a correct explicit pin validates it.
     assert!(
         passgo_transport::tls::verify_public_certificate(
             &files::read(&profile.join("server.pem"), 16384).unwrap(),
@@ -274,6 +274,31 @@ fn portable_subscription_templates_load_and_exclude_private_material() {
         )
         .is_err()
     );
+    check_source_certificate_for_test(&profile, &settings);
+}
+fn check_source_certificate_for_test(profile: &Path, settings: &connection::Settings) {
+    let pem = files::read(&profile.join("server.pem"), 16384).unwrap();
+    passgo_transport::tls::verify_pinned_certificate(&pem, &settings.server_name).unwrap();
+    let server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
+    let templates = subscription::templates(&server, settings, Some(&"ab".repeat(32))).unwrap();
+    let pin = passgo_transport::tls::certificate_pin(&pem).unwrap();
+    for name in ["desktop.yaml", "mobile.yaml", "openwrt.yaml"] {
+        let config = passgo_core::config::document::decode(templates[name].as_bytes()).unwrap();
+        assert!(
+            config
+                .subscription
+                .unwrap()
+                .url
+                .ends_with(&format!("#pin-sha256={pin}"))
+        );
+        assert!(
+            config
+                .profile_source
+                .unwrap()
+                .url
+                .ends_with(&format!("#pin-sha256={pin}"))
+        );
+    }
 }
 use std::{
     collections::BTreeMap,

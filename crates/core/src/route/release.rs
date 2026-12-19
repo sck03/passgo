@@ -91,7 +91,7 @@ pub async fn fetch_configured_packs(
 ) -> Result<PublishedPacks> {
     tokio::time::timeout(Duration::from_secs(90), async {
         if let Some(url) = settings.source_url.as_deref() {
-            let url = crate::subscription::source(url)?;
+            let url = crate::subscription::source_without_pin(url)?;
             let http = super::update::custom_http(proxy)?;
             fetch_custom(&http, url.as_str(), settings.verify_sha256).await
         } else if settings.sites_url.is_some() || settings.ip_url.is_some() {
@@ -148,7 +148,7 @@ fn custom_manifest(bytes: &[u8]) -> Result<CustomManifest> {
     }
     for package in manifest.packages.values() {
         if let Some(url) = &package.url {
-            crate::subscription::source(url)?;
+            crate::subscription::source_without_pin(url)?;
         }
     }
     Ok(manifest)
@@ -163,7 +163,7 @@ async fn fetch_direct(
     let Some(url) = url else {
         return Ok(current.to_vec());
     };
-    crate::subscription::source(url)?;
+    crate::subscription::source_without_pin(url)?;
     if strict
         && !hash.is_some_and(|h| {
             h.len() == 64
@@ -183,7 +183,7 @@ async fn fetch_custom(http: &reqwest::Client, url: &str, strict: bool) -> Result
     let manifest = custom_manifest(&download(http, url, 1024 * 1024).await?)?;
     let site = &manifest.packages["sites.pgr"];
     let address = &manifest.packages["ip.pgr"];
-    let base = crate::subscription::source(url)?;
+    let base = crate::subscription::source_without_pin(url)?;
     let endpoint = |p: &CustomPackage, name: &str| -> Result<String> {
         let value = match &p.url {
             Some(url) => url.clone(),
@@ -192,7 +192,7 @@ async fn fetch_custom(http: &reqwest::Client, url: &str, strict: bool) -> Result
                 .map_err(|_| Error::Config("custom package URL invalid"))?
                 .to_string(),
         };
-        crate::subscription::source(&value)?;
+        crate::subscription::source_without_pin(&value)?;
         Ok(value)
     };
     let sites = fetch_direct(

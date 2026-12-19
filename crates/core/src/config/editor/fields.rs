@@ -652,10 +652,17 @@ fn validate_field(key: &str, value: &str) -> Result<()> {
             | "updates.sites_url"
             | "updates.ip_url"
     ) {
-        crate::subscription::source(value).map_err(|_| {
+        let profile_source = matches!(key, "subscription.url" | "profile_source.url");
+        let checked = if profile_source {
+            crate::subscription::source(value)
+        } else {
+            crate::subscription::source_without_pin(value)
+        };
+        checked.map_err(|_| {
             field_error(
                 key,
-                "须为有效 HTTPS 地址，不含用户名、密码或片段，最多 4096 字节",
+                if profile_source {"须为有效 HTTPS 地址，不含用户名或密码；可使用 VPS 生成的证书指纹链接，最多 4096 字节"}
+                else {"须为有效 HTTPS 地址，不含用户名、密码或片段，最多 4096 字节"},
             )
         })?;
     }

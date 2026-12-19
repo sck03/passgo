@@ -34,15 +34,30 @@ pub fn source(input: &str) -> Result<reqwest::Url> {
         || url.host().is_none()
         || !url.username().is_empty()
         || url.password().is_some()
-        || url.fragment().is_some()
+        || url.fragment().is_some_and(|fragment| {
+            fragment
+                .strip_prefix("pin-sha256=")
+                .is_none_or(|pin| pin.len() != 64 || !pin.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
     {
         return Err(Error::Config(
-            "expected HTTPS without user info or fragment",
+            "expected HTTPS without user info, with an optional SHA-256 certificate pin",
         ));
     }
     Ok(url)
 }
-pub async fn download(http: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u8>> {
+pub(crate) fn source_without_pin(input: &str) -> Result<reqwest::Url> {
+    let url = source(input)?;
+    if url.fragment().is_some() {
+        return Err(Error::Config(
+            "certificate pins are supported only for profile and node subscriptions",
+        ));
+    }
+    Ok(url)
+}
+pub async fn download(http: &reqwest::Client, mut url: reqwest::Url) -> Result<Vec<u8>> {
+    // Certificate pins are local trust metadata, never HTTP parameters.
+    url.set_fragment(None);
     let mut response = http
         .get(url)
         .send()
@@ -73,14 +88,33 @@ pub async fn download(http: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u
 /// Explicit user-initiated bootstrap, outside proxy routing; never follows redirects.
 pub async fn bootstrap(input: &str) -> Result<Vec<u8>> {
     let url = source(input)?;
-    let client = reqwest::Client::builder()
+    let client = http(&url, None)?;
+    download(&client, url).await
+}
+/// Pins fix the source leaf; sources without pins use the built-in public roots.
+/// Explicit bootstrap and routed periodic updates use the same TLS policy.
+pub fn http(url: &reqwest::Url, proxy: Option<&str>) -> Result<reqwest::Client> {
+    source(url.as_str())?;
+    let mut builder = reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15))
+        .timeout(std::time::Duration::from_secs(15));
+    if let Some(pin) = url.fragment().and_then(|f| f.strip_prefix("pin-sha256=")) {
+        let tls = passgo_transport::tls::client_pinned(pin)?;
+        builder = builder.use_preconfigured_tls((*tls).clone());
+    }
+    if let Some(proxy) = proxy {
+        if !proxy.starts_with("socks5h://") {
+            return Err(Error::Config("subscription proxy requires socks5h"));
+        }
+        builder = builder.proxy(
+            reqwest::Proxy::all(proxy).map_err(|_| Error::Config("invalid subscription proxy"))?,
+        );
+    }
+    builder
         .build()
-        .map_err(|_| Error::Config("subscription client unavailable"))?;
-    download(&client, url).await
+        .map_err(|_| Error::Config("subscription client unavailable"))
 }
 
 pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig> {
@@ -128,6 +162,31 @@ pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_exact_sha256_pin_fragments_are_accepted() {
+        assert!(
+            source(&format!(
+                "https://example.test/feed#pin-sha256={}",
+                "ab".repeat(32)
+            ))
+            .is_ok()
+        );
+        for fragment in [
+            "pin-sha256=",
+            "pin-sha256=abc",
+            "pin-sha256=not-a-hash",
+            "other=value",
+        ] {
+            assert!(source(&format!("https://example.test/feed#{fragment}")).is_err());
+        }
+        assert!(
+            source(&format!(
+                "https://example.test/feed#pin-sha256={}&extra=1",
+                "ab".repeat(32)
+            ))
+            .is_err()
+        );
+    }
     pub(super) fn config() -> ClientConfig {
         toml::from_str(
             r#"

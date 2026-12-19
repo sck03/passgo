@@ -53,7 +53,7 @@ impl Settings {
             .into_iter()
             .flatten()
         {
-            crate::subscription::source(url)?;
+            crate::subscription::source_without_pin(url)?;
         }
         if self.source_url.is_some() && (self.sites_url.is_some() || self.ip_url.is_some()) {
             return Err(Error::Config(
@@ -118,7 +118,7 @@ fn client(proxy: Option<&str>, redirects: Redirects) -> Result<reqwest::Client> 
         .redirect(if matches!(redirects, Redirects::Custom) {
             reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 3
-                    || crate::subscription::source(attempt.url().as_str()).is_err()
+                    || crate::subscription::source_without_pin(attempt.url().as_str()).is_err()
                 {
                     attempt.stop()
                 } else {
