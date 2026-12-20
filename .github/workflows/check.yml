@@ -42,6 +42,10 @@ jobs:
       - run: python -B scripts/test_openwrt_startup.py
       - run: python -B scripts/test_openwrt_confirmation.py
       - run: python -B scripts/test_openwrt_rpc.py
+      - run: python -B scripts/test_openwrt_observe.py
+      - name: Check the C observer memory and integer safety with real Unix peers
+        if: runner.os == 'Linux'
+        run: PASSGO_OBSERVER_SANITIZE=1 python -B scripts/test_openwrt_observe.py
       - run: python -B scripts/test_openwrt_download.py
       - run: python -B scripts/test_network_acceptance.py
       - name: Prepare disposable Linux network tests

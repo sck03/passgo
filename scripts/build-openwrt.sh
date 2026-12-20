@@ -13,18 +13,30 @@ export TMPDIR="$PWD/.local/tmp"
 mkdir -p "$TMPDIR" dist/openwrt
 rustup target add "$target"
 cargo zigbuild --locked --release -p passgo --target "$target"
+case "$target" in
+    aarch64-unknown-linux-musl) observe_target=aarch64-linux-musl ;;
+    x86_64-unknown-linux-musl) observe_target=x86_64-linux-musl ;;
+    armv7-unknown-linux-musleabihf) observe_target=arm-linux-musleabihf ;;
+esac
+mkdir -p "target/$target/release"
+python3 -m ziglang cc -target "$observe_target" -std=c11 -Os -static -Wall -Wextra -Werror \
+    -DPASSGO_BUILD_LABEL="\"$PASSGO_LABEL\"" platforms/openwrt/observe.c \
+    -o "target/$target/release/passgo-observe"
 package=$(mktemp -d "$PWD/target/package-$target.XXXXXX")
 data="$package/data"
 mkdir -p "$data/usr/bin" "$data/usr/libexec/rpcd" "$data/etc/init.d" "$data/etc/config" "$data/etc/passgo" "$data/usr/share/rpcd/acl.d" "$data/usr/share/luci/menu.d" "$data/www/luci-static/resources" "$data/lib/apk/packages"
 install -m755 "target/$target/release/passgo" "$data/usr/bin/passgo"
 install -m755 platforms/openwrt/passgo.init "$data/etc/init.d/passgo"
 install -m755 platforms/openwrt/passgo-supervisor "$data/usr/libexec/passgo-supervisor"
+install -m755 "target/$target/release/passgo-observe" "$data/usr/libexec/passgo-observe"
 install -m755 platforms/openwrt/passgo.rpc "$data/usr/libexec/rpcd/passgo"
 install -m600 platforms/openwrt/passgo.config "$data/etc/config/passgo"
 install -m644 platforms/openwrt/acl.json "$data/usr/share/rpcd/acl.d/luci-app-passgo.json"
 install -m644 platforms/openwrt/menu.json "$data/usr/share/luci/menu.d/luci-app-passgo.json"
 cp -R platforms/openwrt/resources/. "$data/www/luci-static/resources/"
 python3 scripts/package-notices.py "$data/usr/share/passgo"
+mkdir -p "$data/usr/share/passgo/licenses/jsmn"
+install -m644 vendor/jsmn/LICENSE "$data/usr/share/passgo/licenses/jsmn/LICENSE"
 printf '/etc/config/passgo\n/etc/passgo/client.toml\n/etc/passgo/environment\n' > "$data/lib/apk/packages/passgo.conffiles"
 cp platforms/openwrt/post-install "$package/post-install"
 cp platforms/openwrt/pre-deinstall "$package/pre-deinstall"

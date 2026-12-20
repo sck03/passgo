@@ -1649,6 +1649,7 @@ dependencies = [
 name = "passgo-rules"
 version = "0.2.0"
 dependencies = [
+ "bytes",
  "flate2",
  "hex",
  "ipnet",

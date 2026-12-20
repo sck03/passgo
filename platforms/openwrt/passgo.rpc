@@ -52,9 +52,9 @@ list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflig
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
-    summary) "$CORE" openwrt summary ;;
+    summary) /usr/libexec/passgo-observe ;;
     configuration) "$CORE" openwrt configuration ;;
-    dashboard) "$CORE" openwrt dashboard ;;
+    dashboard) /usr/libexec/passgo-observe ;;
     preflight) preflight_report ;;
     logs)
         value=$(logread -l 120 -e passgo 2>/dev/null | head -c 32768 | sed -E 's/[a-fA-F0-9]{64}/[已隐藏]/g')

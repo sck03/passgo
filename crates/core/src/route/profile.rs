@@ -79,7 +79,7 @@ pub struct Routing {
     packs: Option<Arc<super::catalogs::Packs>>,
 }
 impl Routing {
-    pub(crate) fn encoded_packs(&self) -> (Arc<[u8]>, Arc<[u8]>) {
+    pub(crate) fn encoded_packs(&self) -> (bytes::Bytes, bytes::Bytes) {
         let packs = self
             .packs
             .clone()

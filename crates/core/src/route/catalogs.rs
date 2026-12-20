@@ -22,6 +22,9 @@ impl Packs {
         let id = pair_id(&sites, &ip);
         let sites = Catalog::decode(sites)?;
         let ip = Catalog::decode(ip)?;
+        Self::from_catalogs(id, sites, ip)
+    }
+    fn from_catalogs(id: String, sites: Catalog, ip: Catalog) -> Result<Arc<Self>> {
         if sites.kind != Kind::Sites || ip.kind != Kind::Ip {
             return Err(Error::Config("rule pack kind mismatch"));
         }
@@ -37,9 +40,12 @@ impl Packs {
         static PACKS: OnceLock<Arc<Packs>> = OnceLock::new();
         PACKS
             .get_or_init(|| {
-                Self::decode(
-                    include_bytes!("../../../../assets/rules/sites.pgr").to_vec(),
-                    include_bytes!("../../../../assets/rules/ip.pgr").to_vec(),
+                let sites = include_bytes!("../../../../assets/rules/sites.pgr");
+                let ip = include_bytes!("../../../../assets/rules/ip.pgr");
+                Self::from_catalogs(
+                    pair_id(sites, ip),
+                    Catalog::decode_static(sites).expect("tested sites pack"),
+                    Catalog::decode_static(ip).expect("tested IP pack"),
                 )
                 .expect("tested bundled rule packs")
             })

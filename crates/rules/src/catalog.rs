@@ -1,10 +1,8 @@
 //! Indexed category container. Unselected categories stay in compact encoded form.
 use super::*;
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
-};
+use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_CATALOG: usize = 32 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,7 +32,7 @@ struct Index {
 pub struct Catalog {
     pub kind: Kind,
     index: Index,
-    data: Arc<[u8]>,
+    data: Bytes,
     body: usize,
 }
 pub fn compile(kind: Kind, metadata: Metadata, groups: BTreeMap<String, Group>) -> Result<Vec<u8>> {
@@ -102,6 +100,13 @@ fn check_kind(kind: Kind, doc: &Document) -> Result<()> {
 }
 impl Catalog {
     pub fn decode(bytes: Vec<u8>) -> Result<Self> {
+        Self::decode_bytes(Bytes::from(bytes))
+    }
+    /// Immutable program assets can be indexed without a second heap copy.
+    pub fn decode_static(bytes: &'static [u8]) -> Result<Self> {
+        Self::decode_bytes(Bytes::from_static(bytes))
+    }
+    fn decode_bytes(bytes: Bytes) -> Result<Self> {
         if bytes.len() < 52
             || bytes.len() > MAX_CATALOG
             || &bytes[..6] != b"PGC1\0\x01"
@@ -156,7 +161,7 @@ impl Catalog {
         let book = Self {
             kind,
             index,
-            data: bytes.into(),
+            data: bytes,
             body: 52 + index_len,
         };
         let mut heights = BTreeMap::new();
@@ -186,7 +191,7 @@ impl Catalog {
     pub fn encoded_bytes(&self) -> usize {
         self.data.len()
     }
-    pub fn encoded(&self) -> Arc<[u8]> {
+    pub fn encoded(&self) -> Bytes {
         self.data.clone()
     }
     pub fn contains(&self, name: &str) -> bool {
@@ -268,5 +273,30 @@ impl Catalog {
             doc.normalize()?;
         }
         Ok(doc)
+    }
+}
+
+#[cfg(test)]
+mod borrowed_storage_tests {
+    use super::*;
+    #[test]
+    fn embedded_catalog_borrows_validated_bytes_and_owned_catalog_keeps_its_storage() {
+        static DATA: &[u8] = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../assets/rules/sites.pgr"
+        ));
+        let borrowed = Catalog::decode_static(DATA).expect("embedded catalog");
+        let owned = Catalog::decode(DATA.to_vec()).expect("owned catalog");
+        assert_eq!(borrowed.encoded().as_ptr(), DATA.as_ptr());
+        assert_ne!(owned.encoded().as_ptr(), DATA.as_ptr());
+        assert_eq!(borrowed.encoded(), owned.encoded());
+        assert_eq!(
+            borrowed.names().collect::<Vec<_>>(),
+            owned.names().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            borrowed.document("cn").expect("category").len(),
+            owned.document("cn").expect("category").len()
+        );
     }
 }

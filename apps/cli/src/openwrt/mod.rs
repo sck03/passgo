@@ -1,6 +1,5 @@
 //! OpenWrt host adaptation. Only reads owned state; procd/supervisor own recovery.
 mod configuration;
-mod dashboard;
 mod network;
 mod read_cache;
 mod status;
@@ -15,8 +14,6 @@ pub(super) enum Action {
     Summary,
     /// Read display metadata without preparing routing datasets or checking startup.
     Configuration,
-    /// Read core health and owned process counters without startup validation.
-    Dashboard,
     /// Serve bounded configuration reads with a content-revision cache.
     Profile,
     /// Read saved configuration and credential readiness without starting networking.
@@ -38,7 +35,6 @@ pub(super) async fn run(action: Action) -> super::Result<()> {
     match action {
         Action::Preflight => configuration::print(),
         Action::Configuration => configuration::info(),
-        Action::Dashboard => dashboard::print(endpoint, &state).await,
         Action::Profile => read_cache::print(),
         Action::SaveCredentials => configuration::save(),
         Action::Status | Action::Summary => {

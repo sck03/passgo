@@ -90,6 +90,9 @@ return view.extend({
             if(started!==epoch || !identity || stamp(c)!==stamp(last.core))throw new Error('状态已变化，请重新读取。');
             modeSnapshot=c;syncModes();
             extra.replaceChildren(pg.table([
+                ['核心内存（RSS）',pg.bytes(last.process?.rss_bytes)],
+                ['按占用分摊内存（PSS）',pg.bytes(last.process?.pss_bytes)],
+                ['匿名内存',pg.bytes(last.process?.anonymous_bytes)],
                 ['出站模式',c.outbound_mode],['节点策略',c.node_strategy],['协议策略',c.protocol_strategy],
                 ['共享上行限额',pg.bytes(c.upload_bytes_per_second)+'/s'],
                 ['业务 / 测量 / 控制名额',c.resources?['flows','measurements','commands'].map(k=>c.resources[k+'_used']+' / '+c.resources[k+'_limit']).join('；'):'未知'],
