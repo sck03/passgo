@@ -4,5 +4,12 @@ set -eu
 # procd may have no registered instance. Recovery still owns the daemon and
 # network journal, and must complete before the package replaces its executable.
 /etc/init.d/passgo stop >/dev/null 2>&1 || true
-/usr/libexec/passgo-supervisor recover
+# A terminating supervisor/watchdog may still own the recovery lock briefly.
+# Retry this idempotent journal recovery for a bounded time; never replace the
+# executable while recovery remains unconfirmed.
+for attempt in $(seq 1 15); do
+    if /usr/libexec/passgo-supervisor recover; then exit 0; fi
+    sleep 1
+done
+exit 1
 exit 0
