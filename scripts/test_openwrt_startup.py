@@ -11,6 +11,16 @@ ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
 
 class StartupRollback(unittest.TestCase):
+    def test_package_recovery_runs_when_procd_has_no_instance(self):
+        script=(ROOT/'platforms/openwrt/pre-deinstall').read_text()
+        script=script.replace('/etc/init.d/passgo stop','mock_stop').replace('/usr/libexec/passgo-supervisor recover','mock_recover')
+        script=script.replace('set -eu','set -eu\nmock_stop() { return 1; }\nmock_recover() { echo RECOVERED; return "${RECOVERY_CODE:-0}"; }')
+        for code in ['0','1']:
+            result=subprocess.run([BASH,'--noprofile','--norc','-s'],input=script,text=True,capture_output=True,
+                env=dict(os.environ,RECOVERY_CODE=code),timeout=10)
+            self.assertEqual(result.returncode,int(code),result.stderr)
+            self.assertIn('RECOVERED',result.stdout)
+
     def run_failure(self, confirmed):
         base = ROOT / '.local/tests'
         base.mkdir(parents=True, exist_ok=True)
