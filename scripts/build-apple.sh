@@ -5,6 +5,8 @@ eval "$(python3 scripts/build_version.py --shell)"
 export CARGO_TARGET_DIR="$PWD/target"
 export TMPDIR="$PWD/.local/tmp"
 export DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-}"
+export IPHONEOS_DEPLOYMENT_TARGET=16.0
+export MACOSX_DEPLOYMENT_TARGET=13.0
 mkdir -p "$TMPDIR" apps/apple/build dist/apple
 for entry in 'aarch64-apple-ios:iphoneos' 'aarch64-apple-ios-sim:iphonesimulator' 'x86_64-apple-ios:iphonesimulator' 'aarch64-apple-darwin:macosx' 'x86_64-apple-darwin:macosx'; do
     IFS=: read -r target sdk <<< "$entry"
