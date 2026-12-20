@@ -293,6 +293,28 @@ mod tests {
     }
     #[tokio::test]
     async fn occupied_tcp_or_udp_reports_the_conflict_and_releases_partial_bindings() {
+        // Linux subprocess tests run concurrently in this test binary. A child
+        // created between bind and close can briefly inherit a probe socket.
+        // Run the real release assertions in a separate test process so those
+        // unrelated forks cannot extend this fixture's descriptor lifetime.
+        const CHILD: &str = "PASSGO_PORT_RELEASE_FIXTURE";
+        if std::env::var_os(CHILD).is_none() {
+            let mut command =
+                tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+            command.args(["--exact","daemon::tests::occupied_tcp_or_udp_reports_the_conflict_and_releases_partial_bindings","--nocapture","--test-threads=1"])
+                .env(CHILD,"1").kill_on_drop(true);
+            let output = tokio::time::timeout(std::time::Duration::from_secs(30), command.output())
+                .await
+                .expect("isolated port test deadline")
+                .expect("isolated test process");
+            assert!(
+                output.status.success(),
+                "isolated release test failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         let root = std::env::temp_dir().join(format!(
             "passgo-listen-test-{}",
             hex::encode(rand::random::<[u8; 16]>())
@@ -355,8 +377,8 @@ mod tests {
                 assert!(std::net::TcpListener::bind(address).is_ok());
             }
             drop((tcp_owner, udp_owner));
-            assert!(std::net::TcpListener::bind(address).is_ok());
-            assert!(std::net::UdpSocket::bind(address).is_ok());
+            std::net::TcpListener::bind(address).expect("TCP fixture port was not released");
+            std::net::UdpSocket::bind(address).expect("UDP fixture port was not released");
         }
     }
 }
