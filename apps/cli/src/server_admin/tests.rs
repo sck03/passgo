@@ -264,6 +264,12 @@ fn portable_subscription_templates_load_and_exclude_private_material() {
         assert_eq!(config.protocols, server.protocols);
         assert_eq!(config.path, server.path);
         assert_eq!(config.tun.is_some(), name != "desktop.yaml");
+        if name == "openwrt.yaml" {
+            assert_eq!(
+                config.control.as_deref(),
+                Some("/var/run/passgo/control.sock")
+            );
+        }
         assert!(config.nodes[0].bootstrap_resolver.is_some());
     }
     // Public roots alone reject this certificate; a correct explicit pin validates it.

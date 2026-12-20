@@ -49,9 +49,9 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const gatewayEditor=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,gatewayRpc,E);
   gatewayEditor.render({values:{main:{}},revision:base});
   hold=new Promise(r=>postPreview=r);const outstanding=gatewayEditor.save(false);
-  gatewayEditor.fields.dns.value='preserve';postPreview();await assert.rejects(outstanding,/草稿已改变/);hold=null;
+  gatewayEditor.fields.dns.value='original';postPreview();await assert.rejects(outstanding,/草稿已改变/);hold=null;
   assert.equal(saves,0);await gatewayEditor.save(false);assert.equal(gatewayEditor.revision,receipt);
-  await assert.rejects(gatewayEditor.save(false),/其他编辑者/);assert.equal(saves,1);assert.equal(gatewayEditor.fields.dns.value,'preserve');
+  await assert.rejects(gatewayEditor.save(false),/其他编辑者/);assert.equal(saves,1);assert.equal(gatewayEditor.fields.dns.value,'original');
   const pageStyles=fs.readFileSync('platforms/openwrt/resources/passgo.css','utf8');
   assert.ok(pageStyles.includes('max-width: 48rem') && pageStyles.includes('.pg-addresses'),'compact table layout and narrow screens');
   const first=walk(gatewayPage,n=>n.attrs.role==='tab'), recovery=walk(gatewayPage,n=>n.attrs.role==='tab' && n.textContent==='故障恢复');
@@ -138,43 +138,47 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(walk(page,n=>n.textContent.includes('17 ms')),undefined);
   current=savedCore;
   const profileText='listen:\n  - 127.0.0.1:1080\n';
-  let exports=0,finishRead,delayRead=false;
-  const profilesPg={...pg,profile:async(action,transfer)=>{assert.equal(action.type,'export');exports++;transfer.progress(4,8);if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},call:async name=>name==='profile'?{text:'listen=["127.0.0.1:1080"]',revision:base}:{core:current}};
-  let editorLoads=0;
-  const profiles=new Function('view','ui','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))(view,ui,profilesPg,{load:async()=>editorLoads++,render:()=>E('div')},E);
-  const callsBeforeProfile=calls.length,loaded=await profiles.load();assert.equal(exports,0);
+  let exports=0,finishRead,delayRead=false,editorLoads=0;
+  const loadedProfile={revision:base,fields:[
+    {key:'profile_source.url',value:'https://source.invalid/saved',group:'在线配置来源',label:'来源'},
+    {key:'subscription.url',value:'https://source.invalid/nodes',group:'节点订阅',label:'节点订阅'}
+  ]};
+  const profilesPg={...pg,preflight:async()=>({ready:true,nodes:[]}),summary:async()=>({core:current}),
+    profile:async(action)=>{assert.equal(action.type,'export');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},
+    call:async()=>({core:current})};
+  const profiles=new Function('view','ui','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))
+    (view,ui,profilesPg,{load:async()=>{editorLoads++;return {profile:loadedProfile};},render:(data,groups,options)=>E('div',{},options?.actions || [])},E);
+  const loaded=await profiles.load();
+  assert.equal(exports,1,'configuration content is loaded on page entry');
+  assert.equal(editorLoads,1,'settings are loaded on page entry');
   const profilePage=profiles.render(loaded);
-  assert.equal(editorLoads,0);await click(profilePage,'读取入站与 DNS');assert.equal(editorLoads,1);
-  const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='PassGo YAML 或 TOML 配置');
-  function click(page,label){const btn=walk(page,n=>n.tagName==='BUTTON' && n.textContent===label);return btn.attrs.click({currentTarget:btn});}
-  assert.equal(exports,0,'page render must not fetch even the first config chunk');
-  assert.equal(calls.length,callsBeforeProfile,'no status RPC on configuration page open');
-  let observed,confirmGeneration;profilesPg.status=async()=>({core:{instance:base,generation:8,running:true,subscription_configured:true}});
+  const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='配置文件内容');
+  function click(page,label){const btn=walk(page,n=>n.tagName==='BUTTON' && n.textContent===label);assert.ok(btn,label);return btn.attrs.click({currentTarget:btn});}
+  assert.equal(codeEditor.value,profileText,'saved configuration is visible without a read button');
+  assert.equal(walk(profilePage,n=>n.tagName==='BUTTON' && n.textContent==='读取已保存来源'),undefined);
+  let observed;profilesPg.status=async()=>({core:{instance:base,generation:8,running:true,subscription_configured:true}});
   profilesPg.mutate=async(name,args,params,core)=>{assert.equal(name,'update_subscription');observed=core;};
-  const previousConfirm=window.confirm;window.confirm=message=>{confirmGeneration=message;return false;};
-  await click(profilePage,'刷新订阅节点');assert.equal(observed,undefined);assert.match(confirmGeneration,/第 8 代/);
-  window.confirm=()=>true;await click(profilePage,'刷新订阅节点');assert.equal(observed.generation,8);window.confirm=previousConfirm;
-  const online=walk(profilePage,n=>n.attrs['aria-label']==='完整配置在线地址');
+  await click(profilePage,'更新节点');assert.equal(observed.generation,8,'node updates use the observed core generation');
+  const online=walk(profilePage,n=>n.attrs['aria-label']==='配置订阅地址');
+  assert.equal(online.value,'https://source.invalid/saved','the saved subscription URL is prefilled');
   let imports=0,aborts=0,finishDownload;
-  profilesPg.call=async(name,args)=>name==='fetch_profile'?new Promise(resolve=>{finishDownload=()=>resolve({version:1,explanation:{upload:'d'.repeat(32),preview:{valid:true,nodes:['one'],rules:1,dns_rules:0,revision:base,candidate_sha256:receipt,impact:{note:'candidate'}}}});}):{core:current};
+  profilesPg.call=async(name)=>name==='fetch_profile'?new Promise(resolve=>{finishDownload=()=>resolve({version:1,explanation:{upload:'d'.repeat(32),preview:{valid:true,nodes:['one'],revision:base,candidate_sha256:receipt,impact:{note:'candidate'}}}});}):{core:current};
   profilesPg.profile=async(action)=>{if(action.type==='commit_import'){imports++;return {notice:'saved'};}if(action.type==='abort_import'){aborts++;return {};}throw Error('unexpected online action');};
-  online.value='https://source.invalid/old';const oldDownload=click(profilePage,'下载并预览完整配置');await Promise.resolve();await Promise.resolve();
+  online.value='https://source.invalid/old';const oldDownload=click(profilePage,'更新配置');await Promise.resolve();await Promise.resolve();
   online.value='https://source.invalid/new';online.attrs.input();finishDownload();await oldDownload;
-  assert.equal(imports,0,'a stale download must never replace the config');assert.equal(aborts,1);
-  const newDownload=click(profilePage,'下载并预览完整配置');await Promise.resolve();await Promise.resolve();finishDownload();await newDownload;
+  assert.equal(imports,0,'a stale download never replaces the configuration');assert.equal(aborts,1);
+  const previousConfirm=window.confirm;window.confirm=()=>true;
+  const newDownload=click(profilePage,'更新配置');await Promise.resolve();await Promise.resolve();finishDownload();await newDownload;
   assert.equal(imports,1);assert.equal(aborts,2);
-  profilesPg.profile=async(action,transfer)=>{assert.equal(action.type,'export');exports++;transfer.progress(4,8);if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};};
-  profilesPg.call=async name=>name==='profile'?{text:'listen=["127.0.0.1:1080"]',revision:base}:{core:current};
-  await click(profilePage,'读取已保存的 YAML');assert.equal(codeEditor.value,profileText);assert.equal(exports,1);
-  delayRead=true;let late=click(profilePage,'读取已保存的 YAML');await Promise.resolve();await click(profilePage,'取消读取');
-  codeEditor.value='my draft';finishRead();await late;assert.equal(codeEditor.value,'my draft');
-  late=click(profilePage,'读取已保存的 YAML');await Promise.resolve();codeEditor.value='edited while reading';codeEditor.attrs.input();finishRead();await late;assert.equal(codeEditor.value,'edited while reading');
+  profilesPg.profile=async(action)=>{assert.equal(action.type,'export');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};};
+  delayRead=true;const lateRead=click(profilePage,'重新加载');await Promise.resolve();
+  codeEditor.value='edited while reading';codeEditor.attrs.input();finishRead();await lateRead;
+  assert.equal(codeEditor.value,'edited while reading','late reads preserve newer edits');
   delayRead=false;
   const profileUpload=walk(profilePage,n=>n.tagName==='INPUT' && n.attrs.type==='file');
-  await profileUpload.attrs.change({target:{files:[{size:12,name:'compat.toml',text:async()=> 'listen=["127.0.0.1:1080"]'}]}});
+  await profileUpload.attrs.change({target:{files:[{size:12,name:'example.toml',text:async()=> 'listen=["127.0.0.1:1080"]'}]}});
   assert.equal(codeEditor.value,'listen=["127.0.0.1:1080"]');
-  assert.ok(walk(profilePage,n=>n.textContent.includes('已载入 TOML 文件')),'TOML upload remains supported and clearly identified');
-  await click(profilePage,'读取原文（修复）');assert.equal(codeEditor.value,'listen=["127.0.0.1:1080"]');
+  window.confirm=previousConfirm;
   assert.equal(pg.selection('node:PINNED;path:UDP_SEQUENCE_COVERAGE'),'节点 手动固定；协议 UDP 序列覆盖率');
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"test_node":{"node":"","protocol":"","instance":"","generation":""}'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));
@@ -298,10 +302,38 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     if(a.type==='restore')return new Promise(resolve=>commitRestore=resolve);
     return {profile};
   }},E).render({profile});
-  await click(history,'配置历史');const restoring=click(history,'预览历史 older');
+  await click(history,'配置备份');const restoring=click(history,'预览历史 older');
   for(let i=0;i<10 && !commitRestore;i++)await Promise.resolve();
   walk(history,cache).value='99';commitRestore();await restoring;
   assert.equal(walk(history,cache).value,'99','restore must preserve newer drafts');
   for(const file of fs.readdirSync('platforms/openwrt/resources/view/passgo'))new Function(fs.readFileSync('platforms/openwrt/resources/view/passgo/'+file,'utf8'));
+  const splitProfile={revision:'split',fields:[
+    {key:'dns.real_ip_suffixes',label:'真实 IP 后缀 · 1',group:'DNS 例外',value:'lan\nlocal',input:'lines',boolean:false},
+    {key:'dns.real_ip_suffixes.1',label:'真实 IP 后缀 · 2',group:'DNS 例外',value:'',input:'lines',boolean:false}
+  ]};
+  const splitEdits=[];
+  const splitEditor=loadEditor(view,{...pg,profile:async action=>{
+    splitEdits.push(action);return action.type==='preview'?{explanation:{valid:true,impact:'preview',changes:[]}}:{profile:splitProfile};
+  }},E);
+  const splitForm=splitEditor.render({profile:splitProfile});
+  const merged=walk(splitForm,n=>n.tagName==='TEXTAREA');
+  assert.equal(merged.value,'lan\nlocal');
+  let textareas=0;(function count(node){if(node.tagName==='TEXTAREA')textareas++;node.children.forEach(count);})(splitForm);
+  assert.equal(textareas,1,'DNS storage segments are shown as one logical list');
+  merged.value='lan\nlocal\nexample.test';window.confirm=()=>true;
+  await click(splitForm,'保存配置');
+  assert.equal(splitEdits.at(-1).values['dns.real_ip_suffixes'],'lan\nlocal\nexample.test');
+  assert.equal(splitEdits.at(-1).values['dns.real_ip_suffixes.1'],undefined,'unchanged empty storage segment is not submitted');
+  const nodeProfile={revision:'nodes',fields:[
+    {key:'nodes.0.name',label:'节点名称',group:'节点 1',value:'primary',boolean:false},
+    {key:'nodes.0.host',label:'服务器地址',group:'节点 1',value:'example.test',boolean:false},
+    {key:'nodes.0.port',label:'端口',group:'节点 1',value:'443',boolean:false},
+    {key:'nodes.1.name',label:'节点名称',group:'节点 2',value:'',boolean:false}
+  ]};
+  const nodeForm=loadEditor(view,pg,E).render({profile:nodeProfile},g=>g.startsWith('节点 '),{nodes:true});
+  assert.equal(walk(nodeForm,n=>n.textContent==='节点 2'),undefined,'unused node slots are not visible');
+  assert.ok(walk(nodeForm,n=>n.textContent==='primary'),'the actual node appears in the table');
+  await click(nodeForm,'编辑');
+  assert.ok(walk(nodeForm,n=>n.tagName==='INPUT' && n.value==='primary'),'edit opens one real node');
   console.log('LuCI mappings, observed revisions, stable rows, restart identities and syntax passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

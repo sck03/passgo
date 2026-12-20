@@ -6,6 +6,8 @@
         "passgo": [
           "status",
           "summary",
+          "preflight",
+          "logs",
           "gateway",
           "profile",
           "diagnostics"

@@ -10,11 +10,9 @@ use destinations::Destinations;
 const MARK: &str = "0x39000000";
 const MASK: &str = "0xff000000";
 
-/// UCI 'preserve' historically skipped DNAT, not TUN interception.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
 pub(crate) enum GatewayDns {
     Hijack,
-    Preserve,
     Original,
 }
 impl GatewayDns {
@@ -30,7 +28,6 @@ impl GatewayDns {
         };
         let handling = match self {
             Self::Hijack => "先接管所选地址族的 TCP/UDP 53，改写至隧道 DNS",
-            Self::Preserve => "兼容模式：网关不改写 53；进入 TUN 的 53 仍由核心 DNS 接管",
             Self::Original => "保留原解析器：不改写或接管 53，按普通流量匹配路由、例外和阻断策略",
         };
         format!("{family}；{handling}")
@@ -352,7 +349,7 @@ mod tests {
     #[test]
     fn gateway_dns_distinguishes_redirect_tun_and_normal_routing() {
         let (mut n, mut s) = input();
-        for dns in ["hijack", "preserve", "original"] {
+        for dns in ["hijack", "original"] {
             for family in ["capture", "block", "bypass"] {
                 s["values"]["main"]["dns"] = json!(dns);
                 s["values"]["main"]["ipv6"] = json!(family);

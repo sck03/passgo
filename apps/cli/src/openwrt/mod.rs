@@ -1,4 +1,5 @@
 //! OpenWrt host adaptation. Only reads owned state; procd/supervisor own recovery.
+mod configuration;
 mod network;
 mod status;
 use clap::Subcommand;
@@ -10,6 +11,10 @@ pub(super) enum Action {
     Status,
     /// Poll health without serializing flow, event or path details.
     Summary,
+    /// Read saved configuration and credential readiness without starting networking.
+    Preflight,
+    /// Merge private node credentials from bounded JSON on stdin.
+    SaveCredentials,
     /// Compare the saved profile to the running daemon, only on explicit request.
     FileStatus,
     /// Monitor core health and owned networking without starting another proxy runtime.
@@ -23,6 +28,8 @@ pub(super) async fn run(action: Action) -> super::Result<()> {
     let state = PathBuf::from("/var/run/passgo-owned");
     let endpoint = "/var/run/passgo/control.sock";
     match action {
+        Action::Preflight => configuration::print(),
+        Action::SaveCredentials => configuration::save(),
         Action::Status | Action::Summary => {
             status::print(endpoint, &state, matches!(action, Action::Summary)).await
         }

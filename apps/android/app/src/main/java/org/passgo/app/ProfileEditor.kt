@@ -41,6 +41,17 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     var draftStatus by session.draftStatus
     var errorField by session.errorField
     var reloading by remember { mutableStateOf(false) }
+    var category by remember { mutableStateOf("DNS") }
+    var selectedNode by remember { mutableStateOf(0) }
+    val categories=listOf("网络","DNS","节点","TUN","订阅","数据集")
+    fun shown(group:String):Boolean=when(category) {
+        "网络" -> group=="入站监听"
+        "DNS" -> group=="DNS" || group=="DNS 例外"
+        "节点" -> group=="节点 " + (selectedNode+1)
+        "TUN" -> group=="TUN" || group=="URLTest"
+        "订阅" -> group=="节点订阅" || group=="在线配置来源"
+        else -> group=="规则数据集"
+    }
     fun overlay(): Map<String, String> {
         val fields = profile?.getJSONArray("fields") ?: return emptyMap()
         return values.filter { (key, value) -> (0 until fields.length()).any { val f=fields.getJSONObject(it); f.getString("key")==key && f.getString("value")!=value } }
@@ -118,12 +129,24 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         }
     }
     Button(onClick = { visible = true; if(profile == null) request(JSONObject().put("type", "inspect")) }, enabled = enabled && !busy) {
-        Text("入站、DNS、TUN、在线来源、订阅、数据集与私有 CA")
+        Text("配置设置")
     }
     if (visible) Dialog(onDismissRequest = { if (!busy) visible = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
             Column(Modifier.padding(16.dp)) {
-                Text("高级配置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+                Text("配置设置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
+                ScrollableTabRow(selectedTabIndex=categories.indexOf(category)) {
+                    categories.forEach { name -> Tab(selected=category==name,onClick={category=name},text={Text(name)}) }
+                }
+                if(category=="节点") {
+                    val nodes=profile?.optJSONArray("nodes")
+                    Row {
+                        for(index in 0 until (nodes?.length() ?: 0)) TextButton(onClick={selectedNode=index}) {
+                            Text(nodes!!.getJSONObject(index).getString("name"))
+                        }
+                        if((nodes?.length() ?: 0)<16) TextButton(onClick={selectedNode=nodes?.length() ?: 0}) {Text("添加节点")}
+                    }
+                }
                 Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 Text(draftStatus, style=MaterialTheme.typography.bodySmall)
                 Text("字段 1–${profile?.getJSONArray("fields")?.length() ?: 0} / ${profile?.optInt("total") ?: 0}（完整分页已拼装）")
@@ -132,7 +155,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                 if (!enabled) Text("请先断开。活动配置受核心文件锁保护。")
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val fields = profile?.getJSONArray("fields")
-                    items(fields?.length() ?: 0) { index ->
+                    items((0 until (fields?.length() ?: 0)).filter { shown(fields!!.getJSONObject(it).getString("group")) }) { index ->
                         val f = fields!!.getJSONObject(index)
                         val key = f.getString("key"); val label = f.getString("label")
                         if (index == 0 || f.getString("group") != fields.getJSONObject(index - 1).getString("group"))

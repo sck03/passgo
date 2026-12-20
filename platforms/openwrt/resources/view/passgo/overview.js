@@ -15,10 +15,20 @@ function confirmation(g) {
     return ({confirmed:'已确认',none:'无待确认变更',expired:'确认已到期，等待恢复',pending_unknown:'待确认，剩余时间未知'})[g.confirmation] || '状态未知';
 }
 return view.extend({
-    load: function() { return pg.summary().catch(function(){return {};}); },
+    load: function() {return Promise.allSettled([pg.summary(),pg.preflight()]).then(function(v){
+        var value=v[0].status==='fulfilled'?v[0].value:{};value.preflight=v[1].status==='fulfilled'?v[1].value:null;return value;
+    });},
     render: function(data) {
         var metrics=E('dl',{'class':'pg-metrics'}), cells={}, lastConfirmed='尚未确认';
         var diagnostics=E('div',{'aria-live':'polite'}), extra=E('div');
+        var startup=E('div',{'class':'pg-startup','aria-live':'polite'});
+        function startupStatus(value){
+            if(!value || value.ready!==false){startup.replaceChildren();return;}
+            startup.replaceChildren(E('strong',{},'启动检查未通过'),E('p',{},value.message || '请检查配置。'),
+                E('a',{'class':'cbi-button cbi-button-edit',href:L.url('admin','services','passgo','profiles')+'#nodes'},'配置节点认证'),
+                E('a',{'class':'cbi-button cbi-button-neutral',href:L.url('admin','services','passgo','logs')},'查看运行日志'));
+        }
+        startupStatus(data.preflight);
         function group(title,labels){
             return E('div',{},[E('h3',{'class':'pg-group-title'},title),E('table',{'class':'pg-data pg-facts'},labels.map(function(label){
                 cells[label]=E('td');
@@ -103,12 +113,12 @@ return view.extend({
             return pg.summary().then(function(v){if(ticket===request)draw(v);},function(){if(ticket===request)draw({});});
         }
         poll.add(refresh,3);
-        return pg.page('PassGo · 运行概览',null,[
-            pg.section('运行状态',null,[content,E('small',{'class':'pg-help'},'应用流量为当前核心累计值，不含静态内核直连。路由器自身出站保持系统路径。')]),
+        return pg.page('运行状态',null,[
+            pg.section('运行状态',null,[startup,content,E('small',{'class':'pg-help'},'流量统计来自当前核心。')]),
             pg.section('核心资源',null,[E('div',{'class':'pg-toolbar'},[pg.button('读取资源详情',resources,'pg-action pg-refresh')]),extra]),
             pg.section('接管诊断','只读核验，不改变当前接管。',[pg.button('依赖与恢复诊断',showDiagnostics,'pg-action pg-refresh'),diagnostics])
         ],E('div',{'class':'pg-approval'},[approval.element,
-            pg.button('启动',()=>pg.call('start'),'pg-action pg-play pg-primary'),
+            pg.button('启动',async function(){try{await pg.call('start');startupStatus(null);}catch(error){startupStatus(error.details || {ready:false,message:error.message});throw error;}},'cbi-button cbi-button-apply pg-primary'),
             pg.button('停止并恢复网络',()=>pg.call('stop'),'pg-action pg-stop pg-danger')]));
     }, handleSaveApply:null, handleSave:null, handleReset:null
 });

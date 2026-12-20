@@ -71,7 +71,7 @@ function profileRequest(action, transfer) {
     });
 }
 function checked(result) {
-    if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.code || result.error));error.field=result.error_field;error.outcome=result.outcome;throw error; }
+    if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.message || result.code || result.error));error.code=result.code;error.details=result;error.field=result.error_field;error.outcome=result.outcome;throw error; }
     return result;
 }
 async function stageImport(text) {
@@ -106,6 +106,7 @@ function ensureStyles() {
     document.head.appendChild(link);
 }
 return baseclass.extend({
+    preflight: function() {return method('preflight')();},
     stageImport: stageImport,
     profile: profileRequest,
     page: function(title, description, sections, tools) {
@@ -134,7 +135,9 @@ return baseclass.extend({
             panel.appendChild(E('div',{'class':'pg-section-content'},section.content));
             panels.push(panel);
         });
-        activate(0,false);
+        var fragment=typeof window!=='undefined' && window.location ? window.location.hash.slice(1) : '';
+        var initial=sections.findIndex(function(section){return section.key===fragment && fragment;});
+        activate(initial<0?0:initial,false);
         var header=E('div',{'class':'pg-page-header'},[E('h2',{},title)]);
         if(tools)header.appendChild(tools);
         var page=E('div',{'class':'pg-page'},[header]);
@@ -143,8 +146,8 @@ return baseclass.extend({
         panels.forEach(function(panel){page.appendChild(panel);});
         return page;
     },
-    section: function(title, description, content) {
-        return {title:title,description:description,content:content};
+    section: function(title, description, content, key) {
+        return {title:title,description:description,content:content,key:key};
     },
     field: function(label, control, hint) {
         if (!control.id) control.id = 'pg-control-' + (++fieldId);

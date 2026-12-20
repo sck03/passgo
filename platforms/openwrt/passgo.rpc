@@ -9,6 +9,30 @@ STATE=/var/run/passgo-owned
 reply() { json_init; json_add_boolean ok "$1"; json_add_string code "${2:-}"; json_dump; }
 file_revision() { local sum; sum=$(sha256sum "$1") || return 1; printf '%s\n' "${sum%% *}"; }
 control() { "$CORE" control --endpoint "$ENDPOINT" "$@" 2>/dev/null; }
+preflight_report() {
+    report=$("$CORE" openwrt preflight 2>/dev/null) || { reply 0 CONFIGURATION_CHECK_FAILED; return; }
+    json_load "$report"; json_get_var ready ready
+    if [ "$ready" != 1 ]; then printf '%s\n' "$report"; return; fi
+    check=$(mktemp /var/run/passgo-check.XXXXXX)
+    if timeout 20 /usr/libexec/passgo-supervisor validate >"$check" 2>&1; then
+        rm -f "$check"; printf '%s\n' "$report"; return
+    fi
+    code=GATEWAY_CONFIGURATION_INVALID
+    message='网关配置检查失败，请核对接管接口、DNS 与 TUN 设置。'
+    if grep -q 'Missing dependency:' "$check"; then code=MISSING_DEPENDENCY; message='缺少运行组件，请在更新管理中检查依赖。'
+    elif grep -q 'fw4 forward chain required' "$check"; then code=FW4_NOT_READY; message='系统防火墙未就绪，请检查 fw4。'
+    elif grep -q 'Cannot find device\|does not exist' "$check"; then code=INTERFACE_NOT_FOUND; message='接管接口不存在，请在网络设置中选择当前 LAN 接口。'
+    elif grep -q 'OpenWrt 25.12 or newer' "$check"; then code=UNSUPPORTED_OPENWRT; message='需要 OpenWrt 25.12 或更新版本。'
+    fi
+    rm -f "$check"
+    json_load "$report"; json_add_boolean ok 0; json_add_boolean ready 0
+    json_add_string code "$code"; json_add_string message "$message"; json_dump
+}
+startup_record() {
+    [ ! -L /var/run/passgo-startup.json ] || return 1
+    record=$(mktemp /var/run/passgo-startup.XXXXXX) || return 1
+    printf '%s\n' "$1" > "$record"; mv "$record" /var/run/passgo-startup.json
+}
 precondition() {
     json_get_var expected_instance instance; json_get_var expected_generation generation
     [ "${#expected_instance}" = 32 ] && printf '%s' "$expected_instance" | grep -Eq '^[a-f0-9]{32}$' || exit 1
@@ -24,11 +48,15 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"preflight":{},"logs":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
     summary) "$CORE" openwrt summary ;;
+    preflight) preflight_report ;;
+    logs)
+        value=$(timeout 3 logread -l 120 -e passgo 2>/dev/null | head -c 32768 | sed -E 's/[a-fA-F0-9]{64}/[已隐藏]/g')
+        json_init; json_add_boolean ok 1; json_add_string text "$value"; json_dump ;;
     diagnostics)
         evidence=$("$CORE" openwrt file-status 2>/dev/null) && json_load "$evidence" || json_init
         json_add_boolean ok 1; json_add_object dependencies
@@ -136,11 +164,17 @@ call)
                 if /etc/init.d/passgo restart >/dev/null 2>&1; then code=START_REQUESTED; else code=SAVED_RESTART_FAILED; fi
             fi
             json_init; json_add_boolean ok 1; json_add_string revision "$committed"; json_add_string code "$code"; json_dump ;;
-        validate) /usr/libexec/passgo-supervisor validate >/dev/null 2>&1 && reply 1 || reply 0 INVALID_CONFIGURATION ;;
+        validate) preflight_report ;;
         start|apply)
-            /usr/libexec/passgo-supervisor validate >/dev/null 2>&1 || { reply 0 INVALID_CONFIGURATION; exit 0; }
+            report=$(preflight_report); json_load "$report"; json_get_var ready ready
+            if [ "$ready" != 1 ]; then startup_record "$report"; logger -t passgo 'Startup configuration check failed'; printf '%s\n' "$report"; exit 0; fi
             uci set passgo.main.enabled=1; uci commit passgo
-            /etc/init.d/passgo restart >/dev/null 2>&1
+            if ! /etc/init.d/passgo restart >/dev/null 2>&1; then
+                json_init; json_add_boolean ok 0; json_add_string code START_FAILED
+                json_add_string message '核心启动失败，请查看运行日志。'; report=$(json_dump)
+                startup_record "$report"; printf '%s\n' "$report"; exit 0
+            fi
+            rm -f /var/run/passgo-startup.json
             reply 1 START_REQUESTED ;;
         stop)
             uci set passgo.main.enabled=0; uci commit passgo
@@ -172,19 +206,7 @@ call)
             load_input; json_get_var value text
             [ "${#value}" -le 16384 ] || exit 1
             if control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
-            json_load "$value"; json_get_keys keys
-            set -- $keys
-            [ "$#" -gt 0 ] && [ "$#" -le 16 ] || exit 1
-            mkdir -p /etc/passgo; chmod 700 /etc/passgo
-            : > /etc/passgo/environment.new
-            trap 'rm -f /etc/passgo/environment.new' EXIT
-            for key in $keys; do
-                [ "${#key}" -le 128 ] && printf '%s' "$key" | grep -Eq '^PASSGO_[A-Z0-9_]+_TOKEN$' || exit 1
-                json_get_var token "$key"
-                [ "${#token}" = 64 ] && printf '%s' "$token" | grep -Eq '^[a-fA-F0-9]{64}$' || exit 1
-                printf '%s=%s\n' "$key" "$token" >> /etc/passgo/environment.new
-            done
-            mv /etc/passgo/environment.new /etc/passgo/environment; reply 1 ;;
+            printf '%s' "$value" | "$CORE" openwrt save-credentials ;;
         set)
             load_input; precondition; json_get_var kind kind; json_get_var value value
             json_get_var strategy strategy || strategy=''
@@ -197,6 +219,7 @@ call)
             node) [ "${#value}" -le 128 ] && [ -n "$value" ] && mutate select-node --strategy "$strategy" -- "$value" ;;
             family) case "$value" in auto|ipv4-only|ipv6-only) mutate family "$value" ;; *) exit 1 ;; esac ;;
             mode) case "$value" in rule|global|direct) mutate mode "$value" ;; *) exit 1 ;; esac ;;
+            routing) case "$value" in balanced|proxy-all|bypass-cn) mutate routing "$value" ;; *) exit 1 ;; esac ;;
             limit) case "$value" in ''|*[!0-9]*) exit 1 ;; esac; [ "${#value}" -le 10 ] && mutate limit "$value" ;;
             adaptive) case "$value" in true|false) mutate adaptive "$value" ;; *) exit 1 ;; esac ;;
             *) exit 1 ;; esac ;;

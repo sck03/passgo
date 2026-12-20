@@ -74,6 +74,8 @@ private enum EditorCore {
 struct ProfileEditor: View {
     let active: Bool
     @State private var visible = false
+    @State private var category = "DNS"
+    @State private var selectedNode = 0
     @State private var busy = false
     @State private var profile: ProfileView?
     @State private var values: [String: String] = [:]
@@ -113,16 +115,39 @@ struct ProfileEditor: View {
             busy = false
         }
     }
-    private var groups: [String] { (profile?.fields ?? []).reduce(into: [String]()) { result, field in if !result.contains(field.group) { result.append(field.group) } } }
+    private var groups: [String] {
+        let all = (profile?.fields ?? []).reduce(into: [String]()) { result, field in if !result.contains(field.group) { result.append(field.group) } }
+        return all.filter { group in
+            switch category {
+            case "网络": return group == "入站监听"
+            case "DNS": return group == "DNS" || group == "DNS 例外"
+            case "节点": return group == "节点 \(selectedNode + 1)"
+            case "TUN": return group == "TUN" || group == "URLTest"
+            case "订阅": return group == "节点订阅" || group == "在线配置来源"
+            default: return group == "规则数据集"
+            }
+        }
+    }
     private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
     var body: some View {
-        Button("入站 / DNS / TUN / 订阅与私有 CA") { visible = true }
+        Button("配置设置") { visible = true }
             .disabled(active)
             .sheet(isPresented: $visible) { editor }
     }
     private var editor: some View {
         NavigationStack {
             Form {
+                Picker("设置分类", selection: $category) {
+                    ForEach(["网络", "DNS", "节点", "TUN", "订阅", "数据集"], id: \.self) { Text($0).tag($0) }
+                }
+                if category == "节点" {
+                    Picker("当前节点", selection: $selectedNode) {
+                        ForEach(Array((profile?.nodes ?? []).enumerated()), id: \.offset) { index, item in
+                            Text(item.name).tag(index)
+                        }
+                        if (profile?.nodes.count ?? 0) < 16 { Text("添加节点").tag(profile?.nodes.count ?? 0) }
+                    }
+                }
                 Section {
                     Text(status).accessibilityLabel("配置状态：" + status)
                     Text("本地保存、核心应用和系统接管分别确认；保存后下次连接生效。")
@@ -165,7 +190,7 @@ struct ProfileEditor: View {
                     .disabled(active || busy || profile == nil)
                 Button("重新读取") { reloading = true }.disabled(busy || active)
             }
-            .navigationTitle("高级配置")
+            .navigationTitle("配置设置")
             .toolbar { Button("关闭") { visible = false }.disabled(busy) }
             .frame(minWidth: 320, minHeight: 440)
             .task { if profile == nil { send(["type": "inspect"]) } }

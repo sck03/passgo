@@ -321,7 +321,19 @@ impl Editor {
                         GetDlgItem(h, GROUP as i32),
                         CB_ADDSTRING,
                         0,
-                        wide(&field.group).as_ptr() as isize,
+                        wide(&if let Some(number) = field
+                            .group
+                            .strip_prefix("节点 ")
+                            .and_then(|n| n.parse::<usize>().ok())
+                        {
+                            view.nodes.get(number.saturating_sub(1)).map_or_else(
+                                || "添加节点".into(),
+                                |node| format!("节点：{}", node.name),
+                            )
+                        } else {
+                            field.group.clone()
+                        })
+                        .as_ptr() as isize,
                     );
                 }
             }

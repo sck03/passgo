@@ -22,6 +22,14 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
     var url by session.url; var urlDialog by session.urlDialog; var camera by session.camera
     var history by session.history
     var restoring by session.restoring
+    LaunchedEffect(store.profile.absolutePath) {
+        val before=url
+        try {
+            val fields=ProfileApi.request(store,JSONObject().put("type","inspect")).getJSONObject("profile").getJSONArray("fields")
+            val source=(0 until fields.length()).map {fields.getJSONObject(it)}.firstOrNull {it.optString("key")=="profile_source.url"}?.optString("value").orEmpty()
+            if(url==before && before.isBlank())url=source
+        } catch(_:Exception) { }
+    }
     val backup=rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/yaml")) { uri ->
         val bytes=session.backup.value
         session.backup.value=null
@@ -73,7 +81,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
             TextButton(onClick={busy=true;scope.launch {try{val p=ProfileApi.request(store,JSONObject().put("type","restore").put("revision",id)).getJSONObject("explanation");restoring=p.put("history_revision",id)}catch(e:Exception){status=e.message ?: "恢复预览失败"}finally{busy=false}}},enabled=enabled && !busy){Text("预览历史 "+id.take(12))}
         } }
         Button(onClick={file.launch(arrayOf("*/*"))},enabled=enabled && !busy){Text("导入 YAML / TOML 配置")}
-        OutlinedButton(onClick={urlDialog=true},enabled=enabled && !busy){Text("从 HTTPS URL 导入")}
+        OutlinedButton(onClick={urlDialog=true},enabled=enabled && !busy){Text("订阅管理 / 更新配置")}
         OutlinedButton(onClick={
             val before=url;busy=true;scope.launch {
                 try {

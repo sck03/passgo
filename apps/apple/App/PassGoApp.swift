@@ -40,7 +40,7 @@ private struct ContentView: View {
                             .accessibilityIdentifier("navigation-\(index)")
                     }.navigationTitle("PassGo")
                 } detail: {
-                    page(selection).navigationTitle(titles[selection])
+                    page(selection).frame(maxWidth: .infinity, alignment: .topLeading).navigationTitle(titles[selection])
                         .accessibilityIdentifier("page-\(selection)")
                 }
             } else {
@@ -57,6 +57,7 @@ private struct ContentView: View {
         .sheet(isPresented: $showConnections) {
             ConnectionsView(model: model, flowFilter: $flowFilter)
         }
+        .formStyle(.grouped)
         .frame(minWidth: 320, minHeight: 440)
         .task { await model.load() }
         .task(id: scene) {
@@ -77,7 +78,9 @@ private struct ContentView: View {
             ProfileEditor(active: model.active)
             RuleEditor(active: model.active)
             Section("节点凭据") {
-                SecureField("凭据 JSON", text: $secrets)
+                SecureField("节点认证信息（JSON）", text: $secrets)
+                Text("VPS 订阅默认使用 PASSGO_TOKEN。JSON 名称须与节点配置中的凭据标识一致。")
+                    .font(.caption)
                 Button("保存凭据") {
                     do { try ProfileStore.saveSecrets(secrets); secrets = ""; model.error = "凭据已保存" }
                     catch { model.error = error.localizedDescription }

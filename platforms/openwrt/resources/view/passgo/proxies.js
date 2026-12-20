@@ -3,7 +3,7 @@
 'require poll';
 'require passgo as pg';
 return view.extend({
-    load:function(){return pg.status();},
+    load:function(){return Promise.all([pg.status(),pg.preflight().catch(function(){return {};})]).then(function(v){v[0].saved=v[1];return v[0];});},
     render:function(value){
         var c=value.core || {}, modeRows=[], nodeRows=[], protocolRows=[], networkRows=[], measureRows=[];
         var confirmed=E('span',{'class':'pg-count','role':'status'},'核心版本 '+(c.generation || '未知'));
@@ -14,7 +14,7 @@ return view.extend({
             return match ? match[1] : (value || '未知');
         }
         var fields=[], busy=false, epoch=0, stale=false;
-        var values={mode:s=>[s.outbound_mode],node:s=>[s.nodes?.[0],pg.strategyKey(s.node_strategy)],
+        var values={routing:s=>[s.routing_profile],mode:s=>[s.outbound_mode],node:s=>[s.nodes?.[0],pg.strategyKey(s.node_strategy)],
             protocol:s=>[s.protocol_order?.[0]?.toLowerCase(),pg.strategyKey(s.protocol_strategy)],
             family:s=>[s.node_family],adaptive:s=>[String(s.adaptive_upload)],limit:s=>[s.upload_bytes_per_second]};
         function sync(){
@@ -80,6 +80,8 @@ return view.extend({
         }
 
         add(modeRows,'默认出站','mode',[['rule','按规则'],['global','全局代理'],['direct','直连']],c.outbound_mode,null,'切换模式不会改写规则文件。');
+        add(modeRows,'中国大陆流量','routing',[['bypass-cn','绕过中国大陆（大陆直连）'],['proxy-all','全部通过代理'],['balanced','按默认规则处理']],
+            c.routing_profile || value.saved?.routing_profile,null,'中国大陆直连使用内置 CN 规则；显式规则优先。切换只影响新连接，启动后由核心确认。');
         add(nodeRows,'默认节点','node',(c.nodes || []).map(function(n){return[n,n];}),(c.nodes || [])[0],c.node_strategy || 'fallback');
         if(c.proxy_groups?.length)nodeRows.push(E('h3',{'class':'pg-group-title'},'命名组'));
         (c.proxy_groups || []).forEach(function(group){
@@ -167,7 +169,7 @@ return view.extend({
         },'pg-action pg-reset');
         var selection=E('p',{'class':'pg-status-note'},[c.selection_policy || '请刷新核心以查看选路说明']);
 
-        return pg.page('代理策略',null,[
+        return pg.page('代理设置',null,[
             pg.section('出站与节点','策略更新只影响新连接，规则指定的出口优先。',modeRows.concat(nodeRows)),
             pg.section('协议与网络',null,protocolRows.concat(networkRows)),
             pg.section('按需测量',null,measureRows.concat(E('details',{'class':'pg-fold'},[E('summary',{},'选路依据'),selection]))),

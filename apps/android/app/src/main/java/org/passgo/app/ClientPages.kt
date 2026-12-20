@@ -2,6 +2,7 @@ package org.passgo.app
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -87,9 +88,12 @@ internal fun ClientScaffold(content: LazyListScope.(ClientPage, () -> Unit) -> U
                     Segments(tools, tool, true, ClientPage::title) { tool = it }
                 }
                 stateHolder.SaveableStateProvider(page.name) {
-                    LazyColumn(Modifier.widthIn(max = 760.dp).fillMaxSize(), state = rememberLazyListState(),
-                        contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                        content(page) { connectionsOpen = true }
+                    Surface(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(8.dp),
+                        shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.surface) {
+                        LazyColumn(Modifier.fillMaxSize(), state = rememberLazyListState(),
+                            contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            content(page) { connectionsOpen = true }
+                        }
                     }
                 }
             }

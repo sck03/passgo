@@ -5,9 +5,9 @@
 
 // Core owns the tree schema, tri-state semantics, validation and CAS transaction.
 return view.extend({
-    load: function() { return null; },
-    render: function() {
-        var root=E('div'), kind='route', page=null, draft=null, inputs={}, undo=[], redo=[], busy=false;
+    load: function() { return pg.profile({type:'rules',kind:'route',offset:0}).catch(function(){return null;}); },
+    render: function(data) {
+        var root=E('div'), kind='route', page=data?.rules || null, draft=null, inputs={}, undo=[], redo=[], busy=false;
         var status=E('span',{'class':'pg-count',role:'status'}), result=E('div',{role:'status'});
         var host=E('input',{value:'example.invalid',maxlength:253}), previewType=pg.select(['tcp','udp','A','AAAA'].map(function(v){return[v,v];}),'tcp');
         var call=pg.profile;
@@ -123,8 +123,8 @@ return view.extend({
                 E('small',{'class':'pg-help'},[p.note || ''])]));
         },'pg-action pg-search pg-primary');
         host.oninput=previewType.onchange=()=>result.replaceChildren();
-        draw();work(function(){return load();});
-        return pg.page('路由与 DNS 规则',null,[
+        draw();if(!page)work(function(){return load();});
+        return pg.page('规则设置',null,[
             pg.section('规则管理',null,root),
             pg.section('离线预览','仅匹配已保存配置，不查询 DNS，不连接实际出口。',[
                 pg.setting('域名或 IP',host,'连接端口 443'),pg.setting('匹配类型',[previewType,preview]),result])

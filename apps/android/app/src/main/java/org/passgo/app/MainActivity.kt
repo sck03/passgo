@@ -178,9 +178,10 @@ class MainActivity : ComponentActivity() {
                     item { HorizontalDivider(); SectionTitle("节点凭据") }
                     item(key = "credentials") {
                         OutlinedTextField(value = credentials, onValueChange = { if (it.length <= 16384) credentials = it },
-                            label = { Text("凭据 JSON · token_env") }, visualTransformation = PasswordVisualTransformation(),
+                            label = { Text("节点认证信息（JSON）") }, placeholder = { Text("{\"PASSGO_TOKEN\":\"64 位认证令牌\"}") }, visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth())
                     }
+                    item { Text("名称须与节点配置中的凭据标识一致。VPS 生成的订阅默认使用 PASSGO_TOKEN，保存其他名称不会替代它。") }
                     item { Button(onClick = {
                         val submitted = credentials
                         savingSecrets = true

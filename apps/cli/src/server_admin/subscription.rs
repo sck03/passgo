@@ -118,6 +118,9 @@ pub(super) fn templates(
         if index != 0 {
             raw["tun"] = serde_json::json!({"name":"passgo0", "ipv4":"172.19.0.1/30", "ipv6":"fdfe:dcba:9876::1/126", "mtu":1500, "dns_hijack":true});
         }
+        if index == 2 {
+            raw["control"] = "/var/run/passgo/control.sock".into();
+        }
         if let Some(secret) = secret {
             let root = format!("{}/subscription/{secret}", base(server, settings)?);
             raw["subscription"] =

@@ -54,12 +54,12 @@ impl Theme {
             let contrast = hc.dwFlags & HCF_HIGHCONTRASTON != 0;
             let mut theme = Self {
                 dark: dark && !contrast,
-                background: rgb(245, 247, 251),
+                background: rgb(243, 245, 249),
                 surface: rgb(255, 255, 255),
                 ink: rgb(24, 40, 65),
                 muted: rgb(100, 116, 139),
                 border: rgb(225, 231, 239),
-                accent: rgb(42, 90, 218),
+                accent: rgb(74, 94, 211),
                 on_accent: rgb(255, 255, 255),
                 brushes: [null_mut(); 2],
                 fonts: [null_mut(); 6],

@@ -39,12 +39,20 @@ struct ProfileImport: View {
                 Button("预览历史 " + String(id.prefix(12))) { historyAction(["type":"restore","revision":id]) }.disabled(active || busy)
             }
             Button("导入 YAML / TOML 配置") { image = false; picking = true }.disabled(active || busy)
-            Button("从 HTTPS URL 导入") { urlDialog = true }.disabled(active || busy)
-            Button("从已保存在线来源更新") { loadOnlineSource() }.disabled(active || busy)
+            Button("订阅管理 / 更新配置") { urlDialog = true }.disabled(active || busy)
             Button("摄像头扫码") { camera = true }.disabled(active || busy)
             Button("二维码图片") { image = true; picking = true }.disabled(active || busy)
             if busy { ProgressView() }
             if !status.isEmpty { Text(status).accessibilityLabel("导入状态：" + status) }
+        }
+        .task {
+            let before = url
+            do {
+                let result = try await Task.detached { try ProfileAPI.request(["type":"inspect"]) }.value
+                let fields = (result["profile"] as? [String:Any])?["fields"] as? [[String:Any]] ?? []
+                let source = fields.first(where: {$0["key"] as? String == "profile_source.url"})?["value"] as? String ?? ""
+                if url == before && before.isEmpty { url = source }
+            } catch { }
         }
         .fileExporter(isPresented: $exporting, document: backup, contentType: .data, defaultFilename: "passgo-backup.yaml") { result in
             if case .success = result { status="配置备份已导出；凭据和外部文件须单独准备。" }
@@ -105,22 +113,6 @@ struct ProfileImport: View {
                 guard let value=result["explanation"] as? [String:Any], let text=value["text"] as? String else { throw ProfileStore.failure("备份未确认") }
                 backup=ProfileBackup(data:Data(text.utf8));status=value["note"] as? String ?? "";exporting=true
             } catch { status=error.localizedDescription;busy=false }
-        }
-    }
-    private func loadOnlineSource() {
-        guard !active, !busy else { return }; busy = true
-        let before = url
-        Task {
-            do {
-                let result = try await Task.detached { try ProfileAPI.request(["type":"inspect"]) }.value
-                let profile = result["profile"] as? [String:Any]
-                let fields = profile?["fields"] as? [[String:Any]] ?? []
-                let source = fields.first { $0["key"] as? String == "profile_source.url" }?["value"] as? String ?? ""
-                if url != before { status = "在线地址草稿已改变，保留新输入。" }
-                else if source.isEmpty { status = "尚未保存完整配置在线来源；可从 HTTPS URL 导入。" }
-                else { url = source; urlDialog = true }
-            } catch { status = error.localizedDescription }
-            busy = false
         }
     }
     private func historyAction(_ action: [String:Any]) {

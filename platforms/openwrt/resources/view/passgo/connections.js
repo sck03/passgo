@@ -79,7 +79,7 @@ return view.extend({
             }
         }
         draw(data);poll.add(refresh,3);
-        return pg.page('连接与诊断',null,[
+        return pg.page('活动连接',null,[
             pg.section('活动连接',null,[E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort),pg.field('搜索',query)]),
                 table,empty,E('div',{'class':'pg-actions'},[count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。')])]),
             pg.section('最近原因码',null,events)],E('div',{'class':'pg-approval'},[status,update]));

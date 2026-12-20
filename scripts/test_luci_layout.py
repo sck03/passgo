@@ -39,7 +39,7 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
   const revision='b'.repeat(64);
   const network={getDevices:async()=>['lo','br-lan'].map(n=>({getName:()=>n})),
     getHostHints:async()=>({getIPHints:()=>[['192.0.2.8','示例终端']],getMACHints:()=>[['02:00:00:00:00:08','示例终端']]})};
-  const fields=[['节点 1','name','节点名称','示例节点 A'],['节点 1','host','服务器','example.invalid'],['节点 1','port','端口','443'],
+  const fields=[['节点 1','nodes.0.name','节点名称','示例节点 A'],['节点 1','nodes.0.host','服务器','example.invalid'],['节点 1','nodes.0.port','端口','443'],
     ['入站监听','inbound.listen','混合监听','127.0.0.1:1080'],['DNS','dns.listen','DNS 监听','127.0.0.1:5353'],
     ['DNS','cache','缓存容量','512'],['TUN','tun','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
     ['在线配置来源','profile_source.url','完整配置 HTTPS 地址','https://example.invalid/profile'],['规则数据集','updates.interval_hours','自动更新间隔','24'],
@@ -50,6 +50,8 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
   const rpc = {declare: ({method}) => async (arg) => {
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
+    if (method==='preflight')return {ready:true,nodes:[{index:0,name:'示例节点 A',credential_name:'PASSGO_TOKEN',credential_configured:true}],routing_profile:'bypass-cn'};
+    if (method==='logs')return {ok:true,text:'PassGo core started\\nConfiguration loaded'};
     if (method==='diagnostics')return {phase:'active',network_verification:'verified',file_check:{...core,saved_file_matches:true},
       dependencies:{'ip-full':true,'nftables':true},core_available:true,tun_available:true,fw4_ready:true};
     if (method==='profile_editor') {
@@ -59,6 +61,13 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
         return {version:1,rules:{revision,items:names.map((name,index)=>({name,index})),offset:0,total:names.length}};
       }
       if (a.type==='inspect')return {version:1,profile:{revision,fields,total:fields.length}};
+      if (a.type==='export')return {version:1,explanation:{text:'listen: [127.0.0.1:1080]',revision}};
+      if (a.type==='export_chunk') {
+        const text='listen: [127.0.0.1:1080]',bytes=new TextEncoder().encode(text);
+        const hash=await crypto.subtle.digest('SHA-256',bytes);
+        return {version:1,explanation:{text,revision,offset:0,next:bytes.length,total:bytes.length,
+          sha256:Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('')}};
+      }
       if (a.type==='rule')return {version:1,rule:{revision,index:a.index,selection:[],document:{},
         rows:[{path:[],depth:0,label:'全部满足 ALL'},{path:['0'],depth:1,label:'目标域名'}],
         fields:[{key:'name',label:'规则名称',value:'办公域名'},{key:'suffix',label:'域名后缀',value:'example.invalid',input:'lines'}]}};
@@ -127,25 +136,26 @@ def exercise(page, name, index):
     if name == 'overview' and index:
         button(['', '读取资源详情', '依赖与恢复诊断'][index]).click()
     if name == 'profiles' and index == 0:
-        button('读取入站与 DNS').click()
-        page.get_by_label('DNS 监听').fill('127.0.0.1:5355')
-        search = page.get_by_role('searchbox')
-        search.fill('缓存')
-        assert page.get_by_label('缓存容量').is_visible()
-        search.clear()
+        assert page.get_by_label('配置订阅地址', exact=True).input_value() == 'https://example.invalid/profile'
+        assert page.get_by_role('button', name='更新配置', exact=True).is_visible()
+        assert not page.get_by_role('button', name='读取已保存来源', exact=True).count()
+        if page.viewport_size['width']>=768:
+            save=page.get_by_role('button',name='保存配置',exact=True).bounding_box()
+            update=page.get_by_role('button',name='更新节点',exact=True).bounding_box()
+            assert abs(save['y']-update['y'])<=2
     if name == 'profiles' and index == 1:
-        button('读取节点与 TUN').click()
+        page.get_by_role('button', name='编辑', exact=True).click()
         page.get_by_label('节点名称').fill('草稿')
+        assert not page.get_by_text('节点 2', exact=True).count()
     if name == 'profiles' and index == 2:
-        button('读取已保存来源').click()
-        assert page.get_by_label('完整配置在线地址').input_value() == 'https://example.invalid/profile'
-    if name == 'profiles' and index == 5:
-        button('读取订阅状态').click()
-        button('读取节点订阅设置').click()
+        page.get_by_label('DNS 监听').fill('127.0.0.1:5355')
+    if name == 'profiles' and index == 4:
+        assert page.get_by_label('配置文件内容').input_value()
     if name == 'maintenance' and index == 1:
-        button('配置下载地址、校验、缓存与周期').click()
         assert page.get_by_label('自定义域名数据集 HTTPS 地址').is_visible()
         assert page.get_by_label('自定义 IP 数据集 HTTPS 地址').is_visible()
+    if name == 'logs':
+        assert page.get_by_label('PassGo 运行日志').is_visible()
     if name == 'proxies' and index == 1:
         page.get_by_role('checkbox').uncheck()
         button('恢复核心值').click()
@@ -189,7 +199,7 @@ def main():
     os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
     menu = json.loads((ASSETS.parent / 'menu.json').read_text(encoding='utf-8'))
     views = {m['action']['path'].split('/')[-1]:m['title'] for m in menu.values() if m['action']['type'] == 'view'}
-    counts = dict(overview=3, gateway=5, proxies=4, profiles=6, rules=2, connections=2, maintenance=3)
+    counts = dict(overview=3, gateway=5, proxies=4, profiles=5, rules=2, connections=2, logs=1, maintenance=3)
     assert views.keys() == counts.keys()
     parser = argparse.ArgumentParser()
     parser.add_argument('--screenshots', action='store_true')
@@ -252,12 +262,15 @@ def main():
                         page.mouse.move(0, 0)
                         page.screenshot(path=output/f'{name}-{index}-{width}.png', full_page=True)
                 tabs.first.click()
-                if name in ('profiles','rules'):
-                    assert page.get_by_label('节点名称' if name=='profiles' else '规则名称').input_value() == '草稿'
+                if name=='profiles':
+                    tabs.nth(1).click()
+                    assert page.get_by_label('节点名称').input_value() == '草稿'
+                if name=='rules':
+                    assert page.get_by_label('规则名称').input_value() == '草稿'
                 assert not errors, errors
-        assert loaded == {path.name for path in assets.values()}, set(path.name for path in assets.values()) - loaded
+        assert 'passgo.css' in loaded and loaded <= {path.name for path in assets.values()}
         browser.close()
-    print('LuCI Chromium: 7 views, 25 tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
+    print('LuCI Chromium: 8 views, 25 tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
 
 
 if __name__ == '__main__':

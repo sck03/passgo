@@ -3,7 +3,7 @@
 'require passgo as pg';
 'require passgo_editor as editor';
 return view.extend({
-    load:function(){return pg.summary();},
+    load:function(){return Promise.all([pg.summary(),editor.load().catch(function(){return null;})]).then(function(v){v[0].settings=v[1];return v[0];});},
     render:function(data){
         var current=null,epoch=0,pending=false;
         var coreInfo=E('div'),rulesInfo=E('div'),settings=E('div'),feedback=E('p',{'class':'pg-status-note',role:'status'});
@@ -41,20 +41,18 @@ return view.extend({
             var ticket=++epoch,value=await pg.status();
             if(ticket===epoch)draw(value);
         }
-        var configure=pg.button('配置下载地址、校验、缓存与周期',async function(){
-            var value=await editor.load();settings.replaceChildren(editor.render(value,g=>g==='规则数据集'));
-        },'pg-action pg-settings');
-        settings.appendChild(configure);
+        settings.appendChild(data.settings?.profile?editor.render(data.settings,g=>g==='规则数据集'):
+            E('p',{'class':'pg-status-note'},'数据集设置无法读取，请先检查配置文件。'));
         draw(data);
-        return pg.page('核心与数据集',null,[
-            pg.section('核心与插件','核心升级采用完整 PassGo 软件包；当前页面提供安装版本核对和系统包管理入口。',[
+        return pg.page('更新管理',null,[
+            pg.section('插件更新','核心与界面使用同一个 PassGo 软件包。',[
                 coreInfo,E('div',{'class':'pg-actions'},[
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','system','package-manager')},'系统软件包管理'),
                     E('a',{'class':'pg-action pg-download',href:'https://github.com/sck03/passgo/releases',target:'_blank',rel:'noopener noreferrer'},'官方版本与软件包')
                 ]),E('p',{'class':'pg-status-note'},'本页尚不提供自动核心安装。请使用匹配设备架构、附带校验清单的完整包升级；文件版本、运行实例与接管确认分别核对。')]),
-            pg.section('规则数据集','可分别设置自编 sites.pgr/ip.pgr 的 HTTPS 下载地址；单项留空沿用当前对应数据，全部来源为空使用官方源。自定义默认检查格式、类型和大小，外部 SHA-256 核验可选，不要求官方发布标签或日期。',[rulesInfo,E('div',{'class':'pg-actions'},[
-                update,pg.button('刷新核心与数据集状态',refresh,'pg-action pg-check')]),feedback,settings]),
-            pg.section('连接排查','先区分节点链路、目标拒绝、DNS 和交付能力；读取诊断不会生成外网探测。',[
+            pg.section('规则数据集','使用内置数据集，或填写自己的 HTTPS 数据源。',[rulesInfo,E('div',{'class':'pg-actions'},[
+                update,pg.button('刷新状态',refresh,'cbi-button cbi-button-neutral')]),feedback,settings]),
+            pg.section('使用帮助',null,[
                 pg.table([
                     ['节点链路不可用','核对实际网络、到节点地址族、证书和独立引导 DNS；新业务可在 OPEN 前选择合格的 H2/H3 路径。'],
                     ['目标被拒绝','DENIED 是终态；核对路由和服务端授权，不换协议、节点或直连绕过。'],

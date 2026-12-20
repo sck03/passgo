@@ -118,9 +118,10 @@ return view.extend({
                     change:function(){setScope(pair[0]);}}),E('span',{},pair[1])]);
             }));
         setScope(scope.value);
+        var dnsOptions=[['hijack','由 PassGo 统一解析（推荐）'],['original','使用设备原有 DNS']];
         var dns=[
-            select('dns','客户端 DNS',[['hijack','接管选中设备的 TCP／UDP 53'],['original','保留原解析器，按普通流量路由'],['preserve','兼容：网关不改写，TUN 仍接管']],'hijack','保留原解析器不会绕过拒绝或 IPv6 阻断。加密 DNS 不属于 53 端口接管范围。'),
-            select('ipv6','IPv6 转发',[['capture','与 IPv4 一并接管'],['block','阻止选中设备的公网 IPv6'],['bypass','明确绕过 IPv6']],'capture','旁路由模式下还需确认客户端的 IPv6 路由实际经过本机。')
+            select('dns','DNS 处理方式',dnsOptions,'hijack','统一解析：处理选中设备的普通 DNS 查询；原有 DNS：保留设备设置，查询按流量规则处理。加密 DNS 不属于普通 53 端口查询。'),
+            select('ipv6','IPv6 处理方式',[['capture','交给 PassGo 处理'],['block','拦截外网 IPv6'],['bypass','按原网络直连']],'capture','只影响选中设备。IPv6 仍需实际经过本路由器。')
         ];
         var recovery=select('failure','核心故障后',[['bypass','恢复原网络路径'],['block','阻止选中设备公网访问，保留 LAN 管理']],'bypass','主动停止始终恢复网络；未确认的接管变更在 90 秒后回滚到上次确认配置。');
 
@@ -136,7 +137,7 @@ return view.extend({
             return JSON.stringify({values:{main:main}});
         };
         this.revision=data.revision;
-        var page=pg.page('网关与设备',null,[
+        var page=pg.page('网络设置',null,[
             pg.section('入口与客户端',null,[
                 pg.setting('LAN 接管接口',interfaces.element,'这是转发流量的内核入接口，如 br-lan；不是 SOCKS/HTTP 或 DNS 监听。最多 8 个接口。'),interfaceStatus,
                 pg.setting('客户端范围',modes,'排除设备优先，默认保留 LAN 管理地址和私网。'),include.element,all]),
