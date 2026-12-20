@@ -41,17 +41,19 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
     getHostHints:async()=>({getIPHints:()=>[['192.0.2.8','示例终端']],getMACHints:()=>[['02:00:00:00:00:08','示例终端']]})};
   const fields=[['节点 1','nodes.0.name','节点名称','示例节点 A'],['节点 1','nodes.0.host','服务器','example.invalid'],['节点 1','nodes.0.port','端口','443'],
     ['入站监听','inbound.listen','混合监听','127.0.0.1:1080'],['DNS','dns.listen','DNS 监听','127.0.0.1:5353'],
-    ['DNS','cache','缓存容量','512'],['TUN','tun','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
+    ['DNS','dns.cache_capacity','缓存容量','512'],['DNS','dns.fake_ip','启用 Fake-IP','true'],
+    ['DNS','dns.fake_ip_store','保存 Fake-IP 缓存',''],['DNS','dns.fake_ip_range','Fake-IP IPv4 范围','198.18.0.0/15'],
+    ['TUN','tun','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
     ['在线配置来源','profile_source.url','完整配置 HTTPS 地址','https://example.invalid/profile'],['规则数据集','updates.interval_hours','自动更新间隔','24'],
     ['规则数据集','updates.sites_url','自定义域名数据集 HTTPS 地址',''],
     ['规则数据集','updates.ip_url','自定义 IP 数据集 HTTPS 地址',''],
     ['规则数据集','updates.verify_sha256','外部摘要核验','false']]
-    .map(([group,key,label,value])=>({group,key,label,value,boolean:key==='tun'||key==='updates.verify_sha256'}));
+    .map(([group,key,label,value])=>({group,key,label,value,boolean:['tun','updates.verify_sha256','dns.fake_ip'].includes(key)}));
   const rpc = {declare: ({method}) => async (arg) => {
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
     if (method==='configuration')return {ok:true,nodes:[{index:0,name:'示例节点 A',credential_name:'PASSGO_TOKEN',credential_configured:true}],routing_profile:'bypass-cn'};
-    if (method==='logs')return {ok:true,text:'PassGo core started\\nConfiguration loaded'};
+    if (method==='logs')return {ok:true,text:'Sun Dec 20 18:00:00 2026 daemon.info passgo: PassGo 已启动\\nSun Dec 20 18:00:01 2026 daemon.err passgo: <img src=x onerror=alert(1)>'};
     if (method==='diagnostics')return {phase:'active',network_verification:'verified',file_check:{...core,saved_file_matches:true},
       dependencies:{'ip-full':true,'nftables':true},core_available:true,tun_available:true,fw4_ready:true};
     if (method==='profile_editor') {
@@ -68,9 +70,9 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
         return {version:1,explanation:{text,revision,offset:0,next:bytes.length,total:bytes.length,
           sha256:Array.from(new Uint8Array(hash)).map(b=>b.toString(16).padStart(2,'0')).join('')}};
       }
-      if (a.type==='rule')return {version:1,rule:{revision,index:a.index,selection:[],document:{},
+      if (a.type==='rule')return {version:1,rule:{revision,index:a.index,selection:[],document:{name:'办公域名',action:'proxy',match:{domain_suffix:['example.invalid']}},
         rows:[{path:[],depth:0,label:'全部满足 ALL'},{path:['0'],depth:1,label:'目标域名'}],
-        fields:[{key:'name',label:'规则名称',value:'办公域名'},{key:'suffix',label:'域名后缀',value:'example.invalid',input:'lines'}]}};
+        fields:[{key:'name',label:'规则名称',value:'办公域名'},{key:'action',label:'动作',value:'proxy'},{key:'node',label:'节点',value:''}]}};
       if (a.type==='explain')return {version:1,explanation:{rule:'办公域名',host:a.host,action:'proxy',trace:[{path:'/rules/1',result:'yes'}]}};
     }
     if (method==='status')return {core,gateway};
@@ -161,6 +163,9 @@ def exercise(page, name, index):
         assert not page.get_by_text('节点 2', exact=True).count()
     if name == 'profiles' and index == 2:
         page.get_by_label('DNS 监听').fill('127.0.0.1:5355')
+        assert page.get_by_role('combobox',name='DNS 缓存',exact=True).is_visible()
+        assert page.get_by_role('checkbox',name='保存 Fake-IP 缓存',exact=True).is_visible()
+        assert page.get_by_role('combobox',name='Fake-IP 范围选择',exact=True).is_visible()
     if name == 'profiles' and index == 4:
         assert page.get_by_label('配置文件内容').input_value()
     if name == 'maintenance' and index == 1:
@@ -173,6 +178,8 @@ def exercise(page, name, index):
     if name == 'logs':
         assert page.get_by_label('PassGo 运行日志').is_visible()
         assert page.get_by_label('PassGo 运行日志').bounding_box()['height'] >= 300
+        assert page.get_by_role('combobox',name='日志级别').is_visible()
+        assert page.locator('.pg-log-view img').count()==0
     if name == 'proxies' and index == 1:
         page.get_by_role('checkbox').uncheck()
         button('恢复核心值').click()
@@ -189,6 +196,8 @@ def exercise(page, name, index):
             page.get_by_label('规则类型').select_option('route')
             button('办公域名').click()
             page.get_by_label('规则名称').fill('草稿')
+            assert page.get_by_role('combobox',name='处理方式',exact=True).is_visible()
+            assert page.get_by_label('匹配内容',exact=True).is_visible()
         else:
             button('解释匹配结果').click()
             page.locator('summary:visible').click()

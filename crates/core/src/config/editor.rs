@@ -369,6 +369,7 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
                 | Action::CommitImport { .. }
                 | Action::ImportCa { .. }
                 | Action::ClearCa { .. }
+                | Action::ClearFakeIpCache { .. }
                 | Action::Restore {
                     expected_revision: Some(_),
                     ..
@@ -378,6 +379,27 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
                 | Action::RemoveRule { .. }
         );
         match request.action {
+            Action::ClearFakeIpCache { revision } => {
+                let (store, config) = Store::open(path)?;
+                if store.revision() != revision {
+                    return Err(Error::Config("PROFILE_CONFLICT"));
+                }
+                let cleared = match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
+                    Some(path) => crate::dns::FakeIp::clear_persistent(path)?,
+                    None => false,
+                };
+                Ok(Response {
+                    outcome: "saved".into(),
+                    notice: if cleared {
+                        "Fake-IP 缓存已清空，下次启动将重新生成。"
+                    } else {
+                        "没有已保存的 Fake-IP 缓存。"
+                    }
+                    .into(),
+                    explanation: Some(serde_json::json!({"cleared":cleared})),
+                    ..Response::empty()
+                })
+            }
             action @ (Action::ImportChunk { .. }
             | Action::CommitImport { .. }
             | Action::AbortImport { .. }) => upload::execute(path, action),

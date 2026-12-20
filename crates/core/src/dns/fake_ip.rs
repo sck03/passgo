@@ -27,6 +27,7 @@ pub struct FakeIp {
     journal: Mutex<Journal>,
     writers: Arc<Semaphore>,
     capacity: u32,
+    range: ipnet::Ipv4Net,
     failed: AtomicBool,
     #[cfg(test)]
     journal_waiters: std::sync::atomic::AtomicUsize,
@@ -59,10 +60,33 @@ impl FakeIp {
             }),
             writers: Arc::new(Semaphore::new(WRITERS)),
             capacity: capacity.min(131070),
+            range: Self::IPV4_POOL,
             failed: AtomicBool::new(false),
             #[cfg(test)]
             journal_waiters: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+    pub fn validate_range(range: ipnet::Ipv4Net) -> Result<()> {
+        if !(15..=24).contains(&range.prefix_len())
+            || !Self::IPV4_POOL.contains(&range.network())
+            || !Self::IPV4_POOL.contains(&range.broadcast())
+        {
+            return Err(Error::ConfigField {
+                key: "dns.fake_ip_range".into(),
+                reason: "Fake-IP 范围须为 198.18.0.0/15 内的 /15 至 /24 IPv4 网段",
+            });
+        }
+        Ok(())
+    }
+    pub fn with_range(capacity: u32, range: ipnet::Ipv4Net) -> Result<Self> {
+        Self::validate_range(range)?;
+        let mut map = Self::new(capacity);
+        map.range = range.trunc();
+        map.capacity = map.capacity.min((1_u32 << (32 - range.prefix_len())) - 2);
+        Ok(map)
+    }
+    fn address(&self, id: u32, v6: bool) -> IpAddr {
+        address_in(id, v6, self.range)
     }
     fn lookup(&self, name: &str) -> Result<Option<u32>> {
         Ok(self
@@ -86,7 +110,7 @@ impl FakeIp {
             return Err(Error::Cancelled);
         }
         if let Some(id) = self.lookup(&host)? {
-            return Ok(address(id, v6));
+            return Ok(self.address(id, v6));
         }
         #[cfg(test)]
         self.journal_waiters
@@ -100,7 +124,7 @@ impl FakeIp {
             return Err(Error::Cancelled);
         }
         if let Some(id) = self.lookup(&host)? {
-            return Ok(address(id, v6));
+            return Ok(self.address(id, v6));
         }
         if self.failed.load(Ordering::Acquire) {
             return Err(Error::Config(
@@ -124,7 +148,7 @@ impl FakeIp {
         maps.forward.insert(host.clone(), id);
         maps.reverse.insert(id, host);
         journal.next += 1;
-        Ok(address(id, v6))
+        Ok(self.address(id, v6))
     }
     pub(super) async fn allocate_dns(
         self: Arc<Self>,
@@ -135,7 +159,7 @@ impl FakeIp {
     ) -> Result<IpAddr> {
         let host = Target::new(name, 53)?.host;
         if let Some(id) = self.lookup(&host)? {
-            return Ok(address(id, v6));
+            return Ok(self.address(id, v6));
         }
         let permit = self
             .writers
@@ -154,6 +178,21 @@ impl FakeIp {
     }
     /// Corruption is a startup error; IDs are never reassigned after restart.
     pub fn persistent(capacity: u32, path: &std::path::Path) -> Result<Self> {
+        Self::persistent_with_range(capacity, path, Self::IPV4_POOL)
+    }
+    pub fn persistent_with_range(
+        capacity: u32,
+        path: &std::path::Path,
+        range: ipnet::Ipv4Net,
+    ) -> Result<Self> {
+        Self::open_persistent(capacity, path, range, true)
+    }
+    fn open_persistent(
+        capacity: u32,
+        path: &std::path::Path,
+        range: ipnet::Ipv4Net,
+        append: bool,
+    ) -> Result<Self> {
         use std::io::Read;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -162,7 +201,7 @@ impl FakeIp {
             return Err(Error::Config("FakeIP journal must be a regular file"));
         }
         let mut options = std::fs::OpenOptions::new();
-        options.create(true).read(true).append(true);
+        options.create(append).read(true).write(true).append(append);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -171,8 +210,8 @@ impl FakeIp {
         let mut file = options.open(path)?;
         file.try_lock()
             .map_err(|_| Error::Config("FakeIP journal is already in use"))?;
-        let mut map = Self::new(capacity);
-        let max = u64::from(map.capacity) * 270;
+        let mut map = Self::with_range(capacity, range)?;
+        let max = u64::from(map.capacity) * 270 + 128;
         if file.metadata()?.len() > max {
             return Err(Error::Config("FakeIP journal is too large"));
         }
@@ -184,9 +223,27 @@ impl FakeIp {
         if !contents.is_empty() && contents.as_bytes().last() != Some(&10) {
             return Err(Error::Config("truncated FakeIP journal"));
         }
+        let records = if let Some(header) = contents.strip_prefix("PGFAKE1 ") {
+            let (stored, records) = header
+                .split_once('\n')
+                .ok_or(Error::Config("truncated FakeIP header"))?;
+            if stored != map.range.to_string() {
+                return Err(Error::Config(
+                    "Fake-IP range changed; stop the core and clear the saved cache",
+                ));
+            }
+            records
+        } else {
+            if !contents.is_empty() && map.range != Self::IPV4_POOL {
+                return Err(Error::Config(
+                    "Fake-IP range changed; stop the core and clear the saved cache",
+                ));
+            }
+            contents.as_str()
+        };
         let maps = map.maps.get_mut().map_err(|_| Error::Cancelled)?;
         let journal = map.journal.get_mut().map_err(|_| Error::Cancelled)?;
-        for line in contents.lines() {
+        for line in records.lines() {
             let (id, host) = line
                 .split_once(' ')
                 .ok_or(Error::Config("invalid FakeIP journal"))?;
@@ -202,8 +259,48 @@ impl FakeIp {
             maps.reverse.insert(id, host);
             journal.next += 1;
         }
+        if contents.is_empty() && append {
+            use std::io::Write;
+            writeln!(file, "PGFAKE1 {}", map.range)?;
+            file.sync_data()?;
+        }
         journal.file = Some(file);
         Ok(map)
+    }
+    /// Only a stopped, exclusively owned and valid journal can be reset.
+    pub fn clear_persistent(path: &std::path::Path) -> Result<bool> {
+        use std::io::Read;
+        if !path.try_exists()? {
+            return Ok(false);
+        }
+        if !std::fs::symlink_metadata(path)?.is_file() {
+            return Err(Error::Config("FakeIP journal must be a regular file"));
+        }
+        let mut prefix = String::new();
+        std::fs::File::open(path)?
+            .take(128)
+            .read_to_string(&mut prefix)?;
+        let range = if let Some(header) = prefix.strip_prefix("PGFAKE1 ") {
+            header
+                .lines()
+                .next()
+                .ok_or(Error::Config("invalid FakeIP header"))?
+                .parse()
+                .map_err(|_| Error::Config("invalid FakeIP header"))?
+        } else {
+            Self::IPV4_POOL
+        };
+        let mut map = Self::open_persistent(32768, path, range, false)?;
+        let file = map
+            .journal
+            .get_mut()
+            .map_err(|_| Error::Cancelled)?
+            .file
+            .as_mut()
+            .ok_or(Error::Cancelled)?;
+        file.set_len(0)?;
+        file.sync_all()?;
+        Ok(true)
     }
     // Also consumed by host capture planners. Keep allocation, reverse lookup
     // and interception on the same networks, including unallocated synthetic IDs.
@@ -214,8 +311,8 @@ impl FakeIp {
 
     pub fn reverse(&self, ip: IpAddr) -> Option<String> {
         let id = match ip {
-            IpAddr::V4(ip) if Self::synthetic(ip.into()) => {
-                u32::from(ip) - u32::from(Self::IPV4_POOL.addr())
+            IpAddr::V4(ip) if self.range.contains(&ip) => {
+                u32::from(ip) - u32::from(self.range.network())
             }
             IpAddr::V6(ip) if Self::synthetic(ip.into()) => {
                 let s = ip.segments();
@@ -237,14 +334,18 @@ impl FakeIp {
         }
     }
 }
-fn address(id: u32, v6: bool) -> IpAddr {
+fn address_in(id: u32, v6: bool, range: ipnet::Ipv4Net) -> IpAddr {
     if v6 {
         IpAddr::V6(Ipv6Addr::from(
             u128::from(FakeIp::IPV6_POOL.addr()) | u128::from(id),
         ))
     } else {
-        IpAddr::V4(Ipv4Addr::from(u32::from(FakeIp::IPV4_POOL.addr()) + id))
+        IpAddr::V4(Ipv4Addr::from(u32::from(range.network()) + id))
     }
+}
+#[cfg(test)]
+fn address(id: u32, v6: bool) -> IpAddr {
+    address_in(id, v6, FakeIp::IPV4_POOL)
 }
 
 #[cfg(test)]

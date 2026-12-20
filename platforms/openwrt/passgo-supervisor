@@ -303,7 +303,9 @@ if [ "$(cat "$STATE/phase" 2>/dev/null || true)" = blocked ]; then
 else
     tag=passgo-$(tr -d '-' < /proc/sys/kernel/random/uuid)
 fi
-prepare "$STATE" "$tag"
+    logger -t passgo '正在检查配置、节点认证与网络设置'
+    prepare "$STATE" "$tag"
+    logger -t passgo '配置检查通过，正在启动核心与隧道'
 tun=$(jsonfilter -i "$STATE/plan.json" -e '@.tun')
 interfaces=$(jsonfilter -i "$STATE/plan.json" -e '@.interfaces[*]')
 for family in 4 6; do
@@ -335,6 +337,7 @@ for i in $(seq 1 60); do
     sleep 1
 done
 [ "$ready" = 1 ] || exit 1
+logger -t passgo '核心与隧道已就绪，正在设置设备接管'
 link_indices > "$STATE/links.new" || exit 1
 mv "$STATE/links.new" "$STATE/links"
 capture_batch "$STATE/active.nft" > "$STATE/transition.nft"
@@ -354,6 +357,7 @@ mv "$STATE/capture.sha256.new" "$STATE/capture.sha256"
 start_confirmation
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
+logger -t passgo 'PassGo 已启动，设备接管已启用'
 if [ "$(confirmed_digest || true)" = "$(cat "$STATE/digest")" ]; then : > "$STATE/confirmed"; fi
 # The independent Rust adapter checks health + networking every two seconds.
 # Each sample has a three-second deadline; it never changes routes or generates WAN traffic.

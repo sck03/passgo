@@ -108,9 +108,15 @@ return view.extend({
             ],'subscriptions'),
             pg.section('节点管理','订阅节点自动显示在列表中，按需编辑或添加。',()=>[form(g=>g.startsWith('节点 '),{nodes:true,credentials:readiness.nodes}),E('h3',{},'认证信息'),credentials,
                 secretRows.length?E('div',{'class':'pg-actions'},[pg.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]):'',credentialStatus],'nodes'),
-            pg.section('DNS 设置','设置解析服务器、DNS 缓存与 Fake-IP 过滤。',()=>form(g=>['入站监听','DNS','DNS 例外'].includes(g)),'dns'),
+            pg.section('DNS 设置',null,()=>[form(g=>['入站监听','DNS','DNS 例外'].includes(g)),
+                pg.button('清理已保存的 Fake-IP 缓存',async function(){
+                    if((await pg.summary()).core?.running)throw new Error('请先在运行状态停止核心，再清理缓存。');
+                    if(!window.confirm('清理已保存的 Fake-IP 映射？请确保旧连接已结束，设备可能需要重新解析域名。'))return;
+                    var result=await pg.profile({type:'clear_fake_ip_cache',revision:initial.profile.revision});
+                    pg.notice(result.notice);
+                },'pg-action pg-trash')],'dns'),
             pg.section('TUN 设置','接管接口和设备范围请在网络设置中配置。',()=>form(g=>['TUN','URLTest'].includes(g)),'tun'),
-            pg.section('配置文件',null,function(){readRaw().catch(function(error){status.textContent=error.message;});return [pg.setting('上传配置',upload),status,pg.field('配置内容',raw),E('div',{'class':'pg-actions'},[
+            pg.section('配置文件',null,function(){readRaw().catch(function(error){status.textContent=error.message;});return [pg.setting('上传配置',upload),status,pg.field('配置内容',raw,'BEGIN CERTIFICATE 是用于验证服务器的公开证书，服务器私钥不应出现在客户端配置中。'),E('div',{'class':'pg-actions'},[
                 pg.button('保存配置',saveRaw,'cbi-button cbi-button-save pg-primary'),pg.button('重新加载',readRaw,'cbi-button cbi-button-reset'),pg.button('导出配置',exportRaw,'cbi-button cbi-button-neutral')
             ])];},'file')
         ]);

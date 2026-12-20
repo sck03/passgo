@@ -91,6 +91,9 @@ pub enum Action {
         revision: String,
         node: String,
     },
+    ClearFakeIpCache {
+        revision: String,
+    },
     Rules {
         kind: rules::Kind,
         #[serde(default)]

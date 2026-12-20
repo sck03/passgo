@@ -19,7 +19,7 @@ function profileRequest(action, transfer) {
         checkRead();
         if(Date.now()>deadline)return Promise.reject(new Error('配置读取超时'));
         var input=JSON.stringify({version:1,action:a});
-        var writing=['put_rule','move_rule','remove_rule','save','commit_import','import_ca','clear_ca'].includes(a.type) || (a.type==='restore' && a.expected_revision);
+        var writing=['put_rule','move_rule','remove_rule','save','commit_import','import_ca','clear_ca','clear_fake_ip_cache'].includes(a.type) || (a.type==='restore' && a.expected_revision);
         if(new TextEncoder().encode(JSON.stringify({text:input})).length>65536)return Promise.reject(new Error('配置改动超过 64 KiB，请分批保存'));
         return method('profile_editor',['text'])(input).then(checked).then(function(r){
             if(r.version!==1)throw new Error('配置接口版本不兼容');
@@ -106,7 +106,6 @@ function ensureStyles() {
     document.head.appendChild(link);
 }
 return baseclass.extend({
-    preflight: function() {return method('preflight')();},
     configuration: function() {return readStatus('configuration');},
     dashboard: function() {return readStatus('dashboard');},
     stageImport: stageImport,

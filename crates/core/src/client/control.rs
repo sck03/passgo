@@ -417,6 +417,8 @@ impl Client {
                 };
                 let old = &next.config;
                 if config.listen != old.listen
+                    || config.dns.as_ref().map(|d| d.fake_ip_range)
+                        != old.dns.as_ref().map(|d| d.fake_ip_range)
                     || config.tun != old.tun
                     || config.control != old.control
                     || config.dns.as_ref().map(|d| d.listen) != old.dns.as_ref().map(|d| d.listen)

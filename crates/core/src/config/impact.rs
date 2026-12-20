@@ -15,6 +15,8 @@ pub fn compare(old: Option<&ClientConfig>, next: &ClientConfig) -> Value {
         old.listen != next.listen
             || old.tun != next.tun
             || old.control != next.control
+            || old.dns.as_ref().map(|d| d.fake_ip_range)
+                != next.dns.as_ref().map(|d| d.fake_ip_range)
             || old.dns.as_ref().map(|d| d.listen) != next.dns.as_ref().map(|d| d.listen)
             || old.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())
                 != next.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())

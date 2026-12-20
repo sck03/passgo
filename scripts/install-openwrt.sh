@@ -24,11 +24,6 @@ verify_package() {
     done < "$verify_dir/SHA256SUMS"
     [ -n "$verify_selected" ] || { echo 'No APK matches the device architecture.' >&2; return 1; }
 }
-owned_upgrade_plan() {
-    [ "$(grep -Ec '^\([0-9]+/[0-9]+\) ' "$1" || true)" = 1 ] &&
-        grep -Eq '^\(1/1\) [A-Za-z]+ passgo \(' "$1" &&
-        ! grep -q '^ERROR:' "$1"
-}
 if [ "${1:-}" = --verify-package ]; then
     [ "$#" = 3 ] || exit 2
     verify_package "$2" "$3"
@@ -116,39 +111,7 @@ for path in /etc/config/passgo /etc/passgo/client.toml /etc/passgo/environment; 
         cp -p "$path" "$work/backup/$key"
     fi
 done
-if apk info --exists passgo >/dev/null 2>&1; then
-    # The old package's pre-upgrade script runs before the new one is installed.
-    # Migrate only a transaction that changes PassGo itself, with no dependency
-    # changes or scripts belonging to other packages.
-    version=${verify_selected#passgo-}; version=${version%"-$arch.apk"}
-    apk add --allow-untrusted --no-scripts --simulate "$package" "passgo=$version" > "$work/upgrade-plan" 2>&1 || true
-    if owned_upgrade_plan "$work/upgrade-plan"; then
-        /etc/init.d/passgo stop >/dev/null 2>&1 || true
-        recovered=0
-        for attempt in $(seq 1 15); do
-            if /usr/libexec/passgo-supervisor recover; then recovered=1; break; fi
-            sleep 1
-        done
-        [ "$recovered" = 1 ] || { echo 'PassGo recovery was not confirmed; upgrade was not applied.' >&2; exit 1; }
-        apk add --allow-untrusted --no-scripts "$package" "passgo=$version"
-        mkdir -p /etc/passgo; chmod 700 /etc/passgo; chmod 600 /etc/config/passgo
-        /etc/init.d/rpcd reload
-        rm -f /tmp/luci-indexcache
-        if [ "$(uci -q get passgo.main.enabled || echo 0)" = 1 ]; then
-            /usr/libexec/passgo-supervisor validate
-            /etc/init.d/passgo restart
-        fi
-    else
-        [ "$(grep -Ec '^\([0-9]+/[0-9]+\) ' "$work/upgrade-plan" || true)" = 0 ] &&
-            ! grep -q '^ERROR:' "$work/upgrade-plan" || {
-                echo 'Upgrade is not a single PassGo transaction; prepare dependencies in the package manager first.' >&2
-                exit 1
-            }
-        apk add --allow-untrusted "$package"
-    fi
-else
-    apk add --allow-untrusted "$package"
-fi
+apk add --allow-untrusted "$package"
 echo 'PassGo installed/updated. Existing settings are retained; a fresh installation is disabled.'
 echo 'Open LuCI: Services -> PassGo. Import configuration and credentials before enabling LAN capture.'
 passgo --version

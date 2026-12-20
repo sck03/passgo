@@ -15,6 +15,7 @@ fn config() -> DnsConfig {
         fake_ip: true,
         cache_capacity: 0,
         fake_ip_store: None,
+        fake_ip_range: passgo_core::dns::FakeIp::IPV4_POOL,
         real_ip_domains: vec!["stun.game.example".into()],
         real_ip_suffixes: vec!["voice.example".into()],
         rules: vec![],

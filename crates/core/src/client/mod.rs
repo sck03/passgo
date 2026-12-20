@@ -173,7 +173,9 @@ impl Client {
         let (store, config) = crate::config::store::Store::open(path)?;
         let old = self.config();
         let same_store = old.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())
-            == config.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref());
+            == config.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())
+            && old.dns.as_ref().map(|d| d.fake_ip_range)
+                == config.dns.as_ref().map(|d| d.fake_ip_range);
         Self::build(
             config,
             self.credentials.clone(),
@@ -196,8 +198,21 @@ impl Client {
             Some(shared) => shared,
             None => Arc::new(
                 match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
-                    Some(path) => crate::dns::FakeIp::persistent(32768, path)?,
-                    None => crate::dns::FakeIp::new(32768),
+                    Some(path) => crate::dns::FakeIp::persistent_with_range(
+                        32768,
+                        path,
+                        config
+                            .dns
+                            .as_ref()
+                            .map_or(crate::dns::FakeIp::IPV4_POOL, |d| d.fake_ip_range),
+                    )?,
+                    None => crate::dns::FakeIp::with_range(
+                        32768,
+                        config
+                            .dns
+                            .as_ref()
+                            .map_or(crate::dns::FakeIp::IPV4_POOL, |d| d.fake_ip_range),
+                    )?,
                 },
             ),
         };

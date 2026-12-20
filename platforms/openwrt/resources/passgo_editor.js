@@ -15,7 +15,7 @@ var hints={
     'dns.fake_ip_store':'可选。将 Fake-IP 映射保存在文件中，重启后继续使用。',
     'nodes.name':'节点名称','nodes.host':'服务器地址','nodes.port':'服务器端口',
     'nodes.server_name':'TLS 域名','nodes.bootstrap_resolver':'引导 DNS','nodes.token_env':'凭据标识',
-    'nodes.ca_file':'CA 证书文件','nodes.ca_pem':'CA 证书内容'
+    'nodes.ca_file':'服务器公开证书文件','nodes.ca_pem':'服务器公开证书（自签时）'
 };
 function displayFields(fields) {
     var result=[],parts=new Map();
@@ -48,7 +48,6 @@ return baseclass.extend({
         options=options || {};
         var profile=data.profile, inputs={},prefix='pg-editor-'+(++editorId)+'-', output=E('div'), message=E('p',{'class':'pg-status-note',role:'status'}), history=E('div',{'class':'pg-actions'});
         var draft={},selected=null,nodeTable=E('div');
-        var count=E('span',{'class':'pg-count',role:'status'});
         var pending=false, sections=[];
         var sourceKeys=['updates.source_url','updates.sites_url','updates.ip_url','updates.sites_sha256','updates.ip_sha256','updates.verify_sha256'];
         var sourceMode=pg.select([['official','官方默认地址更新'],['custom','自定义地址更新']],
@@ -72,15 +71,10 @@ return baseclass.extend({
                 }
             });sources();
         };
-        function search(){
-            var total=0;
+        function visibility(){
             sections.forEach(function(s){
-                var visible=s.items.length;
-                s.count.textContent=String(visible);
-                s.panel.hidden=!visible || !!visibleGroup && !visibleGroup(s.name);
-                if(!s.panel.hidden)total+=visible;
+                s.panel.hidden=!s.items.length || !!visibleGroup && !visibleGroup(s.name);
             });
-            count.textContent=total?'显示 '+total+' 项设置':'';
             sources();
         }
         function valueOf(f){var input=inputs[f.key];return input?f.boolean?String(input.checked):input.value:(draft[f.key] ?? f.value);}
@@ -121,28 +115,49 @@ return baseclass.extend({
                 var advanced=options.nodes && ['bootstrap_resolver','server_name','token_env','ca_file','ca_pem'].includes(f.key.split('.').at(-1));
                 var groupName=advanced?f.group+' · 高级设置':f.group;
                 if(!groups.has(groupName)){
-                    var badge=E('span',{'class':'pg-count'});
                     var title=f.group==='DNS 例外'?'Fake-IP 设置':f.group;
                     if(options.nodes)title=advanced?'高级设置':'编辑节点';
-                    var panel=E('details',{'class':'pg-fold'},[E('summary',{},[title,badge])]),section={name:f.group,panel:panel,items:[],count:badge};
+                    var panel=E('details',{'class':'pg-fold'},[E('summary',{},[title])]),section={name:f.group,panel:panel,items:[]};
                     panel.open=!advanced && (visibleGroup?visibleGroup(f.group):!groups.size);
                     groups.set(groupName,section);sections.push(section);output.appendChild(panel);
                 }
                 var value=f.parts?f.parts.map(valueOf).filter(Boolean).join('\n'):valueOf(f);
                 var control=f.boolean?E('input',{type:'checkbox',checked:value==='true'?'':null}):E('input',{type:f.input==='number'?'number':f.input==='password'?'password':'text',value:value,maxlength:8192,'class':'cbi-input-text',autocomplete:f.input==='password'?'new-password':null});
                 if(f.input==='lines')control=E('textarea',{rows:4,maxlength:f.parts?f.parts.length*8192:8192},[value]);
+                if(f.key==='dns.cache_capacity'){
+                    var choices=[['0','关闭'],['256','开启（推荐）']];
+                    if(!['0','256'].includes(value))choices.push([value,'开启（当前 '+value+' 项）']);
+                    control=pg.select(choices,value);
+                }
+                if(f.key==='dns.fake_ip_store')control=E('input',{type:'checkbox',checked:value?'':null});
+                var rangeInput,rangeChoice;
+                if(f.key==='dns.fake_ip_range'){
+                    rangeInput=E('input',{type:'text',value:value || '198.18.0.0/15','aria-label':'自定义 Fake-IP IPv4 范围',placeholder:'198.18.0.0/16'});
+                    rangeChoice=pg.select([['198.18.0.0/15','默认范围（推荐）'],['198.18.0.0/16','198.18.0.0/16'],['custom','自定义范围']],
+                        ['198.18.0.0/15','198.18.0.0/16'].includes(rangeInput.value)?rangeInput.value:'custom');
+                    rangeChoice.setAttribute('aria-label','Fake-IP 范围选择');
+                    rangeChoice.onchange=function(){rangeInput.hidden=rangeChoice.value!=='custom';};rangeChoice.onchange();
+                    control=E('div',{'class':'pg-inline-controls'},[rangeChoice,rangeInput]);
+                }
                 control.id=prefix+f.key;inputs[f.key]=control;
+                if(rangeInput){let input=rangeInput,choice=rangeChoice;inputs[f.key]={dom:input,get value(){return choice.value==='custom'?input.value:choice.value;}};}
+                if(f.key==='dns.fake_ip_store'){
+                    let toggle=control,location=value || 'fakeip.db';
+                    inputs[f.key]={dom:toggle,get value(){return toggle.checked?location:'';}};
+                }
                 if(f.parts)f.parts.forEach(function(part,index){
                     inputs[part.key]={dom:control,get value(){return splitLines(control.value,f.parts.length)[index];}};
                 });
                 var label=labels[f.key] || f.label.replace(/ · \d+$/,'');
+                if(f.key==='dns.fake_ip_store')label='保存 Fake-IP 缓存';
+                if(f.key==='dns.cache_capacity')label='DNS 缓存';
                 if(options.nodes)label=hints['nodes.'+f.key.split('.').at(-1)] || label;
                 var help=hints[f.key] || (options.nodes && ['ca_pem','ca_file','token_env'].includes(f.key.split('.').at(-1))?'高级配置；一般通过订阅自动设置。':null);
                 var row=pg.setting(label,control,help), group=groups.get(groupName);
                 group.items.push({row:row,key:f.key});
                 group.panel.appendChild(row);
             });
-            search();
+            visibility();
         }
         async function restore(revision){
             if(pending)return;

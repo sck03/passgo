@@ -281,7 +281,7 @@ pub fn present(
     let mut rows = vec![Row {
         path: vec![],
         depth: 0,
-        label: "规则动作及兼容条件".into(),
+        label: "规则基本设置".into(),
     }];
     if let Some(condition) = document.get("match") {
         walk(
@@ -289,7 +289,7 @@ pub fn present(
             vec!["match".into()],
             1,
             &mut rows,
-            "条件 AND".into(),
+            "匹配条件".into(),
         )?;
     }
     if !rows.iter().any(|r| r.path == selection) {

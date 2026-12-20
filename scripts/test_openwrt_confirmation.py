@@ -22,7 +22,7 @@ class Confirmation(unittest.TestCase):
             self.path = '/' + self.path[0].lower() + self.path[2:]
         for directory in ['etc/config', 'etc/passgo', 'var/run/passgo-owned', 'proc/sys/kernel/random']:
             (self.root / directory).mkdir(parents=True)
-        text = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text()
+        text = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text(encoding='utf-8')
         self.script = text.split('case "${1:-}" in')[0].replace('. /usr/share/libubox/jshn.sh', ':')
         for prefix in ['/etc/passgo', '/etc/config/passgo', '/var/run', '/proc']:
             self.script = self.script.replace(prefix, self.path + prefix)
@@ -42,7 +42,7 @@ class Confirmation(unittest.TestCase):
 
     def run_shell(self, command, expected=0):
         result = subprocess.run([BASH, '--noprofile', '--norc', '-s'],
-                                input=self.script + command + '\n', text=True, capture_output=True)
+                                input=self.script + command + '\n', text=True, encoding='utf-8', capture_output=True)
         self.assertEqual(result.returncode, expected, result.stderr)
         return result.stdout.strip()
 
@@ -76,8 +76,8 @@ sync() {{ step; }}
                 self.run_shell(self.interruption(step) + 'commit_confirmed "$(cat "$STATE/activation")"', 97)
                 self.run_shell('restore_confirmed')
                 expected = 'new' if step == 6 else 'old'
-                self.assertEqual((self.root / 'etc/config/passgo').read_text(), expected + '-uci')
-                self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), expected + '-toml')
+                self.assertEqual((self.root / 'etc/config/passgo').read_text(encoding='utf-8'), expected + '-uci')
+                self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(encoding='utf-8'), expected + '-toml')
 
     def test_interrupted_restore_resumes_the_same_verified_generation(self):
         for step in range(1, 7):
@@ -85,8 +85,8 @@ sync() {{ step; }}
                 self.candidate('candidate')
                 self.run_shell(self.interruption(step) + 'restore_confirmed', 97)
                 self.run_shell('restore_confirmed')
-                self.assertEqual((self.root / 'etc/config/passgo').read_text(), 'old-uci')
-                self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
+                self.assertEqual((self.root / 'etc/config/passgo').read_text(encoding='utf-8'), 'old-uci')
+                self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(encoding='utf-8'), 'old-toml')
                 self.assertFalse((self.root / 'etc/passgo/restore.pending').exists())
 
     def test_power_loss_or_upgrade_discards_unconfirmed_generation(self):
@@ -96,7 +96,7 @@ sync() {{ step; }}
         for file in (self.root / 'var/run/passgo-owned').iterdir():
             file.unlink()
         self.run_shell('resume_pending')
-        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(encoding='utf-8'), 'old-toml')
         self.assertFalse((self.root / 'etc/passgo/activation.pending').exists())
 
     def test_confirmation_clears_activation_marker_after_durable_commit(self):
@@ -105,20 +105,20 @@ sync() {{ step; }}
         self.run_shell('commit_confirmed "$(cat "$STATE/activation")"')
         self.assertFalse((self.root / 'etc/passgo/activation.pending').exists())
         self.run_shell('resume_pending')
-        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'new-toml')
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(encoding='utf-8'), 'new-toml')
 
     def test_corrupt_confirmed_pair_is_never_restored(self):
         (self.root / 'etc/passgo/confirmed-0.toml').write_text('corrupt')
         self.candidate('candidate')
         self.run_shell('restore_confirmed')
         self.assertTrue((self.root / 'var/run/passgo-owned/disabled').exists())
-        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'candidate-toml')
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(encoding='utf-8'), 'candidate-toml')
 
     def test_partial_copy_failure_does_not_publish_a_generation(self):
         self.candidate('new')
         self.run_shell('cp() { return 28; }; commit_confirmed "$(cat "$STATE/activation")"', 1)
         self.run_shell('restore_confirmed')
-        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(encoding='utf-8'), 'old-toml')
 
     def test_stop_and_restore_intent_reject_late_confirmation(self):
         for marker in ['var/run/passgo-owned/stop', 'etc/passgo/restore.pending']:
@@ -126,7 +126,7 @@ sync() {{ step; }}
             (self.root / marker).touch()
             self.run_shell('commit_confirmed "$(cat "$STATE/activation")"', 1)
             (self.root / marker).unlink()
-            self.assertEqual((self.root / 'etc/passgo/confirmed.slot').read_text().strip(), '0')
+            self.assertEqual((self.root / 'etc/passgo/confirmed.slot').read_text(encoding='utf-8').strip(), '0')
 
     def test_timeout_rechecks_confirmation_before_owning_rollback(self):
         self.run_shell('rollback_unconfirmed', 1)

@@ -39,20 +39,4 @@ class Verification(unittest.TestCase):
         result=self.run_verify()
         self.assertEqual(result.returncode,0,result.stderr)
 
-    def test_legacy_hook_migration_only_accepts_a_single_passgo_transaction(self):
-        script=(ROOT/'scripts/install-openwrt.sh').read_text().split('if [ "${1:-}" = --verify-package ]; then')[0]
-        bash=shutil.which('bash') or str(Path(shutil.which('git')).parent.parent/'bin/bash.exe')
-        for plan,accepted in [
-            ('(1/1) Upgrading passgo (old -> new)\n',True),
-            ('(1/1) Downgrading passgo (new -> old)\n',True),
-            ('(1/2) Upgrading passgo (old -> new)\n(2/2) Installing dependency (1)\n',False),
-            ('(1/1) Upgrading other-service (old -> new)\n',False),
-            ('ERROR: cannot select packages\n(1/1) Upgrading passgo (old -> new)\n',False),
-            ('',False),
-        ]:
-            value=self.path/'plan';value.write_text(plan)
-            local=value.as_posix()
-            if os.name=='nt':local='/'+local[0].lower()+local[2:]
-            result=subprocess.run([bash,'--noprofile','--norc','-s','--',local],input=script+'\nowned_upgrade_plan "$1"\n',text=True,capture_output=True,timeout=10)
-            self.assertEqual(result.returncode==0,accepted,result.stderr)
 if __name__=='__main__':unittest.main()

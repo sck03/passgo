@@ -2,25 +2,55 @@
 'require view';
 'require poll';
 'require passgo as pg';
+var explanations={
+    'Recovery conflict; owned state retained':'网络恢复未完成，已保留恢复记录，请检查网络设置。',
+    'Unconfirmed gateway startup failed; previous configuration restored':'启动未完成，已恢复上次确认的配置。',
+    'Unconfirmed gateway configuration rolled back':'未在规定时间内确认，已恢复上次配置。',
+    'Startup configuration check failed':'启动检查未通过，请检查节点、认证信息与网络设置。'
+};
+function entry(raw){
+    var parts=raw.match(/^(.*?)\s+(?:\S+\.)?(info|notice|warn|warning|err|error|debug)\s+([^:]+):\s*(.*)$/i);
+    var message=parts?parts[4]:raw,time=parts?parts[1]:'',level=parts?parts[2].toLowerCase():'info';
+    var parsed=new Date(time);if(time && Number.isFinite(parsed.getTime()))time=parsed.toLocaleString('zh-CN',{hour12:false});
+    level=({err:'error',warn:'warning',notice:'info'})[level] || level;
+    message=explanations[message] || message;
+    var known={DNS_CAPACITY:'DNS 请求较多，已限制新增请求。',DNS_UNAVAILABLE:'DNS 查询失败，请检查解析设置。',
+        MISSING_CREDENTIAL:'节点缺少认证信息。',DENIED:'目标访问被规则拒绝。',FLOW_CLOSED:'连接已结束。',
+        NETWORK_CHANGED:'网络发生变化，后续连接将重新选择路径。',LISTENER_RESTART_REQUIRED:'监听或缓存范围已改变，请重新启动核心。'};
+    if(known[message])message=known[message];
+    return {time:time,level:level,source:parts && !/passgo\[?/.test(parts[3])?'核心':'管理',message:message};
+}
 return view.extend({
     load:function(){return pg.call('logs').catch(function(){return {text:''};});},
     render:function(data){
-        var output=E('textarea',{rows:24,readonly:'',spellcheck:'false','class':'pg-control pg-log','aria-label':'PassGo 运行日志'},data.text || '暂无运行日志。');
-        var status=E('p',{'class':'pg-log-status',role:'status'});
-        var pending=false;
-        async function refresh(){
-            if(pending || document.hidden)return;
+        var output=E('div',{'class':'pg-log-view','aria-label':'PassGo 运行日志',role:'log','aria-live':'off'});
+        var status=E('p',{'class':'pg-log-status',role:'status'}),pending=false,paused=false,lastText='';
+        var level=pg.select([['','全部级别'],['info','信息'],['warning','警告'],['error','错误'],['debug','调试']],'');
+        level.setAttribute('aria-label','日志级别');
+        function draw(text){
+            lastText=text || '';
+            var lines=lastText.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).reverse();
+            lines=lines.filter(item=>!level.value || item.level===level.value);
+            output.replaceChildren(lines.length?E('table',{'class':'pg-log-table'},[
+                E('thead',{},E('tr',{},['时间','级别','来源','内容'].map(label=>E('th',{},label)))),
+                E('tbody',{},lines.map(item=>E('tr',{},[E('td',{'class':'pg-log-time'},item.time || '—'),
+                    E('td',{},E('span',{'class':'pg-log-level','data-level':item.level},({info:'信息',warning:'警告',error:'错误',debug:'调试'})[item.level] || '信息')),
+                    E('td',{},[item.source]),E('td',{},[item.message])])))
+            ]):E('p',{'class':'pg-empty'},lastText?'暂无此级别的日志。':'暂无运行日志。'));
+        }
+        level.onchange=()=>draw(lastText);
+        async function refresh(force){
+            if(pending || document.hidden || paused && force!==true)return;
             pending=true;
-            try {var value=await pg.call('logs');output.value=value.text || '暂无运行日志。';status.textContent='更新时间：'+new Date().toLocaleTimeString();}
+            try{var value=await pg.call('logs');draw(value.text);status.textContent='更新时间：'+new Date().toLocaleTimeString();}
             catch(error){status.textContent='日志读取失败：'+error.message;}
             finally{pending=false;}
         }
-        poll.add(refresh,5);
-        return pg.page('运行日志',null,[pg.section('运行日志','仅显示 PassGo 的最近日志，认证令牌会隐藏。',[
-            E('div',{'class':'pg-actions'},[
-                pg.button('刷新日志',refresh,'cbi-button cbi-button-neutral'),
-                pg.button('滚动到底部',function(){output.scrollTop=output.scrollHeight;},'cbi-button cbi-button-neutral')
-            ]),status,output
+        draw(data.text);poll.add(()=>refresh(false),5);
+        var pause=pg.button('暂停刷新',function(){paused=!paused;pause.textContent=paused?'继续刷新':'暂停刷新';},'pg-action');
+        return pg.page('运行日志',null,[pg.section('运行日志',null,[
+            E('div',{'class':'pg-actions'},[level,pg.button('刷新日志',()=>refresh(true),'pg-action pg-refresh'),pause,
+                pg.button('回到最新日志',()=>{output.scrollTop=0;},'pg-action pg-up')]),status,output
         ])]);
     },handleSave:null,handleSaveApply:null,handleReset:null
 });

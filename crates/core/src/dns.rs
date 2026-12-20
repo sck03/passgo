@@ -31,6 +31,8 @@ pub struct DnsConfig {
     pub proxy_resolver: SocketAddr,
     #[serde(default)]
     pub fake_ip: bool,
+    #[serde(default = "fake_ip_range")]
+    pub fake_ip_range: ipnet::Ipv4Net,
     #[serde(default)]
     pub cache_capacity: usize,
     pub fake_ip_store: Option<std::path::PathBuf>,
@@ -43,6 +45,7 @@ pub struct DnsConfig {
 }
 impl DnsConfig {
     pub fn validate(&self) -> Result<()> {
+        FakeIp::validate_range(self.fake_ip_range)?;
         if self.cache_capacity > 512 {
             return Err(Error::Config("DNS cache exceeds 512 entries"));
         }
@@ -64,6 +67,9 @@ impl DnsConfig {
         }
         Ok(())
     }
+}
+fn fake_ip_range() -> ipnet::Ipv4Net {
+    FakeIp::IPV4_POOL
 }
 struct Question {
     host: String,

@@ -5,9 +5,14 @@
 
 // Core owns the tree schema, tri-state semantics, validation and CAS transaction.
 return view.extend({
-    load: function() { return pg.profile({type:'rules',kind:'route',offset:0}).catch(function(){return null;}); },
+    load: function() {return Promise.allSettled([pg.profile({type:'rules',kind:'route',offset:0}),pg.configuration()]).then(function(values){
+        var result=values[0].status==='fulfilled'?values[0].value:{rules:null};result.options=values[1].status==='fulfilled'?values[1].value:{};return result;
+    });},
     render: function(data) {
         var root=E('div'), kind='route', page=data?.rules || null, draft=null, inputs={}, undo=[], redo=[], busy=false;
+        var simple=false,simpleFields={},matcher,matchValue;
+        var matchers=[['domain_suffix','域名及子域名'],['domain','完整域名'],['domain_keyword','域名关键词'],['ip_cidr','IP 网段'],['port','端口'],['rule_set','规则分类']];
+        var nodeOptions=[['','自动选择']].concat((data?.options?.nodes || []).map(n=>[n.name,n.name]));
         var status=E('span',{'class':'pg-count',role:'status'}), result=E('div',{role:'status'});
         var host=E('input',{value:'example.invalid',maxlength:253}), previewType=pg.select(['tcp','udp','A','AAAA'].map(function(v){return[v,v];}),'tcp');
         var call=pg.profile;
@@ -25,14 +30,23 @@ return view.extend({
             return E('button',{type:'button','class':'pg-action '+(icon || ''),title:label,'aria-label':label,
                 disabled:disabled?'':null,click:function(){return work(fn);}},icon?.includes('pg-icon-only')?[]:[label]);
         }
-        function load(offset) { return call({type:'rules',kind:kind,offset:offset||0}).then(function(r){page=r.rules;draft=null;undo=[];redo=[];draw();status.textContent='按顺序匹配，保存后下次启动生效。';}); }
+        function load(offset) { return call({type:'rules',kind:kind,offset:offset||0}).then(function(r){page=r.rules;draft=null;simple=false;undo=[];redo=[];draw();status.textContent='按顺序匹配，保存后下次启动生效。';}); }
         function readFields() {var values={};Object.keys(inputs).forEach(function(k){values[k]=inputs[k].type==='checkbox'?String(inputs[k].checked):inputs[k].value;});return values;}
         function fields(items) {
-            inputs={};return (items||[]).map(function(f){
+            inputs={};var ordinary=[],advanced=[];(items||[]).forEach(function(f){
                 var input=f.boolean?E('input',{type:'checkbox',checked:f.value==='true'?'':null}):E('textarea',{rows:['lines','numbers'].includes(f.input)?3:1,maxlength:8192},[f.value]);
+                var choices={action:[['proxy','代理'],['direct','直连'],['reject','拦截']],node:nodeOptions,
+                    protocol:[['','自动选择'],['anchor','Anchor'],['quota','Quota'],['folio','Folio']],
+                    resolver:[['route','按规则'],['proxy','代理解析'],['direct','直连解析'],['reject','拒绝解析']],answer:[['','按默认设置'],['real-ip','真实 IP'],['fake-ip','Fake-IP']]};
+                if(choices[f.key]){var values=choices[f.key].slice();if(f.value && !values.some(v=>v[0]===f.value))values.push([f.value,f.value]);input=pg.select(values,f.value);}
+                else if(!f.boolean && !['lines','numbers'].includes(f.input))input=E('input',{type:f.input==='number'?'number':'text',value:f.value,maxlength:8192});
                 input.id='pg-rule-'+f.key;inputs[f.key]=input;
-                return pg.setting(f.label,input,f.hint);
+                var label=({action:'处理方式',node:'指定节点',protocol:'代理协议',resolver:'DNS 解析方式',answer:'DNS 返回方式'})[f.key] || f.label;
+                var common=(draft.selection.length?['domain','domain_suffix','ip_cidr','port','rule_set']:['name','action','node','resolver','answer']).includes(f.key);
+                (common?ordinary:advanced).push(pg.setting(label,input,common?null:f.hint));
             });
+            if(advanced.length)ordinary.push(E('details',{'class':'pg-fold'},[E('summary',{},'更多选项'),...advanced]));
+            return ordinary;
         }
         function transform(edit,selection) {
             if(!draft)return Promise.reject(new Error('请选择规则'));
@@ -49,7 +63,10 @@ return view.extend({
         function openRule(index){
             return call({type:'rule',kind:kind,index:index}).then(function(r){
                 if(index!=null && r.rule.revision!==page.revision)throw new Error('列表已变化，请重新读取');
-                draft=r.rule;undo=[];redo=[];draw();status.textContent=index==null?'新建规则':'正在编辑第 '+(index+1)+' 条';
+                draft=r.rule;undo=[];redo=[];status.textContent=index==null?'新建规则':'正在编辑第 '+(index+1)+' 条';
+                var condition=draft.document.match;
+                simple=kind==='route' && condition && Object.keys(condition).length===1 && matchers.some(v=>v[0]===Object.keys(condition)[0]);
+                draw();
             });
         }
         function list(){
@@ -86,7 +103,8 @@ return view.extend({
             return content;
         }
         function editor(){
-            var branch=pg.select([['all','全部满足 ALL'],['any','任一满足 ANY'],['not','取反 NOT']],'all');
+            if(simple)return simpleEditor();
+            var branch=pg.select([['all','同时满足'],['any','满足其中一项'],['not','不满足']],'all');
             branch.setAttribute('aria-label','逻辑条件');
             var tree=E('div',{'class':'pg-tree'},draft.rows.map(function(row){
                 var node=button(row.label,()=>edit(null,row.path),false,'pg-link');
@@ -106,8 +124,32 @@ return view.extend({
                 button('返回列表',function(){if(window.confirm('放弃未保存草稿并返回？'))return load(page?.offset);},false,'pg-back'),status,
                 button('撤销',function(){redo.push(JSON.stringify(draft));draft=JSON.parse(undo.pop());draw();},!undo.length,'pg-undo pg-icon-only'),
                 button('重做',function(){undo.push(JSON.stringify(draft));draft=JSON.parse(redo.pop());draw();},!redo.length,'pg-redo pg-icon-only'),
-                button('保存规则',()=>transform().then(d=>call({type:'put_rule',kind:kind,revision:d.revision,index:d.index,document:d.document})).then(()=>load(page?.offset)),false,'pg-save pg-primary')
+                button('保存规则',saveRule,false,'pg-save pg-primary')
             ]),E('div',{'class':'pg-rule-editor'},[conditions,form])];
+        }
+        async function prepareSimple(){
+            var old=draft,values={};Object.keys(simpleFields).forEach(k=>values[k]=simpleFields[k].value);
+            var current=(await call({type:'draft',kind:kind,document:old.document,selection:[],edit:{type:'fields',values:values}})).rule;
+            var match={};matchers.forEach(v=>match[v[0]]=v[0]===matcher.value?matchValue.value:'');
+            current=(await call({type:'draft',kind:kind,document:current.document,selection:['match'],edit:{type:'fields',values:match}})).rule;
+            current.revision=old.revision;current.index=old.index;draft=current;return current;
+        }
+        function saveRule(){return (simple?prepareSimple():transform()).then(d=>call({type:'put_rule',kind:kind,revision:d.revision,index:d.index,document:d.document})).then(()=>load(page?.offset));}
+        function simpleEditor(){
+            simpleFields={};var rows=draft.fields.filter(f=>['name','action','node'].includes(f.key)).map(function(f){
+                var choices=f.key==='action'?[['proxy','代理'],['direct','直连'],['reject','拦截']]:f.key==='node'?nodeOptions.slice():null;
+                if(choices && f.value && !choices.some(v=>v[0]===f.value))choices.push([f.value,f.value]);
+                var input=choices?pg.select(choices,f.value):E('input',{type:'text',value:f.value,maxlength:128});simpleFields[f.key]=input;
+                return pg.setting(({name:'规则名称',action:'处理方式',node:'指定节点'})[f.key],input);
+            });
+            var key=Object.keys(draft.document.match)[0];matcher=pg.select(matchers,key);
+            var value=draft.document.match[key];matchValue=E('textarea',{rows:4,maxlength:8192,'aria-label':'匹配内容'},Array.isArray(value)?value.join('\n'):String(value || ''));
+            rows.push(pg.setting('匹配类型',matcher),pg.setting('匹配内容',matchValue,'每行一项；同类型的任意一项匹配即可。'));
+            return [E('div',{'class':'pg-toolbar'},[button('返回列表',function(){if(window.confirm('放弃未保存的修改并返回列表？'))return load(page?.offset);},false,'pg-back'),status,
+                button('保存规则',saveRule,false,'pg-save pg-primary')]),...rows,
+                button('高级条件',async function(){var current=await prepareSimple();
+                    var next=(await call({type:'draft',kind:kind,document:current.document,selection:[],edit:null})).rule;
+                    next.revision=current.revision;next.index=current.index;draft=next;simple=false;draw();})];
         }
         function draw(){dom.content(root,draft?editor():list());}
         var preview=pg.button('解释匹配结果',async function(){

@@ -258,6 +258,7 @@ mod tests {
             fake_ip: false,
             cache_capacity: 0,
             fake_ip_store: None,
+            fake_ip_range: crate::dns::FakeIp::IPV4_POOL,
             real_ip_domains: vec![],
             real_ip_suffixes: vec![],
             rules: vec![],

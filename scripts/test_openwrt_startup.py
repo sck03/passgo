@@ -12,7 +12,7 @@ BASH = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bi
 
 class StartupRollback(unittest.TestCase):
     def test_package_recovery_runs_when_procd_has_no_instance(self):
-        script=(ROOT/'platforms/openwrt/pre-deinstall').read_text()
+        script=(ROOT/'platforms/openwrt/pre-deinstall').read_text(encoding='utf-8')
         script=script.replace('/etc/init.d/passgo stop','mock_stop').replace('/usr/libexec/passgo-supervisor recover','mock_recover')
         script=script.replace('set -eu','set -eu\nmock_stop() { return 1; }\nsleep() { :; }\nmock_recover() { echo RECOVERED; return "${RECOVERY_CODE:-0}"; }')
         for code in ['0','1']:
@@ -22,7 +22,7 @@ class StartupRollback(unittest.TestCase):
             self.assertIn('RECOVERED',result.stdout)
 
     def test_package_recovery_waits_for_a_terminating_supervisor(self):
-        script=(ROOT/'platforms/openwrt/pre-deinstall').read_text().replace('/etc/init.d/passgo stop','mock_stop').replace('/usr/libexec/passgo-supervisor recover','mock_recover')
+        script=(ROOT/'platforms/openwrt/pre-deinstall').read_text(encoding='utf-8').replace('/etc/init.d/passgo stop','mock_stop').replace('/usr/libexec/passgo-supervisor recover','mock_recover')
         script=script.replace('set -eu','set -eu\nattempts=0\nmock_stop() { return 0; }\nsleep() { :; }\nmock_recover() { attempts=$((attempts+1)); [ "$attempts" -ge 3 ] && echo RECOVERED; }')
         result=subprocess.run([BASH,'--noprofile','--norc','-s'],input=script,text=True,capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
@@ -49,7 +49,7 @@ class StartupRollback(unittest.TestCase):
                     hashlib.sha256(b'working-uci').hexdigest() + '  ' + path + '/etc/config/passgo\n'
                 ).encode()).hexdigest()
                 (local / 'etc/passgo/confirmed').write_text(digest)
-            script = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text()
+            script = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text(encoding='utf-8')
             script = script.replace('. /usr/share/libubox/jshn.sh', ':')
             script = script.replace('/etc/init.d/passgo reload', 'mock_reload')
             for prefix in ['/etc/passgo', '/etc/config/passgo', '/var/run']:
@@ -69,12 +69,12 @@ prepare() { return 23; }
             script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
             env = dict(os.environ, TEST_ROOT=path)
             result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'run'],
-                                    input=script, text=True, capture_output=True, env=env)
+                                    input=script, text=True, encoding='utf-8', capture_output=True, env=env)
             self.assertNotEqual(result.returncode, 0, result.stdout)
-            self.assertIn('previous configuration restored', (local / 'events').read_text())
+            self.assertIn('previous configuration restored', (local / 'events').read_text(encoding='utf-8'))
             if confirmed:
-                self.assertEqual((local / 'etc/config/passgo').read_text(), 'working-uci')
-                self.assertEqual((local / 'etc/passgo/client.toml').read_text(), 'working-toml')
+                self.assertEqual((local / 'etc/config/passgo').read_text(encoding='utf-8'), 'working-uci')
+                self.assertEqual((local / 'etc/passgo/client.toml').read_text(encoding='utf-8'), 'working-toml')
             else:
                 self.assertTrue((local / 'disabled').is_file())
 

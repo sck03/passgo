@@ -95,7 +95,7 @@ class RpcAdmission(unittest.TestCase):
         base.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='rpc-lock-', dir=base) as directory:
             local = Path(directory)
-            script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text()
+            script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
             script = script.replace('. /usr/share/libubox/jshn.sh', ':')
             script = script.replace('/var/run', str(local))
             script = script.replace('/usr/libexec/passgo-supervisor', 'supervisor')

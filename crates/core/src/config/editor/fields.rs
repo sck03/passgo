@@ -13,6 +13,7 @@ const FIELDS: &[(&str, &str, &str, bool)] = &[
     ("dns.direct_resolver", "直连解析器（IP:端口）", "DNS", false),
     ("dns.proxy_resolver", "代理解析器（IP:端口）", "DNS", false),
     ("dns.fake_ip", "启用 FakeIP", "DNS", true),
+    ("dns.fake_ip_range", "Fake-IP IPv4 范围", "DNS", false),
     ("dns.cache_capacity", "正回答缓存（0–512 条）", "DNS", false),
     (
         "dns.fake_ip_store",
@@ -147,6 +148,7 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                         "url_test.tolerance_ms" => "50".into(),
                         "tun.mtu" => "1500".into(),
                         "dns.cache_capacity" => "0".into(),
+                        "dns.fake_ip_range" => crate::dns::FakeIp::IPV4_POOL.to_string(),
                         "subscription.interval_hours" => "0".into(),
                         _ if boolean => "false".into(),
                         _ => String::new(),
@@ -504,6 +506,12 @@ pub(super) fn edit(
                     return Err(field_error(key, "解析器不能指向自身 DNS 监听"));
                 }
                 serde_json::Value::String(address.to_string())
+            } else if name == "fake_ip_range" {
+                let range: ipnet::Ipv4Net = text
+                    .parse()
+                    .map_err(|_| field_error(key, "应为 IPv4 网段，例如 198.18.0.0/16"))?;
+                crate::dns::FakeIp::validate_range(range)?;
+                serde_json::Value::String(range.trunc().to_string())
             } else if text.is_empty() && matches!(name, "ipv6" | "fake_ip_store" | "wintun_dll") {
                 serde_json::Value::Null
             } else {
