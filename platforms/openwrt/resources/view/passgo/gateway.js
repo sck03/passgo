@@ -18,7 +18,7 @@ function suggestions(page,selected,feedback) {
         var names=devices.map(d=>d.getName()).filter(n=>n!=='lo');
         options('interfaces',names.map(n=>[n]),64);
         var missing=selected.filter(n=>!names.includes(n));
-        feedback.textContent=missing.length?'已保存但当前不存在：'+missing.join('、')+'。请按实际 LAN 设备核对；未自动替换接口。':'接口提示来自当前内核设备；已保存名称保持不变。';
+        feedback.textContent=missing.length?'接口当前不存在：'+missing.join('、')+'。请核对 LAN 接口。':'';
     }).catch(()=>{feedback.textContent='未能读取当前设备；保留已保存接口，请手动核对。';});
     network.getHostHints?.().then(hosts=>{
         options('ip',hosts.getIPHints(),256);
@@ -105,7 +105,7 @@ return view.extend({
             control.id='pg-'+key;
             return pg.setting(label,control,hint);
         }
-        var interfaces=entries(settings,'接口',[['interfaces']],8,true),interfaceStatus=E('p',{'class':'pg-status-note',role:'status'},'正在核对已保存接口与当前设备…');
+        var interfaces=entries(settings,'接口',[['interfaces']],8,true),interfaceStatus=E('p',{'class':'pg-status-note',role:'status'});
         var savedInterfaces=Array.isArray(settings.interfaces)?settings.interfaces:settings.interfaces?[settings.interfaces]:[];
         var interfaceMode=pg.select([['auto','自动识别 LAN（推荐）'],['manual','手动指定接口']],savedInterfaces.length?'manual':'auto');
         interfaceMode.setAttribute('aria-label','LAN 接口选择');
@@ -115,13 +115,9 @@ return view.extend({
         var include=devices('include','接管设备'), exclude=devices('exclude','排除设备');
         var bypass=entries(settings,'目的地址',[['bypass_destination']],128);
         var scope=fields.scope={value:settings.scope==='include'?'include':'all'};
-        var all=E('p',{'class':'pg-status-note'},'仅接管经过本路由器的流量，排除设备除外。旁路由不会改变其他设备的网关或 DNS 设置。');
-        function setScope(value){scope.value=value;include.element.hidden=value==='all';all.hidden=value!=='all';}
-        var modes=E('div',{'class':'pg-modes',role:'radiogroup','aria-label':'客户端范围'},
-            [['all','经过本路由的设备'],['include','仅指定设备']].map(function(pair){
-                return E('label',{},[E('input',{type:'radio',name:'pg-scope',value:pair[0],checked:scope.value===pair[0]?'':null,
-                    change:function(){setScope(pair[0]);}}),E('span',{},pair[1])]);
-            }));
+        function setScope(value){scope.value=value;include.element.hidden=value==='all';}
+        var modes=E('input',{type:'checkbox','aria-label':'仅接管指定设备',checked:scope.value==='include'?'':null,
+            change:function(){setScope(modes.checked?'include':'all');}});
         setScope(scope.value);
         var dnsOptions=[['hijack','由 PassGo 统一解析（推荐）'],['original','使用设备原有 DNS']];
         var dns=[
@@ -144,14 +140,11 @@ return view.extend({
         };
         this.revision=data.revision;
         var page=pg.page('网络设置',null,[
-            pg.section('入口与客户端',null,[
-                pg.setting('LAN 接口',interfaceMode,data.lan_device?'当前识别：'+data.lan_device+'。使用 OpenWrt 的 LAN 网络设备。':'默认使用 OpenWrt 的 LAN 网络设备。'),
-                interfaces.element,interfaceStatus,
-                pg.setting('客户端范围',modes,'排除设备优先，默认保留 LAN 管理地址和私网。'),include.element,all]),
-            pg.section('排除设备','排除项优先于接管清单。MAC 仅匹配同一二层网络内的设备。',exclude.element),
-            pg.section('内核直连例外','仅支持静态目的 IP 或网段。命中后不进入 TUN，不计核心上行预算或流量统计。',bypass.element),
-            pg.section('DNS 与 IPv6','仅影响已接管的设备，不会修改 DHCP 或 RA。',dns),
-            pg.section('故障恢复','仅在核心意外退出时生效。',recovery)
+            pg.section('设备控制',null,[pg.setting('仅接管指定设备',modes),include.element,exclude.element]),
+            pg.section('网络选项',null,[
+                pg.setting('LAN 接口',interfaceMode,data.lan_device?'当前接口：'+data.lan_device:null),interfaces.element,interfaceStatus,
+                ...dns,recovery,E('details',{'class':'pg-fold'},[E('summary',{},'内核直连例外'),
+                    E('p',{'class':'pg-help'},'仅支持静态目的 IP 或网段。命中后不进入 TUN，不计核心上行预算或流量统计。'),bypass.element])])
         ],confirmation.element);
         suggestions(page,Array.isArray(settings.interfaces)?settings.interfaces:settings.interfaces?[settings.interfaces]:[],interfaceStatus);
         return page;

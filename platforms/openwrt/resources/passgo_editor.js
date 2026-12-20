@@ -49,26 +49,40 @@ return baseclass.extend({
         var profile=data.profile, inputs={},prefix='pg-editor-'+(++editorId)+'-', output=E('div'), message=E('p',{'class':'pg-status-note',role:'status'}), history=E('div',{'class':'pg-actions'});
         var draft={},selected=null,nodeTable=E('div');
         var count=E('span',{'class':'pg-count',role:'status'});
-        var pending=false, filter=E('input',{type:'search',placeholder:'搜索字段、节点或分组','aria-label':'搜索配置字段'}), sections=[];
+        var pending=false, sections=[];
+        var sourceKeys=['updates.source_url','updates.sites_url','updates.ip_url','updates.sites_sha256','updates.ip_sha256','updates.verify_sha256'];
+        var sourceMode=pg.select([['official','官方默认地址更新'],['custom','自定义地址更新']],
+            profile.fields.some(f=>sourceKeys.slice(0,3).includes(f.key) && f.value)?'custom':'official');
+        sourceMode.setAttribute('aria-label','数据集更新来源');
+        var customSources={};
+        function sources(){
+            if(!options.datasets)return;
+            sections.forEach(function(s){s.items.forEach(function(item){
+                if(sourceKeys.includes(item.key))item.row.hidden=sourceMode.value==='official';
+            });});
+        }
+        sourceMode.onchange=function(){
+            sourceKeys.forEach(function(key){
+                var input=inputs[key];if(!input)return;
+                if(sourceMode.value==='official'){
+                    customSources[key]=valueOf(profile.fields.find(f=>f.key===key));
+                    if(input.type==='checkbox')input.checked=false;else input.value='';
+                } else if(customSources[key]!=null){
+                    if(input.type==='checkbox')input.checked=customSources[key]==='true';else input.value=customSources[key];
+                }
+            });sources();
+        };
         function search(){
-            var term=filter.value.trim().toLowerCase(), total=0;
+            var total=0;
             sections.forEach(function(s){
-                var visible=0;
-                s.items.forEach(function(item){
-                    item.row.hidden=!!term && !item.text.includes(term);
-                    if(!item.row.hidden)visible++;
-                });
+                var visible=s.items.length;
                 s.count.textContent=String(visible);
                 s.panel.hidden=!visible || !!visibleGroup && !visibleGroup(s.name);
                 if(!s.panel.hidden)total+=visible;
-                if(term && visible){
-                    if(s.beforeSearch==null)s.beforeSearch=s.panel.open;
-                    s.panel.open=true;
-                } else if(!term && s.beforeSearch!=null){s.panel.open=s.beforeSearch;s.beforeSearch=null;}
             });
             count.textContent=total?'显示 '+total+' 项设置':'';
+            sources();
         }
-        filter.oninput=search;
         function valueOf(f){var input=inputs[f.key];return input?f.boolean?String(input.checked):input.value:(draft[f.key] ?? f.value);}
         function capture(){var values={};profile.fields.forEach(function(f){values[f.key]=valueOf(f);});return JSON.stringify(values);}
         function editNode(index){draft=JSON.parse(capture());selected=index;draw(profile);}
@@ -81,7 +95,7 @@ return baseclass.extend({
                 var number=Number(f.key.split('.')[1]),key='nodes.'+number+'.';
                 function saved(name){return profile.fields.find(f=>f.key===key+name)?.value || '';}
                 var credential=options.credentials?.find(n=>n.index===number);
-                return [f.value,saved('host'),saved('port'),credential?.credential_configured?'已配置':'待配置',
+                return [f.value,saved('host'),saved('port'),credential?.credential_configured===true?'已配置':credential?.credential_configured===false?'待配置':'状态未知',
                     E('div',{'class':'pg-row-actions'},[
                         pg.button('编辑',()=>editNode(number),'cbi-button cbi-button-edit'),
                         pg.button('删除',function(){
@@ -125,7 +139,7 @@ return baseclass.extend({
                 if(options.nodes)label=hints['nodes.'+f.key.split('.').at(-1)] || label;
                 var help=hints[f.key] || (options.nodes && ['ca_pem','ca_file','token_env'].includes(f.key.split('.').at(-1))?'高级配置；一般通过订阅自动设置。':null);
                 var row=pg.setting(label,control,help), group=groups.get(groupName);
-                group.items.push({row:row,text:[f.group,f.label,f.key].join(' ').toLowerCase()});
+                group.items.push({row:row,key:f.key});
                 group.panel.appendChild(row);
             });
             search();
@@ -164,7 +178,7 @@ return baseclass.extend({
                 return request(Object.assign({},action,{type:'preview'})).then(function(r){
                     if(capture()!==submitted){message.textContent='预览期间草稿已改变，保留当前字段和焦点；请重新预览。';return;}
                     var p=r.explanation,changes=p.changes.map(function(c){return c.label+': '+c.before+' → '+c.after;}).join('\n');
-                    if(p.valid===false){message.textContent=p.impact;if(p.error_field && inputs[p.error_field]){filter.value='';search();var field=inputs[p.error_field].dom || inputs[p.error_field];field.closest('details').open=true;field.focus();field.setAttribute('aria-invalid','true');}return;}
+                    if(p.valid===false){message.textContent=p.impact;if(p.error_field && inputs[p.error_field]){var field=inputs[p.error_field].dom || inputs[p.error_field];field.closest('.pg-setting-row').hidden=false;field.closest('details').open=true;field.focus();field.setAttribute('aria-invalid','true');}return;}
                     if(!window.confirm('来源：当前本地配置 + 字段草稿\n'+p.impact+'\n'+changes))return;
                     return request(action).then(function(saved){
                         if(capture()===submitted){draft={};draw(saved.profile);message.textContent=saved.notice || '配置已保存，下次启动生效。';}
@@ -173,7 +187,7 @@ return baseclass.extend({
                 }).finally(function(){pending=false;});
             }
         var saveButton=pg.button('保存配置',save,'cbi-button cbi-button-save pg-primary');
-        var form=E('div',{'class':'pg-form'},[E('div',{'class':'pg-toolbar'},[filter,count]),message,nodeTable,output,E('div',{'class':'pg-actions'},[
+        var form=E('div',{'class':'pg-form'},[message,options.datasets?pg.setting('更新来源',sourceMode):'',nodeTable,output,E('div',{'class':'pg-actions'},[
             saveButton,...(options.actions || []),pg.button('检查配置',function(){if(pending)return;pending=true;return request({type:'verify',revision:profile.revision}).then(function(r){message.textContent=r.explanation.note;}).finally(function(){pending=false;});},'cbi-button cbi-button-apply'),pg.button('重置',function(){
                 if(pending || !window.confirm('放弃当前草稿并读取已保存配置？'))return;
                 var before=capture();pending=true;

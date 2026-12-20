@@ -18,7 +18,7 @@ const E=(tag,attrs,children)=>new Element(tag,attrs,children);
 const calls=[];
 let current={instance:'a'.repeat(32),generation:1,node_strategy:'Fallback',protocol_strategy:'URLTest',nodes:['one'],protocol_order:['Quota'],flows:[],events:[]};
 let failStatus=false;
-const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
+const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
 const ui={addNotification:()=>{}};
 const pg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(rpc,ui,{extend:x=>x},E);
 const styleLinks=[];
@@ -34,7 +34,8 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const gateway=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,pg,E);
   const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});
   assert.equal(gatewayPage.attrs.class,'pg-page');
-  assert.ok(walk(gatewayPage,n=>n.textContent==='入口与客户端'),'gateway fields are grouped into a clear section');
+  assert.ok(walk(gatewayPage,n=>n.textContent==='设备控制'),'gateway fields are grouped into a clear section');
+  walk(gatewayPage,n=>n.attrs.role==='tab' && n.textContent==='网络选项').attrs.click();
   assert.ok(walk(gatewayPage,n=>n.textContent.includes('不计核心上行预算或流量统计')),'kernel bypass must explain its accounting boundary');
   assert.equal(styleLinks.length,1);assert.equal(styleLinks[0].href,'/luci-static/resources/passgo.css');
   global.window={confirm:()=>true};
@@ -54,7 +55,8 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   await assert.rejects(gatewayEditor.save(false),/其他编辑者/);assert.equal(saves,1);assert.equal(gatewayEditor.fields.dns.value,'original');
   const pageStyles=fs.readFileSync('platforms/openwrt/resources/passgo.css','utf8');
   assert.ok(pageStyles.includes('max-width: 48rem') && pageStyles.includes('.pg-addresses'),'compact table layout and narrow screens');
-  const first=walk(gatewayPage,n=>n.attrs.role==='tab'), recovery=walk(gatewayPage,n=>n.attrs.role==='tab' && n.textContent==='故障恢复');
+  const first=walk(gatewayPage,n=>n.attrs.role==='tab'), recovery=walk(gatewayPage,n=>n.attrs.role==='tab' && n.textContent==='网络选项');
+  first.attrs.click();
   assert.equal(first['aria-selected'],'true');recovery.attrs.click();assert.equal(first.tabIndex,-1);
   assert.equal(recovery['aria-selected'],'true');assert.equal(walk(gatewayPage,n=>n.tagName==='TEXTAREA'),undefined);
   assert.deepEqual(JSON.parse(gateway.draft()).values.main.bypass_destination,['203.0.113.0/24']);
@@ -94,16 +96,16 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   failStatus=true;await poll.tick();assert.equal(running.textContent,'状态未知');
   assert.equal(walk(overviewPage,n=>n.tagName==='DD' && n.textContent==='运行中'),undefined);
   const cell=(page,label)=>walk(page,n=>['TH','DT'].includes(n.tagName) && n.textContent===label).parent.children[1].textContent;
-  for(const label of ['待确认时间','活动连接','应用上传','应用下载','订阅更新'])assert.equal(cell(overviewPage,label),'状态未知',label);
+  for(const label of ['待确认时间','活动连接','累计上传','累计下载','上传速度','下载速度','核心内存','核心 CPU'])assert.equal(cell(overviewPage,label),'状态未知',label);
   assert.equal(cell(overviewPage,'节点凭据文件'),'状态未知');
   assert.equal(cell(overviewPage,'设备配置文件'),'状态未知');
   failStatus=false;await poll.tick();assert.equal(running.textContent,'运行中','retain cell identity after recovery');
   const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
-  assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'应用上传'),'0 B');assert.equal(cell(known,'应用下载'),'0 B');assert.equal(cell(known,'活动连接'),'0');
+  assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'累计上传'),'0 B');assert.equal(cell(known,'累计下载'),'0 B');assert.equal(cell(known,'活动连接'),'0');
   assert.equal(pg.bytes(1572864),'1.5 MiB');assert.equal(pg.bytes(null),'状态未知');
   let releaseProof,live={core:{...current,network_generation:1},gateway:{phase:'active',configured:true}},mismatch=false;
   let verification='verified',kernelDirect;
-  const diagPg={...pg,summary:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:verification,kernel_direct:kernelDirect};await new Promise(ok=>releaseProof=ok);return r;}};
+  const diagPg={...pg,dashboard:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:verification,kernel_direct:kernelDirect};await new Promise(ok=>releaseProof=ok);return r;}};
   const overview2=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,diagPg,E);
   const statusPage=overview2.render(live),diag=walk(statusPage,n=>n.tagName==='BUTTON' && n.textContent==='依赖与恢复诊断');
   assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
@@ -120,6 +122,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   await checkDiag(async()=>{live={...live,core:{...live.core,generation:live.core.generation+1}};await poll.tick();});
   assert.equal(hits(),'尚无有效核验');
   assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
+  walk(page,n=>n.attrs.role==='tab' && n.textContent==='按需测量').attrs.click();
   assert.ok(walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点'));
   const unavailable=walk(page,n=>n.tagName==='BUTTON' && n.textContent==='测量节点');
   assert.equal(unavailable.disabled,true,'unconfigured measurement must stay disabled');
@@ -143,18 +146,21 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     {key:'profile_source.url',value:'https://source.invalid/saved',group:'在线配置来源',label:'来源'},
     {key:'subscription.url',value:'https://source.invalid/nodes',group:'节点订阅',label:'节点订阅'}
   ]};
-  const profilesPg={...pg,preflight:async()=>({ready:true,nodes:[]}),summary:async()=>({core:current}),
+  const profilesPg={...pg,configuration:async()=>({nodes:[]}),summary:async()=>({core:current}),
     profile:async(action)=>{assert.equal(action.type,'export');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},
     call:async()=>({core:current})};
   const profiles=new Function('view','ui','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))
     (view,ui,profilesPg,{load:async()=>{editorLoads++;return {profile:loadedProfile};},render:(data,groups,options)=>E('div',{},options?.actions || [])},E);
   const loaded=await profiles.load();
-  assert.equal(exports,1,'configuration content is loaded on page entry');
+  assert.equal(exports,0,'raw export is deferred until its section is opened');
   assert.equal(editorLoads,1,'settings are loaded on page entry');
   const profilePage=profiles.render(loaded);
+  walk(profilePage,n=>n.attrs.role==='tab' && n.textContent==='配置文件').attrs.click();
+  await Promise.resolve();await Promise.resolve();
   const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='配置文件内容');
   function click(page,label){const btn=walk(page,n=>n.tagName==='BUTTON' && n.textContent===label);assert.ok(btn,label);return btn.attrs.click({currentTarget:btn});}
-  assert.equal(codeEditor.value,profileText,'saved configuration is visible without a read button');
+  assert.equal(codeEditor.value,profileText,'opening raw content reads it once');
+  walk(profilePage,n=>n.attrs.role==='tab' && n.textContent==='订阅管理').attrs.click();
   assert.equal(walk(profilePage,n=>n.tagName==='BUTTON' && n.textContent==='读取已保存来源'),undefined);
   let observed;profilesPg.status=async()=>({core:{instance:base,generation:8,running:true,subscription_configured:true}});
   profilesPg.mutate=async(name,args,params,core)=>{assert.equal(name,'update_subscription');observed=core;};
@@ -191,6 +197,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('fetch_profile'));
   const maintenance=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,pg,{load:async()=>({}),render:()=>E('div')},E);
   const paused=maintenance.render({gateway:{version:'0.2.0-test'}});
+  walk(paused,n=>n.attrs.role==='tab' && n.textContent==='规则数据集').attrs.click();
   assert.equal(walk(paused,n=>n.tagName==='BUTTON'&&n.textContent==='更新 PGR 数据集').disabled,true);
   assert.ok(walk(paused,n=>n.textContent.includes('不提供自动核心安装')));
   for(const change of ['generation','instance','network_generation']) {
@@ -200,6 +207,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     const localPg={...pg,mutate:(method)=>method==='test_node'?new Promise(resolve=>{finish=resolve;}):Promise.resolve(latest)};
     const viewProbe=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,poll,localPg,E);
     const probePage=viewProbe.render({core:old});
+    walk(probePage,n=>n.attrs.role==='tab' && n.textContent==='按需测量').attrs.click();
     const measure=walk(probePage,n=>n.tagName==='BUTTON' && n.textContent==='测量节点');
     const pending=measure.attrs.click({currentTarget:measure});await Promise.resolve();
     latest={...old,[change]:change==='instance'?'b'.repeat(32):2};
@@ -240,8 +248,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const order=walk(table,n=>n.tagName==='SELECT' && n.children.some(o=>o.value==='application_download_bytes'));
   order.value='application_download_bytes';order.onchange();
   assert.equal(walk(table,n=>n.tagName==='TABLE').children[1].firstChild.textContent,'2');
-  const search=walk(table,n=>n.attrs.type==='search');search.value='SECOND';search.oninput();
-  assert.equal(walk(table,n=>n.tagName==='TABLE').children.length,2);
+  assert.equal(walk(table,n=>n.attrs.type==='search'),undefined,'unnecessary connection search is removed');
   const missingReceipt=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))({declare:()=>async()=>({version:1})},ui,view,E);
   await assert.rejects(missingReceipt.profile({type:'save'}),/结果未知/);
   await assert.rejects(missingReceipt.call('credentials'),/未取得操作回执/);

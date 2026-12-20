@@ -42,7 +42,7 @@ fn read(path: &Path) -> Result<Arc<ReadView>> {
             return Ok(entry.value.clone());
         }
     }
-    let config = ClientConfig::parse(&bytes, path.parent().ok_or_else(invalid)?)?;
+    let config = crate::config::document::decode(&bytes)?;
     let value = build(&config, revision)?;
     let size = value.text.len()
         + serde_json::to_vec(&value.view)
@@ -163,6 +163,43 @@ pub(super) fn export(path: &Path, revision: Option<&str>, offset: usize) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_reads_work_without_datasets_but_saving_still_validates() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/tests")
+            .join(format!("display-read-{:032x}", rand::random::<u128>()));
+        std::fs::create_dir_all(&root).expect("directory");
+        let path = root.join("client.toml");
+        let text = format!(
+            "listen=['127.0.0.1:1080']\n[[nodes]]\nname='one'\nhost='node.invalid'\nport=443\nserver_name='node.invalid'\ntoken='{}'\n[[routing.rule_sets]]\nname='fixture'\npath='missing.pgr'\nsha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
+            "ab".repeat(32)
+        );
+        std::fs::write(&path, &text).expect("profile");
+        let displayed = inspect(&path, None, 0).expect("display without dependencies");
+        assert!(
+            !serde_json::to_string(&displayed)
+                .expect("serialize")
+                .contains(&"ab".repeat(32))
+        );
+        assert!(export(&path, Some(&displayed.revision), 0).is_ok());
+        let preview = crate::config::editor::request(
+            &path,
+            &serde_json::to_vec(&Request {
+                version: VERSION,
+                action: Action::Preview {
+                    revision: displayed.revision,
+                    values: Default::default(),
+                    confirm_remove: vec![],
+                },
+            })
+            .expect("request"),
+        );
+        let result: serde_json::Value = serde_json::from_slice(&preview).expect("response");
+        assert!(result["error"].is_string());
+        assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), text);
+        std::fs::remove_file(path).expect("remove");
+        std::fs::remove_dir(root).expect("remove directory");
+    }
     #[test]
     #[ignore = "opt-in local export CPU comparison; run with --ignored --nocapture"]
     fn export_cache_comparison() {

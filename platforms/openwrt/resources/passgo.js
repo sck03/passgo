@@ -107,13 +107,19 @@ function ensureStyles() {
 }
 return baseclass.extend({
     preflight: function() {return method('preflight')();},
+    configuration: function() {return readStatus('configuration');},
+    dashboard: function() {return readStatus('dashboard');},
     stageImport: stageImport,
     profile: profileRequest,
     page: function(title, description, sections, tools) {
         ensureStyles();
-        var prefix='pg-view-'+(++fieldId)+'-', tabs=[], panels=[];
+        var prefix='pg-view-'+(++fieldId)+'-', tabs=[], panels=[], mounted=[];
         function activate(index, focus) {
             tabs.forEach(function(tab,i){
+                if(i===index && !mounted[i]){
+                    var content=typeof sections[i].content==='function'?sections[i].content():sections[i].content;
+                    panels[i].appendChild(E('div',{'class':'pg-section-content'},content));mounted[i]=true;
+                }
                 tab.setAttribute('aria-selected',String(i===index));
                 tab.tabIndex=i===index ? 0 : -1;
                 panels[i].hidden=i!==index;
@@ -129,10 +135,10 @@ return baseclass.extend({
                     if(Number.isInteger(next)){e.preventDefault();activate(next,true);}
                 }
             },section.title));
-            // Keep every form mounted: switching tabs must not reset unsaved fields or start RPCs.
-            var panel=E('section',{'class':'pg-section',id:id+'-panel',role:'tabpanel','aria-labelledby':id,tabindex:0});
+            // Mount a section once and retain its controls and drafts across tab switches.
+            var panel=E('section',{'class':'pg-section',id:id+'-panel',role:sections.length>1?'tabpanel':'region',
+                'aria-labelledby':sections.length>1?id:null,'aria-label':sections.length===1?section.title:null,tabindex:0});
             if(section.description)panel.appendChild(E('p',{'class':'pg-section-description'},section.description));
-            panel.appendChild(E('div',{'class':'pg-section-content'},section.content));
             panels.push(panel);
         });
         var fragment=typeof window!=='undefined' && window.location ? window.location.hash.slice(1) : '';
@@ -142,7 +148,7 @@ return baseclass.extend({
         if(tools)header.appendChild(tools);
         var page=E('div',{'class':'pg-page'},[header]);
         if(description)page.appendChild(E('p',{'class':'pg-page-intro'},description));
-        page.appendChild(E('div',{'class':'pg-tabs',role:'tablist','aria-label':title},tabs));
+        if(sections.length>1)page.appendChild(E('div',{'class':'pg-tabs',role:'tablist','aria-label':title},tabs));
         panels.forEach(function(panel){page.appendChild(panel);});
         return page;
     },

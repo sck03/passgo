@@ -43,14 +43,14 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
     ['入站监听','inbound.listen','混合监听','127.0.0.1:1080'],['DNS','dns.listen','DNS 监听','127.0.0.1:5353'],
     ['DNS','cache','缓存容量','512'],['TUN','tun','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
     ['在线配置来源','profile_source.url','完整配置 HTTPS 地址','https://example.invalid/profile'],['规则数据集','updates.interval_hours','自动更新间隔','24'],
-    ['规则数据集','updates.sites_url','自定义域名数据集 HTTPS 地址','https://example.invalid/sites.pgr'],
-    ['规则数据集','updates.ip_url','自定义 IP 数据集 HTTPS 地址','https://example.invalid/ip.pgr'],
+    ['规则数据集','updates.sites_url','自定义域名数据集 HTTPS 地址',''],
+    ['规则数据集','updates.ip_url','自定义 IP 数据集 HTTPS 地址',''],
     ['规则数据集','updates.verify_sha256','外部摘要核验','false']]
     .map(([group,key,label,value])=>({group,key,label,value,boolean:key==='tun'||key==='updates.verify_sha256'}));
   const rpc = {declare: ({method}) => async (arg) => {
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
-    if (method==='preflight')return {ready:true,nodes:[{index:0,name:'示例节点 A',credential_name:'PASSGO_TOKEN',credential_configured:true}],routing_profile:'bypass-cn'};
+    if (method==='configuration')return {ok:true,nodes:[{index:0,name:'示例节点 A',credential_name:'PASSGO_TOKEN',credential_configured:true}],routing_profile:'bypass-cn'};
     if (method==='logs')return {ok:true,text:'PassGo core started\\nConfiguration loaded'};
     if (method==='diagnostics')return {phase:'active',network_verification:'verified',file_check:{...core,saved_file_matches:true},
       dependencies:{'ip-full':true,'nftables':true},core_available:true,tun_available:true,fw4_ready:true};
@@ -74,6 +74,7 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
       if (a.type==='explain')return {version:1,explanation:{rule:'办公域名',host:a.host,action:'proxy',trace:[{path:'/rules/1',result:'yes'}]}};
     }
     if (method==='status')return {core,gateway};
+    if (method==='dashboard')return {core,gateway,process:{identity:'123:1',rss_bytes:22*1024*1024,cpu_ticks:10,system_ticks:100,cpu_count:4}};
     if (method==='summary')return {core:{...core,resources:undefined,subscription_configured:undefined},gateway};
     throw Error('unexpected RPC: '+method);
   }};
@@ -91,6 +92,7 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
 SHELL = '''<!doctype html><html lang="zh-CN"><meta charset="UTF-8"><style>
   body{font:14px/1.5 "Microsoft YaHei",sans-serif;margin:0;padding:16px;background:#f1f3f6;color:#25324a;border-top:8px solid #5d72de}
   button,input,select,textarea{font:inherit} input[type=text],select,textarea{width:18rem} textarea{height:14rem}
+  .cbi-button-edit,.cbi-button-apply,.cbi-button-reset{color:white!important;background:white!important}
   nav{display:flex;flex-wrap:wrap;padding:0 1rem;background:#fff;margin-bottom:16px}
   nav span{padding:.8rem;border-bottom:3px solid transparent}
   nav [aria-current=true]{color:#5167dc;border-color:currentColor;background:#647dec10}
@@ -111,14 +113,10 @@ def exercise(page, name, index):
         assert table.locator('select').first.bounding_box()['width'] >= 125
         field = table.get_by_label('接管设备地址').first
         field.fill('192.0.2.33')
-        page.get_by_text('经过本路由的设备', exact=True).click()
+        page.get_by_role('checkbox', name='仅接管指定设备', exact=True).uncheck()
         assert not table.is_visible() and page.evaluate('JSON.parse(draft()).values.main.scope') == 'all'
-        page.get_by_text('仅指定设备', exact=True).click()
+        page.get_by_role('checkbox', name='仅接管指定设备', exact=True).check()
         assert field.input_value() == '192.0.2.33'
-        page.get_by_label('LAN 接口选择', exact=True).select_option('auto')
-        assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == []
-        page.get_by_label('LAN 接口选择', exact=True).select_option('manual')
-        assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == ['br-lan']
         field.evaluate('''input=>{const data=new DataTransfer();data.setData('text/plain','192.0.2.1 '.repeat(129));
             input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,cancelable:true}));}''')
         assert field.input_value() == '192.0.2.33'
@@ -137,8 +135,18 @@ def exercise(page, name, index):
         assert table.get_by_label('接管设备地址').count() == 1
     if name in ('gateway', 'overview'):
         assert button('确认本次网关配置').is_enabled()
-    if name == 'overview' and index:
-        button(['', '读取资源详情', '依赖与恢复诊断'][index]).click()
+    if name == 'gateway' and index == 1:
+        page.get_by_label('LAN 接口选择', exact=True).select_option('auto')
+        assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == []
+        page.get_by_label('LAN 接口选择', exact=True).select_option('manual')
+        assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == ['br-lan']
+    if name == 'overview':
+        assert page.locator('.pg-dashboard-metrics > div').count() == 8
+        assert not page.get_by_text('核心实际配置', exact=True).is_visible()
+        page.get_by_text('诊断信息', exact=True).click()
+        button('读取资源详情').click()
+        button('依赖与恢复诊断').click()
+        page.get_by_text('诊断信息', exact=True).click()
     if name == 'profiles' and index == 0:
         assert page.get_by_label('配置订阅地址', exact=True).input_value() == 'https://example.invalid/profile'
         assert page.get_by_role('button', name='更新配置', exact=True).is_visible()
@@ -156,21 +164,22 @@ def exercise(page, name, index):
     if name == 'profiles' and index == 4:
         assert page.get_by_label('配置文件内容').input_value()
     if name == 'maintenance' and index == 1:
+        source = page.get_by_label('数据集更新来源', exact=True)
+        assert source.input_value() == 'official'
+        assert not page.get_by_label('自定义域名数据集 HTTPS 地址').is_visible()
+        source.select_option('custom')
         assert page.get_by_label('自定义域名数据集 HTTPS 地址').is_visible()
         assert page.get_by_label('自定义 IP 数据集 HTTPS 地址').is_visible()
     if name == 'logs':
         assert page.get_by_label('PassGo 运行日志').is_visible()
+        assert page.get_by_label('PassGo 运行日志').bounding_box()['height'] >= 300
     if name == 'proxies' and index == 1:
         page.get_by_role('checkbox').uncheck()
         button('恢复核心值').click()
         assert page.get_by_role('checkbox').is_checked()
-    if name == 'proxies' and index == 3:
-        page.locator('summary:visible').first.click()
-        assert page.get_by_text('Folio 修复', exact=True).first.is_visible()
     if name == 'connections' and index == 0:
         page.locator('summary:visible').first.click()
-        page.get_by_role('searchbox').fill('Quota')
-        assert page.locator('.pg-flows tr').count() == 2
+        assert page.get_by_role('searchbox').count() == 0
     if name == 'rules':
         if index == 0:
             assert button('上移').first.is_disabled()
@@ -187,8 +196,9 @@ def exercise(page, name, index):
 
 
 def check(page, context):
-    assert page.locator('[role=tabpanel]:visible').count() == 1, context
-    assert page.locator('[role=tab][aria-selected=true]').count() == 1, context
+    assert page.locator('.pg-section:visible').count() == 1, context
+    assert page.locator('[role=tab][aria-selected=true]').count() == (1 if page.get_by_role('tab').count() else 0), context
+    assert page.get_by_role('searchbox').count() == 0, context
     overflow = page.evaluate('''() => Array.from(document.querySelectorAll('.pg-page, button, [role=tabpanel], table, td'))
         .filter(n=>n.clientWidth && n.scrollWidth > n.clientWidth+2).map(n=>[n.className,n.textContent.slice(0,18)])''')
     assert not overflow, (context, overflow)
@@ -203,7 +213,7 @@ def main():
     os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
     menu = json.loads((ASSETS.parent / 'menu.json').read_text(encoding='utf-8'))
     views = {m['action']['path'].split('/')[-1]:m['title'] for m in menu.values() if m['action']['type'] == 'view'}
-    counts = dict(overview=3, gateway=5, proxies=4, profiles=5, rules=2, connections=2, logs=1, maintenance=3)
+    counts = dict(overview=1, gateway=2, proxies=3, profiles=5, rules=2, connections=2, logs=1, maintenance=3)
     assert views.keys() == counts.keys()
     parser = argparse.ArgumentParser()
     parser.add_argument('--screenshots', action='store_true')
@@ -245,13 +255,15 @@ def main():
                     source=(ASSETS/'view/passgo'/f'{name}.js').read_text(encoding='utf-8')))
                 page.wait_for_function('document.querySelector("#passgo-ui-styles").sheet !== null')
                 tabs = page.get_by_role('tab')
-                assert tabs.count() == counts[name]
-                tabs.first.press('ArrowLeft')
-                assert tabs.last.get_attribute('aria-selected') == 'true'
-                tabs.last.press('Home')
-                assert tabs.first.get_attribute('aria-selected') == 'true'
-                for index in range(tabs.count()):
-                    tabs.nth(index).click()
+                assert tabs.count() == (counts[name] if counts[name]>1 else 0)
+                if tabs.count():
+                    tabs.first.press('ArrowLeft')
+                    assert tabs.last.get_attribute('aria-selected') == 'true'
+                    tabs.last.press('Home')
+                    assert tabs.first.get_attribute('aria-selected') == 'true'
+                for index in range(counts[name]):
+                    if tabs.count():
+                        tabs.nth(index).click()
                     context = (name, index, width, theme)
                     check(page, context)
                     capture = preview and (width == 1280 and theme == 'light' or width == 360 and theme == 'dark')
@@ -265,7 +277,8 @@ def main():
                         page.evaluate('document.activeElement.blur()')
                         page.mouse.move(0, 0)
                         page.screenshot(path=output/f'{name}-{index}-{width}.png', full_page=True)
-                tabs.first.click()
+                if tabs.count():
+                    tabs.first.click()
                 if name=='profiles':
                     tabs.nth(1).click()
                     assert page.get_by_label('节点名称').input_value() == '草稿'
@@ -274,7 +287,7 @@ def main():
                 assert not errors, errors
         assert 'passgo.css' in loaded and loaded <= {path.name for path in assets.values()}
         browser.close()
-    print('LuCI Chromium: 8 views, 25 tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
+    print('LuCI Chromium: 8 views, 19 sections, 17 tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
 
 
 if __name__ == '__main__':

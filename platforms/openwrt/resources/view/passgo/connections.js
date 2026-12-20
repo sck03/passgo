@@ -11,8 +11,8 @@ return view.extend({
         var path=pg.select([['','全部路径'],['direct','核心直连'],['proxy','代理']],'');
         var family=pg.select([['','全部地址族'],['IPv4','IPv4'],['IPv6','IPv6'],['未验证','目标未验证']],'');
         var sort=pg.select([['id','编号'],['application_download_bytes','下载量'],['application_upload_bytes','上传量']],'id');
-        var query=E('input',{type:'search',placeholder:'编号、节点、协议或承载'}), empty=E('p',{'class':'pg-empty'});
-        query.oninput=sort.onchange=path.onchange=family.onchange=function(){draw({core:current});};
+        var empty=E('p',{'class':'pg-empty'});
+        sort.onchange=path.onchange=family.onchange=function(){draw({core:current});};
         function refresh(){
             if(document.hidden || writing)return Promise.resolve();
             var ticket=++sequence;
@@ -38,12 +38,10 @@ return view.extend({
             var c=current || {}, alive=new Set();
             status.textContent=current ? '已确认版本 '+c.generation : '核心状态未知；连接操作已停用。';
             if(instance!==c.instance){rows.forEach(function(r){r.remove();});rows.clear();instance=c.instance;}
-            var term=query.value.trim().toLowerCase();
             var visible=(c.flows || []).filter(function(f){
                 var direct=f.selection_reason==='DIRECT_RULE';
                 return (!path.value || path.value===(direct?'direct':'proxy')) &&
-                    (!family.value || family.value===familyLabel(f.target_family)) &&
-                    (!term || [f.id,f.node,f.protocol,f.carrier].join(' ').toLowerCase().includes(term));
+                    (!family.value || family.value===familyLabel(f.target_family));
             }).sort((a,b)=>sort.value==='id'?a.id-b.id:b[sort.value]-a[sort.value] || a.id-b.id);
             empty.textContent=!current?'核心状态未知':!c.flows?.length?'暂无活动连接':!visible.length?'无匹配连接':'';
             count.textContent=current?'显示 '+visible.length+' / '+(c.flows || []).length+' 条':'';
@@ -80,7 +78,7 @@ return view.extend({
         }
         draw(data);poll.add(refresh,3);
         return pg.page('活动连接',null,[
-            pg.section('活动连接',null,[E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort),pg.field('搜索',query)]),
+            pg.section('活动连接',null,[E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort)]),
                 table,empty,E('div',{'class':'pg-actions'},[count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。')])]),
             pg.section('最近原因码',null,events)],E('div',{'class':'pg-approval'},[status,update]));
     },handleSaveApply:null,handleSave:null,handleReset:null

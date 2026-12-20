@@ -84,6 +84,18 @@ token_env="PASSGO_NODE_TOKEN"
         revision,
     ))
 }
+// Display reads do not load datasets, open the FakeIP store or validate startup.
+// Every preview, save and runtime load still uses the fully validated load path.
+pub(super) fn load_display(path: &Path) -> Result<(ClientConfig, String)> {
+    if !path.try_exists()? {
+        return load(path);
+    }
+    let bytes = read_bytes(path)?;
+    Ok((
+        super::document::decode(&bytes)?,
+        hex::encode(Sha256::digest(&bytes)),
+    ))
+}
 pub(super) fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);

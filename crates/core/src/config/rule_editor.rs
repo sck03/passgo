@@ -154,11 +154,11 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
             ..Response::empty()
         }),
         Action::Rules { kind, offset } => {
-            let (c, r) = editor::load(path)?;
+            let (c, r) = editor::load_display(path)?;
             page(&c, r, kind, offset)
         }
         Action::Rule { kind, index } => {
-            let (c, r) = editor::load(path)?;
+            let (c, r) = editor::load_display(path)?;
             let document = if let Some(index) = index {
                 documents(&c, kind)?
                     .get(index)

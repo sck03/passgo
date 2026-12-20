@@ -41,7 +41,7 @@ return view.extend({
             var ticket=++epoch,value=await pg.status();
             if(ticket===epoch)draw(value);
         }
-        settings.appendChild(data.settings?.profile?editor.render(data.settings,g=>g==='规则数据集'):
+        settings.appendChild(data.settings?.profile?editor.render(data.settings,g=>g==='规则数据集',{datasets:true}):
             E('p',{'class':'pg-status-note'},'数据集设置无法读取，请先检查配置文件。'));
         draw(data);
         return pg.page('更新管理',null,[
@@ -50,7 +50,7 @@ return view.extend({
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','system','package-manager')},'系统软件包管理'),
                     E('a',{'class':'pg-action pg-download',href:'https://github.com/sck03/passgo/releases',target:'_blank',rel:'noopener noreferrer'},'官方版本与软件包')
                 ]),E('p',{'class':'pg-status-note'},'本页尚不提供自动核心安装。请使用匹配设备架构、附带校验清单的完整包升级；文件版本、运行实例与接管确认分别核对。')]),
-            pg.section('规则数据集','使用内置数据集，或填写自己的 HTTPS 数据源。',[rulesInfo,E('div',{'class':'pg-actions'},[
+            pg.section('规则数据集',null,[rulesInfo,E('div',{'class':'pg-actions'},[
                 update,pg.button('刷新状态',refresh,'cbi-button cbi-button-neutral')]),feedback,settings]),
             pg.section('使用帮助',null,[
                 pg.table([

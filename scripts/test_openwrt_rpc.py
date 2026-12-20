@@ -12,6 +12,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GatewayReceipt(unittest.TestCase):
+    def test_display_reads_do_not_contend_with_mutations(self):
+        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
+        script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
+        script = script.replace('. /usr/share/libubox/jshn.sh', ':')
+        mocks = r'''
+load_input() { :; }; json_load() { :; }; json_select() { :; }
+json_get_var() { case "$2" in text) printf -v "$1" '{}';; output) printf -v "$1" '';; type) printf -v "$1" '%s' "$READ_ACTION";; esac; }
+flock() { return 1; }
+reply() { echo "${2:-OK}"; }
+core() { echo "$*"; }
+CORE=core
+'''
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='rpc-display-', dir=base) as tmp:
+            local = Path(tmp).as_posix()
+            if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
+            script = script.replace('/var/run', local)
+            script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
+            for action in ['inspect', 'inspect_page', 'export_chunk', 'rules', 'rule', 'verify', 'save']:
+                result = subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', 'profile_editor'],
+                    input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
+                    env=dict(os.environ, READ_ACTION=action))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout.strip(), 'BUSY' if action in ['verify','save'] else 'openwrt profile')
+
     def test_read_only_preview_and_receipt_bound_to_candidate_not_later_writer(self):
         base = ROOT / '.local/tests'
         base.mkdir(parents=True, exist_ok=True)

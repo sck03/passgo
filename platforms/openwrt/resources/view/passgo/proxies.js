@@ -3,7 +3,7 @@
 'require poll';
 'require passgo as pg';
 return view.extend({
-    load:function(){return Promise.all([pg.status(),pg.preflight().catch(function(){return {};})]).then(function(v){v[0].saved=v[1];return v[0];});},
+    load:function(){return Promise.all([pg.status(),pg.configuration().catch(function(){return {};})]).then(function(v){v[0].saved=v[1];return v[0];});},
     render:function(value){
         var c=value.core || {}, modeRows=[], nodeRows=[], protocolRows=[], networkRows=[], measureRows=[];
         var confirmed=E('span',{'class':'pg-count','role':'status'},'核心版本 '+(c.generation || '未知'));
@@ -37,7 +37,7 @@ return view.extend({
             var conflicts=fields.filter(f=>f.conflict).map(f=>f.label);
             confirmed.textContent=stale?'实例或节点集合已改变，草稿已保留，请重新载入页面。':'核心已确认 · 版本 '+c.generation+(conflicts.length?' · 草稿基准已变化：'+conflicts.join('、')+'。请核对或恢复核心值。':'');
             selection.textContent=c.selection_policy || '未取得选路说明';
-            drawMeasurements(resetProbe);drawPaths();sync();
+            drawMeasurements(resetProbe);sync();
         }
         function groupMembers(s){return (s.proxy_groups || []).map(g=>[g.name,g.strategy,g.member_indices.map(i=>s.nodes[i])]);}
         function bind(label,controls,read,args,caption){
@@ -141,24 +141,6 @@ return view.extend({
         var limit=E('input',{type:'number',min:1024,max:1000000000,value:c.upload_bytes_per_second || 2500000,'class':'pg-control'});
         networkRows.push(pg.setting('共享上行限额 B/s',[limit,bind('上行限额',[limit],values.limit,()=>['limit',limit.value,''])],'三种协议共享总上限；全网整形由系统 SQM 管理。'));
 
-        var capability=E('div'), expires=0;
-        function drawPaths(){
-            expires=0;
-            var paths=(c.paths || []).map(function(p){
-                if(p.verified_seconds_ago!=null && p.verified_seconds_ago<5)expires=Math.min(expires || Infinity,performance.now()+1000*(5-p.verified_seconds_ago));
-                var support=v=>v==null?'未验证':v?'支持':'不支持';
-                var details=E('details',{},[E('summary',{},'能力详情'),pg.table([
-                    ['Folio 修复',support(p.folio_repair)],['Anchor 续接',support(p.anchor_resume)],
-                    ['UDP 原因',p.udp_reason || '未测量'],['路径原因',p.reason]
-                ])]);
-                return [p.node,p.carrier+' / '+p.node_family,(p.protocols || []).join(' / ') || '未知',support(p.native_udp),
-                    [p.native_payload,p.reliable_payload].map(n=>n==null?'未知':n+' B').join(' / '),
-                    p.verified_seconds_ago==null?'未测量':p.verified_seconds_ago+' 秒前',details];
-            });
-            capability.replaceChildren(paths.length?pg.grid('候选路径能力',['节点','承载 / 地址族','对端协议','原生 UDP','原生 / 可靠载荷','最近验证','详情'],paths):E('p',{'class':'pg-empty'},'暂无路径观测'));
-        }
-        drawPaths();
-        poll.add(function(){if(expires && performance.now()>=expires){expires=0;capability.replaceChildren(E('p',{},'路径观测已过期，请重新读取。'));}return Promise.resolve();},1);
         var refresh=pg.button('读取当前策略与路径',async function(){
             var start=epoch,next=await pg.status();
             if(start===epoch && !busy && !stale)publish(next.core || {});
@@ -172,8 +154,7 @@ return view.extend({
         return pg.page('代理设置',null,[
             pg.section('出站与节点','策略更新只影响新连接，规则指定的出口优先。',modeRows.concat(nodeRows)),
             pg.section('协议与网络',null,protocolRows.concat(networkRows)),
-            pg.section('按需测量',null,measureRows.concat(E('details',{'class':'pg-fold'},[E('summary',{},'选路依据'),selection]))),
-            pg.section('候选路径能力','“未知”表示尚未验证，不代表该节点故障；原生数据报和可靠载荷是不同能力。',capability)
+            pg.section('按需测量',null,measureRows.concat(E('details',{'class':'pg-fold'},[E('summary',{},'选路依据'),selection])))
         ],E('div',{'class':'pg-approval'},[confirmed,refresh,reset]));
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

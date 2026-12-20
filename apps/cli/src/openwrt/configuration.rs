@@ -128,6 +128,36 @@ pub(super) fn print() -> Result<()> {
     );
     Ok(())
 }
+fn information(config: &Path, environment: &Path) -> Result<serde_json::Value> {
+    let text = super::read(config, 1024 * 1024)?;
+    let config = passgo_core::config::document::decode(text.as_bytes())?;
+    if config.nodes.len() > 16 {
+        return Err("节点数量超出限制".into());
+    }
+    let credentials = read(environment).ok();
+    let nodes: Vec<_> = config.nodes.iter().enumerate().map(|(index, node)| {
+        let inline = node.token.as_deref().is_some_and(value);
+        json!({"index":index,"name":node.name,"credential_name":node.token_env,
+            "credential_in_profile":inline,"credential_configured":if inline {Some(true)} else {credentials.as_ref().map(|c|c.contains_key(&node.token_env))}})
+    }).collect();
+    Ok(
+        json!({"ok":true,"nodes":nodes,"routing_profile":config.routing.profile.text(),
+        "source_name":if config.profile_source.is_some() {"在线订阅配置"} else {"本地配置"}}),
+    )
+}
+pub(super) fn info() -> Result<()> {
+    match information(
+        Path::new("/etc/passgo/client.toml"),
+        Path::new("/etc/passgo/environment"),
+    ) {
+        Ok(value) => println!("{value}"),
+        Err(_) => println!(
+            "{}",
+            json!({"ok":false,"code":"CONFIGURATION_UNAVAILABLE","message":"配置无法读取，请导入完整配置。"})
+        ),
+    }
+    Ok(())
+}
 fn merge(path: &Path, text: &str) -> Result<usize> {
     if text.len() > MAX_ENV as usize {
         return Err("凭据输入过大".into());
@@ -199,6 +229,27 @@ pub(super) fn save() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_metadata_does_not_prepare_datasets_or_return_secrets() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.local/tests")
+            .join(format!("metadata-{:032x}", rand::random::<u128>()));
+        fs::create_dir_all(&root).expect("directory");
+        let config = root.join("client.toml");
+        fs::write(&config,format!("listen=['127.0.0.1:1080']\n[[nodes]]\nname='one'\nhost='node.invalid'\nport=443\nserver_name='node.invalid'\ntoken='{}'\n[profile_source]\nurl='https://example.invalid/private-source'\n[[routing.rule_sets]]\nname='fixture'\npath='missing.pgr'\nsha256='0000000000000000000000000000000000000000000000000000000000000000'\n", "ab".repeat(32))).expect("profile");
+        let result = information(&config, &root.join("environment")).expect("metadata");
+        assert_eq!(result["nodes"][0]["credential_in_profile"], true);
+        assert_eq!(result["source_name"], "在线订阅配置");
+        let text = result.to_string();
+        assert!(
+            !text.contains(&"ab".repeat(32))
+                && !text.contains("private-source")
+                && !text.contains("node.invalid")
+        );
+        assert!(ClientConfig::load(&config).is_err());
+        fs::remove_file(config).expect("remove");
+        fs::remove_dir(root).expect("directory");
+    }
     #[test]
     fn canonical_credentials_are_supported_and_existing_values_survive() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"))

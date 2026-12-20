@@ -48,11 +48,13 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"preflight":{},"logs":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
     summary) "$CORE" openwrt summary ;;
+    configuration) "$CORE" openwrt configuration ;;
+    dashboard) "$CORE" openwrt dashboard ;;
     preflight) preflight_report ;;
     logs)
         value=$(logread -l 120 -e passgo 2>/dev/null | head -c 32768 | sed -E 's/[a-fA-F0-9]{64}/[已隐藏]/g')
@@ -99,6 +101,19 @@ call)
         [ "$(wc -c < "$snap")" -le 65536 ] || { reply 0 PROFILE_RAW_LIMIT; exit 0; }
         revision=$(file_revision "$snap"); value=$(cat "$snap"; printf .); value=${value%.}
         json_init; json_add_string text "$value"; json_add_string revision "$revision"; json_dump ;;
+    profile_editor)
+        load_input; json_get_var value text
+        json_load "$value"; json_select action; json_get_var output output || output=''
+        [ -z "$output" ] || { reply 0 IN_PLACE_ONLY; exit 0; }
+        json_get_var action type
+        case "$action" in
+            inspect|inspect_page|export|export_chunk|rules|rule)
+                printf '%s' "$value" | "$CORE" openwrt profile 2>/dev/null ;;
+            *)
+                exec 8>/var/run/passgo-rpc.lock
+                flock -n 8 || { reply 0 BUSY; exit 0; }
+                printf '%s' "$value" | "$CORE" edit-profile --config /etc/passgo/client.toml 2>/dev/null ;;
+        esac ;;
     *)
         # A slow measurement must not block stop or configuration confirmation.
         if [ "$2" = fetch_profile ]; then
@@ -187,11 +202,6 @@ call)
             load_input; json_get_var activation activation
             [ "${#activation}" = 32 ] && printf '%s' "$activation" | grep -Eq '^[a-f0-9]{32}$' &&
                 /usr/libexec/passgo-supervisor confirm "$activation" >/dev/null 2>&1 && reply 1 || reply 0 CONFIRM_REJECTED ;;
-        profile_editor)
-            load_input; json_get_var value text
-            json_load "$value"; json_select action; json_get_var output output || output=''
-            [ -z "$output" ] || { reply 0 IN_PLACE_ONLY; exit 0; }
-            printf '%s' "$value" | "$CORE" edit-profile --config /etc/passgo/client.toml 2>/dev/null ;;
         preview_profile|save_profile)
             load_input; json_get_var value text
             [ "${#value}" -gt 0 ] && [ "${#value}" -le 65536 ] || exit 1

@@ -83,7 +83,7 @@ fn activation(state: &Path) -> Option<String> {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
     .then(|| id.to_owned())
 }
-pub(super) async fn print(endpoint: &str, state: &Path, summary: bool) -> Result<()> {
+pub(super) async fn collect(endpoint: &str, state: &Path, summary: bool) -> serde_json::Value {
     let before = activation(state);
     let core = if summary {
         json!(
@@ -117,7 +117,10 @@ pub(super) async fn print(endpoint: &str, state: &Path, summary: bool) -> Result
         before.filter(|id| phase == "active" && activation(state).as_ref() == Some(id));
     let gateway = json!({"version":crate::BUILD_LABEL,"phase":phase,"activation":activation,"confirmation":confirmation,"pending":pending,
         "configured":file_state(Path::new("/etc/passgo/client.toml")),"credentials":file_state(Path::new("/etc/passgo/environment"))});
-    println!("{{\"core\":{core},\"gateway\":{gateway}}}");
+    json!({"core":core,"gateway":gateway})
+}
+pub(super) async fn print(endpoint: &str, state: &Path, summary: bool) -> Result<()> {
+    println!("{}", collect(endpoint, state, summary).await);
     Ok(())
 }
 #[cfg(test)]
