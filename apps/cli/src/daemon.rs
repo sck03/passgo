@@ -300,10 +300,30 @@ mod tests {
         let directory = Directory(root);
         crate::tools::certificate(&directory.0, vec!["localhost".into()]).expect("certificate");
         for tcp in [true, false] {
-            let tcp_owner =
-                tcp.then(|| std::net::TcpListener::bind("127.0.0.1:0").expect("TCP owner"));
-            let udp_owner =
-                (!tcp).then(|| std::net::UdpSocket::bind("127.0.0.1:0").expect("UDP owner"));
+            // Keep this fixture outside automatic ephemeral allocation. Other
+            // parallel TCP/QUIC tests must not claim the port between release
+            // and the assertions below. Reserve both protocols before testing.
+            let (tcp_reserved, udp_reserved) = (0..128)
+                .find_map(|_| {
+                    let port = 10000 + rand::random::<u16>() % 10000;
+                    let address = (std::net::Ipv4Addr::LOCALHOST, port);
+                    let tcp = std::net::TcpListener::bind(address).ok()?;
+                    let udp = std::net::UdpSocket::bind(address).ok()?;
+                    Some((tcp, udp))
+                })
+                .expect("unused fixture port outside ephemeral range");
+            let tcp_owner = if tcp {
+                Some(tcp_reserved)
+            } else {
+                drop(tcp_reserved);
+                None
+            };
+            let udp_owner = if tcp {
+                drop(udp_reserved);
+                None
+            } else {
+                Some(udp_reserved)
+            };
             let address = tcp_owner
                 .as_ref()
                 .map(|s| s.local_addr().expect("TCP address"))
