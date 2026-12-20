@@ -82,7 +82,11 @@ pub(super) fn templates(
     server: &ServerConfig,
     settings: &connection::Settings,
     secret: Option<&str>,
+    device_token: &str,
 ) -> Result<BTreeMap<String, String>> {
+    if device_token.len() != 64 || !device_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("节点认证信息无效".into());
+    }
     let mut node = serde_json::json!({
         "name": "my-vps", "host": settings.host, "port": server.listen.first().ok_or("缺少监听")?.port(),
         "server_name": settings.server_name, "token_env": "PASSGO_TOKEN",
@@ -98,6 +102,7 @@ pub(super) fn templates(
             // A node feed carries no trust material, credentials, or local policy.
             let mut feed = node.clone();
             feed.as_object_mut().ok_or("node object")?.remove("ca_pem");
+            feed.as_object_mut().ok_or("node object")?.remove("token");
             let config: ClientConfig = serde_json::from_value(
                 serde_json::json!({"listen":["127.0.0.1:1080"], "nodes":[feed]}),
             )?;
@@ -107,12 +112,14 @@ pub(super) fn templates(
             );
             continue;
         }
+        node["token"] = device_token.into();
         let mut raw = serde_json::json!({
             "listen": ["127.0.0.1:1080"], "nodes": [node.clone()], "path": server.path,
             "protocols": server.protocols, "carriers": ["h3", "h2"],
             "node_strategy": "fallback", "protocol_strategy": "fallback",
+            "url_test": {"url":"https://www.gstatic.com/generate_204", "interval_secs":3600, "tolerance_ms":50},
             "routing": {"profile": "bypass-cn"},
-            "dns": {"listen":"127.0.0.1:5353", "direct_resolver":"223.5.5.5:53", "proxy_resolver":"1.1.1.1:53",
+            "dns": {"listen":"127.0.0.1:1053", "direct_resolver":"223.5.5.5:53", "proxy_resolver":"1.1.1.1:53",
                 "fake_ip":true, "cache_capacity":0, "real_ip_suffixes":["lan","local"]}
         });
         if index != 0 {
@@ -133,7 +140,7 @@ pub(super) fn templates(
         config.validate()?;
         config.validate_runtime(index != 0)?;
         let yaml = passgo_core::config::document::encode(&config)?;
-        let notes = "# PassGo 通用模板：内置 CN 分流；其他目标代理；三协议按需回退。\n# PASSGO_TOKEN 填入客户端私有凭据入口；在线来源仅记录，不自动覆盖整份配置。\n# DNS/节点引导使用独立数值解析器；不产生空闲测速流量。\n# H2 为可靠载包；H3 原生 UDP 的协商上限至多 1000 B。\n";
+        let notes = "# PassGo 通用模板：大陆直连；其他目标代理；三协议按需回退。\n# 已包含节点认证信息；请私下保存配置与订阅链接。\n# DNS/节点引导使用独立数值解析器；不产生空闲测速流量。\n# H2 为可靠载包；H3 原生 UDP 的协商上限至多 1000 B。\n";
         profiles.insert(name.to_string(), format!("{notes}{yaml}"));
     }
     Ok(profiles)
@@ -151,7 +158,8 @@ pub(super) fn refresh(profile: &Path, server: &mut ServerConfig) -> Result<()> {
     let mut resolved = server.clone();
     resolved.certificate = profile.join("server.pem");
     let hash = hex::encode(Sha256::digest(hex::decode(&secret)?));
-    let profiles = templates(&resolved, &settings, Some(&secret))?;
+    let device_token = files::text(&profile.join("device-token.hex"), 64)?;
+    let profiles = templates(&resolved, &settings, Some(&secret), &device_token)?;
     server.subscription = Some(Published {
         device_id,
         token_sha256: hash,
@@ -198,7 +206,7 @@ fn show(manager: &Manager) -> Result<()> {
         );
     }
     println!(
-        "OpenWrt 导入后须按实际接口配置网关并确认接管。订阅只更新节点，保留本地 DNS、规则、信任与凭据。保存后的订阅需重启生效；公网可达性请从客户端验证。"
+        "完整配置已包含节点认证信息。OpenWrt 默认识别 LAN 接口；特殊网络可手动调整。节点订阅保留本地 DNS、规则与认证信息。保存后启动生效。"
     );
     Ok(())
 }
@@ -214,7 +222,8 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
                 .as_ref()
                 .map(|_| token(&profile))
                 .transpose()?;
-            let profiles = templates(&server, &settings, secret.as_deref())?;
+            let device_token = files::text(&profile.join("device-token.hex"), 64)?;
+            let profiles = templates(&server, &settings, secret.as_deref(), &device_token)?;
             print!("{}", profiles.get(template.name()).ok_or("模板缺失")?);
             Ok(())
         }

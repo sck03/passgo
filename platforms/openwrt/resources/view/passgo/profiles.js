@@ -18,13 +18,13 @@ return view.extend({
         var onlineStatus=E('p',{'class':'pg-status-note',role:'status'},online.value?'已载入当前订阅地址。':'尚未设置配置订阅地址。');
         var raw=E('textarea',{rows:22,spellcheck:'false',autocomplete:'off','class':'pg-control pg-code-editor','aria-label':'配置文件内容',input:function(){epoch++;}},backup?.text || '');
         var secretRows=[],credentials=E('div'),credentialStatus=E('p',{'class':'pg-status-note',role:'status'});
-        (readiness.nodes || []).forEach(function(node){
+        (readiness.nodes || []).filter(function(node){return !node.credential_in_profile;}).forEach(function(node){
             var input=E('input',{type:'password',maxlength:64,autocomplete:'new-password',spellcheck:'false',
                 placeholder:node.credential_configured?'已配置；留空保留':'填写 64 位认证令牌','aria-label':node.name+' 认证令牌'});
             secretRows.push({node:node,input:input});
             credentials.appendChild(pg.setting(node.name+' · 认证令牌',input,node.credential_configured?'已配置，填写新值可更换。':'未配置；从 VPS 连接资料复制认证令牌。'));
         });
-        if(!secretRows.length)credentials.appendChild(E('p',{'class':'pg-empty'},'导入配置后，将按节点显示认证信息。'));
+        if(!secretRows.length)credentials.appendChild(E('p',{'class':'pg-status-note'},(readiness.nodes || []).length?'认证信息已包含在配置中；编辑节点可更换。':'完整订阅会自动设置节点认证信息。'));
         function form(groups,options){return initial?.profile?editor.render(initial,groups,options):E('p',{'class':'pg-empty'},'配置暂不可读取，请使用订阅导入或配置文件修复。');}
         var nodeForm=form(g=>g.startsWith('节点 '),{nodes:true,credentials:readiness.nodes});
         var dnsForm=form(g=>['入站监听','DNS','DNS 例外'].includes(g)),tunForm=form(g=>['TUN','URLTest'].includes(g)),subscriptionForm=form(g=>g==='节点订阅',
@@ -68,7 +68,8 @@ return view.extend({
                 if(preview.valid===false){onlineStatus.textContent=preview.impact.note;return;}
                 if(!window.confirm('更新完整配置：'+preview.nodes.length+' 个节点。'+preview.impact.note+'\n当前未保存的设置不会被提交，之后须重新检查。确认更新？')){onlineStatus.textContent='已取消更新，原配置保留。';return;}
                 var saved=await pg.profile({type:'commit_import',upload:upload,revision:preview.revision,candidate:preview.candidate_sha256});
-                onlineStatus.textContent=saved.notice || '订阅配置已保存，下次启动生效。重新进入页面可查看新节点。';
+                onlineStatus.textContent=saved.notice || '订阅配置已保存，正在重新载入页面…';
+                setTimeout(function(){window.location.reload();},0);
             } finally {if(upload)await pg.profile({type:'abort_import',upload:upload}).catch(function(){});pending=false;}
         }
         async function saveRaw(){
@@ -109,7 +110,7 @@ return view.extend({
                 E('h3',{},'节点自动更新'),subscriptionForm,subscriptionStatus
             ],'subscriptions'),
             pg.section('节点管理','订阅节点自动显示在列表中，按需编辑或添加。',[nodeForm,E('h3',{},'认证信息'),credentials,
-                E('div',{'class':'pg-actions'},[pg.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]),credentialStatus],'nodes'),
+                secretRows.length?E('div',{'class':'pg-actions'},[pg.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]):'',credentialStatus],'nodes'),
             pg.section('DNS 设置','设置解析服务器、DNS 缓存与 Fake-IP 过滤。',dnsForm,'dns'),
             pg.section('TUN 设置','接管接口和设备范围请在网络设置中配置。',tunForm,'tun'),
             pg.section('配置文件',null,[pg.setting('上传配置',upload),status,pg.field('配置内容',raw),E('div',{'class':'pg-actions'},[

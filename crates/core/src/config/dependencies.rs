@@ -6,8 +6,10 @@ use std::path::Path;
 pub(super) fn inspect(config: &ClientConfig, root: &Path) -> Value {
     let mut entries = Vec::new();
     for (index, node) in config.nodes.iter().take(16).enumerate() {
-        entries.push(json!({"field":format!("nodes.{index}.token_env"),"kind":"credentials",
-            "state":"not_checked","next":format!("节点 {}：凭据库未随备份导出；请在目标设备重新保存对应凭据，再连接验证。", index+1)}));
+        if node.token.is_none() {
+            entries.push(json!({"field":format!("nodes.{index}.token_env"),"kind":"credentials",
+                "state":"not_checked","next":format!("节点 {}：配置未附认证信息；请在目标设备保存对应凭据，再连接验证。", index+1)}));
+        }
         if let Some(path) = &node.ca_file {
             entries.push(file(root, path, format!("nodes.{index}.ca_file"), "ca",
                 format!("节点 {} 的 CA：在证书入口导入原 CA，或核对配置引用的文件；不会安装到系统信任库。", index+1)));

@@ -64,6 +64,79 @@ fn values(view: &View) -> BTreeMap<String, String> {
         .map(|f| (f.key.clone(), f.value.clone()))
         .collect()
 }
+#[test]
+fn inline_credentials_survive_page_edits_without_entering_ordinary_views() {
+    let path = fixture();
+    let token = "3c".repeat(32);
+    let mut config = ClientConfig::load(&path).unwrap();
+    config.nodes[0].token = Some(token.clone());
+    std::fs::write(
+        &path,
+        passgo_core::config::document::encode_for_path(&path, &config).unwrap(),
+    )
+    .unwrap();
+    let before = call(&path, Action::Inspect {});
+    assert!(!serde_json::to_string(&before).unwrap().contains(&token));
+    let response = call(
+        &path,
+        Action::Save {
+            revision: before.profile.unwrap().revision,
+            values: BTreeMap::from([("nodes.0.name".into(), "renamed".into())]),
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert!(response.error.is_none());
+    assert!(!serde_json::to_string(&response).unwrap().contains(&token));
+    assert_eq!(
+        ClientConfig::load(&path).unwrap().nodes[0].token,
+        Some(token.clone())
+    );
+    let original = std::fs::read(&path).unwrap();
+    let revision = response.profile.unwrap().revision;
+    let invalid = call(
+        &path,
+        Action::Save {
+            revision: revision.clone(),
+            values: BTreeMap::from([("nodes.0.token".into(), "x".repeat(64))]),
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert_eq!(invalid.error_field.as_deref(), Some("nodes.0.token"));
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    let token = "5d".repeat(32);
+    let changed = call(
+        &path,
+        Action::Save {
+            revision,
+            values: BTreeMap::from([("nodes.0.token".into(), token.clone())]),
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert!(changed.error.is_none());
+    assert!(!serde_json::to_string(&changed).unwrap().contains(&token));
+    assert_eq!(
+        ClientConfig::load(&path).unwrap().nodes[0].token,
+        Some(token.clone())
+    );
+    let backup = call(&path, Action::Export {});
+    assert!(
+        backup.explanation.unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .contains(&token)
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+}
 
 #[test]
 fn listeners_sources_and_update_schedules_share_sparse_cas_validation() {

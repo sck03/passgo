@@ -128,6 +128,7 @@ pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig
     for node in &mut nodes {
         if node.ca_file.is_some()
             || node.ca_pem.is_some()
+            || node.token.is_some()
             || !current.nodes.iter().any(|n| n.token_env == node.token_env)
         {
             return Err(Error::Config(
@@ -144,6 +145,12 @@ pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig
             .iter()
             .find(|n| n.name == node.name)
             .and_then(|n| n.ca_pem.clone());
+        node.token = current
+            .nodes
+            .iter()
+            .find(|n| n.name == node.name)
+            .or_else(|| current.nodes.iter().find(|n| n.token_env == node.token_env))
+            .and_then(|n| n.token.clone());
     }
     if current.node_strategy == Strategy::Manual {
         let selected = &current.nodes[0].name;
@@ -250,6 +257,19 @@ token_env = "TOKEN"
         assert_eq!(next.nodes[0].ca_pem, current.nodes[0].ca_pem);
         let injected = toml::to_string(&current).expect("feed");
         assert!(merge(&current, injected.as_bytes()).is_err());
+    }
+    #[test]
+    fn node_updates_preserve_full_profile_tokens_and_reject_remote_replacements() {
+        let mut current = config();
+        current.nodes[0].token = Some("12".repeat(32));
+        let next = merge(&current, feed("primary").as_bytes()).expect("preserve token");
+        assert_eq!(next.nodes[0].token, current.nodes[0].token);
+        let injected = feed("primary") + &format!("token = '{}'", "34".repeat(32));
+        assert!(merge(&current, injected.as_bytes()).is_err());
+        assert_eq!(
+            current.nodes[0].token.as_deref(),
+            Some("12".repeat(32).as_str())
+        );
     }
     #[test]
     fn invalid_feeds_cannot_remove_pins_rules_or_introduce_local_files() {

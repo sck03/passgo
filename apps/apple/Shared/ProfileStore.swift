@@ -35,7 +35,9 @@ enum ProfileStore {
         query[kSecReturnData as String] = true
         query[kSecMatchLimit as String] = kSecMatchLimitOne
         var result: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecItemNotFound { return Data("{}".utf8) }
+        guard status == errSecSuccess,
               let data = result as? Data, data.count <= 16384 else { throw failure("凭据不可用") }
         return data
     }

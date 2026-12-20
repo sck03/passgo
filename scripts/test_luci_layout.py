@@ -111,10 +111,14 @@ def exercise(page, name, index):
         assert table.locator('select').first.bounding_box()['width'] >= 125
         field = table.get_by_label('接管设备地址').first
         field.fill('192.0.2.33')
-        page.get_by_text('全部设备', exact=True).click()
+        page.get_by_text('经过本路由的设备', exact=True).click()
         assert not table.is_visible() and page.evaluate('JSON.parse(draft()).values.main.scope') == 'all'
-        page.get_by_text('仅选中设备', exact=True).click()
+        page.get_by_text('仅指定设备', exact=True).click()
         assert field.input_value() == '192.0.2.33'
+        page.get_by_label('LAN 接口选择', exact=True).select_option('auto')
+        assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == []
+        page.get_by_label('LAN 接口选择', exact=True).select_option('manual')
+        assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == ['br-lan']
         field.evaluate('''input=>{const data=new DataTransfer();data.setData('text/plain','192.0.2.1 '.repeat(129));
             input.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,cancelable:true}));}''')
         assert field.input_value() == '192.0.2.33'

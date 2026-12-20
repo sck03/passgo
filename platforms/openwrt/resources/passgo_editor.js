@@ -115,7 +115,7 @@ return baseclass.extend({
                     groups.set(groupName,section);sections.push(section);output.appendChild(panel);
                 }
                 var value=f.parts?f.parts.map(valueOf).filter(Boolean).join('\n'):valueOf(f);
-                var control=f.boolean?E('input',{type:'checkbox',checked:value==='true'?'':null}):E('input',{type:f.input==='number'?'number':'text',value:value,maxlength:8192,'class':'cbi-input-text'});
+                var control=f.boolean?E('input',{type:'checkbox',checked:value==='true'?'':null}):E('input',{type:f.input==='number'?'number':f.input==='password'?'password':'text',value:value,maxlength:8192,'class':'cbi-input-text',autocomplete:f.input==='password'?'new-password':null});
                 if(f.input==='lines')control=E('textarea',{rows:4,maxlength:f.parts?f.parts.length*8192:8192},[value]);
                 control.id=prefix+f.key;inputs[f.key]=control;
                 if(f.parts)f.parts.forEach(function(part,index){
@@ -138,7 +138,7 @@ return baseclass.extend({
                 var info=(await request({type:'restore',revision:revision})).explanation;
                 if(info.valid===false){message.textContent=info.impact.note;return;}
                 if(capture()!==before || profile.revision!==info.revision){message.textContent='草稿或文件已变化，未恢复。请核对后重新预览。';return;}
-                if(!window.confirm(info.impact.note+'\n凭据不随历史恢复。确认用历史版本替换文件和当前草稿？'))return;
+                if(!window.confirm(info.impact.note+'\n配置内认证信息会恢复，独立凭据库保持当前内容。确认替换文件和当前草稿？'))return;
                 await request({type:'restore',revision:revision,expected_revision:info.revision});
                 committed=true;
                 var result=await request({type:'inspect'});

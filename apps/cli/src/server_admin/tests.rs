@@ -223,7 +223,7 @@ fn client_export_contains_public_inline_trust_and_preserves_device_secrets() {
 }
 
 #[test]
-fn portable_subscription_templates_load_and_exclude_private_material() {
+fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
     fixture.profile();
@@ -241,14 +241,14 @@ fn portable_subscription_templates_load_and_exclude_private_material() {
     .unwrap();
     let server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
     let settings = connection::read(&profile).unwrap().unwrap();
-    let templates = subscription::templates(&server, &settings, None).unwrap();
     let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
+    let templates = subscription::templates(&server, &settings, None, &token).unwrap();
     assert_eq!(templates.len(), 4);
     for name in passgo_core::subscription::TEMPLATES {
         let yaml = &templates[name];
-        assert!(!yaml.contains(&token));
         assert!(!yaml.contains("PRIVATE KEY"));
         if name == "nodes.yaml" {
+            assert!(!yaml.contains(&token));
             assert!(!yaml.contains("ca-pem"));
             assert!(!yaml.contains("routing:"));
             continue;
@@ -256,6 +256,13 @@ fn portable_subscription_templates_load_and_exclude_private_material() {
         let path = fixture.root.join(name);
         files::atomic(&path, yaml.as_bytes(), 0o600).unwrap();
         let config = passgo_core::config::ClientConfig::load(&path).unwrap();
+        assert_eq!(config.nodes[0].token.as_deref(), Some(token.as_str()));
+        assert!(config.url_test.is_some());
+        passgo_core::client::Client::with_credentials(
+            config.clone(),
+            std::sync::Arc::new(|_| None),
+        )
+        .unwrap();
         config.validate_runtime(name != "desktop.yaml").unwrap();
         assert_eq!(
             config.routing.profile,
@@ -265,6 +272,7 @@ fn portable_subscription_templates_load_and_exclude_private_material() {
         assert_eq!(config.path, server.path);
         assert_eq!(config.tun.is_some(), name != "desktop.yaml");
         if name == "openwrt.yaml" {
+            assert_eq!(config.dns.as_ref().unwrap().listen.port(), 1053);
             assert_eq!(
                 config.control.as_deref(),
                 Some("/var/run/passgo/control.sock")
@@ -286,7 +294,9 @@ fn check_source_certificate_for_test(profile: &Path, settings: &connection::Sett
     let pem = files::read(&profile.join("server.pem"), 16384).unwrap();
     passgo_transport::tls::verify_pinned_certificate(&pem, &settings.server_name).unwrap();
     let server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
-    let templates = subscription::templates(&server, settings, Some(&"ab".repeat(32))).unwrap();
+    let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
+    let templates =
+        subscription::templates(&server, settings, Some(&"ab".repeat(32)), &token).unwrap();
     let pin = passgo_transport::tls::certificate_pin(&pem).unwrap();
     for name in ["desktop.yaml", "mobile.yaml", "openwrt.yaml"] {
         let config = passgo_core::config::document::decode(templates[name].as_bytes()).unwrap();

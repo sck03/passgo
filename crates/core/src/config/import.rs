@@ -56,7 +56,7 @@ pub fn preview(path: &Path, data: &[u8]) -> Result<serde_json::Value> {
         json!({"version":1,"valid":true,"revision":revision,"candidate_sha256":hex::encode(Sha256::digest(data)),
         "nodes":config.nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),"rules":config.rules.len(),
         "dns_rules":config.dns.as_ref().map_or(0, |d| d.rules.len()),"dns":config.dns.is_some(),"tun":config.tun.is_some(),
-        "impact":impact,"dependencies":dependencies,"note":"确认后替换配置；最多保留八份历史配置，凭据和信任文件须单独准备，导入不代表已连接"}),
+        "impact":impact,"dependencies":dependencies,"note":"确认后替换配置；最多保留八份历史配置。完整配置可包含节点认证信息，外部文件依赖见检查结果。导入后启动生效"}),
     )
 }
 pub fn commit(

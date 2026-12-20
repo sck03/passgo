@@ -32,7 +32,7 @@ struct ProfileImport: View {
     var body: some View {
         Group {
             Button("导出私密配置备份") { exportBackup() }.disabled(busy)
-            Text("备份可能含订阅地址和本机路径；不包含凭据库、证书、规则包和运行数据库。恢复使用下方导入预览。")
+            Text("备份可能含节点认证信息、订阅地址和本机路径，请私下保存。独立凭据库和外部文件不随配置导出。恢复使用下方导入预览。")
             Button("配置历史与恢复（最多 8 份）") { historyAction(["type":"history"]) }.disabled(active || busy)
             ForEach(history.indices, id: \.self) { index in
                 let id = history[index]["revision"] as? String ?? ""
@@ -55,7 +55,7 @@ struct ProfileImport: View {
             } catch { }
         }
         .fileExporter(isPresented: $exporting, document: backup, contentType: .data, defaultFilename: "passgo-backup.yaml") { result in
-            if case .success = result { status="配置备份已导出；凭据和外部文件须单独准备。" }
+            if case .success = result { status="配置备份已导出；配置内认证信息已保留；外部文件依赖请另行核对。" }
             else if case .failure(let error) = result { status="备份未完成："+error.localizedDescription }
             backup=nil;busy=false
         }
@@ -66,7 +66,7 @@ struct ProfileImport: View {
             Form {
                 Text("确认恢复历史配置").font(.headline)
                 Text((historyPreview["impact"] as? [String:Any])?["note"] as? String ?? "恢复后下次连接生效")
-                Text("凭据不随历史恢复。文件版本冲突或被核心使用时拒绝。")
+                Text("配置内认证信息会恢复，独立凭据库保持当前内容。文件版本冲突或被核心使用时拒绝。")
                 Button("恢复") { historyAction(["type":"restore","revision":historyPreview["candidate_sha256"] ?? "","expected_revision":historyPreview["revision"] ?? ""]) }.disabled(active || busy || historyPreview["valid"] as? Bool == false)
                 Button("取消") { restoring=false }.disabled(busy)
             }.padding().frame(minWidth:320,minHeight:300).interactiveDismissDisabled(busy)
@@ -98,7 +98,7 @@ struct ProfileImport: View {
                 Text("DNS \(preview["dns"] as? Bool ?? false) · TUN \(preview["tun"] as? Bool ?? false)")
                 Text("SHA-256：" + (preview["candidate_sha256"] as? String ?? "" )).textSelection(.enabled)
                 Text((preview["impact"] as? [String:Any])?["note"] as? String ?? "确认后替换旧配置")
-                Text("凭据和 CA 文件需单独准备；保存成功不表示已连接。")
+                Text("完整订阅可包含认证信息；外部 CA 文件请另行核对，保存后启动生效。")
                 Text(status)
                 Button("确认替换", role: .destructive) { commit() }.disabled(active || busy || preview["valid"] as? Bool == false)
                 Button("取消") { confirming = false }.disabled(busy)

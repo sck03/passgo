@@ -79,7 +79,7 @@ private struct ContentView: View {
             RuleEditor(active: model.active)
             Section("节点凭据") {
                 SecureField("节点认证信息（JSON）", text: $secrets)
-                Text("VPS 订阅默认使用 PASSGO_TOKEN。JSON 名称须与节点配置中的凭据标识一致。")
+                Text("完整 VPS 订阅已包含认证信息，无需另填。仅自建配置需要此项，名称须与节点的凭据标识一致。")
                     .font(.caption)
                 Button("保存凭据") {
                     do { try ProfileStore.saveSecrets(secrets); secrets = ""; model.error = "凭据已保存" }

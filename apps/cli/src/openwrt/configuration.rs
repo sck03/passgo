@@ -77,14 +77,15 @@ fn report(config: &Path, environment: &Path) -> serde_json::Value {
         .map(|(index, node)| {
             json!({
                 "index":index,"name":node.name,"credential_name":node.token_env,
-                "credential_configured":credentials.contains_key(&node.token_env)
+                "credential_in_profile":node.token.is_some(),
+                "credential_configured":node.token.is_some() || credentials.contains_key(&node.token_env)
             })
         })
         .collect();
     let missing: Vec<_> = config
         .nodes
         .iter()
-        .filter(|node| !credentials.contains_key(&node.token_env))
+        .filter(|node| node.token.is_none() && !credentials.contains_key(&node.token_env))
         .map(|node| node.name.as_str())
         .collect();
     let (code, message) = if !missing.is_empty() {

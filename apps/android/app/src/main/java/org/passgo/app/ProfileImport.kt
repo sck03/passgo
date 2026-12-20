@@ -39,7 +39,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
                 withContext(Dispatchers.IO) {
                     requireNotNull(context.contentResolver.openOutputStream(uri,"wt")) { "无法创建备份文件" }.use { it.write(bytes) }
                 }
-                status="配置备份已导出；恢复时使用导入预览，凭据与外部文件须单独准备。"
+                status="配置备份已导出；恢复时使用导入预览，配置内认证信息已保留；外部文件依赖请另行核对。"
             } catch(e:Exception) { status="备份未完成：${e.message ?: "写入失败"}" }
             finally { busy=false }
         }
@@ -74,7 +74,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
                 backup.launch("passgo-backup.yaml")
             } catch(e:Exception) { session.backup.value=null;busy=false;status=e.message ?: "备份读取失败" }
         }},enabled=!busy){Text("导出私密配置备份")}
-        Text("备份可能含订阅地址和本机路径；不包含凭据库、证书、规则包和运行数据库。恢复使用下方导入预览。")
+        Text("备份可能含节点认证信息、订阅地址和本机路径，请私下保存。独立凭据库和外部文件不随配置导出。恢复使用下方导入预览。")
         OutlinedButton(onClick={busy=true;scope.launch {try{history=ProfileApi.request(store,JSONObject().put("type","history")).getJSONArray("explanation")}catch(e:Exception){status=e.message ?: "历史读取失败"}finally{busy=false}}},enabled=enabled && !busy){Text("配置历史与恢复（最多 8 份）")}
         history?.let { entries -> for(i in 0 until entries.length()) {
             val id=entries.getJSONObject(i).getString("revision")
@@ -100,14 +100,14 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
         if(busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if(status.isNotEmpty()) Text(status)
     }
-    restoring?.let { p -> AlertDialog(onDismissRequest={if(!busy)restoring=null},title={Text("确认恢复历史配置")},text={Text("恢复仍校验文件版本与所有权。凭据不随历史恢复。\n"+p.getJSONObject("impact").getString("note"))},confirmButton={TextButton(onClick={busy=true;scope.launch {try{ProfileApi.request(store,JSONObject().put("type","restore").put("revision",p.getString("history_revision")).put("expected_revision",p.getString("revision")));restoring=null;history=null;status="历史配置已恢复，下次连接生效"}catch(e:Exception){status=e.message ?: "恢复失败"}finally{busy=false}}},enabled=enabled && !busy && p.optBoolean("valid",true)){Text("恢复")}},dismissButton={TextButton(onClick={restoring=null}){Text("取消")}}) }
+    restoring?.let { p -> AlertDialog(onDismissRequest={if(!busy)restoring=null},title={Text("确认恢复历史配置")},text={Text("恢复仍校验文件版本与所有权。配置内认证信息会恢复，独立凭据库保持当前内容。\n"+p.getJSONObject("impact").getString("note"))},confirmButton={TextButton(onClick={busy=true;scope.launch {try{ProfileApi.request(store,JSONObject().put("type","restore").put("revision",p.getString("history_revision")).put("expected_revision",p.getString("revision")));restoring=null;history=null;status="历史配置已恢复，下次连接生效"}catch(e:Exception){status=e.message ?: "恢复失败"}finally{busy=false}}},enabled=enabled && !busy && p.optBoolean("valid",true)){Text("恢复")}},dismissButton={TextButton(onClick={restoring=null}){Text("取消")}}) }
     if(camera && enabled) QrScanner(onResult={url=it;camera=false;urlDialog=true},onClose={camera=false})
     if(urlDialog) AlertDialog(onDismissRequest={urlDialog=false},title={Text("确认下载来源")},text={Column {
         Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒；不跟随跳转。下载后先预览，确认保存时记住此在线来源，不会自动连接或自动替换运行配置。地址可能包含令牌，请勿分享。")
         OutlinedTextField(url,{if(it.toByteArray().size<=4096)url=it},label={Text("HTTPS URL")},maxLines=4)
     }},confirmButton={TextButton(onClick={urlDialog=false;prepare { withContext(Dispatchers.IO){ Native.fetchProfile(url.trim().toByteArray()) } }},enabled=enabled && !busy){Text("下载并预览")}},dismissButton={TextButton(onClick={urlDialog=false}){Text("取消")}})
     preview?.let { p -> AlertDialog(onDismissRequest={if(!busy){preview=null;data=null}},title={Text("确认替换完整配置")},text={Text(
-        "节点 ${p.getJSONArray("nodes").length()} · 路由规则 ${p.getInt("rules")} · DNS 规则 ${p.getInt("dns_rules")}\nDNS ${p.getBoolean("dns")} · TUN ${p.getBoolean("tun")}\nSHA-256：${p.getString("candidate_sha256")}\n\n旧配置会被替换。${p.getJSONObject("impact").getString("note")}。凭据和 CA 文件需单独准备；确认成功也不表示已连接。"
+        "节点 ${p.getJSONArray("nodes").length()} · 路由规则 ${p.getInt("rules")} · DNS 规则 ${p.getInt("dns_rules")}\nDNS ${p.getBoolean("dns")} · TUN ${p.getBoolean("tun")}\nSHA-256：${p.getString("candidate_sha256")}\n\n旧配置会被替换。${p.getJSONObject("impact").getString("note")}。完整订阅可包含认证信息；外部 CA 文件请另行核对，保存后启动生效。"
     )},confirmButton={TextButton(onClick={
         val bytes=data ?: return@TextButton; busy=true
         scope.launch {try{ProfileApi.importProfile(store,bytes,p);preview=null;data=null;status="配置已保存；下次连接使用。"}catch(e:Exception){status="未替换：${e.message}"}finally{busy=false}}

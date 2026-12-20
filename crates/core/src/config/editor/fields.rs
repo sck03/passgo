@@ -290,9 +290,11 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
             ),
             (
                 "token_env",
-                "凭据引用（环境变量名，非令牌）",
-                node.map(|n| n.token_env.clone()).unwrap_or_default(),
+                "独立凭据引用（自建配置可用）",
+                node.map(|n| n.token_env.clone())
+                    .unwrap_or_else(super::super::default_token_env),
             ),
+            ("token", "认证令牌（留空保留）", String::new()),
             (
                 "ca_file",
                 "私有 CA 路径（空为公共根）",
@@ -312,11 +314,13 @@ pub(super) fn view(config: &ClientConfig, revision: String) -> Result<View> {
                 group: group.clone(),
                 value,
                 boolean: false,
-                input: if name == "port" { "number" } else if name == "ca_pem" { "lines" } else { "text" }.into(),
-                hint: if name == "bootstrap_resolver" {
+                input: if name == "port" { "number" } else if name == "ca_pem" { "lines" } else if name == "token" { "password" } else { "text" }.into(),
+                hint: if name == "token" {
+                    if node.is_some_and(|node| node.token.is_some()) { "已配置；留空保留。填写新的 64 位十六进制令牌可更换。" } else { "完整订阅会自动设置；自建节点可填写 64 位十六进制令牌。" }
+                } else if name == "bootstrap_resolver" {
                     "只解析 VPS 节点域名，独立于代理 DNS 和 FakeIP；节点 IP 无需解析。可填独立本机或 LAN DNS，不能指向 PassGo 自己的 DNS/TUN。托管模式的域名节点须显式设置。"
                 } else {
-                    "由核心校验；修改影响新连接，凭据仍须单独保存"
+                    "由核心校验；保存后影响新连接"
                 }.into(),
             });
         }
@@ -600,6 +604,18 @@ pub(super) fn edit(
                 .ok_or_else(|| field_error(&format!("nodes.{index}.port"), "端口应为 1–65535"))?,
             server_name: field("server_name")?.into(),
             token_env: field("token_env")?.into(),
+            token: if field("token")?.is_empty() {
+                config.nodes.get(index).and_then(|node| node.token.clone())
+            } else {
+                let token = field("token")?;
+                if token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+                    return Err(field_error(
+                        &format!("nodes.{index}.token"),
+                        "须为 64 位十六进制令牌",
+                    ));
+                }
+                Some(token.into())
+            },
             ca_file: if field("ca_file")?.is_empty() {
                 None
             } else {

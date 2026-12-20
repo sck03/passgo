@@ -89,7 +89,7 @@ unsafe fn workflow(owner: HWND, path: std::path::PathBuf) {
             if MessageBoxW(
                 owner,
                 wide(&format!(
-                    "{}\n凭据不随历史恢复。确认替换？",
+                    "{}\n配置内认证信息会恢复；独立凭据库保持当前内容。确认替换？",
                     preview["impact"]["note"]
                         .as_str()
                         .unwrap_or("需要重新启动核心")

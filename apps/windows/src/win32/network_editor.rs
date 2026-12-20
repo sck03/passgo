@@ -359,6 +359,8 @@ impl Editor {
                                 | ES_AUTOVSCROLL as u32
                                 | ES_WANTRETURN as u32
                                 | WS_VSCROLL
+                        } else if field.input == "password" {
+                            ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32
                         } else {
                             ES_AUTOHSCROLL as u32
                         },

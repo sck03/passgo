@@ -91,6 +91,7 @@ pub(super) fn replace(path: &Path, data: &[u8], expected: Option<[u8; 32]>) -> R
         options.mode(0o600);
     }
     let mut file = options.open(&staged.0)?;
+    #[cfg(not(unix))]
     if expected.is_some() {
         file.set_permissions(std::fs::metadata(path)?.permissions())?;
     }

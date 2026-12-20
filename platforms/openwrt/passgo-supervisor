@@ -173,7 +173,17 @@ prepare() {
     case "$DISTRIB_RELEASE" in 25.12*|2[6-9].*|[3-9][0-9].*) ;; *) echo 'OpenWrt 25.12 or newer required' >&2; return 1 ;; esac
     secrets
     "$CORE" check client --config "$CONFIG" >/dev/null
-    if [ -n "${3:-}" ]; then cp "$3" "$1/settings.json"; else ubus call uci get '{"config":"passgo"}' > "$1/settings.json"; fi
+    if [ -n "${3:-}" ]; then cp "$3" "$1/settings.json"; else ubus -t 5 call uci get '{"config":"passgo"}' > "$1/settings.json"; fi
+    # Empty selection means the actual LAN device, not a guessed interface name.
+    if [ -z "$(jsonfilter -i "$1/settings.json" -e '@.values.main.interfaces[*]' || :)" ]; then
+        lan_status=$(ubus -t 5 call network.interface.lan status) || return 1
+        lan_device=$(printf '%s' "$lan_status" | jsonfilter -e '@.l3_device')
+        valid_device "$lan_device" && ip link show dev "$lan_device" >/dev/null || { echo 'LAN interface unavailable' >&2; return 1; }
+        json_load "$(cat "$1/settings.json")"
+        json_select values; json_select main
+        json_add_array interfaces; json_add_string '' "$lan_device"; json_close_array
+        json_select ..; json_select ..; json_dump > "$1/settings.json"
+    fi
     dns=$(jsonfilter -i "$1/settings.json" -e '@.values.main.dns' || :)
     "$CORE" network-plan --config "$CONFIG" --gateway-dns "${dns:-hijack}" > "$1/network.json"
     "$CORE" router-plan --network "$1/network.json" --settings "$1/settings.json" --owner "$2" > "$1/plan.json"

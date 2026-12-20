@@ -1,4 +1,4 @@
-//! Bounded, offline profile editor contract; never returns node credentials.
+//! Bounded offline editor. Ordinary views omit credentials; explicit backups retain inline tokens.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 pub mod rules;

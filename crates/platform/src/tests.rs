@@ -197,13 +197,26 @@ dns_hijack = true
             );
             std::thread::sleep(Duration::from_millis(10));
         }
-        let final_id = pg_start(
-            path.as_ptr(),
-            path.len(),
-            credentials.as_ptr(),
-            credentials.len(),
-        );
+        let profile_path = root.join("client.toml");
+        let mut config = passgo_core::config::ClientConfig::load(&profile_path).expect("profile");
+        config.nodes[0].token = Some("ab".repeat(32));
+        std::fs::write(
+            &profile_path,
+            passgo_core::config::document::encode_for_path(&profile_path, &config)
+                .expect("profile"),
+        )
+        .expect("profile");
+        let final_id = pg_start(path.as_ptr(), path.len(), b"{}".as_ptr(), 2);
         assert!(final_id > next);
+        let n = pg_command(
+            final_id as u64,
+            snapshot.as_ptr(),
+            snapshot.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        );
+        assert!(n > 0);
+        assert!(!String::from_utf8_lossy(&out[..n as usize]).contains(&"ab".repeat(32)));
         assert_eq!(pg_stop(next as u64), ERROR);
         assert_eq!(pg_stop(final_id as u64), 0);
     }

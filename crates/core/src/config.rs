@@ -63,6 +63,9 @@ pub enum Family {
     Ipv4Only,
     Ipv6Only,
 }
+fn default_token_env() -> String {
+    "PASSGO_TOKEN".into()
+}
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
@@ -74,7 +77,11 @@ pub struct Node {
     /// Public trust material embedded in an imported profile, never a private key.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ca_pem: Option<String>,
+    #[serde(default = "default_token_env")]
     pub token_env: String,
+    /// Private full-profile credential. Never included in ordinary control views.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
     /// Explicit numeric DNS peer for node bootstrap; never uses tunneled DNS.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_resolver: Option<SocketAddr>,
@@ -318,6 +325,11 @@ impl ClientConfig {
             return Err(Error::Config("invalid local listeners/nodes/carriers"));
         }
         for (i, n) in self.nodes.iter().enumerate() {
+            if n.token.as_ref().is_some_and(|token| {
+                token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
+            }) {
+                return Err(Error::Config("invalid node authentication token"));
+            }
             if let Some(pem) = &n.ca_pem {
                 if n.ca_file.is_some() || pem.len() > 8192 {
                     return Err(Error::Config("use one bounded node trust source"));

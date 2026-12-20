@@ -501,8 +501,11 @@ fn authority(node: &Node) -> String {
     }
 }
 fn token(node: &Node, credentials: &TokenProvider) -> Result<String> {
-    let token =
-        credentials(&node.token_env).ok_or(Error::Config("node token credential missing"))?;
+    let token = node
+        .token
+        .clone()
+        .or_else(|| credentials(&node.token_env))
+        .ok_or(Error::Config("node token credential missing"))?;
     if hex::decode(&token).map_or(true, |v| v.len() != 32) {
         return Err(Error::Config(
             "node token must be 32 random bytes encoded as hex",

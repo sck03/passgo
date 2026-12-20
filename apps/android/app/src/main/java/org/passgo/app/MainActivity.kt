@@ -181,7 +181,7 @@ class MainActivity : ComponentActivity() {
                             label = { Text("节点认证信息（JSON）") }, placeholder = { Text("{\"PASSGO_TOKEN\":\"64 位认证令牌\"}") }, visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth())
                     }
-                    item { Text("名称须与节点配置中的凭据标识一致。VPS 生成的订阅默认使用 PASSGO_TOKEN，保存其他名称不会替代它。") }
+                    item { Text("完整 VPS 订阅已包含认证信息，无需另填。仅不含认证信息的自建配置需要此项，名称须与节点的凭据标识一致。") }
                     item { Button(onClick = {
                         val submitted = credentials
                         savingSecrets = true

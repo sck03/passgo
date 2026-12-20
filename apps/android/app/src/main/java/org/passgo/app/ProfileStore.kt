@@ -36,7 +36,11 @@ class ProfileStore(private val context: Context) {
         catch (e: Exception) { encrypted.failWrite(out); throw e }
     }
     fun secrets(): ByteArray {
-        val bytes = encrypted.openRead().use { it.readLimited(16432) }
+        val bytes = try { encrypted.openRead().use { it.readLimited(16432) } }
+        catch (e: java.io.FileNotFoundException) {
+            if (encrypted.baseFile.exists()) throw e
+            return "{}".toByteArray()
+        }
         require(bytes.size in 29..16412)
         return Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))

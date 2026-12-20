@@ -14,14 +14,14 @@ preflight_report() {
     json_load "$report"; json_get_var ready ready
     if [ "$ready" != 1 ]; then printf '%s\n' "$report"; return; fi
     check=$(mktemp /var/run/passgo-check.XXXXXX)
-    if timeout 20 /usr/libexec/passgo-supervisor validate >"$check" 2>&1; then
+    if /usr/libexec/passgo-supervisor validate >"$check" 2>&1; then
         rm -f "$check"; printf '%s\n' "$report"; return
     fi
     code=GATEWAY_CONFIGURATION_INVALID
     message='网关配置检查失败，请核对接管接口、DNS 与 TUN 设置。'
     if grep -q 'Missing dependency:' "$check"; then code=MISSING_DEPENDENCY; message='缺少运行组件，请在更新管理中检查依赖。'
     elif grep -q 'fw4 forward chain required' "$check"; then code=FW4_NOT_READY; message='系统防火墙未就绪，请检查 fw4。'
-    elif grep -q 'Cannot find device\|does not exist' "$check"; then code=INTERFACE_NOT_FOUND; message='接管接口不存在，请在网络设置中选择当前 LAN 接口。'
+    elif grep -q 'Cannot find device\|does not exist\|LAN interface unavailable' "$check"; then code=INTERFACE_NOT_FOUND; message='LAN 接口不可用，请在网络设置中核对自动识别或手动选择。'
     elif grep -q 'OpenWrt 25.12 or newer' "$check"; then code=UNSUPPORTED_OPENWRT; message='需要 OpenWrt 25.12 或更新版本。'
     fi
     rm -f "$check"
@@ -55,7 +55,7 @@ call)
     summary) "$CORE" openwrt summary ;;
     preflight) preflight_report ;;
     logs)
-        value=$(timeout 3 logread -l 120 -e passgo 2>/dev/null | head -c 32768 | sed -E 's/[a-fA-F0-9]{64}/[已隐藏]/g')
+        value=$(logread -l 120 -e passgo 2>/dev/null | head -c 32768 | sed -E 's/[a-fA-F0-9]{64}/[已隐藏]/g')
         json_init; json_add_boolean ok 1; json_add_string text "$value"; json_dump ;;
     diagnostics)
         evidence=$("$CORE" openwrt file-status 2>/dev/null) && json_load "$evidence" || json_init
@@ -85,8 +85,10 @@ call)
     gateway)
         revision=$(file_revision /etc/config/passgo)
         value=$(ubus call uci get '{"config":"passgo"}')
+        lan_status=$(ubus -t 5 call network.interface.lan status 2>/dev/null || true)
+        lan_device=$(printf '%s' "$lan_status" | jsonfilter -e '@.l3_device' 2>/dev/null || true)
         [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
-        json_load "$value"; json_add_string revision "$revision"; json_dump ;;
+        json_load "$value"; json_add_string revision "$revision"; json_add_string lan_device "$lan_device"; json_dump ;;
     profile)
         path=/etc/passgo/client.toml
         [ -f "$path" ] && [ ! -L "$path" ] || { reply 0 PROFILE_NOT_FOUND; exit 0; }
