@@ -203,9 +203,10 @@ mod tests {
     }
     #[tokio::test]
     async fn truncated_udp_uses_same_resolver_tcp_and_bounds_reply_before_allocation() {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.expect("tcp DNS");
-        let address = tcp.local_addr().expect("address");
-        let udp = UdpSocket::bind(address).await.expect("udp DNS");
+        let (tcp, udp, address) =
+            passgo_transport::tcp_udp_listeners("127.0.0.1:0".parse().expect("address"))
+                .expect("paired DNS sockets");
+        let udp = UdpSocket::from_std(udp).expect("udp DNS");
         let peer = tokio::spawn(async move {
             for invalid in [false, true] {
                 let mut bytes = [0; 4096];
