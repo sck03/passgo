@@ -93,16 +93,21 @@ pub async fn bootstrap(input: &str) -> Result<Vec<u8>> {
 }
 /// Pins fix the source leaf; sources without pins use the built-in public roots.
 /// Explicit bootstrap and routed periodic updates use the same TLS policy.
+pub fn public_http_builder() -> Result<reqwest::ClientBuilder> {
+    let mut tls = (*passgo_transport::tls::client(None, b"h2")?).clone();
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(reqwest::Client::builder().tls_backend_preconfigured(tls))
+}
 pub fn http(url: &reqwest::Url, proxy: Option<&str>) -> Result<reqwest::Client> {
     source(url.as_str())?;
-    let mut builder = reqwest::Client::builder()
+    let mut builder = public_http_builder()?
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(15));
     if let Some(pin) = url.fragment().and_then(|f| f.strip_prefix("pin-sha256=")) {
         let tls = passgo_transport::tls::client_pinned(pin)?;
-        builder = builder.use_preconfigured_tls((*tls).clone());
+        builder = builder.tls_backend_preconfigured((*tls).clone());
     }
     if let Some(proxy) = proxy {
         if !proxy.starts_with("socks5h://") {

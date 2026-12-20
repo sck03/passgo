@@ -25,6 +25,7 @@ async fn subscription_uses_verified_https_and_rotation_revokes_old_urls() {
         address.port(),
         hex::encode(secret)
     );
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     let http = reqwest::Client::builder()
         .pool_max_idle_per_host(0)
         .no_proxy()

@@ -112,7 +112,7 @@ fn client(proxy: Option<&str>, redirects: Redirects) -> Result<reqwest::Client> 
             "managed host requires a socks5h proxy for rule updates",
         ));
     }
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::subscription::public_http_builder()?
         .https_only(true)
         .no_proxy()
         .redirect(if matches!(redirects, Redirects::Custom) {

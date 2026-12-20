@@ -104,24 +104,26 @@ pub fn client(ca: Option<&[u8]>, alpn: &[u8]) -> Result<Arc<ClientConfig>> {
     } else {
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     }
-    let mut config =
-        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|_| Error::Tls)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+    let mut config = ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| Error::Tls)?
+    .with_root_certificates(roots)
+    .with_no_client_auth();
     config.enable_early_data = false;
     config.alpn_protocols = vec![alpn.to_vec()];
     Ok(Arc::new(config))
 }
 pub fn server(cert: &[u8], key: &[u8], alpn: &[u8]) -> Result<Arc<ServerConfig>> {
-    let mut config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(|_| Error::Tls)?
-            .with_no_client_auth()
-            .with_single_cert(certificates(cert)?, private_key(key)?)
-            .map_err(|_| Error::Tls)?;
+    let mut config = ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_protocol_versions(&[&rustls::version::TLS13])
+    .map_err(|_| Error::Tls)?
+    .with_no_client_auth()
+    .with_single_cert(certificates(cert)?, private_key(key)?)
+    .map_err(|_| Error::Tls)?;
     config.max_early_data_size = 0;
     config.alpn_protocols = vec![alpn.to_vec()];
     Ok(Arc::new(config))
@@ -139,7 +141,7 @@ pub fn verify_public_certificate(pem: &[u8], name: &str) -> Result<()> {
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let verifier = rustls::client::WebPkiServerVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     )
     .build()
     .map_err(|_| Error::Tls)?;
@@ -240,7 +242,7 @@ fn pinned_verifier(pin: &str) -> Result<Arc<PinnedVerifier>> {
         .map_err(|_| Error::Tls)?;
     Ok(Arc::new(PinnedVerifier {
         fingerprint,
-        provider: Arc::new(rustls::crypto::ring::default_provider()),
+        provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
     }))
 }
 pub fn client_pinned(pin: &str) -> Result<Arc<ClientConfig>> {

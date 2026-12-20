@@ -1,0 +1,6 @@
+r-efi 7.2.0
+Source: https://github.com/r-efi/r-efi
+Crates.io checksum: 985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4
+License expression declared by the upstream package: MIT OR Apache-2.0 OR LGPL-2.1-or-later
+Authors declared by the upstream package: not specified
+This is a platform-specific UEFI dependency in the Cargo metadata inventory.

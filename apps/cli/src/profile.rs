@@ -48,6 +48,7 @@ pub async fn fetch(output: &Path) -> Result<()> {
 }
 #[cfg(test)]
 fn client_builder() -> reqwest::ClientBuilder {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
     reqwest::Client::builder()
         .https_only(true)
         .no_proxy()
@@ -104,15 +105,19 @@ mod tests {
         };
         let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
         let cert = identity.cert.der().to_vec();
-        let tls = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(
-                vec![CertificateDer::from(cert.clone())],
-                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                    identity.signing_key.serialize_der(),
-                )),
-            )
-            .unwrap();
+        let tls = ServerConfig::builder_with_provider(std::sync::Arc::new(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(cert.clone())],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                identity.signing_key.serialize_der(),
+            )),
+        )
+        .unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = source(&format!(
             "https://{}/profile",

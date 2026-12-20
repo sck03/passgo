@@ -83,7 +83,7 @@ async fn request(
     resource: &str,
     body: Option<serde_json::Value>,
 ) -> Result<serde_json::Value> {
-    let client = reqwest::Client::builder()
+    let client = passgo_core::subscription::public_http_builder()?
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(20))
         .build()?;
