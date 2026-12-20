@@ -114,7 +114,7 @@ return view.extend({
                     if(!window.confirm('清理已保存的 Fake-IP 映射？请确保旧连接已结束，设备可能需要重新解析域名。'))return;
                     var result=await pg.profile({type:'clear_fake_ip_cache',revision:initial.profile.revision});
                     pg.notice(result.notice);
-                },'pg-action pg-trash')],'dns'),
+                },'pg-action pg-trash',()=>!runtime.running && !!initial?.profile)],'dns'),
             pg.section('TUN 设置','接管接口和设备范围请在网络设置中配置。',()=>form(g=>['TUN','URLTest'].includes(g)),'tun'),
             pg.section('配置文件',null,function(){readRaw().catch(function(error){status.textContent=error.message;});return [pg.setting('上传配置',upload),status,pg.field('配置内容',raw,'BEGIN CERTIFICATE 是用于验证服务器的公开证书，服务器私钥不应出现在客户端配置中。'),E('div',{'class':'pg-actions'},[
                 pg.button('保存配置',saveRaw,'cbi-button cbi-button-save pg-primary'),pg.button('重新加载',readRaw,'cbi-button cbi-button-reset'),pg.button('导出配置',exportRaw,'cbi-button cbi-button-neutral')
