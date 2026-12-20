@@ -31,6 +31,25 @@ for(const key of ['Manual','Fallback','URLTest','Auto','Selector']) {
 function walk(node,match){if(match(node))return node;for(const c of node.children){const result=walk(c,match);if(result)return result;}}
 (async()=>{
   const view={extend:x=>x};const poll={add:fn=>poll.tick=fn};
+  const logs=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/logs.js','utf8'))(view,poll,pg,E);
+  const logPage=logs.render({text:[
+    'Sun Dec 21 02:01:42 2026 user.notice passgo-supervisor: 核心与隧道已就绪，正在设置设备接管',
+    'Sun Dec 21 02:01:43 2026 daemon.err passgo-core[123]: DNS_UNAVAILABLE',
+    'Sun Dec 21 02:01:44 2026 daemon.crit passgo[456]: <script>alert(1)</script>',
+    'Sun Dec 21 02:01:45 2026 daemon.err tailscaled[789]: LinkChange: major, passgo0',
+    'Sun Dec 21 02:01:46 2026 user.notice luci: login on /services/passgo',
+    'Sun Dec 21 02:01:47 2026 user.info passgo-helper: unrelated service',
+    'malformed passgo[123]: not a syslog entry'
+  ].join('\n')});
+  const logRows=walk(logPage,n=>n.tagName==='TBODY').children;
+  assert.equal(logRows.length,3,'only exact PassGo syslog tags reach the log table');
+  assert.equal(logRows[0].children[1].children[0].attrs['data-level'],'error','critical syslog priorities remain errors');
+  assert.equal(logRows[0].children[2].textContent,'程序');
+  assert.equal(logRows[0].children[3].textContent,'<script>alert(1)</script>','log content remains literal text');
+  assert.equal(logRows[1].children[2].textContent,'核心');
+  assert.equal(logRows[1].children[3].textContent,'DNS 查询失败，请检查解析设置。');
+  assert.equal(logRows[2].children[2].textContent,'管理');
+  assert.equal(logRows[2].children[1].children[0].attrs['data-level'],'info');
   const gateway=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,pg,E);
   const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});
   assert.equal(gatewayPage.attrs.class,'pg-page');

@@ -12,6 +12,51 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GatewayReceipt(unittest.TestCase):
+    def test_logs_exclude_other_services_that_mention_passgo(self):
+        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
+        script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
+        script = script.replace('. /usr/share/libubox/jshn.sh', ':')
+        mocks = r'''
+json_init() { :; }; json_add_boolean() { :; }; json_dump() { :; }
+json_add_string() { printf '%s\n' "$2"; }
+logread() {
+    while [ "$#" -gt 0 ]; do
+        case "$1" in -e) pattern=$2; shift 2;; -l) shift 2;; *) return 1;; esac
+    done
+    while IFS= read -r line; do
+        message=${line#*2026 }; message=${message#* }
+        if printf '%s\n' "$message" | grep -q -- "$pattern"; then printf '%s\n' "$line"; fi
+    done < "$LOG_FIXTURE"
+}
+'''
+        script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='rpc-logs-', dir=base) as directory:
+            fixture = Path(directory) / 'syslog.txt'
+            fixture.write_text('\n'.join([
+                'Sun Dec 21 02:01:42 2026 user.notice passgo-supervisor: ready',
+                'Sun Dec 21 02:01:43 2026 daemon.err passgo[123]: ' + 'a' * 64,
+                'Sun Dec 21 02:01:44 2026 daemon.warn passgo-core[456]: DNS_UNAVAILABLE',
+                'Sun Dec 21 02:01:45 2026 daemon.err tailscaled[789]: passgo0 LinkChange',
+                'Sun Dec 21 02:01:46 2026 user.notice luci: /services/passgo',
+                'Sun Dec 21 02:01:47 2026 user.info avahi-daemon[789]: new interface passgo0',
+                'Sun Dec 21 02:01:48 2026 user.info passgo-helper: unrelated',
+                'Sun Dec 21 02:01:49 2026 user.info luci: passgo: embedded tag',
+            ]) + '\n', encoding='utf-8')
+            local = fixture.as_posix()
+            if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
+            result = subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', 'logs'],
+                input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
+                env=dict(os.environ, LOG_FIXTURE=local))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(result.stdout.splitlines()), 3)
+            self.assertIn('passgo-supervisor: ready', result.stdout)
+            self.assertIn('passgo-core[456]: DNS_UNAVAILABLE', result.stdout)
+            self.assertIn('[已隐藏]', result.stdout)
+            for other in ['tailscaled', 'luci:', 'avahi-daemon', 'passgo-helper', 'a' * 64]:
+                self.assertNotIn(other, result.stdout)
+
     def test_display_reads_do_not_contend_with_mutations(self):
         bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')

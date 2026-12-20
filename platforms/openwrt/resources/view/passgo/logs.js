@@ -9,16 +9,17 @@ var explanations={
     'Startup configuration check failed':'启动检查未通过，请检查节点、认证信息与网络设置。'
 };
 function entry(raw){
-    var parts=raw.match(/^(.*?)\s+(?:\S+\.)?(info|notice|warn|warning|err|error|debug)\s+([^:]+):\s*(.*)$/i);
-    var message=parts?parts[4]:raw,time=parts?parts[1]:'',level=parts?parts[2].toLowerCase():'info';
+    var parts=raw.match(/^(.*?)\s+(?:[\w-]+\.)?(emerg|alert|crit|info|notice|warn|warning|err|error|debug)\s+(passgo(?:-(?:core|supervisor))?)(?:\[\d+\])?:\s*(.*)$/i);
+    if(!parts)return null;
+    var message=parts[4],time=parts[1],level=parts[2].toLowerCase(),tag=parts[3].toLowerCase();
     var parsed=new Date(time);if(time && Number.isFinite(parsed.getTime()))time=parsed.toLocaleString('zh-CN',{hour12:false});
-    level=({err:'error',warn:'warning',notice:'info'})[level] || level;
+    level=({emerg:'error',alert:'error',crit:'error',err:'error',warn:'warning',notice:'info'})[level] || level;
     message=explanations[message] || message;
     var known={DNS_CAPACITY:'DNS 请求较多，已限制新增请求。',DNS_UNAVAILABLE:'DNS 查询失败，请检查解析设置。',
         MISSING_CREDENTIAL:'节点缺少认证信息。',DENIED:'目标访问被规则拒绝。',FLOW_CLOSED:'连接已结束。',
         NETWORK_CHANGED:'网络发生变化，后续连接将重新选择路径。',LISTENER_RESTART_REQUIRED:'监听或缓存范围已改变，请重新启动核心。'};
     if(known[message])message=known[message];
-    return {time:time,level:level,source:parts && !/passgo\[?/.test(parts[3])?'核心':'管理',message:message};
+    return {time:time,level:level,source:tag==='passgo-supervisor' || explanations[parts[4]]?'管理':tag==='passgo-core'?'核心':'程序',message:message};
 }
 return view.extend({
     load:function(){return pg.call('logs').catch(function(){return {text:''};});},
@@ -29,13 +30,13 @@ return view.extend({
         level.setAttribute('aria-label','日志级别');
         function draw(text){
             lastText=text || '';
-            var lines=lastText.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).reverse();
+            var lines=lastText.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).filter(Boolean).reverse();
             lines=lines.filter(item=>!level.value || item.level===level.value);
             output.replaceChildren(lines.length?E('table',{'class':'pg-log-table'},[
                 E('thead',{},E('tr',{},['时间','级别','来源','内容'].map(label=>E('th',{},label)))),
                 E('tbody',{},lines.map(item=>E('tr',{},[E('td',{'class':'pg-log-time'},item.time || '—'),
                     E('td',{},E('span',{'class':'pg-log-level','data-level':item.level},({info:'信息',warning:'警告',error:'错误',debug:'调试'})[item.level] || '信息')),
-                    E('td',{},[item.source]),E('td',{},[item.message])])))
+                    E('td',{'class':'pg-log-source'},[item.source]),E('td',{},[item.message])])))
             ]):E('p',{'class':'pg-empty'},lastText?'暂无此级别的日志。':'暂无运行日志。'));
         }
         level.onchange=()=>draw(lastText);

@@ -68,6 +68,8 @@
 .pg-page .pg-log-table :is(th,td) { padding:.45rem .6rem; text-align:start; vertical-align:top; border-bottom:1px solid var(--pg-line); }
 .pg-page .pg-log-table th { position:sticky; top:0; background:var(--background-color-high,var(--pg-background)); }
 .pg-page .pg-log-time { color:var(--pg-accent); width:14rem; white-space:nowrap; }
+.pg-page .pg-log-source { width:4rem; white-space:nowrap; }
+.pg-page .pg-log-table td:last-child { overflow-wrap:anywhere; white-space:pre-wrap; }
 .pg-page .pg-log-level { padding:.15rem .4rem; border-radius:3px; white-space:nowrap; color:var(--pg-ok); background:#08775b12; }
 .pg-page .pg-log-level[data-level=warning] { color:var(--pg-warn); background:#99550615; }
 .pg-page .pg-log-level[data-level=error] { color:var(--pg-danger); background:#bd274415; }

@@ -158,7 +158,7 @@ recover() {
         stop_child
         echo blocked > "$STATE/phase"
     else
-        clear_network || { logger -t passgo 'Recovery conflict; owned state retained'; return 1; }
+        clear_network || { logger -p user.err -t passgo-supervisor 'Recovery conflict; owned state retained'; return 1; }
         stop_child
         echo stopped > "$STATE/phase"
         rm -f "$STATE/owner"
@@ -247,7 +247,7 @@ finish_run() {
         : > "$STATE/stop"
         recover || return 1
         restore_confirmed
-        logger -t passgo 'Unconfirmed gateway startup failed; previous configuration restored'
+        logger -p user.err -t passgo-supervisor 'Unconfirmed gateway startup failed; previous configuration restored'
         (/etc/init.d/passgo reload >/dev/null 2>&1) 9>&- &
     else
         recover
@@ -303,9 +303,9 @@ if [ "$(cat "$STATE/phase" 2>/dev/null || true)" = blocked ]; then
 else
     tag=passgo-$(tr -d '-' < /proc/sys/kernel/random/uuid)
 fi
-    logger -t passgo '正在检查配置、节点认证与网络设置'
+    logger -t passgo-supervisor '正在检查配置、节点认证与网络设置'
     prepare "$STATE" "$tag"
-    logger -t passgo '配置检查通过，正在启动核心与隧道'
+    logger -t passgo-supervisor '配置检查通过，正在启动核心与隧道'
 tun=$(jsonfilter -i "$STATE/plan.json" -e '@.tun')
 interfaces=$(jsonfilter -i "$STATE/plan.json" -e '@.interfaces[*]')
 for family in 4 6; do
@@ -337,7 +337,7 @@ for i in $(seq 1 60); do
     sleep 1
 done
 [ "$ready" = 1 ] || exit 1
-logger -t passgo '核心与隧道已就绪，正在设置设备接管'
+logger -t passgo-supervisor '核心与隧道已就绪，正在设置设备接管'
 link_indices > "$STATE/links.new" || exit 1
 mv "$STATE/links.new" "$STATE/links"
 capture_batch "$STATE/active.nft" > "$STATE/transition.nft"
@@ -357,7 +357,7 @@ mv "$STATE/capture.sha256.new" "$STATE/capture.sha256"
 start_confirmation
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
-logger -t passgo 'PassGo 已启动，设备接管已启用'
+logger -t passgo-supervisor 'PassGo 已启动，设备接管已启用'
 if [ "$(confirmed_digest || true)" = "$(cat "$STATE/digest")" ]; then : > "$STATE/confirmed"; fi
 # The independent Rust adapter checks health + networking every two seconds.
 # Each sample has a three-second deadline; it never changes routes or generates WAN traffic.
@@ -369,7 +369,7 @@ while kill -0 "$child" 2>/dev/null; do
         stop_child
         wait "$child" 2>/dev/null || true
         restore_confirmed
-        logger -t passgo 'Unconfirmed gateway configuration rolled back'
+        logger -p user.warning -t passgo-supervisor 'Unconfirmed gateway configuration rolled back'
         # Re-read restored UCI in procd; a disabled rollback removes the instance,
         # and an enabled confirmed configuration starts with its previous policy.
         (/etc/init.d/passgo reload >/dev/null 2>&1) 9>&- &

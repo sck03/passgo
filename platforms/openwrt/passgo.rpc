@@ -57,7 +57,7 @@ call)
     dashboard) /usr/libexec/passgo-observe ;;
     preflight) preflight_report ;;
     logs)
-        value=$(logread -l 120 -e passgo 2>/dev/null | head -c 32768 | sed -E 's/[a-fA-F0-9]{64}/[已隐藏]/g')
+        value=$(logread -l 120 -e '^passgo\(-core\|-supervisor\)\{0,1\}\(\[[0-9][0-9]*\]\)\{0,1\}:' 2>/dev/null | head -c 32768 | sed -E 's/[a-fA-F0-9]{64}/[已隐藏]/g')
         json_init; json_add_boolean ok 1; json_add_string text "$value"; json_dump ;;
     diagnostics)
         evidence=$("$CORE" openwrt file-status 2>/dev/null) && json_load "$evidence" || json_init
@@ -184,7 +184,7 @@ call)
         validate) preflight_report ;;
         start|apply)
             report=$(preflight_report); json_load "$report"; json_get_var ready ready
-            if [ "$ready" != 1 ]; then startup_record "$report"; logger -t passgo 'Startup configuration check failed'; printf '%s\n' "$report"; exit 0; fi
+            if [ "$ready" != 1 ]; then startup_record "$report"; logger -p user.err -t passgo-supervisor 'Startup configuration check failed'; printf '%s\n' "$report"; exit 0; fi
             uci set passgo.main.enabled=1; uci commit passgo
             if ! /etc/init.d/passgo restart >/dev/null 2>&1; then
                 json_init; json_add_boolean ok 0; json_add_string code START_FAILED
