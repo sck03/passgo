@@ -580,6 +580,52 @@ impl Specification {
     pub(in crate::openwrt) fn check(&self, snapshot: &NftSnapshot) -> Result<()> {
         let observed = build(snapshot, &self.owner, &self.tun)?;
         if self != &observed {
+            #[cfg(debug_assertions)]
+            {
+                fn differences(
+                    a: &serde_json::Value,
+                    b: &serde_json::Value,
+                    path: &str,
+                    count: &mut usize,
+                ) {
+                    if *count >= 16 || a == b {
+                        return;
+                    }
+                    match (a, b) {
+                        (serde_json::Value::Object(a), serde_json::Value::Object(b)) => {
+                            for key in a
+                                .keys()
+                                .chain(b.keys())
+                                .collect::<std::collections::BTreeSet<_>>()
+                            {
+                                differences(
+                                    a.get(key).unwrap_or(&serde_json::Value::Null),
+                                    b.get(key).unwrap_or(&serde_json::Value::Null),
+                                    &format!("{path}/{key}"),
+                                    count,
+                                );
+                            }
+                        }
+                        (serde_json::Value::Array(a), serde_json::Value::Array(b))
+                            if a.len() == b.len() =>
+                        {
+                            for (index, (a, b)) in a.iter().zip(b).enumerate() {
+                                differences(a, b, &format!("{path}/{index}"), count);
+                            }
+                        }
+                        _ => {
+                            eprintln!("nft specification mismatch at {path}");
+                            *count += 1;
+                        }
+                    }
+                }
+                differences(
+                    &serde_json::to_value(self)?,
+                    &serde_json::to_value(&observed)?,
+                    "",
+                    &mut 0,
+                );
+            }
             return invalid();
         }
         let mut found = false;
