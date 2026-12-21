@@ -225,7 +225,8 @@ mod tests {
             assert_eq!(
                 request_peer(path_text, snapshot_request(), wrong_uid, wrong_pid)
                     .await
-                    .expect_err("wrong peer")
+                    .err()
+                    .expect("wrong peer")
                     .kind(),
                 io::ErrorKind::PermissionDenied
             );
