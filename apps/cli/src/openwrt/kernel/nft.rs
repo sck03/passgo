@@ -109,7 +109,9 @@ fn map(
             Schema::Table => matches!(kind, 3 | 4 | 5 | 7),
             Schema::Chain => matches!(kind, 2 | 6 | 8 | 10),
             Schema::Rule => matches!(kind, 3 | 6 | 8 | 9 | 10 | 11),
-            Schema::Set => matches!(kind, 10 | 14 | 16),
+            // Transaction ID, padding, handle, backend name and element count.
+            // Membership and all unknown/semantic fields remain in the comparison.
+            Schema::Set => matches!(kind, 10 | 14 | 16 | 19 | 20),
             Schema::Object => matches!(kind, 5..=7),
             Schema::Counter => matches!(kind, 1..=3),
             Schema::Element => matches!(kind, 5 | 6 | 8),
@@ -771,6 +773,24 @@ mod tests {
             .expect("element");
             assert!(fields.contains_key(&kind));
         }
+    }
+    #[test]
+    fn set_backend_and_count_do_not_change_policy_or_anonymous_identity() {
+        let fields = map(
+            &[
+                attribute(19, b"hash\0"),
+                attribute(20, &12u32.to_be_bytes()),
+                attribute(99, &[1]),
+            ],
+            Schema::Set,
+            &Names::default(),
+            None,
+            0,
+        )
+        .expect("set");
+        assert!(!fields.contains_key(&19));
+        assert!(!fields.contains_key(&20));
+        assert!(fields.contains_key(&99));
     }
     #[test]
     fn incomplete_or_oversized_compiler_records_are_rejected() {
