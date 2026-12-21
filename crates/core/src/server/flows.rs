@@ -400,8 +400,7 @@ async fn udp(
                     let size = match size {
                         Ok(size) => size,
                         // Winsock discards an oversized datagram and reports WSAEMSGSIZE.
-                        #[cfg(windows)]
-                        Err(error) if error.raw_os_error() == Some(10040) => continue,
+                        Err(error) if crate::datagram::message_too_large(&error) => continue,
                         Err(error) => return Err(error.into()),
                     };
                     if size > active.n.max_packet {

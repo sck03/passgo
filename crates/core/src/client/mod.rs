@@ -46,6 +46,7 @@ type Pool = HashMap<String, (Weak<ClientConnection>, Capabilities, Instant, Inst
 const FLOW_SLOTS: usize = 32;
 const PROBE_SLOTS: usize = 4;
 const CONTROL_SLOTS: usize = 16;
+const INGRESS_SLOTS: usize = 64;
 /// Frontends may read credentials from an OS vault; the core never exposes them in snapshots.
 pub type TokenProvider = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// One immutable configuration and cancellation domain per admitted flow.
@@ -56,6 +57,7 @@ pub(crate) struct ClientState {
     /// Changes only when path/observation semantics change; CAS uses generation.
     pub(crate) path_generation: u64,
     pub(crate) running: bool,
+    pub(crate) process_identity: bool,
     pub(crate) cancel: CancellationToken,
     pub(crate) network_generation: u64,
     pub(crate) network_cancel: CancellationToken,
@@ -87,6 +89,7 @@ pub struct Client {
     capabilities: RwLock<BTreeMap<(String, String), capabilities::Observation>>,
     pub(crate) dns_cache: std::sync::Mutex<crate::dns::cache::Cache>,
     slots: Arc<Semaphore>,
+    ingress_slots: Arc<Semaphore>,
     probe_slots: Semaphore,
     tls_configs: Mutex<HashMap<String, (Instant, passgo_transport::ClientTls)>>,
     pub fake_ip: Arc<crate::dns::FakeIp>,
@@ -219,6 +222,7 @@ impl Client {
         let (sequence, _) = watch::channel(1);
         let budget = Budget::new(config.upload_bytes_per_second);
         budget.set_adaptive(config.adaptive_upload);
+        let process_identity = config_needs_process(&config);
         Ok(Arc::new(Self {
             credentials,
             budget,
@@ -227,6 +231,7 @@ impl Client {
                 generation: 1,
                 path_generation: 1,
                 running: true,
+                process_identity,
                 cancel: CancellationToken::new(),
                 network_generation: 1,
                 network_cancel: CancellationToken::new(),
@@ -254,6 +259,7 @@ impl Client {
             capabilities: RwLock::new(BTreeMap::new()),
             dns_cache: std::sync::Mutex::new(crate::dns::cache::Cache::default()),
             slots: Arc::new(Semaphore::new(FLOW_SLOTS)),
+            ingress_slots: Arc::new(Semaphore::new(INGRESS_SLOTS)),
             probe_slots: Semaphore::new(PROBE_SLOTS),
             tls_configs: Mutex::new(HashMap::new()),
             fake_ip,
@@ -270,14 +276,7 @@ impl Client {
             .clone()
     }
     pub fn needs_process_identity(&self) -> bool {
-        self.state
-            .read()
-            .expect("state lock")
-            .config
-            .rules
-            .iter()
-            .filter_map(|rule| rule.condition.as_ref())
-            .any(|condition| condition.needs_process())
+        self.state.read().expect("state lock").process_identity
     }
     pub fn configuration_changed(&self) -> Result<bool> {
         self.store
@@ -286,6 +285,10 @@ impl Client {
     }
     pub fn cancellation(&self) -> CancellationToken {
         self.state.read().expect("state lock").cancel.clone()
+    }
+    /// All local listeners and TUN TCP share one admission budget.
+    pub fn try_admit_ingress(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.ingress_slots.clone().try_acquire_owned().ok()
     }
     pub(crate) fn state(&self) -> ClientState {
         self.state.read().expect("state lock").clone()
@@ -537,4 +540,11 @@ fn validate_secrets(config: &ClientConfig, credentials: &TokenProvider) -> Resul
         }
     }
     Ok(())
+}
+fn config_needs_process(config: &ClientConfig) -> bool {
+    config
+        .rules
+        .iter()
+        .filter_map(|rule| rule.condition.as_ref())
+        .any(|condition| condition.needs_process())
 }

@@ -16,6 +16,10 @@ class Element {
 }
 const E=(tag,attrs,children)=>new Element(tag,attrs,children);
 const calls=[];
+function schema(profile) {
+  profile.fields=profile.fields.map(field=>({...field,section:field.key.split('.')[0],sensitive:field.input==='password',removable:field.boolean===true && field.key.endsWith('.enabled')}));
+  return profile;
+}
 let current={instance:'a'.repeat(32),generation:1,node_strategy:'Fallback',protocol_strategy:'URLTest',nodes:['one'],protocol_order:['Quota'],flows:[],events:[]};
 let failStatus=false;
 const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
@@ -315,6 +319,9 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   global.window.confirm=()=>true;await save.attrs.click({currentTarget:save});
   assert.deepEqual(edits.map(e=>e.type),['preview','preview','save']);
   assert.equal(Object.keys(edits[2].values).length,1);assert.equal(edits[2].revision,'original');assert.equal(edits[2].values['dns.cache_capacity'],'42');
+  const ownForm=loadEditor(view,{...pg,profile:async action=>action.type==='preview'?{explanation:{valid:true,impact:'preview',changes:[]}}:{profile:{...profile,revision:'saved'}}},E).render({profile:schema({...profile})});
+  walk(ownForm,cache).value='42';await click(ownForm,'保存配置');
+  assert.equal(ownForm.pgRevision(),'saved','cache clearing uses the editor-confirmed revision after its own save');
   let completeSave;
   const lateEditor=loadEditor(view,{...editorPg,profile:async(a)=>{
     if(a.type==='save')return new Promise(resolve=>{completeSave=()=>resolve({profile});});
@@ -362,10 +369,21 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     {key:'nodes.0.port',label:'端口',group:'节点 1',value:'443',boolean:false},
     {key:'nodes.1.name',label:'节点名称',group:'节点 2',value:'',boolean:false}
   ]};
-  const nodeForm=loadEditor(view,pg,E).render({profile:nodeProfile},g=>g.startsWith('节点 '),{nodes:true});
+  const nodeForm=loadEditor(view,pg,E).render({profile:schema(nodeProfile)},s=>s==='nodes',{nodes:true});
   assert.equal(walk(nodeForm,n=>n.textContent==='节点 2'),undefined,'unused node slots are not visible');
   assert.ok(walk(nodeForm,n=>n.textContent==='primary'),'the actual node appears in the table');
   await click(nodeForm,'编辑');
   assert.ok(walk(nodeForm,n=>n.tagName==='INPUT' && n.value==='primary'),'edit opens one real node');
+  const groupProfile=schema({revision:'groups',fields:[{key:'proxy_groups.0.name',label:'组名',group:'Translated group',value:'primary-group',boolean:false,input:'text'}],nodes:[]});
+  const groupForm=loadEditor(view,pg,E).render({profile:groupProfile},s=>s==='proxy_groups');
+  assert.ok(walk(groupForm,n=>n.tagName==='INPUT' && n.value==='primary-group'),'group fields stay reachable independently of localized labels');
+  for(const section of ['subscription','profile_source']) {
+    const removalProfile=schema({revision:'removal',fields:[{key:section+'.enabled',label:'启用',group:'Translated section',value:'true',boolean:true,input:'boolean'}],nodes:[]});
+    let saved;
+    const removalForm=loadEditor(view,{...pg,profile:async action=>{if(action.type==='preview')return {explanation:{valid:true,impact:'preview',changes:[]}};saved=action;return {profile:removalProfile};}},E).render({profile:removalProfile},s=>s===section);
+    walk(removalForm,n=>n.tagName==='INPUT').checked=false;
+    await click(removalForm,'保存配置');
+    assert.deepEqual(saved.confirm_remove,[section]);
+  }
   console.log('LuCI mappings, observed revisions, stable rows, restart identities and syntax passed');
 })().catch(error=>{console.error(error);process.exitCode=1;});

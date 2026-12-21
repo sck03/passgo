@@ -41,7 +41,6 @@ struct Args {
 #[derive(Clone, Copy, ValueEnum)]
 enum Role {
     #[cfg(feature = "client")]
-    #[cfg(feature = "client")]
     Client,
     Server,
 }

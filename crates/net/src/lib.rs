@@ -1,4 +1,14 @@
 //! Bounded IP-packet ingress; route, DNS and protocol decisions remain in passgo-core.
+//!
+//! Thread-affine state cannot be wrapped into a transferable stack runner:
+//! ```compile_fail
+//! let local = std::rc::Rc::new(std::cell::Cell::new(0));
+//! let _ = netstack_smoltcp::Runner::new(async move {
+//!     std::future::ready(()).await;
+//!     local.set(1);
+//!     Ok::<(), std::io::Error>(())
+//! });
+//! ```
 mod control;
 mod fragments;
 mod packet;
@@ -14,7 +24,7 @@ use passgo_protocol::Target;
 use std::{io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{Semaphore, mpsc},
+    sync::mpsc,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -113,14 +123,13 @@ impl PacketRunner {
         let c = client.clone();
         let mut listener = tcp.ok_or(io::ErrorKind::Unsupported)?;
         tasks.spawn(async move {
-            let slots = Arc::new(Semaphore::new(64));
             let mut flows = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     Some(_) = flows.join_next(), if !flows.is_empty() => {},
                     connection = listener.next() => {
                         let Some((stream, source, target)) = connection else { return Ok(()) };
-                        let Ok(permit) = slots.clone().try_acquire_owned() else { continue };
+                        let Some(permit) = c.try_admit_ingress() else { continue };
                         let client = c.clone();
                         flows.spawn(async move {
                             let _permit = permit;

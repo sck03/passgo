@@ -177,7 +177,8 @@ fn field(node: &Value, (key, label, input): Spec) -> Field {
             "requirements.udp_mode" => "native 必须使用已协商的 HTTP/3 数据报；当前实现单包至多 1000 B，路径实际值可能更小，请核对连接页的有效载荷。不能承载 1200 B QUIC Initial；H2 仅为可靠载包。",
             _ => "空值移除可选条件；同字段 OR，不同字段 AND；未知值取反仍未知",
         }.into(),
-    }
+        ..Field::default()
+    }.with_metadata()
 }
 fn set_field(node: &mut Value, spec: Spec, text: &str) -> Result<(), &'static str> {
     if text.len() > 8192 {

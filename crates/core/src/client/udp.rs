@@ -15,6 +15,7 @@ use std::{
 };
 use tokio::sync::mpsc;
 mod close;
+mod direct;
 mod idle;
 use idle::Idle;
 
@@ -146,75 +147,6 @@ impl UdpTunnel {
             task: Some(task),
             max_packet,
             current_limit: limit,
-        }
-    }
-    pub(super) fn direct(
-        socket: tokio::net::UdpSocket,
-        guard: FlowGuard,
-        class: passgo_protocol::quota::Class,
-    ) -> Self {
-        let id = guard.id;
-        let (tx, mut queue) = mpsc::channel::<Queued>(8);
-        let (incoming, rx) = mpsc::channel(8);
-        let out_bytes = Arc::new(tokio::sync::Semaphore::new(65536));
-        let close_queue = CloseQueue(out_bytes.clone());
-        let counters = guard.counters.clone();
-        let total = guard.client.traffic.clone();
-        let cancel = guard.cancel.clone();
-        let task = tokio::spawn(async move {
-            let _close_queue = close_queue;
-            let mut guard = guard;
-            let mut buffer = vec![0; 65536];
-            let mut idle = Idle::new();
-            let result: Result<()> = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => Err(Error::Cancelled),
-                result = async {
-                    loop {
-                        let progress = tokio::time::timeout_at(idle.deadline(), async {
-                          tokio::select! {
-                            packet = queue.recv() => {
-                                let Some(packet) = packet else { return Ok(false) };
-                                let Some(data) = packet.data else { return Ok(false) };
-                                guard.client.budget.acquire_for(data.len(), crate::budget::local_owner(), class.into()).await;
-                                if socket.send(&data).await? != data.len() {
-                                    return Err(Reject::TooLarge.into());
-                                }
-                            }
-                            received = socket.recv(&mut buffer) => {
-                                let n = received?;
-                                if incoming.capacity() > 1 {
-                                    let _ = incoming.try_send(Ok(Bytes::copy_from_slice(&buffer[..n])));
-                                } else {
-                                    guard.counters.udp_dropped.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                          }
-                          Ok(true)
-                        }).await;
-                        match progress {
-                            Ok(Ok(true)) => idle.touch(),
-                            Ok(Err(error)) => return Err(error),
-                            Ok(Ok(false)) | Err(_) => return Ok(()),
-                        }
-                    }
-                } => result,
-            };
-            guard.finish(&result);
-            if let Err(e) = result {
-                let _ = incoming.try_send(Err(e));
-            }
-        });
-        Self {
-            id,
-            counters,
-            total,
-            out_bytes,
-            tx,
-            rx,
-            task: Some(task),
-            max_packet: crate::session::STREAM_PACKET,
-            current_limit: Arc::new(AtomicUsize::new(crate::session::STREAM_PACKET)),
         }
     }
 }

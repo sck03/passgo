@@ -25,6 +25,7 @@ const PAGE: usize = 3006;
 const HISTORY: usize = 3007;
 const BACKUP: usize = 3008;
 const VERIFY: usize = 3009;
+const CLEAR_CACHE: usize = 3010;
 pub(super) const HISTORY_DONE: u32 = WM_APP + 37;
 
 struct Editor {
@@ -214,7 +215,7 @@ impl Editor {
                     .any(|f| self.groups.get(self.group) == Some(&f.group) && f.input == "lines")
             });
             let row_height = if multiline { 92 } else { 46 };
-            let capacity = ((height - 202) / row_height).max(1) as usize;
+            let capacity = ((height - 238) / row_height).max(1) as usize;
             let count = self.view.as_ref().map_or(0, |v| {
                 v.fields
                     .iter()
@@ -259,6 +260,11 @@ impl Editor {
                 }
             }
             place(PREV, 20, height - 82, 90, 28);
+            place(CLEAR_CACHE, 20, height - 118, 190, 28);
+            EnableWindow(
+                GetDlgItem(h, CLEAR_CACHE as i32),
+                i32::from(!self.pending && self.view.is_some()),
+            );
             place(PAGE, 120, height - 78, width - 240, 22);
             place(NEXT, width - 110, height - 82, 90, 28);
             SetWindowTextW(
@@ -303,7 +309,7 @@ impl Editor {
             let mut rect: RECT = std::mem::zeroed();
             GetClientRect(h, &mut rect);
             let height = rect.bottom * 96 / GetDpiForWindow(h) as i32;
-            let capacity = ((height - 202) / if multiline { 92 } else { 46 }).max(1) as usize;
+            let capacity = ((height - 238) / if multiline { 92 } else { 46 }).max(1) as usize;
             self.page = position / capacity;
             SendMessageW(GetDlgItem(h, GROUP as i32), CB_SETCURSEL, self.group, 0);
             self.layout(h);
@@ -433,6 +439,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                 app.add(h, HISTORY, "BUTTON", "历史恢复…", WS_TABSTOP);
                 app.add(h, BACKUP, "BUTTON", "导出备份…", WS_TABSTOP);
                 app.add(h, VERIFY, "BUTTON", "只读核对", WS_TABSTOP);
+                app.add(h, CLEAR_CACHE, "BUTTON", "清理 Fake-IP 缓存…", WS_TABSTOP);
                 EnableWindow(GetDlgItem(h, SAVE as i32), 0);
                 SetTimer(h, 1, 100, None);
                 app.request(Action::Inspect {});
@@ -445,7 +452,15 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
             }
             WM_COMMAND => {
                 let id = w & 0xffff;
-                if id == VERIFY && !app.pending {
+                if id == CLEAR_CACHE && !app.pending {
+                    if let Some(view) = &app.view {
+                        let revision = view.revision.clone();
+                        if MessageBoxW(h, wide("请先停止核心并结束旧连接。清理已保存的 Fake-IP 映射？当前表单草稿保留。").as_ptr(), wide("清理 Fake-IP 缓存").as_ptr(), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES {
+                            app.request(Action::ClearFakeIpCache { revision });
+                            SetTimer(h, 1, 100, None);
+                        }
+                    }
+                } else if id == VERIFY && !app.pending {
                     if let Some(view) = &app.view {
                         let revision = view.revision.clone();
                         app.request(Action::Verify { revision });
@@ -525,17 +540,8 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                         })
                         .collect();
                     let revision = view.revision.clone();
-                    let confirm_remove: Vec<String> = ["dns", "tun", "url_test"]
-                        .into_iter()
-                        .filter(|section| {
-                            let key = format!("{section}.enabled");
-                            view.fields
-                                .iter()
-                                .any(|f| f.key == key && f.value == "true")
-                                && values.get(&key).is_some_and(|v| v == "false")
-                        })
-                        .map(String::from)
-                        .collect();
+                    let confirm_remove =
+                        passgo_control::profile::removal_sections(&view.fields, &values);
                     if !confirm_remove.is_empty()
                         && MessageBoxW(
                             h,
@@ -581,6 +587,15 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                         EnableWindow(*control, 1);
                     }
                     match result {
+                        Ok(Response {
+                            explanation: Some(value),
+                            notice,
+                            error: None,
+                            version: 1,
+                            ..
+                        }) if value.get("cleared").is_some() => {
+                            SetWindowTextW(GetDlgItem(h, STATUS as i32), wide(&notice).as_ptr());
+                        }
                         Ok(Response {
                             explanation: Some(value),
                             error: None,

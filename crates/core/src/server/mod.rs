@@ -1,5 +1,6 @@
 pub(crate) const DEVICE_FLOWS: usize = 8;
 mod flows;
+mod lifecycle;
 mod opening;
 mod rules;
 use crate::{
@@ -62,14 +63,16 @@ pub struct RunningServer {
     pub server: Arc<Server>,
     pub addresses: Vec<SocketAddr>,
     cancel: CancellationToken,
-    tasks: Vec<tokio::task::JoinHandle<()>>,
+    tasks: tokio::task::JoinSet<Result<()>>,
 }
 impl RunningServer {
+    /// A critical task exiting invalidates the running service.
+    pub async fn failure(&mut self) -> Result<()> {
+        lifecycle::failure(&mut self.tasks).await
+    }
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
-        for task in self.tasks.drain(..) {
-            let _ = task.await;
-        }
+        while self.tasks.join_next().await.is_some() {}
     }
 }
 impl Drop for RunningServer {
@@ -99,8 +102,8 @@ impl Server {
         for d in &config.devices {
             devices.insert(d.id.clone(), device(d)?);
         }
-        let cert = tokio::fs::read(&config.certificate).await?;
-        let key = tokio::fs::read(&config.private_key).await?;
+        let cert = lifecycle::read_tls(&config.certificate, 64 * 1024).await?;
+        let key = lifecycle::read_tls(&config.private_key, 16 * 1024).await?;
         let h2tls = passgo_transport::tls::server(&cert, &key, b"h2")?;
         let h3tls = passgo_transport::tls::server(&cert, &key, b"h3")?;
         let mut listeners = Vec::new();
@@ -145,25 +148,33 @@ impl Server {
             path: config.path,
         };
         let cancel = CancellationToken::new();
-        let mut tasks = vec![tokio::spawn(
-            server.clone().run_rule_updates(cancel.clone()),
-        )];
+        let mut tasks = tokio::task::JoinSet::new();
+        let updater = server.clone();
+        let update_cancel = cancel.clone();
+        tasks.spawn(async move {
+            updater.run_rule_updates(update_cancel).await;
+            Ok(())
+        });
         for (tcp, quic) in listeners {
             let g = gateway.clone();
             let tls = h2tls.clone();
             let c = cancel.clone();
-            tasks.push(tokio::spawn(async move {
-                let _ = passgo_transport::serve_h2(tcp, tls, g, c).await;
-            }));
+            tasks.spawn(async move {
+                passgo_transport::serve_h2(tcp, tls, g, c)
+                    .await
+                    .map_err(Error::from)
+            });
             let g = gateway.clone();
             let c = cancel.clone();
-            tasks.push(tokio::spawn(async move {
-                let _ = passgo_transport::serve_h3(quic, g, c).await;
-            }));
+            tasks.spawn(async move {
+                passgo_transport::serve_h3(quic, g, c)
+                    .await
+                    .map_err(Error::from)
+            });
         }
         let s = server.clone();
         let c = cancel.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.spawn(async move {
             let handshakes = Arc::new(Semaphore::new(64));
             let mut requests = tokio::task::JoinSet::new();
             loop {
@@ -188,7 +199,8 @@ impl Server {
             }
             requests.abort_all();
             while requests.join_next().await.is_some() {}
-        }));
+            Ok(())
+        });
         Ok(RunningServer {
             server,
             addresses,

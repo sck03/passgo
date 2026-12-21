@@ -43,16 +43,20 @@ pub(super) fn fields(config: &ClientConfig, out: &mut Vec<Field>) {
                 "boolean",
             ),
         ] {
-            out.push(Field {
-                key: format!("proxy_groups.{index}.{key}"),
-                label: label.into(),
-                group: format!("节点组 {}", index + 1),
-                value,
-                boolean: input == "boolean",
-                input: input.into(),
-                hint: "仅引用现有节点；禁止嵌套。URLTest 共用测试地址；保存不代表核心已应用。"
-                    .into(),
-            });
+            out.push(
+                Field {
+                    key: format!("proxy_groups.{index}.{key}"),
+                    label: label.into(),
+                    group: format!("节点组 {}", index + 1),
+                    value,
+                    boolean: input == "boolean",
+                    input: input.into(),
+                    hint: "仅引用现有节点；禁止嵌套。URLTest 共用测试地址；保存不代表核心已应用。"
+                        .into(),
+                    ..Field::default()
+                }
+                .with_metadata(),
+            );
         }
     }
 }

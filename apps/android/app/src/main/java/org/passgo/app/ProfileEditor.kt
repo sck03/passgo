@@ -45,19 +45,11 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     var reloading by remember { mutableStateOf(false) }
     var category by remember { mutableStateOf("DNS") }
     var selectedNode by remember { mutableStateOf(0) }
-    val categories=listOf("网络","DNS","节点","TUN","订阅","数据集")
-    fun shown(group:String):Boolean=when(category) {
-        "网络" -> group=="入站监听"
-        "DNS" -> group=="DNS" || group=="DNS 例外"
-        "节点" -> group=="节点 " + (selectedNode+1)
-        "TUN" -> group=="TUN" || group=="URLTest"
-        "订阅" -> group=="节点订阅" || group=="在线配置来源"
-        else -> group=="规则数据集"
-    }
-    fun overlay(): Map<String, String> {
-        val fields = profile?.getJSONArray("fields") ?: return emptyMap()
-        return values.filter { (key, value) -> (0 until fields.length()).any { val f=fields.getJSONObject(it); f.getString("key")==key && f.getString("value")!=value } }
-    }
+    var clearingCache by remember { mutableStateOf(false) }
+    val categories=ProfileFields.categories
+    fun shown(field:JSONObject) = ProfileFields.category(field.getString("section")) == category &&
+        (category != "节点" || field.getString("key").split('.')[1] == selectedNode.toString())
+    fun overlay() = ProfileFields.overlay(profile, values)
     LaunchedEffect(Unit) {
         snapshotFlow { Triple(profile?.optString("revision"), values.toMap(), busy) }.collect {
             delay(600)
@@ -106,10 +98,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     fun save(confirmed: List<String> = emptyList()) {
         if (busy || !enabled) return
         val action = JSONObject().put("type", "save").put("revision", profile!!.getString("revision"))
-            .put("values", JSONObject(values.filter { (key, value) ->
-                val fields = profile!!.getJSONArray("fields")
-                (0 until fields.length()).any { val field = fields.getJSONObject(it); field.getString("key") == key && field.getString("value") != value }
-            })).put("confirm_remove", org.json.JSONArray(confirmed))
+            .put("values", JSONObject(ProfileFields.overlay(profile,values,true))).put("confirm_remove", org.json.JSONArray(confirmed))
         busy = true
         scope.launch {
             try {
@@ -155,9 +144,10 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                 Row { TextButton(onClick={verify()},enabled=!busy){Text("只读核对")}
                     TextButton(onClick={busy=true;scope.launch { try { ProfileApi.request(store,JSONObject().put("type","clear_draft"));pendingDraft=null;draftStatus="磁盘草稿已丢弃" } catch(e:Exception){status=e.message ?: "草稿清理失败"} finally{busy=false} }},enabled=!busy){Text("丢弃磁盘草稿")} }
                 if (!enabled) Text("请先断开。活动配置受核心文件锁保护。")
+                if(category=="DNS") TextButton(onClick={clearingCache=true},enabled=enabled && !busy && profile!=null){Text("清理 Fake-IP 缓存")}
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     val fields = profile?.getJSONArray("fields")
-                    items((0 until (fields?.length() ?: 0)).filter { shown(fields!!.getJSONObject(it).getString("group")) }) { index ->
+                    items((0 until (fields?.length() ?: 0)).filter { shown(fields!!.getJSONObject(it)) }) { index ->
                         val f = fields!!.getJSONObject(index)
                         val key = f.getString("key"); val label = f.getString("label")
                         if (index == 0 || f.getString("group") != fields.getJSONObject(index - 1).getString("group"))
@@ -190,11 +180,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                 }
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
-                        val original = profile!!.getJSONArray("fields")
-                        val sections = listOf("dns", "tun", "url_test").filter { section ->
-                            val key = "$section.enabled"
-                            values[key] == "false" && (0 until original.length()).any { val f=original.getJSONObject(it); f.getString("key")==key && f.getString("value")=="true" }
-                        }
+                        val sections = ProfileFields.removals(profile,values)
                         if(sections.isEmpty()) save() else removeSections=sections
                     }, enabled = enabled && !busy && profile != null) { Text("保存") }
                     TextButton(onClick = { reloading=true }, enabled = enabled && !busy) { Text("重新读取") }
@@ -203,6 +189,9 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
             }
         }
     }
+    if(clearingCache) AlertDialog(onDismissRequest={clearingCache=false},title={Text("清理 Fake-IP 缓存")},text={Text("请先停止核心并结束旧连接。清理后设备需要重新解析域名；当前表单草稿保留。")},confirmButton={TextButton(onClick={
+        clearingCache=false;busy=true;scope.launch { try { val result=ProfileApi.request(store,JSONObject().put("type","clear_fake_ip_cache").put("revision",profile!!.getString("revision")));status=result.getString("notice") } catch(e:Exception){status=e.message ?: "缓存清理未确认"} finally{busy=false} }
+    },enabled=enabled && !busy && profile!=null){Text("确认清理")}},dismissButton={TextButton(onClick={clearingCache=false}){Text("取消")}})
     if(removeSections.isNotEmpty()) AlertDialog(onDismissRequest={removeSections=emptyList()},title={Text("确认移除配置段")},text={Text("关闭 ${removeSections.joinToString()} 会删除对应整段配置及其规则。此操作在保存成功后生效。")},confirmButton={TextButton(onClick={val sections=removeSections;removeSections=emptyList();save(sections)},enabled=enabled && !busy){Text("确认删除并保存")}},dismissButton={TextButton(onClick={removeSections=emptyList()}){Text("取消")}})
     preview?.let { p ->
         val changes = p.getJSONArray("changes")

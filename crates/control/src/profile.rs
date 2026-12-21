@@ -146,7 +146,7 @@ pub struct RuleDraft {
     pub document: serde_json::Value,
     pub selection: Vec<String>,
 }
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Field {
     pub key: String,
     pub label: String,
@@ -157,6 +157,33 @@ pub struct Field {
     pub input: String,
     #[serde(default)]
     pub hint: String,
+    /// Stable configuration section; display labels never determine navigation.
+    pub section: String,
+    /// Sensitive input must never enter persistent draft storage.
+    pub sensitive: bool,
+    /// Disabling this field removes its section and requires confirmation.
+    pub removable: bool,
+}
+impl Field {
+    pub fn with_metadata(mut self) -> Self {
+        self.section = self.key.split('.').next().unwrap_or_default().into();
+        self.sensitive = self.input == "password";
+        self.removable = self.boolean && self.key.ends_with(".enabled");
+        self
+    }
+}
+pub fn removal_sections(fields: &[Field], changes: &BTreeMap<String, String>) -> Vec<String> {
+    fields
+        .iter()
+        .filter(|field| {
+            field.removable
+                && field.value == "true"
+                && changes
+                    .get(&field.key)
+                    .is_some_and(|value| value == "false")
+        })
+        .map(|field| field.section.clone())
+        .collect()
 }
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Node {

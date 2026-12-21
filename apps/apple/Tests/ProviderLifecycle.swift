@@ -4,6 +4,9 @@ import Foundation
         precondition(semaphore.wait(timeout: .now() + 3) == .success, "callback timed out")
     }
     static func main() {
+        precondition(ProfileSections.category("proxy_groups") == "节点组")
+        precondition(ProfileSections.category("profile_source") == "订阅")
+        precondition(ProfileSections.category("future_section") == "其他")
         for delayedError in [false, true] {
             let provider = PacketTunnelProvider()
             let oldCompletion = DispatchSemaphore(value: 0)

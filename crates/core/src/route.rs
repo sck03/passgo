@@ -117,31 +117,34 @@ impl Rule {
         Ok(())
     }
     pub fn matches(&self, t: &Target) -> bool {
-        self.matches_legacy(t)
+        let context = Context::new(t, None, false);
+        self.matches_context(&context)
+    }
+    fn matches_context(&self, context: &Context<'_>) -> bool {
+        self.matches_filters(context)
             && self.condition.as_ref().is_none_or(|condition| {
-                condition.matches(&Context::new(t, None, false), &|_, _| Match::Unknown)
-                    == Match::Yes
+                condition.matches(context, &|_, _| Match::Unknown) == Match::Yes
             })
             && self.rule_set.is_none()
     }
-    pub(crate) fn matches_legacy(&self, t: &Target) -> bool {
-        (self.ports.is_empty() || self.ports.contains(&t.port))
+    pub(crate) fn matches_filters(&self, context: &Context<'_>) -> bool {
+        let t = context.target;
+        (self.ports.is_empty() || context.port.is_some_and(|port| self.ports.contains(&port)))
             && (self.domains.is_empty()
                 || self.domains.iter().any(|d| {
-                    let d = d
-                        .trim_start_matches('.')
-                        .trim_end_matches('.')
-                        .to_ascii_lowercase();
-                    t.host == d || t.host.strip_suffix(&d).is_some_and(|s| s.ends_with('.'))
+                    let d = d.trim_start_matches('.').trim_end_matches('.');
+                    t.host.len().checked_sub(d.len()).is_some_and(|start| {
+                        t.host.as_bytes()[start..].eq_ignore_ascii_case(d.as_bytes())
+                            && (start == 0 || t.host.as_bytes()[start - 1] == b'.')
+                    })
                 }))
             && (self.cidrs.is_empty()
-                || t.socket().is_some_and(|a| {
-                    self.cidrs
-                        .iter()
-                        .any(|n| n.contains(&a.ip().to_canonical()))
-                }))
+                || context
+                    .ip
+                    .is_some_and(|ip| self.cidrs.iter().any(|n| n.contains(&ip.to_canonical()))))
     }
 }
 pub fn decide<'a>(rules: &'a [Rule], target: &Target) -> Option<&'a Rule> {
-    rules.iter().find(|r| r.matches(target))
+    let context = Context::new(target, None, false);
+    rules.iter().find(|rule| rule.matches_context(&context))
 }

@@ -290,8 +290,7 @@ impl Routing {
         None
     }
     pub(crate) fn rule_matches(&self, r: &Rule, c: &Context<'_>) -> bool {
-        (r.ports.is_empty() || c.port.is_some())
-            && r.matches_legacy(c.target)
+        r.matches_filters(c)
             && r.condition
                 .as_ref()
                 .is_none_or(|condition| self.match_condition(condition, c) == Match::Yes)

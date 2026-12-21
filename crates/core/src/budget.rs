@@ -79,7 +79,17 @@ impl Schedule {
         }
     }
     fn charge(&mut self, bulk_allowed: bool) -> (usize, bool) {
-        self.prune();
+        // Canceled middle entries are removed on insertion or when reaching the
+        // head. Do not scan every waiting job for each 1024-byte quantum.
+        for device in &mut self.0 {
+            for queue in &mut device.queues {
+                while queue.front().is_some_and(|job| job.done.is_closed()) {
+                    queue.pop_front();
+                }
+            }
+        }
+        self.0
+            .retain(|device| device.queues.iter().any(|queue| !queue.is_empty()));
         if !bulk_allowed {
             let Some(index) = self
                 .0

@@ -79,7 +79,16 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
                 response.explanation = Some(serde_json::json!({"state":"expired"}));
                 return Ok(response);
             }
-            let (_, revision) = load(path)?;
+            let (config, revision) = load(path)?;
+            let fields = view(&config, revision.clone())?.fields;
+            if draft.values.keys().any(|key| {
+                fields
+                    .iter()
+                    .find(|field| &field.key == key)
+                    .is_none_or(|field| field.sensitive)
+            }) {
+                return Err(Error::Config("DRAFT_SENSITIVE_FIELDS_DISCARD_REQUIRED"));
+            }
             response.explanation = Some(
                 serde_json::json!({"state":"available", "revision":draft.revision,"stale":draft.revision != revision,"saved_at":draft.saved_at,"values":draft.values,"rule":draft.rule}),
             );
@@ -107,9 +116,9 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
                 view(&config, current)?.fields
             };
             if values.len() > 1024
-                || values
-                    .iter()
-                    .any(|(k, v)| v.len() > 8192 || !schema_fields.iter().any(|f| &f.key == k))
+                || values.iter().any(|(k, v)| {
+                    v.len() > 8192 || !schema_fields.iter().any(|f| &f.key == k && !f.sensitive)
+                })
             {
                 return Err(Error::Config("DRAFT_FIELDS_INVALID"));
             }

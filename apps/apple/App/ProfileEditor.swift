@@ -15,6 +15,9 @@ private struct ProfileField: Decodable, Identifiable {
     let boolean: Bool
     let input: String?
     let hint: String?
+    let section: String
+    let sensitive: Bool
+    let removable: Bool
 }
 private struct ProfileNode: Decodable, Identifiable {
     var id: String { name }
@@ -95,11 +98,9 @@ struct ProfileEditor: View {
     @State private var previewing = false
     @State private var previewText = ""
     @State private var staged: [String: Any]?
+    @State private var clearingCache = false
     private var sectionsToRemove: [String] {
-        ["dns", "tun", "url_test"].filter { section in
-            let key = section + ".enabled"
-            return values[key] == "false" && profile?.fields.contains(where: { $0.key == key && $0.value == "true" }) == true
-        }
+        (profile?.fields ?? []).filter { $0.removable && $0.value == "true" && values[$0.key] == "false" }.map { $0.section }
     }
     private func save() {
         guard !busy, !active else { return }
@@ -118,14 +119,9 @@ struct ProfileEditor: View {
     private var groups: [String] {
         let all = (profile?.fields ?? []).reduce(into: [String]()) { result, field in if !result.contains(field.group) { result.append(field.group) } }
         return all.filter { group in
-            switch category {
-            case "网络": return group == "入站监听"
-            case "DNS": return group == "DNS" || group == "DNS 例外"
-            case "节点": return group == "节点 \(selectedNode + 1)"
-            case "TUN": return group == "TUN" || group == "URLTest"
-            case "订阅": return group == "节点订阅" || group == "在线配置来源"
-            default: return group == "规则数据集"
-            }
+            guard let field = profile?.fields.first(where: { $0.group == group }) else { return false }
+            return ProfileSections.category(field.section) == category &&
+                (category != "节点" || field.key.split(separator: ".").dropFirst().first.map(String.init) == String(selectedNode))
         }
     }
     private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
@@ -138,7 +134,7 @@ struct ProfileEditor: View {
         NavigationStack {
             Form {
                 Picker("设置分类", selection: $category) {
-                    ForEach(["网络", "DNS", "节点", "TUN", "订阅", "数据集"], id: \.self) { Text($0).tag($0) }
+                    ForEach(ProfileSections.categories, id: \.self) { Text($0).tag($0) }
                 }
                 if category == "节点" {
                     Picker("当前节点", selection: $selectedNode) {
@@ -155,6 +151,9 @@ struct ProfileEditor: View {
                     Text(draftStatus).font(.caption)
                     Button("只读核对，保留草稿") { verify() }.disabled(busy)
                     Button("丢弃磁盘草稿") { clearDraft() }.disabled(busy)
+                }
+                if category == "DNS" {
+                    Button("清理 Fake-IP 缓存") { clearingCache = true }.disabled(active || busy || profile == nil)
                 }
                 ForEach(groups, id: \.self) { group in
                     Section(group) {
@@ -223,6 +222,10 @@ struct ProfileEditor: View {
                 Button("确认删除并保存", role: .destructive) { save() }.disabled(active || busy)
                 Button("取消", role: .cancel) {}
             } message: { Text("关闭 \(sectionsToRemove.joined(separator: ", ")) 会删除对应整段配置及其规则。") }
+            .alert("清理 Fake-IP 缓存", isPresented: $clearingCache) {
+                Button("确认清理", role: .destructive) { clearFakeIpCache() }.disabled(active || busy || profile == nil)
+                Button("取消", role: .cancel) {}
+            } message: { Text("请先停止核心并结束旧连接。清理后设备需要重新解析域名；当前表单草稿保留。") }
             .fileImporter(isPresented: $picking, allowedContentTypes: [.data]) { result in
                 guard !active, !busy else { return }
                 busy = true
@@ -255,7 +258,7 @@ struct ProfileEditor: View {
     private func persistDraft() {
         draftTask?.cancel()
         guard let profile = profile, !busy else { return }
-        let overlay = values.filter { key,value in profile.fields.contains { $0.key==key && $0.value != value } }
+        let overlay = values.filter { key,value in profile.fields.contains { $0.key==key && !$0.sensitive && $0.value != value } }
         guard !overlay.isEmpty else { return }
         draftTask = Task {
             do {
@@ -277,6 +280,16 @@ struct ProfileEditor: View {
     private func clearDraft() {
         draftTask?.cancel(); busy=true
         Task { do { _ = try await ProfileDraftWriter.shared.request(["type":"clear_draft"]); draftStatus="磁盘草稿已丢弃";pendingDraft=nil } catch { draftStatus=error.localizedDescription };busy=false }
+    }
+    private func clearFakeIpCache() {
+        guard !active, !busy, let revision = profile?.revision else { return }
+        busy = true
+        Task {
+            do { let result = try await Task.detached { try ProfileAPI.request(["type":"clear_fake_ip_cache", "revision":revision]) }.value
+                status = result["notice"] as? String ?? "缓存清理已确认"
+            } catch { status = error.localizedDescription }
+            busy = false
+        }
     }
     private func send(_ action: [String: Any]) {
         guard !busy, !active else { return }

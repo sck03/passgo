@@ -22,7 +22,7 @@ use spin::Mutex as SpinMutex;
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     sync::{
-        mpsc::{unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender},
+        mpsc::{channel, Receiver, Sender},
         Notify,
     },
 };
@@ -58,6 +58,9 @@ struct TcpSocketCreation {
 
 type SharedNotify = Arc<Notify>;
 type SharedControl = Arc<SpinMutex<TcpSocketControl>>;
+const SOCKET_LIMIT: usize = 64;
+// Stream handoff buffers are independent of the advertised TCP window.
+const STREAM_BUFFER_BYTES: usize = 16 * 1024;
 
 struct TcpListenerRunner;
 
@@ -69,14 +72,14 @@ impl TcpListenerRunner {
         iface_ingress_tx: Sender<Vec<u8>>,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         tcp_rx: Receiver<AnyIpPktFrame>,
-        stream_tx: UnboundedSender<TcpStream>,
+        stream_tx: Sender<TcpStream>,
         sockets: HashMap<SocketHandle, SharedControl>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
     ) -> Runner {
         Runner::new(async move {
             let notify = Arc::new(Notify::new());
-            let (socket_tx, socket_rx) = unbounded_channel::<TcpSocketCreation>();
+            let (socket_tx, socket_rx) = channel::<TcpSocketCreation>(SOCKET_LIMIT);
             let res = tokio::select! {
                 v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size) => v,
                 v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, sockets, socket_rx) => v,
@@ -93,8 +96,8 @@ impl TcpListenerRunner {
         iface_ingress_tx: Sender<Vec<u8>>,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut tcp_rx: Receiver<AnyIpPktFrame>,
-        stream_tx: UnboundedSender<TcpStream>,
-        socket_tx: UnboundedSender<TcpSocketCreation>,
+        stream_tx: Sender<TcpStream>,
+        socket_tx: Sender<TcpSocketCreation>,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
     ) -> std::io::Result<()> {
@@ -138,11 +141,13 @@ impl TcpListenerRunner {
             let dst_addr = SocketAddr::new(dst_ip, dst_port);
 
             // TCP first handshake packet, create a new Connection
-            live.retain(|_, control| control.upgrade().is_some_and(|c| {
-                let c = c.lock(); c.recv_state != TcpSocketState::Closed || c.send_state != TcpSocketState::Closed
-            }));
-            if packet.syn() && !packet.ack() && !live.contains_key(&(src_addr, dst_addr)) {
-                if live.len() >= 64 { continue; }
+            if packet.syn() && !packet.ack() && !live.get(&(src_addr, dst_addr)).is_some_and(|c| {
+                c.upgrade().is_some_and(|c| { let c = c.lock(); c.recv_state != TcpSocketState::Closed || c.send_state != TcpSocketState::Closed })
+            }) {
+                live.retain(|_, control| control.upgrade().is_some_and(|c| {
+                    let c = c.lock(); c.recv_state != TcpSocketState::Closed || c.send_state != TcpSocketState::Closed
+                }));
+                if live.len() >= SOCKET_LIMIT { continue; }
                 let mut socket = TcpSocket::new(
                     TcpSocketBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
                     TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
@@ -161,9 +166,9 @@ impl TcpListenerRunner {
                 trace!("created TCP connection for {} <-> {}", src_addr, dst_addr);
 
                 let control = Arc::new(SpinMutex::new(TcpSocketControl {
-                    send_buffer: RingBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
+                    send_buffer: RingBuffer::new(vec![0u8; (tcp_send_buffer_size as usize).min(STREAM_BUFFER_BYTES)]),
                     send_waker: None,
-                    recv_buffer: RingBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
+                    recv_buffer: RingBuffer::new(vec![0u8; (tcp_recv_buffer_size as usize).min(STREAM_BUFFER_BYTES)]),
                     recv_waker: None,
                     recv_state: TcpSocketState::Normal,
                     send_state: TcpSocketState::Normal,
@@ -176,10 +181,10 @@ impl TcpListenerRunner {
                         dst_addr,
                         notify: notify.clone(),
                         control: control.clone(),
-                    })
+                    }).await
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
                 socket_tx
-                    .send(TcpSocketCreation { control, socket })
+                    .send(TcpSocketCreation { control, socket }).await
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::BrokenPipe, e))?;
             }
 
@@ -199,7 +204,7 @@ impl TcpListenerRunner {
         mut iface: Interface,
         iface_ingress_tx_avail: Arc<AtomicBool>,
         mut sockets: HashMap<SocketHandle, SharedControl>,
-        mut socket_rx: UnboundedReceiver<TcpSocketCreation>,
+        mut socket_rx: Receiver<TcpSocketCreation>,
     ) -> std::io::Result<()> {
         let mut socket_set = SocketSet::new(vec![]);
         loop {
@@ -255,6 +260,7 @@ impl TcpListenerRunner {
 
                     socket.close();
                     control.send_state = TcpSocketState::Closing;
+                    if let Some(waker) = control.send_waker.take() { waker.wake(); }
                 }
 
                 // Check if readable
@@ -381,7 +387,7 @@ impl TcpListenerRunner {
 }
 
 pub struct TcpListener {
-    stream_rx: UnboundedReceiver<TcpStream>,
+    stream_rx: Receiver<TcpStream>,
 }
 
 impl TcpListener {
@@ -396,7 +402,7 @@ impl TcpListener {
             VirtualDevice::new(stack_tx, mtu);
         let iface = Self::create_interface(&mut device)?;
 
-        let (stream_tx, stream_rx) = unbounded_channel();
+        let (stream_tx, stream_rx) = channel(SOCKET_LIMIT);
 
         let runner = TcpListenerRunner::create(
             device,
@@ -569,7 +575,9 @@ impl AsyncWrite for TcpStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let mut control = self.control.lock();
 
-        if matches!(control.send_state, TcpSocketState::Closed) {
+        // The write half has drained and FIN has been submitted. The read half
+        // remains independent; waiting for full close would block core reads.
+        if matches!(control.send_state, TcpSocketState::Closing | TcpSocketState::Closed) {
             return Ok(()).into();
         }
 

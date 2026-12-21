@@ -41,7 +41,7 @@ return view.extend({
             var ticket=++epoch,value=await pg.status();
             if(ticket===epoch)draw(value);
         }
-        settings.appendChild(data.settings?.profile?editor.render(data.settings,g=>g==='规则数据集',{datasets:true}):
+        settings.appendChild(data.settings?.profile?editor.render(data.settings,s=>s==='updates',{datasets:true}):
             E('p',{'class':'pg-status-note'},'数据集设置无法读取，请先检查配置文件。'));
         draw(data);
         return pg.page('更新管理',null,[

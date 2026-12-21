@@ -2,6 +2,7 @@
 pub mod budget;
 pub mod client;
 pub mod config;
+mod datagram;
 mod dial;
 pub mod dns;
 mod http_proxy;

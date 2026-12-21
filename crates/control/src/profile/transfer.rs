@@ -129,6 +129,7 @@ mod tests {
                 boolean: false,
                 input: String::new(),
                 hint: String::new(),
+                ..Field::default()
             }],
             nodes: vec![],
             offset: 0,

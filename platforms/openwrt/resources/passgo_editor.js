@@ -44,7 +44,7 @@ function splitLines(value, count) {
 var editorId=0;
 return baseclass.extend({
     load:function(){return request({type:'inspect'});},
-    render:function(data,visibleGroup,options){
+    render:function(data,visibleSection,options){
         options=options || {};
         var profile=data.profile, inputs={},prefix='pg-editor-'+(++editorId)+'-', output=E('div'), message=E('p',{'class':'pg-status-note',role:'status'}), history=E('div',{'class':'pg-actions'});
         var draft={},selected=null,nodeTable=E('div');
@@ -73,7 +73,7 @@ return baseclass.extend({
         };
         function visibility(){
             sections.forEach(function(s){
-                s.panel.hidden=!s.items.length || !!visibleGroup && !visibleGroup(s.name);
+                s.panel.hidden=!s.items.length || !!visibleSection && !visibleSection(s.name);
             });
             sources();
         }
@@ -107,7 +107,7 @@ return baseclass.extend({
             profile=next;message.textContent='';inputs={};output.replaceChildren();
             nodes();
             var groups=new Map();sections=[];displayFields(profile.fields || []).forEach(function(f){
-                if(visibleGroup && !visibleGroup(f.group))return;
+                if(visibleSection && !visibleSection(f.section))return;
                 if(f.key==='tun.wintun_dll')return;
                 if(options.nodes && /^nodes\./.test(f.key)){
                     if(Number(f.key.split('.')[1])!==selected || /\.(remove|move_to)$/.test(f.key))return;
@@ -117,8 +117,8 @@ return baseclass.extend({
                 if(!groups.has(groupName)){
                     var title=f.group==='DNS 例外'?'Fake-IP 设置':f.group;
                     if(options.nodes)title=advanced?'高级设置':'编辑节点';
-                    var panel=E('details',{'class':'pg-fold'},[E('summary',{},[title])]),section={name:f.group,panel:panel,items:[]};
-                    panel.open=!advanced && (visibleGroup?visibleGroup(f.group):!groups.size);
+                    var panel=E('details',{'class':'pg-fold'},[E('summary',{},[title])]),section={name:f.section,panel:panel,items:[]};
+                    panel.open=!advanced && (visibleSection?visibleSection(f.section):!groups.size);
                     groups.set(groupName,section);sections.push(section);output.appendChild(panel);
                 }
                 var value=f.parts?f.parts.map(valueOf).filter(Boolean).join('\n'):valueOf(f);
@@ -187,7 +187,7 @@ return baseclass.extend({
         function save(){
                 if(pending)return;
                 var submitted=capture();pending=true;
-                var values={},removed=[];profile.fields.forEach(function(f){var value=valueOf(f);if(value!==f.value)values[f.key]=value;if(f.key.endsWith('.enabled') && f.value==='true' && values[f.key]==='false')removed.push(f.key.split('.')[0]);});
+                var values={},removed=[];profile.fields.forEach(function(f){var value=valueOf(f);if(value!==f.value)values[f.key]=value;if(f.removable && f.value==='true' && values[f.key]==='false')removed.push(f.section);});
                 if(removed.length && !window.confirm('停用将删除配置段 '+removed.join(', ')+'。确认？')){pending=false;return;}
                 var action={type:'save',revision:profile.revision,values:values,confirm_remove:removed};
                 return request(Object.assign({},action,{type:'preview'})).then(function(r){
@@ -209,6 +209,7 @@ return baseclass.extend({
                 return request({type:'inspect'}).then(function(r){if(capture()===before){draft={};draw(r.profile);}else message.textContent='读取期间草稿已改变，保留字段和焦点；可只读核对。';}).finally(function(){pending=false;});
             },'cbi-button cbi-button-reset'),pg.button('配置备份',function(){if(!pending)return showHistory();},'cbi-button cbi-button-neutral')]),history]);
         form.pgDirty=function(){return profile.fields.some(f=>valueOf(f)!==f.value);};
+        form.pgRevision=function(){return profile.revision;};
         return form;
     }
 });
