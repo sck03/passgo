@@ -138,6 +138,7 @@ impl Schedule {
 }
 
 pub struct Budget {
+    memory: Arc<crate::memory::Pool>,
     metrics: metrics::Metrics,
     rate: Arc<AtomicU64>,
     pub charged: Arc<AtomicU64>,
@@ -150,6 +151,7 @@ pub struct Budget {
 impl Budget {
     pub fn new(rate: u64) -> Arc<Self> {
         Arc::new(Self {
+            memory: crate::memory::Pool::new(),
             metrics: metrics::Metrics::default(),
             rate: Arc::new(AtomicU64::new(rate.max(1))),
             charged: Arc::new(AtomicU64::new(0)),
@@ -164,6 +166,24 @@ impl Budget {
         self.rate.store(rate.max(1), Ordering::Relaxed);
         self.update_bulk_rate();
         self.changed.notify_one();
+    }
+    pub(crate) fn buffer(&self) -> crate::memory::Buffer {
+        self.memory.take()
+    }
+    pub(crate) fn memory_view(&self) -> passgo_control::MemoryView {
+        self.memory.view()
+    }
+    pub(crate) fn trim_memory(&self) {
+        self.memory.trim();
+    }
+    pub(crate) fn set_memory_active(&self, active: bool) {
+        self.memory.set_active(active);
+    }
+    pub(crate) fn memory_pressure(&self, level: u8) {
+        self.memory.pressure(level);
+    }
+    pub(crate) fn under_memory_pressure(&self) -> bool {
+        self.memory.retention_suppressed()
     }
     pub fn set_adaptive(&self, enabled: bool) {
         self.adaptive

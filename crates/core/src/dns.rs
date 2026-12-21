@@ -200,6 +200,7 @@ async fn resolve(
     let cacheable_exit =
         action == Action::Direct || current.node_strategy == crate::config::Strategy::Manual;
     let key = if cacheable_exit
+        && !client.budget.under_memory_pressure()
         && config.cache_capacity > 0
         && query.len() == q.end
         && matches!(q.kind, 1 | 28)
@@ -291,12 +292,15 @@ async fn resolve(
                     .is_ok_and(|reply| reply.host == q.host && reply.kind == q.kind) =>
         {
             if let Some(key) = key {
-                client.dns_cache.lock().expect("DNS cache").insert(
-                    key,
-                    bytes.clone(),
-                    config.cache_capacity,
-                    std::time::Instant::now(),
-                );
+                let mut cache = client.dns_cache.lock().expect("DNS cache");
+                if !client.budget.under_memory_pressure() {
+                    cache.insert(
+                        key,
+                        bytes.clone(),
+                        config.cache_capacity,
+                        std::time::Instant::now(),
+                    );
+                }
             }
             let mut b = bytes.to_vec();
             b[..2].copy_from_slice(&query[..2]);

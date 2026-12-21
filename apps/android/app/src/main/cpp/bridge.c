@@ -78,6 +78,7 @@ JNIEXPORT jlong JNICALL Java_org_passgo_app_Native_start(JNIEnv *env, jobject se
 }
 JNIEXPORT jint JNICALL Java_org_passgo_app_Native_stop(JNIEnv *e, jobject s, jlong h) { (void)e; (void)s; return (jint)pg_stop((uint64_t)h); }
 JNIEXPORT jint JNICALL Java_org_passgo_app_Native_networkChanged(JNIEnv *e, jobject s, jlong h) { (void)e; (void)s; return (jint)pg_network_changed((uint64_t)h); }
+JNIEXPORT jint JNICALL Java_org_passgo_app_Native_memoryPressure(JNIEnv *e, jobject s, jlong h, jint level) { (void)e; (void)s; if(level<0 || level>2)return -1; return (jint)pg_memory_pressure((uint64_t)h,(uint8_t)level); }
 JNIEXPORT jint JNICALL Java_org_passgo_app_Native_input(JNIEnv *env, jobject self, jlong h, jbyteArray data, jint len) {
     (void)self;
     if (!data || len < 1 || len > 9000 || len > (*env)->GetArrayLength(env, data)) return -1;

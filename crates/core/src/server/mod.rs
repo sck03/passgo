@@ -71,12 +71,14 @@ impl RunningServer {
         lifecycle::failure(&mut self.tasks).await
     }
     pub async fn shutdown(mut self) {
+        self.server.budget.set_memory_active(false);
         self.cancel.cancel();
         while self.tasks.join_next().await.is_some() {}
     }
 }
 impl Drop for RunningServer {
     fn drop(&mut self) {
+        self.server.budget.set_memory_active(false);
         self.cancel.cancel();
     }
 }

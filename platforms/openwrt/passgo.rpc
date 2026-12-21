@@ -48,7 +48,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
@@ -246,6 +246,7 @@ call)
             mutate test-node -- "$node" "$protocol" ;;
         update_rules) load_input; precondition; mutate update-rules ;;
         update_subscription) load_input; precondition; mutate update-subscription ;;
+        release_memory) load_input; precondition; mutate release-memory ;;
         *) exit 1 ;;
         esac ;;
     esac ;;

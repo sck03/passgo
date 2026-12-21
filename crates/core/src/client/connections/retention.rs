@@ -19,6 +19,11 @@ impl Client {
         warm.clear();
         self.pool.lock().await.clear();
     }
+    pub(in crate::client) async fn release_idle_connections(&self) {
+        let mut warm = self.warm.lock().await;
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+        warm.clear();
+    }
     pub(super) async fn retain_connection(
         &self,
         key: &str,
@@ -26,7 +31,7 @@ impl Client {
         epoch: u64,
     ) {
         let mut warm = self.warm.lock().await;
-        if self.pool_epoch.load(Ordering::Acquire) != epoch {
+        if self.pool_epoch.load(Ordering::Acquire) != epoch || self.budget.under_memory_pressure() {
             return;
         }
         if warm.len() >= 4
@@ -139,6 +144,17 @@ mod tests {
             .await;
         assert!(response.error.is_none());
         assert!(client.warm.lock().await.is_empty());
+        let stopped = client.snapshot();
+        assert!(
+            client
+                .command(Command::Start {
+                    expected_instance: stopped.instance,
+                    expected_generation: stopped.generation
+                })
+                .await
+                .error
+                .is_none()
+        );
         // Only the cache owns this connection; expiration must free it even
         // when there is no next request to prune the pool.
         let weak = Arc::downgrade(&connection);

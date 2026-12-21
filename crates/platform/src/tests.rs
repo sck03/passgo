@@ -1,4 +1,9 @@
 use super::*;
+#[test]
+fn stale_memory_pressure_callbacks_cannot_target_a_replacement_engine() {
+    assert_eq!(pg_memory_pressure(u64::MAX, 2), ERROR);
+    assert_eq!(pg_memory_pressure(0, 0), ERROR);
+}
 
 #[test]
 fn profile_qr_bounds_reject_before_reading_oversized_frames() {

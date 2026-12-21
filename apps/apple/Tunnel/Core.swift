@@ -37,5 +37,6 @@ final class Core {
         return n >= 0 ? Data(buffer.prefix(n)) : nil
     }
     func changed() { _ = pg_network_changed(id) }
+    func memoryPressure(_ level: UInt8) { _ = pg_memory_pressure(id,level) }
     func stop() { _ = pg_stop(id) }
 }

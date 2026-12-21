@@ -117,6 +117,7 @@ const SUBSCRIPTION_LABEL: usize = 418;
 const ADVANCED: usize = 126;
 const RULE_EDITOR: usize = 129;
 const SYSTEM_PROXY: usize = 130;
+const RELEASE_MEMORY: usize = 132;
 const RESET_DRAFT: usize = 131;
 const REPORT: usize = 132;
 const BACK: usize = 133;
@@ -696,6 +697,7 @@ impl App {
             self.button(h, APPLY_LIMIT, "应用上限");
             self.button(h, ADAPTIVE, "开启大流退让");
             self.button(h, SYSTEM_PROXY, "启用系统代理");
+            self.button(h, RELEASE_MEMORY, "释放空闲内存");
             self.button(h, RESET_DRAFT, "重置本页草稿");
             self.label(h, COUNT, "0 条", 1, false, true);
             self.button(h, CLOSE_FLOW, "关闭所选连接");
@@ -896,6 +898,7 @@ impl App {
                 ADAPTIVE,
                 CLOSE_FLOW,
                 RESET_DRAFT,
+                RELEASE_MEMORY,
             ] {
                 EnableWindow(self.h(id), (ready && (id == CONNECT || connected)) as i32);
             }

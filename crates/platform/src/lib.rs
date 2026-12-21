@@ -484,3 +484,18 @@ pub extern "C" fn pg_network_changed(id: u64) -> isize {
 
 #[cfg(test)]
 mod tests;
+/// Platform memory pressure reclaims only reconstructible caches.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_memory_pressure(id: u64, level: u8) -> isize {
+    guarded(|| {
+        let Some(e) = engine(id) else {
+            return ERROR;
+        };
+        e.runtime.block_on(async {tokio::select! {biased;
+            _=e.cancel.cancelled()=>ERROR,
+            result=tokio::time::timeout(Duration::from_secs(2),e.client.memory_pressure(level))=>match result {
+                Ok(Ok(()))=>0,Ok(Err(passgo_core::Error::Config("CONTROL_BUSY")))=>BUSY,_=>ERROR,
+            },
+        }})
+    })
+}

@@ -309,6 +309,10 @@ impl App {
                         expected_instance: expected_instance.clone(),
                         expected_generation,
                     },
+                    RELEASE_MEMORY => Command::ReleaseMemory {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                    },
                     UPDATE_SUBSCRIPTION => Command::UpdateSubscription {
                         expected_instance: expected_instance.clone(),
                         expected_generation,

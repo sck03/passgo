@@ -1,5 +1,6 @@
 use super::*;
 mod health;
+mod memory;
 
 impl Client {
     pub async fn command(self: &Arc<Self>, command: Command) -> Response {
@@ -94,6 +95,17 @@ impl Client {
     }
     async fn mutate(self: &Arc<Self>, command: Command) -> Response {
         let _serial = self.control_lock.lock().await;
+        if let Command::ReleaseMemory {
+            expected_generation,
+            ..
+        } = command
+        {
+            if self.state().generation != expected_generation {
+                return Response::error("CONFLICT");
+            }
+            self.release_cached_memory().await;
+            return Response::ok(self.snapshot());
+        }
         if let Command::CloseFlow {
             expected_generation,
             flow_id,
@@ -385,6 +397,7 @@ impl Client {
         }
         self.budget.set_rate(next.config.upload_bytes_per_second);
         self.budget.set_adaptive(next.config.adaptive_upload);
+        self.budget.set_memory_active(next.running);
         *self.state.write().expect("state lock") = next;
         self.event(
             None,

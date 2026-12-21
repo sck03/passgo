@@ -23,6 +23,9 @@ impl Client {
         };
         let tls = passgo_transport::ClientTls::new(ca.as_deref(), carrier)?;
         let mut cache = self.tls_configs.lock().await;
+        if self.budget.under_memory_pressure() {
+            return Ok(tls);
+        }
         if cache.len() >= 32 {
             cache.clear();
         }

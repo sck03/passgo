@@ -417,8 +417,14 @@ private extension ToolsView {
 
     @ViewBuilder var diagnostics: some View {
         if !model.confirmed { Text("核心状态待核对") }
+        Button("释放空闲内存") {Task {await model.command("release_memory")}}.disabled(!model.confirmed || model.busy)
+        Text("释放可重建缓存，正在使用的连接和稳定 Fake-IP 映射保留。").font(.caption)
         if let r = model.snapshot["resources"] as? [String: Any] {
             DisclosureGroup("资源占用") {
+                if let memory=r["memory"] as? [String:Any] {
+                    Text("缓冲缓存 \(trafficText(memory,"cached_bytes")) / \(trafficText(memory,"cache_limit_bytes"))；使用中 \(trafficText(memory,"in_use_bytes"))（独立于 RSS）")
+                    Text("缓存保留：\((memory["retention_suppressed"] as? Bool).map { $0 ? "暂缓" : "允许" } ?? "未知")")
+                }
                 Text(r["limits"] as? String ?? "")
                 if let capabilities = r["capabilities"] as? [String: String] {
                     ForEach(capabilities.keys.sorted(), id: \.self) { key in Text(capabilities[key] ?? "") }

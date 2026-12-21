@@ -30,6 +30,10 @@ import Foundation
             provider.settingsRequests[0](delayedError ? ProfileStore.failure("late") : nil)
             wait(oldCompletion)
             precondition(!current.stopped, "stale callback stopped the replacement")
+            provider.memoryPressure(ownedBy:old,level:2)
+            provider.memoryPressure(ownedBy:current,level:1)
+            wait(current.pressureReceived)
+            precondition(old.pressureLevels.isEmpty && current.pressureLevels.contains(1),"pressure callback crossed core lifetime")
             let duplicate = DispatchSemaphore(value: 0)
             provider.startTunnel(options: nil) { error in precondition(error != nil); duplicate.signal() }
             wait(duplicate)

@@ -6,6 +6,7 @@ mod datagram;
 mod dial;
 pub mod dns;
 mod http_proxy;
+mod memory;
 pub mod policy;
 pub mod route;
 pub mod selector;

@@ -17,6 +17,12 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         selection_policy: selection_policy(Strategy::Auto, Strategy::Auto),
         selection_reasons: selection_reasons(),
         resources: ResourceView {
+            memory: MemoryView {
+                cached_bytes: Some(8 * 16384),
+                in_use_bytes: 64 * 16384,
+                cache_limit_bytes: 8 * 16384,
+                retention_suppressed: Some(false),
+            },
             capabilities: ingress_capabilities(),
             limits: "L".repeat(512),
             udp_ingress: IngressView {

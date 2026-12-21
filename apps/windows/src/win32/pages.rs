@@ -250,7 +250,7 @@ impl Layout {
                 l.put(LIMIT_LABEL, left, 180, 90, 22);
                 l.put(LIMIT, left + 100, 175, inner - 218, 28);
                 l.put(APPLY_LIMIT, right - inset - 106, 171, 106, 34);
-                l.card(x, 240, width, 116);
+                l.card(x, 240, width, 152);
                 l.put(CORE_LABEL, left, 251, inner, 22);
                 let bw = (inner - 8) / 2;
                 for (i, id) in [ADAPTIVE, UPDATE_RULES, DIAGNOSTICS, SYSTEM_PROXY]
@@ -265,13 +265,14 @@ impl Layout {
                         32,
                     );
                 }
-                l.card(x, 368, width, 116);
-                l.put(PREFERENCES_LABEL, left, 378, inner, 22);
+                l.put(RELEASE_MEMORY, left, 347, inner, 32);
+                l.card(x, 404, width, 116);
+                l.put(PREFERENCES_LABEL, left, 414, inner, 22);
                 let cell = (inner - 12) / 2;
-                l.put(TOGGLE_NAV, left, 404, cell, 32);
-                l.put(TOGGLE_THEME, left + cell + 12, 404, cell, 32);
-                l.put(TOOLS_FLOWS, left, 442, cell, 32);
-                l.put(EXIT, left + cell + 12, 442, cell, 32);
+                l.put(TOGGLE_NAV, left, 440, cell, 32);
+                l.put(TOGGLE_THEME, left + cell + 12, 440, cell, 32);
+                l.put(TOOLS_FLOWS, left, 478, cell, 32);
+                l.put(EXIT, left + cell + 12, 478, cell, 32);
             }
         }
         l

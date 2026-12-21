@@ -236,6 +236,8 @@ enum Control {
     UpdateRules,
     /// Refresh only subscribed nodes, preserving local policy and credentials.
     UpdateSubscription,
+    /// Release reconstructible caches without stopping active flows.
+    ReleaseMemory,
     Routing {
         profile: String,
     },
@@ -615,6 +617,10 @@ async fn control(
             bytes_per_second,
         },
         Control::UpdateRules => ControlCommand::UpdateRules {
+            expected_instance,
+            expected_generation,
+        },
+        Control::ReleaseMemory => ControlCommand::ReleaseMemory {
             expected_instance,
             expected_generation,
         },

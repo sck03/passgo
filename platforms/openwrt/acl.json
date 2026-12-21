@@ -38,7 +38,8 @@
           "close_flow",
           "test_node",
           "update_rules",
-          "update_subscription"
+          "update_subscription",
+          "release_memory"
         ]
       }
     }

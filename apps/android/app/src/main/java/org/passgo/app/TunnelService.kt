@@ -11,6 +11,8 @@ import android.system.StructPollfd
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import org.json.JSONObject
 
 class TunnelService : VpnService() {
@@ -25,6 +27,9 @@ class TunnelService : VpnService() {
     @Volatile private var ownedHandle = 0L
     @Volatile private var ownedGeneration = 0L
     private val generation = AtomicLong()
+    private data class Pressure(val handle:Long,val generation:Long,val level:Int)
+    private val pendingPressure=AtomicReference<Pressure?>()
+    private val pressureQueued=AtomicBoolean()
     @Volatile private var lastStartId = 0
     private var packets = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
@@ -122,6 +127,27 @@ class TunnelService : VpnService() {
         return START_NOT_STICKY
     }
     override fun onRevoke() { state.value = "VPN 授权已撤销"; stopCore() }
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        val pressure=when(level) {
+            TRIM_MEMORY_RUNNING_MODERATE,TRIM_MEMORY_RUNNING_LOW,TRIM_MEMORY_BACKGROUND -> 1
+            TRIM_MEMORY_RUNNING_CRITICAL,TRIM_MEMORY_MODERATE,TRIM_MEMORY_COMPLETE -> 2
+            else -> return
+        }
+        val id=ownedHandle;val observed=ownedGeneration
+        if(id<=0 || owner!==this)return
+        pendingPressure.updateAndGet { old -> if(old!=null && old.handle==id && old.generation==observed) old.copy(level=maxOf(old.level,pressure)) else Pressure(id,observed,pressure) }
+        schedulePressure()
+    }
+    private fun schedulePressure() {
+        if(!pressureQueued.compareAndSet(false,true))return
+        lifecycle.execute {
+            try {val signal=pendingPressure.getAndSet(null)
+                if(signal!=null && owner===this && ownedHandle==signal.handle && generation.get()==signal.generation) Native.memoryPressure(signal.handle,signal.level)
+            } finally {pressureQueued.set(false);if(pendingPressure.get()!=null)schedulePressure()}
+        }
+    }
+    override fun onLowMemory() { super.onLowMemory();onTrimMemory(TRIM_MEMORY_COMPLETE) }
     private fun stopCore(expected: Long? = null) {
         // Packet readers can fail together. Serialize their generation checks
         // with Service commands so only the current lifecycle can request stop.

@@ -218,7 +218,16 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"test_node":{"node":"","protocol":"","instance":"","generation":""}'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('fetch_profile'));
+  assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('release_memory'));
+  assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"release_memory":{"instance":"","generation":""}'));
   const maintenance=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,pg,{load:async()=>({}),render:()=>E('div')},E);
+  const memoryCore={...current,running:true,generation:7,resources:{memory:{cached_bytes:16384,cache_limit_bytes:131072,in_use_bytes:16384}}};
+  let memoryObserved;
+  const memoryPg={...pg,mutate:async(name,args,params,observed)=>{assert.equal(name,'release_memory');memoryObserved=observed;return {...memoryCore,resources:{memory:{cached_bytes:0,cache_limit_bytes:131072,in_use_bytes:16384}}};}};
+  const memoryView=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,memoryPg,{render:()=>E('div')},E);
+  const memoryPage=memoryView.render({core:memoryCore});await click(memoryPage,'释放空闲内存');
+  assert.equal(memoryObserved.generation,7);assert.equal(cell(memoryPage,'缓冲缓存'),'0 B / 128 KiB（独立于 RSS）');
+  assert.equal(cell(memoryPage,'缓冲使用中'),'16 KiB');
   const paused=maintenance.render({gateway:{version:'0.2.0-test'}});
   walk(paused,n=>n.attrs.role==='tab' && n.textContent==='规则数据集').attrs.click();
   assert.equal(walk(paused,n=>n.tagName==='BUTTON'&&n.textContent==='更新 PGR 数据集').disabled,true);

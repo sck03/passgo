@@ -18,7 +18,7 @@ impl UdpTunnel {
         let task = tokio::spawn(async move {
             let _close_queue = close_queue;
             let mut guard = guard;
-            let mut buffer = vec![0; crate::session::STREAM_PACKET + 1];
+            let mut buffer = guard.client.budget.buffer();
             let mut idle = Idle::new();
             let result: Result<()> = tokio::select! {
                 biased;
@@ -35,7 +35,7 @@ impl UdpTunnel {
                                     return Err(Reject::TooLarge.into());
                                 }
                             }
-                            received = socket.recv(&mut buffer) => {
+                            received = socket.recv(&mut buffer[..crate::session::STREAM_PACKET+1]) => {
                                 let n = match received {
                                     Ok(n) if n <= crate::session::STREAM_PACKET => n,
                                     Ok(_) => { guard.client.record_ingress_drop(crate::client::IngressDrop::UdpPayload, buffer.len()); return Ok(Some(false)); },

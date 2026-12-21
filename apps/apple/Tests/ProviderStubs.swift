@@ -4,6 +4,10 @@ final class Core {
     static var created: [Core] = []
     static var invalidSettings = false
     var stopped = false
+    private var recordedPressure:[UInt8]=[]
+    private let pressureLock=NSLock()
+    var pressureLevels:[UInt8] {pressureLock.lock();defer {pressureLock.unlock()};return recordedPressure}
+    let pressureReceived=DispatchSemaphore(value:0)
     init() throws { Self.created.append(self) }
     func settings() throws -> [String: Any] {
         if Self.invalidSettings { throw ProfileStore.failure("settings failed") }
@@ -14,6 +18,7 @@ final class Core {
     func input(_ packet: Data) -> Int { 0 }
     func output(into buffer: inout [UInt8]) throws -> Data { Thread.sleep(forTimeInterval: 0.01); return Data() }
     func changed() {}
+    func memoryPressure(_ level:UInt8) { pressureLock.lock();recordedPressure.append(level);pressureLock.unlock();pressureReceived.signal() }
     func command(_ data: Data) -> Data? { data }
 }
 enum ProfileStore {

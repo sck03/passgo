@@ -595,6 +595,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: usize, l: isize) -> is
                             ..
                         }) if value.get("cleared").is_some() => {
                             SetWindowTextW(GetDlgItem(h, STATUS as i32), wide(&notice).as_ptr());
+                            app.layout(h);
                         }
                         Ok(Response {
                             explanation: Some(value),

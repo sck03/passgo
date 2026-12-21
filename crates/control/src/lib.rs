@@ -150,6 +150,7 @@ pub struct IngressView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ResourceView {
+    pub memory: MemoryView,
     #[serde(default)]
     pub capabilities: SharedLabels,
     #[serde(default)]
@@ -162,6 +163,15 @@ pub struct ResourceView {
     pub measurements_limit: usize,
     pub commands_used: usize,
     pub commands_limit: usize,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct MemoryView {
+    /// Pool statistics are independent of RSS/PSS and kernel/TLS allocations.
+    pub cached_bytes: Option<u64>,
+    pub in_use_bytes: u64,
+    pub cache_limit_bytes: u64,
+    /// Retention is suppressed while stopped or after a platform signal, independently of OS free memory.
+    pub retention_suppressed: Option<bool>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct NodeGroupView {
@@ -183,14 +193,14 @@ pub struct Snapshot {
     #[serde(default)]
     pub url_test: Option<UrlTestView>,
     /// None on unsupported platforms or while ownership is unconfirmed.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_proxy: Option<bool>,
     /// Sampled application bytes, not WAN throughput. None means no fresh interval.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_upload_rate: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub application_download_rate: Option<u64>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fake_ip: Option<FakeIpView>,
     #[serde(default)]
     pub cooldowns: Vec<CooldownView>,
@@ -317,6 +327,10 @@ pub enum Command {
         expected_generation: u64,
         enabled: bool,
     },
+    ReleaseMemory {
+        expected_instance: String,
+        expected_generation: u64,
+    },
     CloseFlow {
         expected_instance: String,
         expected_generation: u64,
@@ -395,6 +409,9 @@ impl Command {
                 expected_instance, ..
             }
             | Self::AdaptiveUpload {
+                expected_instance, ..
+            }
+            | Self::ReleaseMemory {
                 expected_instance, ..
             }
             | Self::CloseFlow {

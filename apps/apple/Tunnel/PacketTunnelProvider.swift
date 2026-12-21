@@ -1,5 +1,6 @@
 import NetworkExtension
 import Network
+import Dispatch
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let lifecycle = DispatchQueue(label: "org.passgo.lifecycle")
@@ -14,6 +15,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var core: Core?
     private var monitor: NWPathMonitor?
     private var pathWork: DispatchWorkItem?
+    private var memorySource: DispatchSourceMemoryPressure?
 
     private func current() -> Core? { lock.lock(); defer { lock.unlock() }; return core }
     private func setCore(_ value: Core?) { lock.lock(); core = value; lock.unlock() }
@@ -60,6 +62,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         }
                         self.monitor = monitor
                         monitor.start(queue: self.lifecycle)
+                        let pressure=DispatchSource.makeMemoryPressureSource(eventMask:[.normal,.warning,.critical],queue:self.lifecycle)
+                        pressure.setEventHandler { [weak self,weak core] in
+                            guard let self,let core,self.current()===core,let event=self.memorySource?.data else {return}
+                            core.memoryPressure(event.contains(.critical) ? 2 : event.contains(.warning) ? 1 : 0)
+                        }
+                        self.memorySource=pressure;pressure.resume()
                         completionHandler(nil)
                     }
                 }
@@ -100,6 +108,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let expected, current() !== expected { return }
         monitor?.cancel(); monitor = nil
         pathWork?.cancel(); pathWork = nil
+        memorySource?.cancel();memorySource=nil
         let old = current(); setCore(nil); old?.stop()
     }
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -125,4 +134,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
     override func wake() { lifecycle.async { self.current()?.changed() } }
+    func memoryPressure(ownedBy expected: Core,level:UInt8) {
+        lifecycle.async {if self.current()===expected {expected.memoryPressure(level)}}
+    }
 }

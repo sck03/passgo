@@ -19,7 +19,15 @@ pub(super) fn describe(s: &Snapshot) -> String {
         r.udp_ingress.dns_limit
     );
     let resources = format!(
-        "{resources}\n包入口拒绝分类：{:?}\n{}",
+        "{resources}\n缓冲缓存 {} / {} B；使用中 {} B；缓存保留 {}（独立于 RSS）\n包入口拒绝分类：{:?}\n{}",
+        r.memory
+            .cached_bytes
+            .map_or_else(|| "未知".into(), |bytes| format!("{bytes} B")),
+        r.memory.cache_limit_bytes,
+        r.memory.in_use_bytes,
+        r.memory
+            .retention_suppressed
+            .map_or("未知", |active| if active { "暂缓" } else { "允许" }),
         r.udp_ingress.packet_rejections,
         r.capabilities
             .values()

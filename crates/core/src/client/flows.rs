@@ -124,7 +124,7 @@ impl TcpTunnel {
                         let (mut read, mut write) = tokio::io::split(&mut io);
                         let (mut remote_read, mut remote_write) = socket.split();
                         let up = async {
-                            let mut buffer = [0; 16384];
+                            let mut buffer = budget.buffer();
                             loop {
                                 let n = read.read(&mut buffer).await?;
                                 if n == 0 { break; }

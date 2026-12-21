@@ -239,6 +239,8 @@ class MainActivity : ComponentActivity() {
                 }
                 ClientPage.DIAGNOSTICS -> {
                     item { OutlinedButton(onClick = openConnections) { Text("活动连接") } }
+                    item { OutlinedButton(onClick={send("release_memory")},enabled=writable){Text("释放空闲内存")} }
+                    item { Text("释放可重建缓存，正在使用的连接和稳定 Fake-IP 映射保留。",style=MaterialTheme.typography.bodySmall) }
                     item(key = "resources") { DiagnosticGroup("资源占用") { Diagnostics.resources(state) } }
                     item(key = "paths") { DiagnosticGroup("路径能力") { Diagnostics.paths(state) } }
                     item(key = "cooldowns") { DiagnosticGroup("作用域冷却") { Diagnostics.cooldowns(state) } }
