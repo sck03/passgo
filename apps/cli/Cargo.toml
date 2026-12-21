@@ -4,13 +4,16 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+[features]
+default = ["client"]
+client = ["dep:passgo-net", "dep:passgo-system-proxy", "dep:passgo-network-watch"]
 [dependencies]
 bytes.workspace = true
 passgo-socket.workspace = true
-passgo-system-proxy = { path = "../../crates/system-proxy" }
+passgo-system-proxy = { path = "../../crates/system-proxy", optional = true }
 passgo-core.workspace = true
-passgo-net.workspace = true
-passgo-network-watch = { path = "../../crates/network-watch" }
+passgo-net = { workspace = true, optional = true }
+passgo-network-watch = { path = "../../crates/network-watch", optional = true }
 passgo-control.workspace = true
 passgo-protocol.workspace = true
 passgo-transport.workspace = true
@@ -18,6 +21,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+serde.workspace = true
 ipnet.workspace = true
 rand.workspace = true
 hex.workspace = true
@@ -25,9 +29,10 @@ sha2.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true
 toml.workspace = true
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
-serde.workspace = true
-instant-acme = { version = "0.8.6", default-features = false, features = ["ring"] }
+instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs"] }
 http.workspace = true
 http-body-util = "0.1"
 socket2.workspace = true

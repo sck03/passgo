@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 mod support;
-use passgo_protocol::Protocol;
+use passgo_core::client::FlowOptions;
+use passgo_protocol::{Protocol, Target};
 use passgo_transport::Carrier;
 use std::{net::SocketAddr, time::Duration};
 use tokio::{
@@ -77,6 +78,54 @@ async fn socks_oversize_does_not_reopen_or_replay_native_udp() {
             cancel.cancel();
             task.await.unwrap().unwrap();
             client.cancellation().cancel();
+        }
+        fixture.server.shutdown().await;
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn server_udp_reply_ceiling_drops_truncated_packets_and_keeps_association() {
+    tokio::time::timeout(Duration::from_secs(40), async {
+        let fixture = support::Fixture::new(false).await;
+        for carrier in [Carrier::H2, Carrier::H3] {
+            for protocol in Protocol::ALL {
+                let client = fixture.client(protocol, carrier);
+                let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                let address = target.local_addr().unwrap();
+                let mut flow = client
+                    .open_udp(
+                        Target::new(address.ip().to_string(), address.port()).unwrap(),
+                        FlowOptions::udp(carrier == Carrier::H3),
+                    )
+                    .await
+                    .unwrap();
+                let id = flow.flow_id();
+                flow.send(bytes::Bytes::from_static(b"ready"))
+                    .await
+                    .unwrap();
+                let mut buffer = [0; 32];
+                let (n, peer) = target.recv_from(&mut buffer).await.unwrap();
+                assert_eq!(&buffer[..n], b"ready");
+                let exact = vec![19; flow.packet_limit()];
+                target.send_to(&exact, peer).await.unwrap();
+                assert_eq!(flow.recv().await.unwrap().as_ref(), exact);
+                for size in [flow.packet_limit() + 1, 16001, 65000] {
+                    target.send_to(&vec![27; size], peer).await.unwrap();
+                    target.send_to(b"after", peer).await.unwrap();
+                    assert_eq!(flow.recv().await.unwrap().as_ref(), b"after");
+                    flow.send(bytes::Bytes::from_static(b"still-open"))
+                        .await
+                        .unwrap();
+                    let (n, current) = target.recv_from(&mut buffer).await.unwrap();
+                    assert_eq!(current, peer);
+                    assert_eq!(&buffer[..n], b"still-open");
+                    assert_eq!(flow.flow_id(), id);
+                }
+                flow.close().await;
+                client.cancellation().cancel();
+            }
         }
         fixture.server.shutdown().await;
     })

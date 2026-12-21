@@ -100,13 +100,33 @@ impl Packs {
 }
 pub fn read(path: &Path) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
+    regular_file(path)?
         .take((MAX_CATALOG + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_CATALOG {
         return Err(Error::Config("rule catalog too large"));
     }
     Ok(bytes)
+}
+fn regular_file(path: &Path) -> Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the reparse point itself rather than following an unexpected link.
+        options.custom_flags(0x00200000);
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::Config("non-regular rule source"));
+    }
+    Ok(file)
 }
 pub struct Prepared {
     cache: PathBuf,
@@ -323,11 +343,9 @@ fn valid_id(id: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
-fn read_id(path: &Path) -> Result<String> {
+pub(crate) fn read_id(path: &Path) -> Result<String> {
     let mut id = String::new();
-    std::fs::File::open(path)?
-        .take(65)
-        .read_to_string(&mut id)?;
+    regular_file(path)?.take(65).read_to_string(&mut id)?;
     if !valid_id(&id) {
         return Err(Error::Config("invalid rule generation"));
     }
@@ -353,11 +371,11 @@ fn load_pointer(cache: &Path, pointer: &str) -> Result<Arc<Packs>> {
         .publication = read_publication(&root.join("publication.json"))?;
     Ok(packs)
 }
-fn read_publication(path: &Path) -> Result<Option<super::release::Publication>> {
-    let file = match std::fs::File::open(path) {
+pub(crate) fn read_publication(path: &Path) -> Result<Option<super::release::Publication>> {
+    let file = match regular_file(path) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+        Err(Error::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
     };
     let mut bytes = Vec::new();
     file.take(4097).read_to_end(&mut bytes)?;

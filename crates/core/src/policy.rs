@@ -18,11 +18,13 @@ pub trait Countries: Send + Sync {
 struct Snapshot {
     config: EgressConfig,
     countries: Option<Arc<dyn Countries>>,
+    source: Option<pgr::SourceStamp>,
     generation: u64,
 }
 pub(crate) struct PreparedPolicy {
     config: EgressConfig,
     countries: Option<Arc<dyn Countries>>,
+    source: Option<pgr::SourceStamp>,
 }
 pub struct Policy {
     snapshot: RwLock<Snapshot>,
@@ -31,18 +33,26 @@ pub struct Policy {
 }
 impl Policy {
     pub fn new(config: EgressConfig) -> Result<Arc<Self>> {
-        let countries = pgr::load(&config, None)?;
-        Ok(Self::with_countries(config, countries))
+        let prepared = pgr::prepare(&config, None, None)?;
+        Ok(Self::build(config, prepared.countries, prepared.source))
     }
     pub fn with_countries(
         config: EgressConfig,
         countries: Option<Arc<dyn Countries>>,
+    ) -> Arc<Self> {
+        Self::build(config, countries, None)
+    }
+    fn build(
+        config: EgressConfig,
+        countries: Option<Arc<dyn Countries>>,
+        source: Option<pgr::SourceStamp>,
     ) -> Arc<Self> {
         let (changes, _) = watch::channel(1);
         Arc::new(Self {
             snapshot: RwLock::new(Snapshot {
                 config,
                 countries,
+                source,
                 generation: 1,
             }),
             changes,
@@ -50,18 +60,30 @@ impl Policy {
         })
     }
     pub fn reload(&self, config: EgressConfig) -> Result<()> {
-        self.install(Self::prepare(config)?)
+        self.install(self.prepare(config)?)
     }
-    pub(crate) fn prepare(config: EgressConfig) -> Result<PreparedPolicy> {
-        let countries = pgr::load(&config, None)?;
-        Ok(PreparedPolicy { config, countries })
+    pub(crate) fn prepare(&self, config: EgressConfig) -> Result<PreparedPolicy> {
+        let (countries, source) = {
+            let state = self.snapshot.read().map_err(|_| Error::Cancelled)?;
+            (state.countries.clone(), state.source.clone())
+        };
+        let prepared = pgr::prepare(&config, countries, source.as_ref())?;
+        Ok(PreparedPolicy {
+            config,
+            countries: prepared.countries,
+            source: prepared.source,
+        })
     }
     pub(crate) fn prepare_packs(
         config: EgressConfig,
         packs: &crate::route::catalogs::Packs,
     ) -> Result<PreparedPolicy> {
         let countries = pgr::from_packs(packs, None)?;
-        Ok(PreparedPolicy { config, countries })
+        Ok(PreparedPolicy {
+            config,
+            countries,
+            source: None,
+        })
     }
     pub(crate) fn install(&self, prepared: PreparedPolicy) -> Result<()> {
         let mut state = self.snapshot.write().map_err(|_| Error::Cancelled)?;
@@ -69,6 +91,7 @@ impl Policy {
         *state = Snapshot {
             config: prepared.config,
             countries: prepared.countries,
+            source: prepared.source,
             generation,
         };
         self.changes.send_replace(generation);
@@ -80,23 +103,31 @@ impl Policy {
     /// Prepare immutable data outside the policy lock; a concurrent config
     /// replacement wins over a refresh of its previous cache.
     pub fn refresh_rules(&self) -> Result<bool> {
-        let (config, generation, version) = {
+        let (config, generation, previous, source) = {
             let state = self.snapshot.read().map_err(|_| Error::Cancelled)?;
             (
                 state.config.clone(),
                 state.generation,
-                state.countries.as_ref().map(|c| c.version()),
+                state.countries.clone(),
+                state.source.clone(),
             )
         };
-        let Some(countries) = pgr::load(&config, version.as_deref())? else {
+        if config.rule_cache.is_none() {
             return Ok(false);
-        };
+        }
+        let prepared = pgr::prepare(&config, previous.clone(), source.as_ref())?;
+        let changed = prepared.countries.as_ref().map(|c| c.version())
+            != previous.as_ref().map(|c| c.version());
         let mut state = self.snapshot.write().map_err(|_| Error::Cancelled)?;
         if state.generation != generation {
             return Err(Error::Config("policy changed during rule refresh"));
         }
+        state.source = prepared.source;
+        if !changed {
+            return Ok(false);
+        }
         state.generation = generation.checked_add(1).ok_or(Error::Cancelled)?;
-        state.countries = Some(countries);
+        state.countries = prepared.countries;
         self.changes.send_replace(state.generation);
         Ok(true)
     }

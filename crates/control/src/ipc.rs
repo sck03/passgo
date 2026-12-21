@@ -70,6 +70,26 @@ pub async fn request(path: &str, request: Request) -> io::Result<Response> {
     let io = tokio::time::timeout(CONNECT_TIMEOUT, connect(path)).await??;
     request_io(io, request).await
 }
+/// Bind a privileged host monitor's response to its independently owned daemon PID.
+#[cfg(target_os = "linux")]
+pub async fn request_peer(
+    path: &str,
+    request: Request,
+    uid: u32,
+    pid: u32,
+) -> io::Result<Response> {
+    let stream =
+        tokio::time::timeout(CONNECT_TIMEOUT, tokio::net::UnixStream::connect(path)).await??;
+    let credentials = stream.peer_cred()?;
+    if credentials.uid() != uid
+        || credentials
+            .pid()
+            .is_none_or(|actual| actual <= 0 || actual as u32 != pid)
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    request_io(stream, request).await
+}
 #[cfg(unix)]
 pub async fn serve(path: &str, handler: Handler) -> io::Result<()> {
     let path = std::path::Path::new(path);
@@ -159,6 +179,59 @@ mod tests {
             version: VERSION,
             command: crate::Command::Snapshot,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn actual_unix_peer_must_match_uid_and_pid_before_request_write() {
+        use std::os::unix::fs::MetadataExt;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests");
+        std::fs::create_dir_all(&base).expect("test directory");
+        let base = base.canonicalize().expect("absolute directory");
+        let name = format!(
+            "ipc-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        );
+        let path = base.join(name);
+        let listener = tokio::net::UnixListener::bind(&path).expect("private peer");
+        let uid = std::fs::metadata(&path).expect("socket owner").uid();
+        let pid = std::process::id();
+        let server = tokio::spawn(async move {
+            for expected_request in [true, false, false] {
+                let (mut stream, _) = listener.accept().await.expect("accept");
+                let request = read(&mut stream).await;
+                assert_eq!(request.is_ok(), expected_request);
+                if expected_request {
+                    write(
+                        &mut stream,
+                        &serde_json::to_vec(&Response::error("fixture")).expect("response"),
+                    )
+                    .await
+                    .expect("reply");
+                }
+            }
+        });
+        let path_text = path.to_str().expect("socket path");
+        assert!(
+            request_peer(path_text, snapshot_request(), uid, pid)
+                .await
+                .is_ok()
+        );
+        for (wrong_uid, wrong_pid) in [(uid + 1, pid), (uid, pid + 1)] {
+            assert_eq!(
+                request_peer(path_text, snapshot_request(), wrong_uid, wrong_pid)
+                    .await
+                    .expect_err("wrong peer")
+                    .kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        server.await.expect("server");
+        std::fs::remove_file(path).expect("remove private socket");
     }
 
     #[tokio::test(start_paused = true)]

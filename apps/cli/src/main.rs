@@ -1,21 +1,31 @@
 mod daemon;
+#[cfg(feature = "client")]
 mod explain;
+#[cfg(feature = "client")]
 mod health;
+#[cfg(feature = "client")]
 mod openwrt;
+#[cfg(feature = "client")]
 mod profile;
+#[cfg(feature = "client")]
 mod restart;
+#[cfg(feature = "client")]
 mod router;
 mod rules;
 #[cfg(target_os = "linux")]
 mod server_admin;
+#[cfg(feature = "client")]
 mod soak;
+#[cfg(feature = "client")]
 mod system_proxy;
 mod tools;
 use clap::{Parser, Subcommand, ValueEnum};
+#[cfg(feature = "client")]
 use passgo_control::{Command as ControlCommand, Request, Strategy, VERSION, ipc};
 use std::{path::PathBuf, process::ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+#[cfg(feature = "client")]
 const STRATEGY_HELP: &str = "Selector (pin a member, alias: manual), Fallback (configured order), URLTest (lowest latency to [url_test].url), or Auto (observed traffic).";
 const BUILD_LABEL: &str = match option_env!("PASSGO_LABEL") {
     Some(label) => label,
@@ -30,6 +40,8 @@ struct Args {
 }
 #[derive(Clone, Copy, ValueEnum)]
 enum Role {
+    #[cfg(feature = "client")]
+    #[cfg(feature = "client")]
     Client,
     Server,
 }
@@ -42,15 +54,19 @@ enum Command {
         action: Option<server_admin::Action>,
     },
     /// Restore an abandoned per-user system-proxy lease without enabling it.
+    #[cfg(feature = "client")]
     ProxyRecover,
     /// Read-only OpenWrt host monitoring and LuCI status adaptation.
+    #[cfg(feature = "client")]
     Openwrt {
         #[command(subcommand)]
         action: openwrt::Action,
     },
     #[command(hide = true)]
+    #[cfg(feature = "client")]
     ProxyOwner { port: u16 },
     /// Explain an offline routing/DNS decision without resolving or connecting.
+    #[cfg(feature = "client")]
     Explain {
         #[arg(short, long)]
         config: PathBuf,
@@ -65,6 +81,7 @@ enum Command {
         dns_type: Option<String>,
     },
     /// Sustained mixed TCP/UDP echo validation using one client, runtime and budget.
+    #[cfg(feature = "client")]
     Soak {
         #[arg(long)]
         config: PathBuf,
@@ -80,6 +97,7 @@ enum Command {
         output: PathBuf,
     },
     /// Validate OpenWrt UCI data and render bounded, owned nftables rules. No OS changes.
+    #[cfg(feature = "client")]
     RouterPlan {
         #[arg(long)]
         network: PathBuf,
@@ -89,6 +107,7 @@ enum Command {
         owner: String,
     },
     /// Emit validated, non-secret settings for an explicitly enabled host supervisor.
+    #[cfg(feature = "client")]
     NetworkPlan {
         #[arg(short, long)]
         config: PathBuf,
@@ -96,21 +115,25 @@ enum Command {
         gateway_dns: Option<router::GatewayDns>,
     },
     /// Stage an HTTPS subscription in a NEW local YAML/TOML file. Read the URL from stdin.
+    #[cfg(feature = "client")]
     FetchProfile {
         #[arg(long)]
         output: PathBuf,
     },
     /// Download and stage a full HTTPS profile for explicit import confirmation. URL on stdin.
+    #[cfg(feature = "client")]
     FetchProfileImport {
         #[arg(short, long)]
         config: PathBuf,
     },
     /// Read/edit a local profile through the versioned, bounded editor API on stdin.
+    #[cfg(feature = "client")]
     EditProfile {
         #[arg(short, long)]
         config: PathBuf,
     },
     /// Preview a complete profile from stdin, or commit its exact digest and revision.
+    #[cfg(feature = "client")]
     ImportProfile {
         #[arg(short, long)]
         config: PathBuf,
@@ -124,6 +147,7 @@ enum Command {
         action: rules::Rules,
     },
     /// Run the independent background core; Ctrl+C cleanly closes its listeners.
+    #[cfg(feature = "client")]
     Client {
         #[arg(short, long)]
         config: PathBuf,
@@ -157,6 +181,7 @@ enum Command {
         #[arg(long, default_value = "localhost")]
         name: Vec<String>,
     },
+    #[cfg(feature = "client")]
     Control {
         #[arg(long)]
         endpoint: String,
@@ -169,6 +194,7 @@ enum Command {
         action: Control,
     },
     /// Echo benchmark. The explicitly selected target must run a TCP/UDP echo service.
+    #[cfg(feature = "client")]
     Bench {
         #[arg(short, long)]
         config: PathBuf,
@@ -188,6 +214,7 @@ enum Command {
         output: Option<PathBuf>,
     },
 }
+#[cfg(feature = "client")]
 #[derive(Subcommand)]
 enum Control {
     /// Fail if the daemon is stopped or unreachable, without creating a full snapshot.
@@ -257,9 +284,32 @@ enum Control {
         config: PathBuf,
     },
 }
-#[tokio::main]
-async fn main() -> ExitCode {
-    match run(Args::parse()).await {
+fn main() -> ExitCode {
+    let args = Args::parse();
+    #[cfg(feature = "client")]
+    let lightweight = matches!(
+        &args.command,
+        Command::Openwrt { .. }
+            | Command::Control {
+                action: Control::Health | Control::Monitor,
+                ..
+            }
+    );
+    #[cfg(not(feature = "client"))]
+    let lightweight = false;
+    let mut builder = if lightweight {
+        tokio::runtime::Builder::new_current_thread()
+    } else {
+        tokio::runtime::Builder::new_multi_thread()
+    };
+    let runtime = match builder.enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("runtime startup failed: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    match runtime.block_on(run(args)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("passgo: {e}");
@@ -270,8 +320,11 @@ async fn main() -> ExitCode {
 async fn run(args: Args) -> Result<()> {
     passgo_socket::configure_from_env()?;
     match args.command {
+        #[cfg(feature = "client")]
         Command::ProxyRecover => Ok(passgo_system_proxy::run_owner(0)?),
+        #[cfg(feature = "client")]
         Command::ProxyOwner { port } => Ok(passgo_system_proxy::run_owner(port)?),
+        #[cfg(feature = "client")]
         Command::Explain {
             config,
             host,
@@ -279,6 +332,7 @@ async fn run(args: Args) -> Result<()> {
             network,
             dns_type,
         } => explain::run(&config, host, port, &network, dns_type),
+        #[cfg(feature = "client")]
         Command::Soak {
             config,
             tcp_target,
@@ -287,12 +341,15 @@ async fn run(args: Args) -> Result<()> {
             bytes,
             output,
         } => soak::run(config, tcp_target, udp_target, seconds, bytes, output).await,
+        #[cfg(feature = "client")]
         Command::Openwrt { action } => openwrt::run(action).await,
+        #[cfg(feature = "client")]
         Command::RouterPlan {
             network,
             settings,
             owner,
         } => router::run(&network, &settings, &owner),
+        #[cfg(feature = "client")]
         Command::NetworkPlan {
             config,
             gateway_dns,
@@ -321,8 +378,11 @@ async fn run(args: Args) -> Result<()> {
             );
             Ok(())
         }
+        #[cfg(feature = "client")]
         Command::FetchProfile { output } => profile::fetch(&output).await,
+        #[cfg(feature = "client")]
         Command::FetchProfileImport { config } => profile::fetch_import(&config).await,
+        #[cfg(feature = "client")]
         Command::EditProfile { config } => {
             use std::io::{Read, Write};
             let mut request = Vec::new();
@@ -331,6 +391,7 @@ async fn run(args: Args) -> Result<()> {
             std::io::stdout().write_all(&response)?;
             Ok(())
         }
+        #[cfg(feature = "client")]
         Command::ImportProfile {
             config,
             revision,
@@ -357,6 +418,7 @@ async fn run(args: Args) -> Result<()> {
         Command::Rules { action } => rules::run(action).await,
         #[cfg(target_os = "linux")]
         Command::ServerAdmin { action } => server_admin::run(action).await,
+        #[cfg(feature = "client")]
         Command::Client {
             config,
             reload,
@@ -365,6 +427,7 @@ async fn run(args: Args) -> Result<()> {
         Command::Server { config, reload } => daemon::server(config, reload).await,
         Command::Check { role, config } => {
             match role {
+                #[cfg(feature = "client")]
                 Role::Client => {
                     passgo_core::client::Client::new(passgo_core::config::ClientConfig::load(
                         &config,
@@ -385,12 +448,14 @@ async fn run(args: Args) -> Result<()> {
         }
         Command::Keygen { out_dir } => tools::keygen(&out_dir),
         Command::DevCert { out_dir, name } => tools::certificate(&out_dir, name),
+        #[cfg(feature = "client")]
         Command::Control {
             endpoint,
             action,
             expected_instance,
             expected_generation,
         } => control(&endpoint, action, expected_instance, expected_generation).await,
+        #[cfg(feature = "client")]
         Command::Bench {
             config,
             target,
@@ -415,6 +480,7 @@ async fn run(args: Args) -> Result<()> {
         }
     }
 }
+#[cfg(feature = "client")]
 async fn request(endpoint: &str, command: ControlCommand) -> Result<passgo_control::Snapshot> {
     let response = ipc::request(
         endpoint,
@@ -431,6 +497,7 @@ async fn request(endpoint: &str, command: ControlCommand) -> Result<passgo_contr
             .into()
     })
 }
+#[cfg(feature = "client")]
 async fn control(
     endpoint: &str,
     action: Control,
@@ -598,7 +665,7 @@ async fn control(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "client"))]
 mod tests {
     use super::*;
     #[test]

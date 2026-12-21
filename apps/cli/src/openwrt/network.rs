@@ -1,47 +1,148 @@
-//! Bounded, read-only host checks. Failure is handled by the independent supervisor.
+//! Independent bounded verification. C reads kernel facts; Rust owns acceptance.
 use super::super::Result;
-use crate::router::device;
-use sha2::{Digest, Sha256};
+use super::kernel::{self, NftSnapshot, Reader, Specification};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
-    process::Stdio,
 };
-use tokio::io::AsyncReadExt;
-const POLICY: &str = "12010: from all fwmark 0x39000000/0xff000000 lookup 20391 proto 242";
-const MAX_OUTPUT: u64 = 256 * 1024;
+const COLLECTOR: &str = "/usr/libexec/passgo-network";
 pub(super) struct Network {
     state: PathBuf,
-    sysfs: PathBuf,
     tag: String,
     tun: String,
-    capture_digest: String,
     links: BTreeMap<String, u32>,
+    specification: Specification,
+    reader: Option<Reader>,
+    helper: PathBuf,
 }
 fn links(text: &str) -> Result<BTreeMap<String, u32>> {
-    let mut links = BTreeMap::new();
+    let mut result = BTreeMap::new();
     for line in text.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 2 || !device(fields[0]) {
+        if fields.len() != 2 || !crate::router::device(fields[0]) || result.len() >= 9 {
             return Err("INTERFACE_CHANGED".into());
         }
-        let index = fields[1]
-            .parse::<u32>()
-            .ok()
-            .filter(|n| *n != 0)
-            .ok_or("INTERFACE_CHANGED")?;
-        if links.len() >= 9 || links.insert(fields[0].into(), index).is_some() {
+        let value = fields[1].parse::<u32>()?;
+        if value == 0 || result.insert(fields[0].into(), value).is_some() {
             return Err("INTERFACE_CHANGED".into());
         }
     }
-    if links.is_empty() {
+    if result.is_empty() {
         return Err("INTERFACE_CHANGED".into());
     }
-    Ok(links)
+    Ok(result)
+}
+#[derive(Debug)]
+struct Changed;
+impl std::fmt::Display for Changed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("concurrent kernel snapshot")
+    }
+}
+impl std::error::Error for Changed {}
+fn retry(error: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    error.downcast_ref::<Changed>().is_some()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|e| matches!(e.raw_os_error(), Some(4 | 11 | 105)))
+}
+async fn query(
+    reader: &mut Reader,
+    kind: u16,
+    payload: &[u8],
+    total: &mut usize,
+) -> Result<Vec<Vec<u8>>> {
+    let rows = reader.query(kind, payload).await?;
+    for row in &rows {
+        *total = total
+            .checked_add(row.len())
+            .ok_or("kernel facts overflow")?;
+        if *total > kernel::MAX_ROUND {
+            return Err("kernel round exceeds bound".into());
+        }
+    }
+    Ok(rows)
+}
+fn nft_request(table: &str) -> Vec<u8> {
+    let mut body = kernel::payload(1);
+    kernel::add_name(&mut body, 1, table);
+    body
+}
+fn generation(rows: &[Vec<u8>]) -> Result<u32> {
+    if rows.len() != 1 || rows[0].len() < 4 {
+        return Err("invalid nft generation".into());
+    }
+    let attributes = kernel::attributes(&rows[0][4..])?;
+    kernel::attribute_u32(&attributes, 1)
+}
+async fn snapshot(
+    reader: &mut Reader,
+    links: &BTreeMap<String, u32>,
+    tun: &str,
+    specification: &Specification,
+) -> Result<NftSnapshot> {
+    reader.drain_events()?;
+    let epoch = reader.epoch;
+    reader.changed = false;
+    let mut total = 0;
+    let begin = generation(&query(reader, 6, &kernel::payload(1), &mut total).await?)?;
+    let mut body = vec![0; 16];
+    let interfaces = query(reader, 1, &body, &mut total).await?;
+    let mut route_results = Vec::new();
+    let mut rule_results = Vec::new();
+    for (family, route, rule) in [(2, 2, 4), (10, 3, 5)] {
+        body = vec![0; 12];
+        body[0] = family;
+        route_results.push((family, query(reader, route, &body, &mut total).await?));
+        rule_results.push((family, query(reader, rule, &body, &mut total).await?));
+    }
+    let capture = nft_request("passgo_capture");
+    let mut facts = NftSnapshot {
+        tables: query(reader, 7, &capture, &mut total).await?,
+        chains: query(reader, 8, &capture, &mut total).await?,
+        rules: query(reader, 9, &capture, &mut total).await?,
+        sets: query(reader, 10, &capture, &mut total).await?,
+        ..NftSnapshot::default()
+    };
+    for name in kernel::set_names(&facts.sets)? {
+        let mut request = capture.clone();
+        kernel::add_name(&mut request, 2, &name);
+        facts
+            .elements
+            .extend(query(reader, 11, &request, &mut total).await?);
+    }
+    facts.objects = query(reader, 12, &capture, &mut total).await?;
+    let mut forward = nft_request("fw4");
+    kernel::add_name(&mut forward, 3, "forward");
+    facts.forward_chains = query(reader, 8, &forward, &mut total).await?;
+    let mut forward = nft_request("fw4");
+    kernel::add_name(&mut forward, 2, "forward");
+    facts.forward_rules = query(reader, 9, &forward, &mut total).await?;
+    let end = generation(&query(reader, 6, &kernel::payload(1), &mut total).await?)?;
+    reader.drain_events()?;
+    if begin != end || epoch != reader.epoch {
+        return Err(Changed.into());
+    }
+    kernel::check_links(&interfaces, links).map_err(|_| "INTERFACE_CHANGED")?;
+    let index = *links.get(tun).ok_or("INTERFACE_CHANGED")?;
+    for (family, rows) in route_results {
+        kernel::check_routes(&rows, family, index).map_err(|_| "TUN_ROUTE_MISSING")?;
+    }
+    for (family, rows) in rule_results {
+        kernel::check_rules(&rows, family).map_err(|_| "POLICY_RULE_CHANGED")?;
+    }
+    specification
+        .check(&facts)
+        .map_err(|_| "FW4_OR_CAPTURE_RULES_CHANGED")?;
+    Ok(facts)
 }
 impl Network {
-    pub(super) fn load(state: &Path, sysfs: &Path) -> Result<Self> {
+    pub(super) fn collector(&mut self, path: PathBuf) {
+        self.helper = path;
+    }
+    pub(super) fn load(state: &Path, _sysfs: &Path) -> Result<Self> {
         let tag = super::read(&state.join("owner"), 64)?.trim().to_owned();
+        let tun = super::read(&state.join("tun"), 32)?.trim().to_owned();
         if tag.len() != 39
             || !tag.starts_with("passgo-")
             || !tag[7..]
@@ -50,78 +151,86 @@ impl Network {
         {
             return Err("CAPTURE_OWNERSHIP_CHANGED".into());
         }
-        let tun = super::read(&state.join("tun"), 32)?.trim().to_owned();
-        let capture_digest = super::read(&state.join("capture.sha256"), 65)?
-            .trim()
-            .to_owned();
-        if capture_digest.len() != 64
-            || !capture_digest
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
-            return Err("CAPTURE_OWNERSHIP_CHANGED".into());
-        }
         let links = links(&super::read(&state.join("links"), 1024)?)?;
-        if !device(&tun) || !links.contains_key(&tun) {
+        if !crate::router::device(&tun) || !links.contains_key(&tun) {
             return Err("INTERFACE_CHANGED".into());
+        }
+        let specification: Specification = serde_json::from_str(&super::read(
+            &state.join("network.expected"),
+            kernel::MAX_SPEC as u64,
+        )?)?;
+        if specification.version != 1 || specification.owner != tag || specification.tun != tun {
+            return Err("CAPTURE_OWNERSHIP_CHANGED".into());
         }
         Ok(Self {
             state: state.into(),
-            sysfs: sysfs.into(),
             tag,
             tun,
-            capture_digest,
             links,
+            specification,
+            reader: None,
+            helper: COLLECTOR.into(),
         })
     }
-    fn interfaces(&self) -> Result<()> {
-        if super::read(&self.state.join("owner"), 64)?.trim() != self.tag {
+    fn identity(&self) -> Result<()> {
+        if super::read(&self.state.join("owner"), 64)?.trim() != self.tag
+            || super::read(&self.state.join("tun"), 32)?.trim() != self.tun
+        {
             return Err("CAPTURE_OWNERSHIP_CHANGED".into());
         }
-        for (name, index) in &self.links {
-            let current = super::read(&self.sysfs.join(name).join("ifindex"), 32)
-                .ok()
-                .and_then(|s| s.trim().parse::<u32>().ok());
-            if current != Some(*index) {
-                return Err("INTERFACE_CHANGED".into());
-            }
+        if links(&super::read(&self.state.join("links"), 1024)?)? != self.links {
+            return Err("INTERFACE_CHANGED".into());
         }
         Ok(())
     }
-    pub(super) async fn check(&self) -> Result<()> {
-        self.interfaces()?;
-        // Some OpenWrt nft builds cannot list a chain and a different table in one call.
-        let forward = command("nft", &["-s", "list", "chain", "inet", "fw4", "forward"])
-            .await
-            .map_err(|_| "FW4_RULES_CHANGED")?;
-        if !forward_intact(&forward, &self.tun, &self.tag) {
-            return Err("FW4_RULES_CHANGED".into());
+    pub(super) async fn connect(&mut self) -> Result<()> {
+        if self.reader.is_none() {
+            self.reader = Some(Reader::spawn(&self.helper).await?);
         }
-        let capture = command("nft", &["-s", "list", "table", "inet", "passgo_capture"])
+        Ok(())
+    }
+    pub(super) async fn changed(&mut self) -> Result<()> {
+        self.connect().await?;
+        self.reader
+            .as_mut()
+            .ok_or("missing kernel reader")?
+            .wait_change()
             .await
-            .map_err(|_| "CAPTURE_OWNERSHIP_CHANGED")?;
-        if !capture_intact(&capture, &self.tag, &self.capture_digest) {
-            return Err("CAPTURE_OWNERSHIP_CHANGED".into());
-        }
-        for family in ["-4", "-6"] {
-            let routes = command("ip", &[family, "route", "show", "table", "20391"])
-                .await
-                .map_err(|_| "TUN_ROUTE_MISSING")?;
-            if !only_owned_default_route(&routes, &self.tun, family == "-6") {
-                return Err("TUN_ROUTE_MISSING".into());
+    }
+    async fn checked(&mut self) -> Result<NftSnapshot> {
+        self.identity()?;
+        self.connect().await?;
+        for _ in 0..3 {
+            match snapshot(
+                self.reader.as_mut().ok_or("missing kernel reader")?,
+                &self.links,
+                &self.tun,
+                &self.specification,
+            )
+            .await
+            {
+                Ok(facts) => {
+                    self.identity()?;
+                    return Ok(facts);
+                }
+                Err(error) if retry(error.as_ref()) => continue,
+                Err(error) => return Err(error),
             }
         }
-        policy().await
+        Err("OWNERSHIP_CHECK_TIMEOUT".into())
     }
-    pub(super) async fn direct_stats(&self) -> Option<serde_json::Value> {
-        self.interfaces().ok()?;
-        let table = command("nft", &["list", "table", "inet", "passgo_capture"])
+    pub(super) async fn check(&mut self) -> Result<()> {
+        self.checked().await.map(|_| ())
+    }
+    pub(super) async fn direct_stats(&mut self) -> Option<serde_json::Value> {
+        let facts = tokio::time::timeout(super::CHECK_TIMEOUT, self.checked())
             .await
+            .ok()?
             .ok()?;
-        direct_stats(&table, &self.tag)
+        kernel::counter_stats(&facts.objects).ok()
     }
     pub(super) fn record_failure(&self, reason: &str) {
-        if !matches!(
+        let reason = if matches!(
             reason,
             "INTERFACE_CHANGED"
                 | "FW4_RULES_CHANGED"
@@ -130,183 +239,34 @@ impl Network {
                 | "POLICY_RULE_CHANGED"
                 | "OWNERSHIP_CHECK_TIMEOUT"
         ) {
-            return;
-        }
-        // Never truncate an unexpected file/link left by another owner.
+            reason
+        } else {
+            "OWNERSHIP_CHECK_TIMEOUT"
+        };
         use std::io::Write;
-        let temp = self.state.join("last_failure.new");
+        let path = self.state.join("last_failure.new");
         if let Ok(mut file) = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&temp)
+            .open(&path)
         {
             if file.write_all(reason.as_bytes()).is_ok() {
                 drop(file);
-                let _ = std::fs::rename(&temp, self.state.join("last_failure"));
+                let _ = std::fs::rename(&path, self.state.join("last_failure"));
             }
-            let _ = std::fs::remove_file(temp);
+            let _ = std::fs::remove_file(path);
         }
     }
-}
-fn direct_stats(text: &str, owner: &str) -> Option<serde_json::Value> {
-    let tag = format!("comment \"{owner}\"");
-    let mut lines = text.lines().map(str::trim);
-    if lines.next()? != "table inet passgo_capture {" || lines.next()? != tag {
-        return None;
-    }
-    let mut families = serde_json::Map::new();
-    while let Some(line) = lines.next() {
-        let key = match line {
-            "counter pg_direct4 {" => "IPv4",
-            "counter pg_direct6 {" => "IPv6",
-            _ => continue,
-        };
-        let mut fields = lines.next()?.split_whitespace();
-        if fields.next()? != "packets" {
-            return None;
-        }
-        let packets = fields.next()?.parse::<u64>().ok()?;
-        if fields.next()? != "bytes" {
-            return None;
-        }
-        let bytes = fields.next()?.parse::<u64>().ok()?;
-        if fields.next().is_some() || lines.next()? != "}" || families.contains_key(key) {
-            return None;
-        }
-        // Preserve u64 precision through rpcd and JavaScript.
-        families.insert(
-            key.into(),
-            serde_json::json!({"packets":packets.to_string(),"bytes":bytes.to_string()}),
-        );
-    }
-    Some(serde_json::Value::Object(families))
-}
-fn forward_intact(text: &str, tun: &str, owner: &str) -> bool {
-    let expected = [
-        format!(
-            "meta mark & 0xff000000 == 0x39000000 oifname \"{tun}\" accept comment \"{owner}\""
-        ),
-        format!("iifname \"{tun}\" ct state established,related accept comment \"{owner}\""),
-    ];
-    let mut found = [false; 2];
-    let mut owned_lines = 0;
-    let tag = format!("comment \"{owner}\"");
-    for line in text.lines() {
-        let Some(rule) = without_handle(line) else {
-            return false;
-        };
-        if !rule.contains(owner) {
-            continue;
-        }
-        let normalized = rule.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !normalized.contains(&tag) {
-            continue;
-        }
-        owned_lines += 1;
-        let Some(index) = expected.iter().position(|expected| *expected == normalized) else {
-            return false;
-        };
-        if found[index] {
-            return false;
-        }
-        found[index] = true;
-    }
-    owned_lines == 2 && found.into_iter().all(|present| present)
-}
-fn capture_intact(text: &str, owner: &str, expected_digest: &str) -> bool {
-    let owner_comment = format!("comment \"{owner}\"");
-    text.lines()
-        .filter(|line| line.trim() == owner_comment)
-        .count()
-        == 1
-        && hex::encode(Sha256::digest(text.as_bytes())) == expected_digest
-}
-fn without_handle(line: &str) -> Option<&str> {
-    match line.split_once(" # handle ") {
-        Some((rule, handle))
-            if !handle.is_empty() && handle.bytes().all(|b| b.is_ascii_digit()) =>
-        {
-            Some(rule)
-        }
-        Some(_) => None,
-        None => Some(line),
-    }
-}
-fn only_owned_default_route(text: &str, tun: &str, ipv6: bool) -> bool {
-    let mut routes = text.lines().map(str::trim).filter(|line| !line.is_empty());
-    let Some(route) = routes.next() else {
-        return false;
-    };
-    if routes.next().is_some() {
-        return false;
-    }
-    let mut fields = route.split_whitespace();
-    if fields.next() != Some("default") {
-        return false;
-    }
-    let mut seen = 0u8;
-    while let Some(key) = fields.next() {
-        let bit = match (key, fields.next()) {
-            ("dev", Some(name)) if name == tun => 1,
-            ("proto", Some("242")) => 2,
-            ("scope", Some("link")) => 4,
-            ("metric", Some("1024")) if ipv6 => 8,
-            ("pref", Some("medium")) if ipv6 => 16,
-            _ => return false,
-        };
-        if seen & bit != 0 {
-            return false;
-        }
-        seen |= bit;
-    }
-    seen & 3 == 3
-}
-fn exact_policy(text: &str) -> bool {
-    text.split_whitespace().eq(POLICY.split_whitespace())
 }
 pub(super) async fn policy() -> Result<()> {
-    for family in ["-4", "-6"] {
-        let text = command(
-            "ip",
-            &[
-                family, "-o", "-N", "-d", "rule", "show", "priority", "12010",
-            ],
-        )
-        .await
-        .map_err(|_| "POLICY_RULE_CHANGED")?;
-        if !exact_policy(&text) {
-            return Err("POLICY_RULE_CHANGED".into());
+    tokio::time::timeout(super::CHECK_TIMEOUT, async {
+        let mut reader = Reader::spawn(COLLECTOR.as_ref()).await?;
+        for (family, query) in [(2, 4), (10, 5)] {
+            let mut body = vec![0; 12];
+            body[0] = family;
+            kernel::check_rules(&reader.query(query, &body).await?, family)?;
         }
-    }
-    Ok(())
-}
-async fn command(path: &str, args: &[&str]) -> Result<String> {
-    tokio::time::timeout(std::time::Duration::from_secs(2), async {
-        let mut child = tokio::process::Command::new(path)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true)
-            .spawn()?;
-        let mut bytes = Vec::new();
-        child
-            .stdout
-            .take()
-            .ok_or("missing command output")?
-            .take(MAX_OUTPUT + 1)
-            .read_to_end(&mut bytes)
-            .await?;
-        if bytes.len() as u64 > MAX_OUTPUT {
-            return Err("OpenWrt command output exceeds limit".into());
-        }
-        if !child.wait().await?.success() {
-            return Err("OpenWrt read-only command failed".into());
-        }
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>(String::from_utf8(bytes)?)
+        Result::<()>::Ok(())
     })
     .await?
 }
-#[cfg(test)]
-#[path = "tests.rs"]
-mod tests;

@@ -337,7 +337,9 @@ async fn udp(
     let mut link = Some(first);
     let mut deadline = Instant::now() + Duration::from_secs(15);
     let mut changes = policy.subscribe();
-    let mut buffer = vec![0u8; 65536];
+    // One extra byte preserves oversize detection without retaining a full UDP buffer.
+    // Keep the stream upper bound because an Anchor attachment can change its mode.
+    let mut buffer = vec![0u8; session::STREAM_PACKET + 1];
     let mut activity = Instant::now();
     loop {
         if let Some(active) = &mut link {
@@ -395,7 +397,13 @@ async fn udp(
                 }
                 Next::Packet(size) => {
                     activity = Instant::now();
-                    let size = size?;
+                    let size = match size {
+                        Ok(size) => size,
+                        // Winsock discards an oversized datagram and reports WSAEMSGSIZE.
+                        #[cfg(windows)]
+                        Err(error) if error.raw_os_error() == Some(10040) => continue,
+                        Err(error) => return Err(error.into()),
+                    };
                     if size > active.n.max_packet {
                         continue;
                     }

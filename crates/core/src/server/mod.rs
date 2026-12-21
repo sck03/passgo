@@ -253,7 +253,7 @@ impl Server {
                 );
             }
         }
-        let policy = Policy::prepare(config.egress.clone())?;
+        let policy = self.policy.prepare(config.egress.clone())?;
         let _commit = self.updates.lock().map_err(|_| Error::Cancelled)?;
         if self.generation.load(std::sync::atomic::Ordering::Acquire) != generation {
             return Err(Error::Config("configuration changed during reload"));

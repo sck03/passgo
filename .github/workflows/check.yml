@@ -43,9 +43,13 @@ jobs:
       - run: python -B scripts/test_openwrt_confirmation.py
       - run: python -B scripts/test_openwrt_rpc.py
       - run: python -B scripts/test_openwrt_observe.py
+      - run: python -B scripts/test_openwrt_network.py
       - name: Check the C observer memory and integer safety with real Unix peers
         if: runner.os == 'Linux'
         run: PASSGO_OBSERVER_SANITIZE=1 python -B scripts/test_openwrt_observe.py
+      - name: Check C kernel event guards with address and integer sanitizers
+        if: runner.os == 'Linux'
+        run: PASSGO_OBSERVER_SANITIZE=1 python -B scripts/test_openwrt_network.py
       - run: python -B scripts/test_openwrt_download.py
       - run: python -B scripts/test_network_acceptance.py
       - name: Prepare disposable Linux network tests
@@ -60,10 +64,16 @@ jobs:
         shell: pwsh
         run: ./scripts/test_cleanup.ps1
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked -p passgo --no-default-features --all-targets -- -D warnings
+      - run: cargo test --locked -p passgo --no-default-features
       - run: cargo test --locked --workspace
       - name: Check actual nft plans and route output in a disposable Linux network namespace
         if: runner.os == 'Linux'
-        run: cargo test --locked -p passgo --bin passgo linux_kernel_checks_gateway_plan_in_fresh_netns -- --ignored
+        run: |
+          cargo build --locked -p passgo
+          cc -std=c11 -Os -Wall -Wextra -Werror platforms/openwrt/network.c -o .local/tests/passgo-network
+          cc -std=c11 -Os -shared -fPIC -Wall -Wextra -Werror platforms/openwrt/nft_trace.c -ldl -pthread -o .local/tests/passgo-nft-trace.so
+          python -B scripts/test_openwrt_kernel.py --core target/debug/passgo --collector .local/tests/passgo-network --compiler-library .local/tests/passgo-nft-trace.so
       - name: Verify vendored packet queue and socket bounds
         run: cargo test --locked --manifest-path vendor/netstack-smoltcp-0.2.5/Cargo.toml --lib
       - name: Record Windows port allocation diagnostics after failure

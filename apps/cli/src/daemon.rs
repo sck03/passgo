@@ -1,9 +1,16 @@
 use super::Result;
+#[cfg(feature = "client")]
 use passgo_control::{Command, ipc};
-use passgo_core::{client::Client, config::ServerConfig, server::Server};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+#[cfg(feature = "client")]
+use passgo_core::client::Client;
+use passgo_core::{config::ServerConfig, server::Server};
+#[cfg(feature = "client")]
+use std::sync::Arc;
+use std::{path::PathBuf, time::Duration};
+#[cfg(feature = "client")]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(feature = "client")]
 pub async fn client(
     path: PathBuf,
     reload: bool,
@@ -42,6 +49,7 @@ pub async fn client(
         }
     }
 }
+#[cfg(feature = "client")]
 async fn run_client(
     path: PathBuf,
     client: Arc<Client>,

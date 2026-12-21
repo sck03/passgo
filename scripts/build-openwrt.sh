@@ -22,6 +22,16 @@ mkdir -p "target/$target/release"
 python3 -m ziglang cc -target "$observe_target" -std=c11 -Os -static -Wall -Wextra -Werror \
     -DPASSGO_BUILD_LABEL="\"$PASSGO_LABEL\"" platforms/openwrt/observe.c \
     -o "target/$target/release/passgo-observe"
+python3 -m ziglang cc -target "$observe_target" -std=c11 -Os -static -Wall -Wextra -Werror \
+    -DPASSGO_BUILD_LABEL="\"$PASSGO_LABEL\"" platforms/openwrt/network.c \
+    -o "target/$target/release/passgo-network"
+# This scoped library uses the router's libc only while nft compiles a dry run.
+zig_headers=$(python3 -c 'import pathlib,ziglang; print(pathlib.Path(ziglang.__file__).parent / "lib/libc/include")')
+case "$observe_target" in aarch64*) trace_machine=aarch64 ;; x86_64*) trace_machine=x86_64 ;; *) trace_machine=arm ;; esac
+python3 -m ziglang cc -target "$observe_target" -std=c11 -Os -shared -fPIC -nostdlib -Wall -Wextra -Werror \
+    -isystem "$zig_headers/$trace_machine-linux-musl" -isystem "$zig_headers/generic-musl" \
+    -isystem "$zig_headers/$trace_machine-linux-any" -isystem "$zig_headers/any-linux-any" \
+    platforms/openwrt/nft_trace.c -o "target/$target/release/passgo-nft-trace.so"
 package=$(mktemp -d "$PWD/target/package-$target.XXXXXX")
 data="$package/data"
 mkdir -p "$data/usr/bin" "$data/usr/libexec/rpcd" "$data/etc/init.d" "$data/etc/config" "$data/etc/passgo" "$data/usr/share/rpcd/acl.d" "$data/usr/share/luci/menu.d" "$data/www/luci-static/resources" "$data/lib/apk/packages"
@@ -29,6 +39,8 @@ install -m755 "target/$target/release/passgo" "$data/usr/bin/passgo"
 install -m755 platforms/openwrt/passgo.init "$data/etc/init.d/passgo"
 install -m755 platforms/openwrt/passgo-supervisor "$data/usr/libexec/passgo-supervisor"
 install -m755 "target/$target/release/passgo-observe" "$data/usr/libexec/passgo-observe"
+install -m755 "target/$target/release/passgo-network" "$data/usr/libexec/passgo-network"
+install -m644 "target/$target/release/passgo-nft-trace.so" "$data/usr/libexec/passgo-nft-trace.so"
 install -m755 platforms/openwrt/passgo.rpc "$data/usr/libexec/rpcd/passgo"
 install -m600 platforms/openwrt/passgo.config "$data/etc/config/passgo"
 install -m644 platforms/openwrt/acl.json "$data/usr/share/rpcd/acl.d/luci-app-passgo.json"

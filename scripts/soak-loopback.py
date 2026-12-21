@@ -39,6 +39,7 @@ async def tcp_echo(reader, writer):
 async def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--core', type=Path, default=ROOT / ('target/release/passgo.exe' if os.name == 'nt' else 'target/release/passgo'))
+    parser.add_argument('--client-core', type=Path, help='Full client test program when --core is a VPS-only build')
     parser.add_argument('--seconds', type=int, default=60)
     parser.add_argument('--rounds', type=int, default=1)
     parser.add_argument('--rss-limit-mib', type=int, default=256)
@@ -48,6 +49,7 @@ async def main():
     if not 64 <= args.rss_limit_mib <= 65536:
         parser.error('rss-limit-mib must be 64..65536 per process')
     core = args.core.resolve(strict=True)
+    client_core = args.client_core.resolve(strict=True) if args.client_core else core
     os.umask(0o077)
     folder = ROOT / '.local/reports' / ('loopback-' + uuid.uuid4().hex[:12])
     folder.mkdir(parents=True)
@@ -59,7 +61,8 @@ async def main():
     flags = {'creationflags': subprocess.CREATE_NO_WINDOW} if os.name == 'nt' else {}
 
     async def spawn(*command):
-        process = await asyncio.create_subprocess_exec(str(core), *map(str, command), cwd=ROOT, env=env,
+        executable = client_core if command and command[0] in ('bench', 'soak') else core
+        process = await asyncio.create_subprocess_exec(str(executable), *map(str, command), cwd=ROOT, env=env,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, **flags)
         children.append(process)
         return process
@@ -80,6 +83,7 @@ async def main():
 
     report = {'schema': 1, 'scope': 'local loopback only',
               'binary_sha256': hashlib.sha256(core.read_bytes()).hexdigest(),
+              'client_binary_sha256': hashlib.sha256(client_core.read_bytes()).hexdigest(),
               'requested_soak_seconds': args.seconds, 'matrix': [],
               'rss_limit_bytes_per_process': args.rss_limit_mib * 1048576,
               'max_sampled_rss_bytes': 0, 'resource_samples': 0, 'resource_limit_exceeded': False,
