@@ -56,7 +56,8 @@ static int wait_fd(int fd,short events,int64_t deadline){
         int64_t left=deadline-monotonic_ms();if(left<=0||left>3000){errno=ETIMEDOUT;return -1;}
         struct pollfd fds[3]={{fd,events,0},{route_events,POLLIN,0},{nft_events,POLLIN,0}};
         int result=poll(fds,3,(int)left);
-        if(result<0&&errno==EINTR)continue;if(result<0)return -1;
+        if(result<0&&errno==EINTR)continue;
+        if(result<0)return -1;
         if(fds[1].revents&(POLLIN|POLLERR|POLLHUP))drain_events(route_events);
         if(fds[2].revents&(POLLIN|POLLERR|POLLHUP))drain_events(nft_events);
         if((fds[1].revents|fds[2].revents)&POLLNVAL){errno=EBADF;return -1;}
@@ -126,7 +127,8 @@ static int run_query(unsigned q,uint32_t seq,const unsigned char *payload,uint32
     struct sockaddr_nl kernel={.nl_family=AF_NETLINK};
     for(;;){
         ssize_t n=sendto(socket->fd,data,length+16,0,(struct sockaddr*)&kernel,sizeof(kernel));
-        if(n==(ssize_t)(length+16))break;if(n<0&&errno==EINTR)continue;
+        if(n==(ssize_t)(length+16))break;
+        if(n<0&&errno==EINTR)continue;
         if(n<0&&errno==EAGAIN&&!wait_fd(socket->fd,POLLOUT,deadline))continue;
         return -1;
     }
@@ -173,7 +175,8 @@ int main(int argc,char **argv){
         if(pending_events){unsigned char flags=pending_events;pending_events=0;if(frame(PG_EVENT,0,0,&flags,1,monotonic_ms()+3000))return 70;}
         struct pollfd fds[3]={{STDIN_FILENO,POLLIN,0},{route_events,POLLIN,0},{nft_events,POLLIN,0}};
         int result=poll(fds,3,-1);if(result<0&&errno==EINTR)continue;if(result<0)return 70;
-        if(fds[1].revents&(POLLIN|POLLERR|POLLHUP))drain_events(route_events);if(fds[2].revents&(POLLIN|POLLERR|POLLHUP))drain_events(nft_events);
+        if(fds[1].revents&(POLLIN|POLLERR|POLLHUP))drain_events(route_events);
+        if(fds[2].revents&(POLLIN|POLLERR|POLLHUP))drain_events(nft_events);
         if((fds[1].revents|fds[2].revents)&POLLNVAL)return 70;
         if((fds[0].revents&(POLLHUP|POLLERR|POLLNVAL))&&!(fds[0].revents&POLLIN))return 0;
         if(!(fds[0].revents&POLLIN))continue;
