@@ -1,7 +1,7 @@
 use super::Link;
 use crate::Result;
 use bytes::Bytes;
-use passgo_protocol::folio::Repairs;
+use passgo_protocol::folio::{AdaptiveRepair, Repairs};
 use passgo_protocol::{anchor::ReplayWindow, folio::parity, wire::Value as V, *};
 use passgo_transport::Event;
 use std::time::{Duration, Instant};
@@ -14,6 +14,7 @@ pub(crate) struct UdpState {
     opened: Option<Instant>,
     pending_parity: Option<(u64, Bytes)>,
     repairs: Repairs,
+    adaptive: AdaptiveRepair,
     pub closed: bool,
 }
 impl UdpState {
@@ -27,6 +28,7 @@ impl UdpState {
             opened: None,
             pending_parity: None,
             repairs: Repairs::new(Kind::Udp, link.n.max_packet),
+            adaptive: AdaptiveRepair::default(),
             closed: false,
         }
     }
@@ -67,6 +69,12 @@ impl UdpState {
                 .await;
         }
         if self.symbols.is_empty() {
+            let now = Instant::now();
+            if self.adaptive.needs_sample(now)
+                && let Some(sample) = link.stream.path_sample()
+            {
+                self.adaptive.observe(sample, now);
+            }
             self.base = seq;
             self.opened = Some(Instant::now())
         }
@@ -83,7 +91,7 @@ impl UdpState {
         ))
         .await?;
         self.symbols.push(data);
-        if self.symbols.len() == 4 {
+        if self.symbols.len() == self.adaptive.sources() {
             self.seal(link).await?;
         }
         Ok(())
@@ -102,7 +110,7 @@ impl UdpState {
             ],
         ))
         .await?;
-        if self.symbols.len() > 1 {
+        if self.symbols.len() > 1 && self.adaptive.parity_allowed() {
             self.pending_parity = Some((self.page, parity(&self.symbols)?));
         }
         self.symbols.clear();
@@ -111,7 +119,9 @@ impl UdpState {
         Ok(())
     }
     pub async fn tick(&mut self, link: &Link) -> Result<Vec<Bytes>> {
-        if let Some((page, b)) = self.pending_parity.take() {
+        if let Some((page, b)) = self.pending_parity.take()
+            && self.adaptive.parity_allowed()
+        {
             link.parity(&link.frame("PARITY", vec![V::U(page), V::B(b)]))
                 .await;
         }

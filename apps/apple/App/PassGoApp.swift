@@ -471,6 +471,9 @@ private extension ToolsView {
                 Text("\(path["node"] ?? "") / \(path["carrier"] ?? "")：\(path["reason"] ?? "未知")")
                 Text("原生载荷上限 \((path["native_payload"] as? Int).map(String.init) ?? "未知") B；可靠载包本地上限 \((path["reliable_payload"] as? Int).map(String.init) ?? "未知") B（未知/过期见原因，关联以协商值为准）；\(path["udp_reason"] ?? "未测量")")
                 Text("对端协议 \((path["protocols"] as? [String] ?? []).joined(separator: " / "))；原生 UDP \((path["native_udp"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，修复 \((path["folio_repair"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，续接 \((path["anchor_resume"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")")
+                if let quality = path["quality"] as? [String: Any] {
+                    Text("QUIC RTT \(quality["rtt_ms"] ?? "未知") ms，累计丢失/发送 \(quality["lost_packets"] ?? "未知")/\(quality["sent_packets"] ?? "未知")，UDP 载荷 MTU \(quality["datagram_mtu"] ?? "未知") B；不等于业务数据报丢包率")
+                }
             }
         }.disabled(paths.isEmpty)
         let cooldowns = model.snapshot["cooldowns"] as? [[String: Any]] ?? []

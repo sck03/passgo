@@ -183,37 +183,42 @@ pub(crate) async fn head(http: &reqwest::Client, repo: &str, branch: &str) -> Re
     Ok(commit.sha)
 }
 pub(crate) async fn download(http: &reqwest::Client, url: &str, limit: usize) -> Result<Vec<u8>> {
-    let mut response = http
-        .get(url)
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(|_| Error::Config("rule source unavailable; retained previous rules"))?;
-    if response.status() != reqwest::StatusCode::OK {
-        return Err(Error::Config(
-            "rule source did not return a complete response",
-        ));
-    }
-    if response
-        .content_length()
-        .is_some_and(|len| len > limit as u64)
-    {
-        return Err(Error::Config("rule download too large"));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|error| {
-        Error::Config(if error.is_timeout() {
-            "rule download timed out"
-        } else {
-            "rule download interrupted"
+    download_with_progress(http, url, limit, None).await
+}
+pub(super) async fn download_with_progress(
+    http: &reqwest::Client,
+    url: &str,
+    limit: usize,
+    observer: Option<crate::download::Observer>,
+) -> Result<Vec<u8>> {
+    let url = crate::subscription::source_without_pin(url)?;
+    let resource = match url.path().rsplit('/').next() {
+        Some("sites.pgr") => "sites",
+        Some("ip.pgr") => "ip",
+        Some("manifest.json") => "manifest",
+        _ => "metadata",
+    };
+    crate::download::get(
+        http,
+        url,
+        limit,
+        RULE_UPDATE_TIMEOUT,
+        false,
+        observer,
+        resource,
+    )
+    .await
+    .map_err(|failure| {
+        Error::Config(match failure {
+            crate::download::Failure::Timeout => "rule download timed out",
+            crate::download::Failure::Interrupted => "rule download interrupted",
+            crate::download::Failure::TooLarge => "rule download too large",
+            crate::download::Failure::Incomplete => {
+                "rule source did not return a complete response"
+            }
+            _ => "rule source unavailable; retained previous rules",
         })
-    })? {
-        if chunk.len() > limit.saturating_sub(bytes.len()) {
-            return Err(Error::Config("rule download too large"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    })
 }
 /// Validate before touching the destination, then replace it with one filesystem rename.
 pub fn publish(path: &Path, bytes: &[u8]) -> Result<()> {

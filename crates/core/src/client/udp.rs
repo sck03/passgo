@@ -220,6 +220,7 @@ async fn forward_udp(
                 | Error::Transport(passgo_transport::Error::Wire(Reject::TooLarge)),
             ) => {}
             Err(e) if link.n.p == Protocol::Anchor && lost(&e) => {
+                guard.recovering(link, &e);
                 let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
                 *link = context.recover_before(&link.n, 0, None, deadline).await?.0;
                 guard.reattached(link);

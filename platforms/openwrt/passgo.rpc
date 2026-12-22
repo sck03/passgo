@@ -48,13 +48,28 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"fetch_profile_status":{"job":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
     summary) /usr/libexec/passgo-observe ;;
     configuration) "$CORE" openwrt configuration ;;
     dashboard) /usr/libexec/passgo-observe ;;
+    fetch_profile_status)
+        load_input; json_get_var job job
+        [ "${#job}" = 32 ] && printf '%s' "$job" | grep -Eq '^[a-f0-9]{32}$' || { reply 0 PROFILE_DOWNLOAD_INVALID; exit 0; }
+        directory=/var/run/passgo-profile-download
+        [ -d "$directory" ] && [ ! -L "$directory" ] && [ ! -L "$directory/job" ] &&
+            [ "$job" = "$(head -c 33 "$directory/job" 2>/dev/null)" ] || { reply 0 PROFILE_DOWNLOAD_CHANGED; exit 0; }
+        if [ -f "$directory/result.json" ] && [ ! -L "$directory/result.json" ]; then
+            size=$(wc -c < "$directory/result.json")
+            [ "$size" -gt 0 ] && [ "$size" -le 65536 ] || { reply 0 PROFILE_DOWNLOAD_INVALID; exit 0; }
+            result=$(head -c 65537 "$directory/result.json")
+            [ "$job" = "$(head -c 33 "$directory/job" 2>/dev/null)" ] || { reply 0 PROFILE_DOWNLOAD_CHANGED; exit 0; }
+            printf '%s' "$result"
+        else
+            json_init; json_add_boolean ok 1; json_add_boolean running 1; json_add_string job "$job"; json_dump
+        fi ;;
     preflight) preflight_report ;;
     logs)
         value=$(logread -l 120 -e '^passgo\(-core\|-supervisor\)\{0,1\}\(\[[0-9][0-9]*\]\)\{0,1\}:' 2>/dev/null | head -c 32768 | sed -E 's/[a-fA-F0-9]{64}/[已隐藏]/g')
@@ -98,7 +113,7 @@ call)
         [ -z "$output" ] || { reply 0 IN_PLACE_ONLY; exit 0; }
         json_get_var action type
         case "$action" in
-            inspect|inspect_page|export_chunk|rules|rule)
+            inspect|inspect_page|export_chunk|rules|rule|verify|preview|history)
                 printf '%s' "$value" | "$CORE" openwrt profile 2>/dev/null ;;
             *)
                 exec 8>/var/run/passgo-rpc.lock
@@ -121,8 +136,24 @@ call)
         fetch_profile)
             load_input; json_get_var url url
             [ -n "$url" ] && [ "${#url}" -le 4096 ] || { reply 0 PROFILE_SOURCE_INVALID; exit 0; }
-            if control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
-            printf '%s' "$url" | "$CORE" fetch-profile-import --config /etc/passgo/client.toml 2>/dev/null || reply 0 PROFILE_DOWNLOAD_OR_VALIDATION_FAILED ;;
+            # rpcd/LuCI have shorter request deadlines than a bounded download.
+            # One worker inherits this fetch lock; stop and status stay independent.
+            directory=/var/run/passgo-profile-download
+            [ ! -L "$directory" ] || { reply 0 PROFILE_DOWNLOAD_INVALID; exit 0; }
+            [ -d "$directory" ] || mkdir -m 700 "$directory"
+            chmod 700 "$directory"
+            read -r job < /proc/sys/kernel/random/uuid
+            job=$(printf '%s' "$job" | tr -d '-')
+            [ "${#job}" = 32 ] || exit 1
+            rm -f "$directory/job" "$directory/result.json" "$directory/result.tmp"
+            printf '%s' "$job" > "$directory/job"
+            (
+                if ! printf '%s' "$url" | "$CORE" fetch-profile-import --config /etc/passgo/client.toml > "$directory/result.tmp" 2>/dev/null; then
+                    reply 0 PROFILE_DOWNLOAD_OR_VALIDATION_FAILED > "$directory/result.tmp"
+                fi
+                mv "$directory/result.tmp" "$directory/result.json"
+            ) </dev/null >/dev/null 2>&1 &
+            json_init; json_add_boolean ok 1; json_add_boolean running 1; json_add_string job "$job"; json_dump ;;
         preview_gateway|save_gateway)
             load_input; json_get_var value text; json_get_var revision revision
             [ "${#revision}" = 64 ] && [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
@@ -196,7 +227,7 @@ call)
         preview_profile|save_profile)
             load_input; json_get_var value text
             [ "${#value}" -gt 0 ] && [ "${#value}" -le 65536 ] || exit 1
-            if control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
+            if [ "$2" = save_profile ] && control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
             mkdir -p /etc/passgo; chmod 700 /etc/passgo
             if [ "$2" = preview_profile ]; then
                 printf '%s' "$value" | "$CORE" import-profile --config /etc/passgo/client.toml 2>/dev/null

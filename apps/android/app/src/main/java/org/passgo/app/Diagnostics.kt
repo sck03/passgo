@@ -82,7 +82,8 @@ internal object Diagnostics {
         return (0 until paths.length()).joinToString("\n") { i ->
             val p = paths.getJSONObject(i)
             val age = if (p.isNull("verified_seconds_ago")) "尚未测量" else "${p.optLong("verified_seconds_ago")} 秒前"
-            "${p.optString("node")} / ${p.optString("carrier")}：对端协议 ${p.optJSONArray("protocols") ?: "未知"}；原生 UDP ${capability(p, "native_udp")}，修复 ${capability(p, "folio_repair")}，续接 ${capability(p, "anchor_resume")}；$age · ${p.optString("reason") }\n原生载荷上限 ${p.opt("native_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B；可靠载包本地上限 ${p.opt("reliable_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B（关联以协商值为准）；${p.optString("udp_reason")}"
+            val quality = p.optJSONObject("quality")?.let { q -> "QUIC RTT ${q.opt("rtt_ms")} ms，累计丢失/发送 ${q.opt("lost_packets")}/${q.opt("sent_packets")}，UDP 载荷 MTU ${q.opt("datagram_mtu")} B；不等于业务数据报丢包率" } ?: "QUIC 路径测量未取得"
+            "${p.optString("node")} / ${p.optString("carrier")}：对端协议 ${p.optJSONArray("protocols") ?: "未知"}；原生 UDP ${capability(p, "native_udp")}，修复 ${capability(p, "folio_repair")}，续接 ${capability(p, "anchor_resume")}；$age · ${p.optString("reason") }\n原生载荷上限 ${p.opt("native_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B；可靠载包本地上限 ${p.opt("reliable_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B（关联以协商值为准）；${p.optString("udp_reason")}\n$quality"
         }.ifEmpty { "尚未测量" }
     }
     fun cooldowns(state: JSONObject?): String {

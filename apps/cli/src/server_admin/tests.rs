@@ -258,6 +258,60 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         let config = passgo_core::config::ClientConfig::load(&path).unwrap();
         assert_eq!(config.nodes[0].token.as_deref(), Some(token.as_str()));
         assert!(config.url_test.is_some());
+        assert_eq!(
+            config.protocol_strategy,
+            passgo_core::selector::Strategy::Auto
+        );
+        assert_eq!(config.proxy_groups.len(), 2);
+        for (host, action, group) in [
+            ("www.baidu.com", passgo_core::route::Action::Direct, None),
+            (
+                "www.youtube.com",
+                passgo_core::route::Action::Proxy,
+                Some("自动出口"),
+            ),
+            (
+                "github.com",
+                passgo_core::route::Action::Proxy,
+                Some("固定 VPS"),
+            ),
+        ] {
+            let decision = config
+                .routing
+                .decide(
+                    &config.rules,
+                    &passgo_protocol::Target::new(host, 443).unwrap(),
+                )
+                .unwrap();
+            assert_eq!(decision.action, action);
+            assert_eq!(decision.node.as_deref(), group);
+            assert!(decision.protocol.is_none());
+        }
+        let quic = config
+            .routing
+            .decide_flow(
+                &config.rules,
+                &passgo_protocol::Target::new("www.youtube.com", 443).unwrap(),
+                passgo_protocol::Kind::Udp,
+            )
+            .unwrap();
+        assert_eq!(quic.node.as_deref(), Some("自动出口"));
+        assert_eq!(
+            quic.requirements.udp_mode,
+            Some(passgo_protocol::Mode::StreamDgram)
+        );
+        assert_eq!(quic.requirements.udp_min_packet, 1200);
+        for host in ["192.168.1.1", "223.5.5.5"] {
+            let local = config
+                .routing
+                .decide_flow(
+                    &config.rules,
+                    &passgo_protocol::Target::new(host, 443).unwrap(),
+                    passgo_protocol::Kind::Udp,
+                )
+                .unwrap();
+            assert_eq!(local.action, passgo_core::route::Action::Direct);
+        }
         passgo_core::client::Client::with_credentials(
             config.clone(),
             std::sync::Arc::new(|_| None),

@@ -17,6 +17,9 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
         .send_window(2 * 1024 * 1024)
         .datagram_receive_buffer_size(Some(256 * 1024))
         .datagram_send_buffer_size(256 * 1024)
+        // Request ownership bounds live sessions. A silent but live TCP stream
+        // must not be cut off by QUIC's default idle timer or require keepalives.
+        .max_idle_timeout(None)
         .keep_alive_interval(None);
     Arc::new(t)
 }
@@ -129,6 +132,7 @@ macro_rules! bridge {
             .lock()
             .map_err(|_| Error::Closed)?
             .insert(id.into_inner(), native);
+        routes.changed.notify_one();
         let mut send = channel::ResetOnDrop::new(send, |send| {
             send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
         });
@@ -298,11 +302,24 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
         .map_err(|_| Error::Http)?;
     let routes = channel::routes();
     let _tasks = Tasks(vec![channel::datagram_router(conn.clone(), routes.clone())]);
-    while let Some(resolver) = admission
-        .wait(driver.accept())
-        .await?
-        .map_err(|_| Error::Closed)?
-    {
+    let mut inactive_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let active = !routes.lock().map_err(|_| Error::Closed)?.is_empty();
+        let resolver = tokio::select! { biased;
+            _ = routes.changed.notified() => {
+                inactive_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+                continue;
+            },
+            _ = tokio::time::sleep_until(inactive_deadline), if !active => {
+                conn.close(0u32.into(), b"no active requests");
+                return Ok(());
+            },
+            result = admission.wait(driver.accept()) => result?.map_err(|_| Error::Closed)?,
+        };
+        let Some(resolver) = resolver else {
+            break;
+        };
+        inactive_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let (request, mut stream) = admission
             .wait(tokio::time::timeout(
                 Duration::from_secs(5),

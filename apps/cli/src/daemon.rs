@@ -6,8 +6,7 @@ use passgo_control::{Command, ipc};
 use passgo_core::client::Client;
 #[cfg(test)]
 use passgo_core::config::ServerConfig;
-#[cfg(feature = "client")]
-mod event_log;
+pub(crate) mod event_log;
 mod server_runtime;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use server_runtime::SERVER_STARTUP_HINTS;

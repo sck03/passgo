@@ -59,7 +59,9 @@ fn contents(path: &Path, start: usize, total: usize) -> Result<Vec<u8>> {
 }
 pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
     let path = super::super::import::destination(path)?;
-    let _owner = super::super::store::acquire_owner(&path)?;
+    // Staging has separate ownership: a live daemon may retain the config lock
+    // while a candidate is downloaded, validated or discarded.
+    let _staging = super::super::store::acquire_lock(&path.with_extension("passgo-upload-lock"))?;
     let staged = path.with_extension("passgo-upload");
     if std::fs::symlink_metadata(&staged).is_ok_and(|m| !m.is_file()) {
         return Err(invalid());
@@ -130,6 +132,7 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
             revision,
             candidate,
         } => {
+            let _owner = super::super::store::acquire_owner(&path)?;
             let (meta, header, length) = metadata(&staged)?;
             if meta.id != upload || !live(&meta) || length != meta.total {
                 return Err(Error::Config("PROFILE_UPLOAD_CONFLICT"));

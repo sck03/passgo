@@ -20,7 +20,7 @@ function schema(profile) {
   profile.fields=profile.fields.map(field=>({...field,section:field.key.split('.')[0],sensitive:field.input==='password',removable:field.boolean===true && field.key.endsWith('.enabled')}));
   return profile;
 }
-let current={instance:'a'.repeat(32),generation:1,node_strategy:'fallback',protocol_strategy:'urltest',nodes:['one'],protocol_order:['quota'],flows:[],events:[]};
+let current={instance:'a'.repeat(32),generation:1,running:false,node_strategy:'fallback',protocol_strategy:'urltest',nodes:['one'],protocol_order:['quota'],flows:[],events:[]};
 let failStatus=false;
 const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
 const ui={addNotification:()=>{}};
@@ -212,11 +212,45 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(imports,0,'a stale download never replaces the configuration');assert.equal(aborts,1);
   assert.equal(profileReloads,0,'a stale download never refreshes away newer edits');
   const previousConfirm=window.confirm;window.confirm=()=>true;
+  let stops=0;
+  current={...current,running:true};
+  window.confirm=()=>false;
+  profilesPg.call=async(name)=>{
+    assert.equal(name,'fetch_profile','downloads must not stop a live core');
+    return {explanation:{upload:'d'.repeat(32),preview:{valid:true,nodes:['one'],revision:base,candidate_sha256:receipt,impact:{note:'candidate'}}}};
+  };
+  await click(profilePage,'更新配置');
+  assert.equal(imports,0,'cancelled preview never commits');
+  assert.equal(current.running,true,'cancelled preview keeps the active core');
+  window.confirm=()=>true;
+  profilesPg.call=async(name)=>name==='fetch_profile'?new Promise(resolve=>{finishDownload=()=>resolve({explanation:{upload:'d'.repeat(32),preview:{valid:true,nodes:['one'],revision:base,candidate_sha256:receipt,impact:{note:'candidate'}}}});}):{core:current};
   const newDownload=click(profilePage,'更新配置');await Promise.resolve();await Promise.resolve();finishDownload();await newDownload;
-  assert.equal(imports,1);assert.equal(aborts,2);
+  assert.equal(imports,1);assert.equal(aborts,3);
   await new Promise(resolve=>setTimeout(resolve,0));
   assert.equal(profileReloads,1,'a confirmed full subscription update automatically shows the new configuration');
   window.location=previousLocation;
+  const liveRpc={declare:({method})=>async()=>{
+    if(method==='summary')return {core:{running:stops===0}};
+    assert.equal(method,'stop');stops++;return {ok:true};
+  }};
+  const livePg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(liveRpc,ui,{extend:x=>x},E);
+  window.confirm=()=>false;
+  await assert.rejects(livePg.prepareProfileWrite(),/已取消保存/);
+  assert.equal(stops,0,'cancelled save never stops a core');
+  window.confirm=()=>true;
+  await livePg.prepareProfileWrite();assert.equal(stops,1);
+  await livePg.prepareProfileWrite();assert.equal(stops,1,'a stopped core does not need another stop');
+  let starts=0,polls=0;
+  const downloadRpc={declare:({method})=>async()=>{
+    if(method==='fetch_profile'){starts++;return {ok:true,running:true,job:'e'.repeat(32)};}
+    assert.equal(method,'fetch_profile_status');polls++;
+    return polls===1?{ok:true,running:true,job:'e'.repeat(32)}:{version:1,explanation:{preview:{valid:true}}};
+  }};
+  const downloadPg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(downloadRpc,ui,{extend:x=>x},E);
+  assert.equal((await downloadPg.call('fetch_profile',['https://source.invalid/profile'],['url'])).version,1);
+  assert.equal(starts,1,'polling does not restart a download');assert.equal(polls,2);
+  const downloadLogs=logs.render({text:'Sun Dec 21 02:01:40 2026 user.info passgo-core[123]: DOWNLOAD_PROGRESS resource=sites attempt=2 attempts=3 received=2048 total=4096 cause=NONE'});
+  assert.ok(walk(downloadLogs,n=>n.textContent.includes('第 2/3 次，已下载 2 KiB / 4 KiB')));
   profilesPg.profile=async(action)=>{assert.equal(action.type,'backup');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};};
   delayRead=true;const lateRead=click(profilePage,'重新加载');await Promise.resolve();
   codeEditor.value='edited while reading';codeEditor.attrs.input();finishRead();await lateRead;
@@ -306,13 +340,14 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   order.value='application_download_bytes';order.onchange();
   assert.equal(walk(table,n=>n.tagName==='TABLE').children[1].firstChild.textContent,'2');
   assert.equal(walk(table,n=>n.attrs.type==='search'),undefined,'unnecessary connection search is removed');
-  const missingReceipt=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))({declare:()=>async()=>({version:1})},ui,view,E);
+  const missingReceipt=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))({declare:({method})=>async()=>method==='summary'?{core:{running:false}}:{version:1}},ui,view,E);
   await assert.rejects(missingReceipt.profile({type:'save'}),/结果未知/);
   await assert.rejects(missingReceipt.call('credentials'),/未取得操作回执/);
   await assert.rejects(missingReceipt.mutate('set',[],[],current),/回执缺失/);
   const transferCalls=[];
   let wrong=false;
-  const transport={declare:()=>async(input)=>{
+  const transport={declare:({method})=>async(input)=>{
+    if(method==='summary')return {core:{running:false}};
     const a=JSON.parse(input).action;transferCalls.push(a.type);
     if(a.type==='export_chunk')return {version:1,explanation:{revision:base,sha256:require('node:crypto').createHash('sha256').update('abcd').digest('hex'),offset:a.offset,next:a.offset+2,total:4,text:a.offset===0?'ab':'cd'}};
     return {version:1,outcome:a.type==='save'?'saved':'read_only',profile:{revision:wrong && a.type==='inspect_page'?'changed':'same',offset:a.offset||0,total:2,fields:[{key:a.offset?'b':'a'}],nodes:[]}};

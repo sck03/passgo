@@ -9,7 +9,7 @@ use std::{
     },
 };
 use tokio::{
-    sync::{mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot},
     task::AbortHandle,
 };
 pub(crate) struct Outgoing {
@@ -21,9 +21,24 @@ pub struct Event {
     pub frame: Frame,
     pub native: bool,
 }
-pub(crate) type Routes = Arc<Mutex<HashMap<u64, crate::datagram::Inbox>>>;
+pub(crate) struct RouteTable {
+    entries: Mutex<HashMap<u64, crate::datagram::Inbox>>,
+    pub changed: Notify,
+}
+impl RouteTable {
+    pub fn lock(
+        &self,
+    ) -> std::sync::LockResult<std::sync::MutexGuard<'_, HashMap<u64, crate::datagram::Inbox>>>
+    {
+        self.entries.lock()
+    }
+}
+pub(crate) type Routes = Arc<RouteTable>;
 pub(crate) fn routes() -> Routes {
-    Arc::new(Mutex::new(HashMap::new()))
+    Arc::new(RouteTable {
+        entries: Mutex::new(HashMap::new()),
+        changed: Notify::new(),
+    })
 }
 pub(crate) struct Route {
     pub routes: Routes,
@@ -34,6 +49,7 @@ impl Drop for Route {
         if let Ok(mut map) = self.routes.lock() {
             map.remove(&self.id);
         }
+        self.routes.changed.notify_one();
     }
 }
 pub(crate) struct Tasks(pub Vec<AbortHandle>);
@@ -84,6 +100,17 @@ pub struct Stream {
     pub datagram_counters: Arc<crate::DatagramCounters>,
 }
 impl Stream {
+    pub fn path_sample(&self) -> Option<passgo_protocol::folio::PathSample> {
+        self.datagram
+            .as_ref()
+            .filter(|(conn, _)| conn.close_reason().is_none())
+            .map(|(conn, _)| crate::path_sample(conn))
+    }
+    pub fn connection_failure_reason(&self) -> Option<&'static str> {
+        self._connection
+            .as_ref()
+            .and_then(|connection| connection.failure_reason())
+    }
     /// Admit bounded native bytes after local authorization. A client waiting
     /// for OPEN/ATTACH must use recv_control until the peer's reply is validated.
     pub fn activate_datagrams(&self) {

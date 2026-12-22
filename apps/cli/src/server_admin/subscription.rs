@@ -7,6 +7,14 @@ use passgo_core::{
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
+const WEB_DOMAINS: &[&str] = &[
+    "google.com",
+    "gstatic.com",
+    "googleapis.com",
+    "youtube.com",
+    "googlevideo.com",
+    "ytimg.com",
+];
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Template {
@@ -116,8 +124,18 @@ pub(super) fn templates(
         let mut raw = serde_json::json!({
             "listen": ["127.0.0.1:1080"], "nodes": [node.clone()], "path": server.path,
             "protocols": server.protocols, "carriers": ["h3", "h2"],
-            "node_strategy": "fallback", "protocol_strategy": "fallback",
-            "url_test": {"url":"https://www.gstatic.com/generate_204", "interval_secs":3600, "tolerance_ms":50},
+            "node_strategy": "fallback", "protocol_strategy": "auto",
+            "proxy_groups": [
+                {"name":"自动出口", "type":"auto", "proxies":["my-vps"]},
+                {"name":"固定 VPS", "type":"select", "proxies":["my-vps"], "selected":"my-vps"}
+            ],
+            "rules": [
+                {"name":"国内网站直连", "action":"direct", "match":{"domain_suffix":["baidu.com"]}},
+                {"name":"浏览器 QUIC 可靠载包", "action":"proxy", "node":"自动出口", "match":{"all":[{"network":["udp"],"port":[443]},{"domain_suffix":WEB_DOMAINS}]}, "requirements":{"udp_mode":"stream-dgram","udp_min_packet":1200}},
+                {"name":"网页与视频自动选择", "action":"proxy", "node":"自动出口", "match":{"domain_suffix":WEB_DOMAINS}},
+                {"name":"代码托管固定出口", "action":"proxy", "node":"固定 VPS", "match":{"domain_suffix":["github.com","githubusercontent.com"]}}
+            ],
+            "url_test": {"url":"https://www.gstatic.com/generate_204", "interval_secs":180, "tolerance_ms":50},
             "routing": {"profile": "bypass-cn"},
             "dns": {"listen":"127.0.0.1:1053", "direct_resolver":"223.5.5.5:53", "proxy_resolver":"1.1.1.1:53",
                 "fake_ip":true, "cache_capacity":0, "real_ip_suffixes":["lan","local"]}
@@ -140,7 +158,7 @@ pub(super) fn templates(
         config.validate()?;
         config.validate_runtime(index != 0)?;
         let yaml = passgo_core::config::document::encode(&config)?;
-        let notes = "# PassGo 通用模板：大陆直连；其他目标代理；三协议按需回退。\n# 已包含节点认证信息；请私下保存配置与订阅链接。\n# DNS/节点引导使用独立数值解析器；不产生空闲测速流量。\n# H2 为可靠载包；H3 原生 UDP 的协商上限至多 1000 B。\n";
+        let notes = "# PassGo 通用模板：局域网及大陆直连；其他目标代理；三协议按业务表现自动选择。\n# 自动出口组用于网页和视频；固定 VPS 组用于代码托管，按需调整规则或组成员。\n# UDP/443 使用可靠载包以承载 1200 B QUIC 首包；可靠重传可能增加延迟。\n# 小包弱网业务可显式设置 requirements.repair=true，启用 Folio/H3 自适应纠错。\n# 规则可指定节点或命名组及固定协议；默认策略只影响未被显式规则固定的新连接。\n# 已包含节点认证信息；请私下保存配置与订阅链接。\n# DNS/节点引导使用独立数值解析器；不产生空闲测速流量。\n# H2 为可靠载包；H3 原生 UDP 的协商上限至多 1000 B。\n";
         profiles.insert(name.to_string(), format!("{notes}{yaml}"));
     }
     Ok(profiles)

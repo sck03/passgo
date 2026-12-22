@@ -37,11 +37,12 @@ impl Client {
         }
         self.subscription_status("UPDATING");
         let client = self.clone();
+        let progress = self.download_observer();
         tokio::spawn(async move {
             let downloaded = tokio::select! { biased;
                 _ = state.cancel.cancelled() => Err(Error::Cancelled),
                 _ = state.network_cancel.cancelled() => Err(Error::Cancelled),
-                result = crate::subscription::download(&http, url) => result,
+                result = crate::subscription::download_with_progress(&http, url, Some(progress), false) => result,
             };
             let status = match downloaded {
                 Ok(bytes) => client.apply_subscription(state, bytes).await,

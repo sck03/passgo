@@ -12,7 +12,7 @@ pub use strategy::{
 };
 pub const VERSION: u16 = 2;
 /// Snapshot summary only. The measurement cache and individual results are independent.
-pub const URL_TEST_VIEW_LIMIT: usize = 8;
+pub const URL_TEST_VIEW_LIMIT: usize = 6;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FakeIpView {
     pub capacity: usize,
@@ -97,9 +97,12 @@ impl EventView {
             | "MEMORY_CACHE_RELEASED"
             | "MEMORY_PRESSURE_NORMAL"
             | "SUBSCRIPTION_APPLIED"
-            | "RULES_UPDATED" => Some("info"),
-            "ANCHOR_REATTACHED"
-            | "MEMORY_PRESSURE_APPLIED"
+            | "RULES_UPDATED"
+            | "ANCHOR_REATTACHED"
+            | "DOWNLOAD_STARTED"
+            | "DOWNLOAD_PROGRESS"
+            | "DOWNLOAD_COMPLETE" => Some("info"),
+            "MEMORY_PRESSURE_APPLIED"
             | "DNS_CAPACITY"
             | "DENIED"
             | "OPEN_DENIED"
@@ -108,10 +111,20 @@ impl EventView {
             | "UDP_QUEUE_DROP"
             | "UDP_APP_DROP"
             | "UDP_TOO_LARGE" => Some("warning"),
+            "DOWNLOAD_RETRY" => Some("warning"),
+            _ if reason.starts_with("ANCHOR_RECOVERY_") => Some("warning"),
             _ => Some("error"),
         }
     }
 }
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct PathQualityView {
+    pub rtt_ms: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub datagram_mtu: u16,
+}
+pub const PATH_QUALITY_VIEW_LIMIT: usize = 4;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct PathView {
     pub node: String,
@@ -129,6 +142,9 @@ pub struct PathView {
     pub protocols: Vec<String>,
     pub verified_seconds_ago: Option<u64>,
     pub reason: String,
+    /// Live QUIC path counters; never an application datagram delivery claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<PathQualityView>,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct BackpressureView {

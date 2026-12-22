@@ -18,6 +18,7 @@ struct Sealed {
     parity: Option<Bytes>,
     at: Instant,
     requested: bool,
+    request_at: Instant,
 }
 pub struct Repairs {
     kind: Kind,
@@ -27,6 +28,7 @@ pub struct Repairs {
     next_base: u64,
     early: BTreeMap<u64, Early>,
     pages: BTreeMap<u64, Sealed>,
+    tcp_wait: Duration,
 }
 pub struct Effects {
     pub data: Vec<(u64, Bytes)>,
@@ -45,11 +47,16 @@ impl Repairs {
         !self.pages.is_empty()
     }
     pub fn deadline(&self) -> Option<Instant> {
-        let delay = Duration::from_millis(if self.kind == Kind::Tcp { 15 } else { 100 });
         self.pages
             .values()
             .filter(|page| self.kind == Kind::Udp || !page.requested && page.page.missing() != 0)
-            .map(|page| page.at + delay)
+            .map(|page| {
+                if self.kind == Kind::Tcp {
+                    page.request_at
+                } else {
+                    page.at + Duration::from_millis(100)
+                }
+            })
             .min()
     }
     pub fn expected_end(&self) -> u64 {
@@ -64,7 +71,12 @@ impl Repairs {
             next_base: 0,
             early: BTreeMap::new(),
             pages: BTreeMap::new(),
+            tcp_wait: Duration::from_millis(15),
         }
+    }
+    /// Only newly sealed TCP pages take this wait; existing absolute deadlines stay fixed.
+    pub fn set_tcp_wait(&mut self, wait: Duration) {
+        self.tcp_wait = wait.clamp(Duration::from_millis(15), Duration::from_millis(100));
     }
     pub fn plain(&mut self, end: u64) -> Result<()> {
         if !self.pages.is_empty() || end < self.next_base {
@@ -213,6 +225,7 @@ impl Repairs {
                         parity,
                         at: now,
                         requested: false,
+                        request_at: now + self.tcp_wait,
                     },
                 );
             }
@@ -265,10 +278,7 @@ impl Repairs {
         let mut effects = Effects::new();
         if self.kind == Kind::Tcp {
             for (id, sealed) in &mut self.pages {
-                if !sealed.requested
-                    && sealed.page.missing() != 0
-                    && now.duration_since(sealed.at) >= Duration::from_millis(15)
-                {
+                if !sealed.requested && sealed.page.missing() != 0 && now >= sealed.request_at {
                     sealed.requested = true;
                     effects.control.push(Frame::new(
                         crate::Protocol::Folio,
@@ -311,6 +321,108 @@ mod tests {
                 V::from(kind.text()),
             ],
         )
+    }
+    #[test]
+    fn adaptive_wait_changes_only_future_pages_and_never_postpones_an_existing_hole() {
+        let now = Instant::now();
+        let mut r = Repairs::new(Kind::Tcp, 1000);
+        r.set_tcp_wait(Duration::from_millis(50));
+        r.input(&seal(Kind::Tcp), false, now).unwrap();
+        r.set_tcp_wait(Duration::from_secs(60));
+        assert_eq!(r.deadline(), Some(now + Duration::from_millis(50)));
+        assert!(
+            r.tick(now + Duration::from_millis(49))
+                .unwrap()
+                .control
+                .is_empty()
+        );
+        let effects = r.tick(now + Duration::from_millis(50)).unwrap();
+        assert_eq!(effects.control[0].op, "NEED");
+        assert!(
+            r.tick(now + Duration::from_secs(1))
+                .unwrap()
+                .control
+                .is_empty()
+        );
+    }
+    #[test]
+    fn every_adaptive_page_size_repairs_one_udp_erasure_without_duplicate_delivery() {
+        for count in [2, 3, 4, 6, 8] {
+            let now = Instant::now();
+            let symbols: Vec<Bytes> = (0..count).map(|i| vec![i as u8; i + 1].into()).collect();
+            let mut r = Repairs::new(Kind::Udp, 1000);
+            r.input(
+                &frame(
+                    "SEAL",
+                    vec![
+                        V::U(0),
+                        V::U(0),
+                        V::A(symbols.iter().map(|s| V::U(s.len() as u64)).collect()),
+                        V::from("udp"),
+                    ],
+                ),
+                false,
+                now,
+            )
+            .unwrap();
+            let mut delivered = Vec::new();
+            for (i, symbol) in symbols.iter().enumerate().take(count - 1) {
+                delivered.extend(
+                    r.input(
+                        &frame(
+                            "SYMBOL",
+                            vec![
+                                V::U(0),
+                                V::U(i as u64),
+                                V::U(i as u64),
+                                V::U(symbol.len() as u64),
+                                V::B(symbol.clone()),
+                            ],
+                        ),
+                        true,
+                        now,
+                    )
+                    .unwrap()
+                    .data,
+                );
+            }
+            delivered.extend(
+                r.input(
+                    &frame("PARITY", vec![V::U(0), V::B(parity(&symbols).unwrap())]),
+                    true,
+                    now,
+                )
+                .unwrap()
+                .data,
+            );
+            assert_eq!(delivered.len(), count);
+            for (i, symbol) in symbols.iter().enumerate() {
+                assert_eq!(
+                    delivered
+                        .iter()
+                        .filter(|(seq, b)| *seq == i as u64 && b == symbol)
+                        .count(),
+                    1
+                );
+            }
+            assert!(
+                r.input(
+                    &frame("PARITY", vec![V::U(0), V::B(parity(&symbols).unwrap())]),
+                    true,
+                    now
+                )
+                .unwrap()
+                .data
+                .is_empty()
+            );
+            assert!(
+                r.tick(now + Duration::from_secs(1))
+                    .unwrap()
+                    .control
+                    .iter()
+                    .all(|f| f.op != "NEED")
+            );
+        }
     }
     #[test]
     fn parity_before_symbols_repairs_exact_length_and_late_symbol_is_deduplicated() {

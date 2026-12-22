@@ -6,6 +6,7 @@ pub mod config;
 mod datagram;
 mod dial;
 pub mod dns;
+pub mod download;
 mod http_proxy;
 mod memory;
 pub mod policy;

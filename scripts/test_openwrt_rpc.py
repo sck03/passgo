@@ -12,6 +12,46 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GatewayReceipt(unittest.TestCase):
+    def test_profile_download_returns_a_job_and_polling_never_stops_the_core(self):
+        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
+        script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8').replace('. /usr/share/libubox/jshn.sh', ':')
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='rpc-download-', dir=base) as tmp:
+            local = Path(tmp).as_posix()
+            if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
+            uuid = Path(tmp) / 'uuid'
+            uuid.write_bytes(b'12345678-1234-1234-1234-123456789abc\n')
+            script = script.replace('/var/run', local).replace('/proc/sys/kernel/random/uuid', local + '/uuid')
+            mocks = r'''
+load_input() { :; }
+json_get_var() { case "$2" in url) printf -v "$1" https://source.invalid/profile;; job) printf -v "$1" %s "$REQUEST_JOB";; esac; }
+json_init() { :; }; json_add_boolean() { :; }; json_add_string() { :; }
+json_dump() { printf '{"ok":true,"running":true,"job":"%s"}' "$job"; }
+reply() { printf '%s' "$2"; }
+flock() { return 0; }
+control() { echo forbidden >&2; exit 97; }
+core() { source=$(cat); [ "$source" = https://source.invalid/profile ] || return 1; sleep 1; printf '{"version":1}'; }
+CORE=core
+'''
+            script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
+            def request(method, job=''):
+                return subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', method], input=script,
+                    text=True, encoding='utf-8', capture_output=True, timeout=5, env=dict(os.environ, REQUEST_JOB=job))
+            started = time.monotonic()
+            response = request('fetch_profile')
+            self.assertEqual(response.returncode, 0, response.stderr)
+            self.assertLess(time.monotonic() - started, .8, 'RPC must return before the slow download finishes')
+            job = __import__('json').loads(response.stdout)['job']
+            self.assertEqual(request('fetch_profile_status', 'invalid').stdout, 'PROFILE_DOWNLOAD_INVALID')
+            self.assertEqual(request('fetch_profile_status', '0' * 32).stdout, 'PROFILE_DOWNLOAD_CHANGED')
+            result = request('fetch_profile_status', job)
+            for _ in range(20):
+                if result.stdout == '{"version":1}': break
+                time.sleep(.1)
+                result = request('fetch_profile_status', job)
+            self.assertEqual(result.stdout, '{"version":1}', result.stderr)
+
     def test_logs_exclude_other_services_that_mention_passgo(self):
         bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
@@ -76,12 +116,12 @@ CORE=core
             if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
             script = script.replace('/var/run', local)
             script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
-            for action in ['inspect', 'inspect_page', 'export_chunk', 'rules', 'rule', 'verify', 'save']:
+            for action in ['inspect', 'inspect_page', 'export_chunk', 'rules', 'rule', 'verify', 'preview', 'history', 'save']:
                 result = subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', 'profile_editor'],
                     input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
                     env=dict(os.environ, READ_ACTION=action))
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout.strip(), 'BUSY' if action in ['verify','save'] else 'openwrt profile')
+                self.assertEqual(result.stdout.strip(), 'BUSY' if action == 'save' else 'openwrt profile')
 
     def test_read_only_preview_and_receipt_bound_to_candidate_not_later_writer(self):
         base = ROOT / '.local/tests'

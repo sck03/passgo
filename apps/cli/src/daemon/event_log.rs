@@ -1,5 +1,6 @@
 //! Bounded, reason-coded logging outside the forwarding path.
 use passgo_control::EventView;
+#[cfg(feature = "client")]
 use passgo_core::client::Client;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
@@ -73,6 +74,7 @@ impl Sink {
     }
 }
 
+#[cfg(feature = "client")]
 pub(super) async fn run(
     client: Arc<Client>,
     mut events: tokio::sync::mpsc::Receiver<EventView>,
@@ -104,6 +106,42 @@ pub(super) async fn run(
                 Some(event) => batch.push(event),
                 None => return,
             },
+        }
+    }
+}
+
+pub(crate) struct DownloadLog {
+    pub observer: passgo_core::download::Observer,
+    task: tokio::task::JoinHandle<()>,
+}
+impl DownloadLog {
+    pub fn new() -> Self {
+        let (sender, mut events) = tokio::sync::mpsc::channel::<EventView>(64);
+        let observer = Arc::new(move |progress: passgo_core::download::Progress| {
+            let _ = sender.try_send(EventView {
+                reason: progress.log_record(),
+                ..Default::default()
+            });
+        });
+        let task = tokio::spawn(async move {
+            let mut sink = Sink::new();
+            let stop = CancellationToken::new();
+            while let Some(event) = events.recv().await {
+                if let Some(level) = event.log_level() {
+                    sink.emit(level, &event.reason, &stop).await;
+                }
+            }
+        });
+        Self { observer, task }
+    }
+    pub async fn finish(self) {
+        let Self { observer, mut task } = self;
+        drop(observer);
+        if tokio::time::timeout(Duration::from_secs(1), &mut task)
+            .await
+            .is_err()
+        {
+            task.abort();
         }
     }
 }

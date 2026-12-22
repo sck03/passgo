@@ -12,6 +12,31 @@ function readStatus(name) {
 }
 var fieldId = 0;
 function method(name, params) { return rpc.declare({ object: 'passgo', method: name, params: params || [], expect: {} }); }
+async function prepareProfileWrite() {
+    function stopped(status) { return status.core?.running===false || (!status.core && ['stopped','blocked'].includes(status.gateway?.phase)); }
+    try {
+        var status=await method('summary')().then(checked);
+        if(stopped(status))return;
+        if(status.core?.running!==true)throw new Error('核心状态未能确认，未保存；请先核对运行状态。');
+        if(!window.confirm('保存配置需要停止核心，现有连接会断开，系统接管将恢复。确认停止并保存？完成后请在运行状态重新启动并确认接管。'))throw new Error('已取消保存，核心继续运行，草稿保留。');
+        await method('stop')().then(checked);
+        reads.clear();
+        if(!stopped(await method('summary')().then(checked)))throw new Error('尚未确认核心已停止，未保存；请核对运行状态。');
+    } catch(error) { error.outcome='not_committed';throw error; }
+}
+async function fetchProfile(args, params) {
+    var result=await method('fetch_profile',params).apply(null,args || []).then(checked);
+    if(result.version===1)return result;
+    var job=result.job,deadline=performance.now()+150000;
+    if(!/^[a-f0-9]{32}$/.test(job || '') || result.running!==true)throw new Error('未取得下载任务回执，请查看运行日志。');
+    while(performance.now()<deadline) {
+        await new Promise(resolve=>setTimeout(resolve,1000));
+        result=await method('fetch_profile_status',['job'])(job).then(checked);
+        if(result.version===1)return result;
+        if(result.job!==job || result.running!==true)throw new Error('下载任务已改变，未保存配置。');
+    }
+    throw new Error('下载结果尚未取得，原配置保留；请查看运行日志。');
+}
 function profileRequest(action, transfer) {
     var deadline=Date.now()+60000;
     function checkRead(){if(transfer?.signal?.aborted)throw new Error('读取已取消');}
@@ -21,7 +46,7 @@ function profileRequest(action, transfer) {
         var input=JSON.stringify({version:1,action:a});
         var writing=['put_rule','move_rule','remove_rule','save','commit_import','import_ca','clear_ca','clear_fake_ip_cache'].includes(a.type) || (a.type==='restore' && a.expected_revision);
         if(new TextEncoder().encode(JSON.stringify({text:input})).length>65536)return Promise.reject(new Error('配置改动超过 64 KiB，请分批保存'));
-        return method('profile_editor',['text'])(input).then(checked).then(function(r){
+        return (writing?prepareProfileWrite():Promise.resolve()).then(function(){return method('profile_editor',['text'])(input);}).then(checked).then(function(r){
             if(r.version!==1)throw new Error('配置接口版本不兼容');
             if(writing && r.outcome!=='saved')throw new Error('保存回执缺失');
             return r;
@@ -71,7 +96,8 @@ function profileRequest(action, transfer) {
     });
 }
 function checked(result) {
-    if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.message || result.code || result.error));error.code=result.code;error.details=result;error.field=result.error_field;error.outcome=result.outcome;throw error; }
+    var reasons={STOP_BEFORE_IMPORT:'此操作需要先停止核心，请在运行状态停止后重试。',PROFILE_DOWNLOAD_OR_VALIDATION_FAILED:'完整配置下载或校验失败，原配置保留；请查看运行日志。'};
+    if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.message || reasons[result.code] || result.code || result.error));error.code=result.code;error.details=result;error.field=result.error_field;error.outcome=result.outcome;throw error; }
     return result;
 }
 async function stageImport(text) {
@@ -110,6 +136,7 @@ return baseclass.extend({
     dashboard: function() {return readStatus('dashboard');},
     stageImport: stageImport,
     profile: profileRequest,
+    prepareProfileWrite: prepareProfileWrite,
     page: function(title, description, sections, tools) {
         ensureStyles();
         var prefix='pg-view-'+(++fieldId)+'-', tabs=[], panels=[], mounted=[];
@@ -210,6 +237,7 @@ return baseclass.extend({
         return {element:E('div',{'class':'pg-approval'},[note,button]),update:update,refresh:refresh};
     },
     call: function(name, args, params) {
+        if(name==='fetch_profile')return fetchProfile(args,params);
         var operation=method(name, params).apply(null, args || []).then(checked);
         if(!['confirm','credentials','save_gateway','start','stop','apply','validate'].includes(name))return operation;
         return operation.then(function(result){

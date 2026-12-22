@@ -7,7 +7,7 @@ return view.extend({
     render:function(value){
         var c=value.core || {}, modeRows=[], nodeRows=[], protocolRows=[], networkRows=[], measureRows=[];
         var confirmed=E('span',{'class':'pg-count','role':'status'},'核心版本 '+(c.generation || '未知'));
-        var strategyOptions=[['manual','手动选择'],['fallback','按顺序回退'],['urltest','按需测速'],['auto','自动选择']];
+        var strategyOptions=[['manual','手动选择'],['fallback','按顺序回退'],['urltest','按需测速（响应延迟）'],['auto','自动选择（业务表现）']];
         function strategyLabel(value){
             var key=pg.strategyKey(value);
             var match=strategyOptions.find(function(item){return item[0]===key;});
@@ -97,7 +97,7 @@ return view.extend({
             nodeRows.push(pg.setting(group.name,[select,bind(group.name,[select],read,()=>['group',group.name,select.value],'应用组选择')]));
         });
 
-        add(protocolRows,'默认协议','protocol',['anchor','quota','folio'].map(function(n){return[n,n.toUpperCase()];}),String((c.protocol_order || [])[0] || '').toLowerCase(),c.protocol_strategy || 'fallback','协议与节点是两层选择；不满足业务硬性要求的路径会先被排除。');
+        add(protocolRows,'默认协议','protocol',['anchor','quota','folio'].map(function(n){return[n,n.toUpperCase()];}),String((c.protocol_order || [])[0] || '').toLowerCase(),c.protocol_strategy || 'auto','推荐自动选择：按真实业务响应、有效速率及失败情况选择新连接，保留冷却和切换容差。按需测速向配置的 URL 发送请求，比较响应延迟；需要 URLTest 设置。两者均先检查业务要求，已有连接保持原路径。');
         add(networkRows,'到节点地址族','family',[['auto','自动'],['ipv4-only','仅 IPv4'],['ipv6-only','仅 IPv6']],c.node_family,null,'改变后仅影响新建连接。');
         var adaptive=E('input',{type:'checkbox',checked:c.adaptive_upload?'':null});
         var adaptiveButton=bind('大流自适应退让',[adaptive],values.adaptive,()=>['adaptive',String(adaptive.checked),'']);
@@ -135,6 +135,13 @@ return view.extend({
                     return [p.node,p.protocol+' / '+p.carrier,p.delay_ms==null?'未测得':p.delay_ms+' ms',p.age_ms==null?'测量中':p.age_ms+' ms',
                         p.fresh?'读取时有效':'过期或未完成',(p.source || '未知')+' / '+(p.reason || '—')];
                 })):E('p',{'class':'pg-empty'},'暂无测量样本'));
+            var paths=(c.paths || []).filter(p=>p.quality);
+            if(paths.length) {
+                function exact(value){return Number.isSafeInteger(value)?String(value):'未知';}
+                samples.appendChild(E('h3',{},'QUIC 路径测量'));
+                samples.appendChild(pg.grid('QUIC 路径测量',['节点 / 承载','RTT','累计丢失 / 发送','UDP 载荷 MTU'],paths.map(p=>[p.node+' / '+p.carrier,exact(p.quality.rtt_ms)+' ms',exact(p.quality.lost_packets)+' / '+exact(p.quality.sent_packets),exact(p.quality.datagram_mtu)+' B'])));
+                samples.appendChild(E('p',{'class':'pg-status-note'},'从活动连接按需读取；累计 QUIC 丢失计数不等于业务数据报丢包率，不产生空闲探测。'));
+            }
         }
         drawMeasurements(true);
 

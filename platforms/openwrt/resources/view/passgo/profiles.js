@@ -15,7 +15,7 @@ return view.extend({
         var status=E('p',{'class':'pg-status-note',role:'status'},initial?'已载入设备配置，修改后保存，下次启动生效。':'配置读取失败，可重新导入完整配置或修复配置文件。');
         var online=E('input',{type:'url',value:field('profile_source.url'),maxlength:4096,spellcheck:'false',autocomplete:'off',
             placeholder:'粘贴 VPS 生成的完整配置订阅链接','aria-label':'配置订阅地址',input:function(){onlineEpoch++;}});
-        var onlineStatus=E('p',{'class':'pg-status-note',role:'status'},online.value?'已载入当前订阅地址。':'尚未设置配置订阅地址。');
+        var onlineStatus=E('p',{'class':'pg-status-note',role:'status'},online.value?'已载入完整配置来源；先下载预览，确认保存时再停止核心。':'尚未设置完整配置来源。');
         var raw=E('textarea',{rows:22,spellcheck:'false',autocomplete:'off','class':'pg-control pg-code-editor','aria-label':'配置文件内容',input:function(){epoch++;}},'');
         var secretRows=[],credentials=E('div'),credentialStatus=E('p',{'class':'pg-status-note',role:'status'});
         (readiness.nodes || []).filter(function(node){return !node.credential_in_profile;}).forEach(function(node){
@@ -41,6 +41,7 @@ return view.extend({
                 values[row.node.credential_name]=value;submitted.push([row.input,row.input.value]);
             });
             if(!submitted.length){credentialStatus.textContent='认证信息未更改，原凭据保留。';return;}
+            await pg.prepareProfileWrite();
             await pg.call('credentials',[JSON.stringify(values)],['text']);
             submitted.forEach(function(row){if(row[0].value===row[1])row[0].value='';});
             credentialStatus.textContent='认证信息已保存，下次启动生效。';
@@ -57,17 +58,21 @@ return view.extend({
             if(pending)return;
             var url=online.value.trim(),version=onlineEpoch;
             if(!url)throw new Error('请填写配置订阅地址。');
-            pending=true;onlineStatus.textContent='正在下载并检查配置…';var upload;
+            pending=true;var upload;
             try {
+                onlineStatus.textContent='正在下载并检查完整配置，进度可在运行日志查看…';
                 var reply=await pg.call('fetch_profile',[url],['url']),p=reply.explanation;upload=p?.upload;
                 if(!/^[a-f0-9]{32}$/.test(upload || '') || !p?.preview)throw new Error('订阅未返回有效配置，原配置保留。');
                 if(version!==onlineEpoch || online.value.trim()!==url)throw new Error('订阅地址已改变，未保存。');
                 var preview=p.preview;
                 if(preview.valid===false){onlineStatus.textContent=preview.impact.note;return;}
-                if(!window.confirm('更新完整配置：'+preview.nodes.length+' 个节点。'+preview.impact.note+'\n当前未保存的设置不会被提交，之后须重新检查。确认更新？')){onlineStatus.textContent='已取消更新，原配置保留。';return;}
+                if(!window.confirm('更新完整配置：'+preview.nodes.length+' 个节点。'+preview.impact.note+'\n当前未保存的设置不会被提交，之后须重新检查。保存后请在运行状态启动核心并确认接管。确认更新？')){onlineStatus.textContent='已取消保存，原配置与核心运行状态保留。';return;}
                 var saved=await pg.profile({type:'commit_import',upload:upload,revision:preview.revision,candidate:preview.candidate_sha256});
                 onlineStatus.textContent=saved.notice || '订阅配置已保存，正在重新载入页面…';
                 setTimeout(function(){window.location.reload();},0);
+            } catch(error) {
+                onlineStatus.textContent=error.message;
+                throw error;
             } finally {if(upload)await pg.profile({type:'abort_import',upload:upload}).catch(function(){});pending=false;}
         }
         async function saveRaw(){
@@ -102,10 +107,11 @@ return view.extend({
             var version=++epoch;return file.text().then(function(text){if(version===epoch){raw.value=text;base=null;status.textContent='已载入文件，检查后保存。';}});
         }});
         return pg.page('配置订阅',null,[
-            pg.section('订阅管理','完整配置订阅用于导入或更新配置；节点订阅只更新节点。',()=>[
-                pg.setting('配置订阅地址',online,'自签链接请保留证书指纹部分。'),
+            pg.section('订阅管理','完整配置更新替换本地设置；节点自动更新保留规则、DNS、TUN 和认证信息。',()=>[
+                pg.setting('完整配置订阅地址',online,'使用 VPS 的 OpenWrt 完整配置链接，自签链接请保留证书指纹部分。'),
                 E('div',{'class':'pg-actions'},[pg.button('更新配置',updateOnline,'cbi-button cbi-button-apply pg-primary')]),onlineStatus,
-                form(s=>s==='profile_source'),E('h3',{},'节点自动更新'),form(s=>s==='subscription',{actions:[pg.button('更新节点',refreshNodes,'cbi-button cbi-button-apply')]}),subscriptionStatus
+                E('h3',{},'节点自动更新'),E('p',{'class':'pg-status-note'},'此处使用 VPS 单独提供的 nodes.yaml 链接。仅需手动更新完整配置时，可关闭节点自动更新。'),
+                form(s=>s==='subscription',{actions:[pg.button('更新节点',refreshNodes,'cbi-button cbi-button-apply')]}),subscriptionStatus
             ],'subscriptions'),
             pg.section('节点管理','订阅节点自动显示在列表中，按需编辑或添加。',()=>[form(s=>s==='nodes',{nodes:true,credentials:readiness.nodes}),E('h3',{},'认证信息'),credentials,
                 secretRows.length?E('div',{'class':'pg-actions'},[pg.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]):'',credentialStatus],'nodes'),

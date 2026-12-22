@@ -79,7 +79,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
             })
             .collect(),
         paths: (0..32)
-            .map(|_| PathView {
+            .map(|index| PathView {
                 node: node.clone(),
                 protocols: vec!["Anchor".into(), "Quota".into(), "Folio".into()],
                 reason: "A".repeat(64),
@@ -92,6 +92,12 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                 udp_reason: "PATH_MTU_AND_ENVELOPE_LIMIT".into(),
                 folio_repair: Some(false),
                 anchor_resume: Some(false),
+                quality: (index < PATH_QUALITY_VIEW_LIMIT).then_some(PathQualityView {
+                    rtt_ms: u64::MAX,
+                    sent_packets: u64::MAX,
+                    lost_packets: u64::MAX,
+                    datagram_mtu: u16::MAX,
+                }),
             })
             .collect(),
         events: (0..64)

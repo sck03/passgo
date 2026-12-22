@@ -41,13 +41,14 @@ impl Client {
             || config.routing.updates.sites_url.is_some()
             || config.routing.updates.ip_url.is_some();
         let strict = config.routing.updates.verify_sha256;
+        let progress = self.download_observer();
         tokio::spawn(async move {
             let result = async {
                 let proxy = format!("socks5h://{address}");
                 let current=config.routing.encoded_packs();
                 let published = tokio::select! {
                     _ = stop.cancelled() => return Err(Error::Cancelled),
-                    result = release::fetch_configured_packs(Some(&proxy), &config.routing.updates,(&current.0,&current.1)) => result?,
+                    result = release::fetch_configured_packs(Some(&proxy), &config.routing.updates,(&current.0,&current.1), Some(progress)) => result?,
                 };
                 if expected != client.state().generation {
                     return Err(Error::Config("configuration changed"));

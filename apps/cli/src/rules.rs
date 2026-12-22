@@ -107,11 +107,18 @@ pub async fn run(action: Rules) -> Result<()> {
             upstream,
             proxy,
         } => {
+            let log = super::daemon::event_log::DownloadLog::new();
             let prepared = if pinned || upstream {
                 let (sites, ip) = feed::fetch_packs(pinned, proxy.as_deref()).await?;
                 catalogs::prepare(&cache_dir, &sites, &ip)?
             } else {
-                let published = release::fetch_packs(proxy.as_deref()).await?;
+                let published = release::fetch_packs_with_progress(
+                    proxy.as_deref(),
+                    Some(log.observer.clone()),
+                )
+                .await;
+                log.finish().await;
+                let published = published?;
                 catalogs::prepare(&cache_dir, &published.sites, &published.ip)?.with_publication(
                     published
                         .publication

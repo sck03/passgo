@@ -43,8 +43,13 @@ pub async fn fetch(output: &Path) -> Result<()> {
         return Err("subscription URL too long".into());
     }
     let url = source(&input)?;
-    let client = passgo_core::subscription::http(&url, None)?;
-    download(&client, url, output).await
+    let log = super::daemon::event_log::DownloadLog::new();
+    let bytes =
+        passgo_core::subscription::bootstrap_with_progress(&input, Some(log.observer.clone()))
+            .await;
+    log.finish().await;
+    let text = passgo_core::config::document::with_source(&bytes?, url.as_str())?;
+    stage(output, text.as_bytes())
 }
 #[cfg(test)]
 fn client_builder() -> reqwest::ClientBuilder {
@@ -55,6 +60,7 @@ fn client_builder() -> reqwest::ClientBuilder {
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(15))
 }
+#[cfg(test)]
 async fn download(http: &reqwest::Client, url: reqwest::Url, output: &Path) -> Result<()> {
     let bytes = passgo_core::subscription::download(http, url.clone()).await?;
     let text = passgo_core::config::document::with_source(&bytes, url.as_str())?;
@@ -63,7 +69,12 @@ async fn download(http: &reqwest::Client, url: reqwest::Url, output: &Path) -> R
 pub async fn fetch_import(config: &Path) -> Result<()> {
     let mut input = String::new();
     std::io::stdin().take(4097).read_to_string(&mut input)?;
-    let data = passgo_core::subscription::bootstrap(&input).await?;
+    let log = super::daemon::event_log::DownloadLog::new();
+    let data =
+        passgo_core::subscription::bootstrap_with_progress(&input, Some(log.observer.clone()))
+            .await;
+    log.finish().await;
+    let data = data?;
     let text = passgo_core::config::document::with_source(&data, &input)?;
     let response = passgo_core::config::editor::stage_import(config, &text)?;
     let encoded = serde_json::to_vec(&response)?;

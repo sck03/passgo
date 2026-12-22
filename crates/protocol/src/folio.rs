@@ -1,6 +1,8 @@
 use crate::{Error, Result, checked_add};
 use bytes::Bytes;
+mod adaptive;
 mod repair;
+pub use adaptive::{AdaptiveRepair, PathSample};
 pub use repair::{Effects, Repairs};
 
 /// Single-erasure XOR with exact original lengths; zero-length UDP is valid.

@@ -6,6 +6,7 @@ pub(super) struct Observation {
     network: u64,
     at: Instant,
     view: PathView,
+    connection: std::sync::Weak<ClientConnection>,
 }
 impl Client {
     pub(super) fn cooldown_snapshot(&self) -> Vec<passgo_control::CooldownView> {
@@ -30,7 +31,7 @@ impl Client {
         &self,
         state: &ClientState,
         node: &Node,
-        conn: &ClientConnection,
+        conn: &Arc<ClientConnection>,
         caps: &Capabilities,
     ) {
         let payload = crate::session::native_payload(conn.native_limit().await);
@@ -70,6 +71,7 @@ impl Client {
                 .collect(),
             verified_seconds_ago: Some(0),
             reason: "VERIFIED_CAPABILITIES".into(),
+            quality: None,
         };
         // An old in-flight handshake must not evict observations of a newer path.
         let current = self.state.read().expect("state lock");
@@ -92,12 +94,14 @@ impl Client {
                     network: state.network_generation,
                     at: Instant::now(),
                     view,
+                    connection: Arc::downgrade(conn),
                 },
             );
         }
     }
     pub(super) fn capability_snapshot(&self, state: &ClientState) -> Vec<PathView> {
         let observations = self.capabilities.read().expect("capabilities");
+        let mut quality_left = passgo_control::PATH_QUALITY_VIEW_LIMIT;
         state
             .config
             .nodes
@@ -121,6 +125,16 @@ impl Client {
                         })
                 })
             })
+            .map(|mut view| {
+                if view.quality.is_some() {
+                    if quality_left == 0 {
+                        view.quality = None;
+                    } else {
+                        quality_left -= 1;
+                    }
+                }
+                view
+            })
             .collect()
     }
 }
@@ -128,6 +142,16 @@ impl Client {
 impl Observation {
     fn snapshot(&self, now: Instant) -> PathView {
         let mut view = self.view.clone();
+        view.quality = self
+            .connection
+            .upgrade()
+            .and_then(|c| c.path_sample())
+            .map(|s| passgo_control::PathQualityView {
+                rtt_ms: s.rtt.as_millis().min(u64::MAX as u128) as u64,
+                sent_packets: s.sent_packets,
+                lost_packets: s.lost_packets,
+                datagram_mtu: s.datagram_mtu,
+            });
         let age = now.saturating_duration_since(self.at);
         view.verified_seconds_ago = Some(age.as_secs());
         if age >= Duration::from_secs(5) {
@@ -153,6 +177,7 @@ mod tests {
             generation: 1,
             network: 1,
             at,
+            connection: std::sync::Weak::new(),
             view: PathView {
                 native_udp: Some(true),
                 native_payload: Some(1000),

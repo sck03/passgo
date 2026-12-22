@@ -402,6 +402,45 @@ fn chunked_import_is_inert_bounded_and_requires_one_confirmed_commit() {
     assert!(!path.with_extension("passgo-upload").exists());
 }
 
+#[tokio::test]
+async fn active_profile_can_stage_and_abort_but_cannot_commit_an_import() {
+    let path = fixture();
+    let original = std::fs::read(&path).unwrap();
+    let active =
+        Client::from_file_with_credentials(&path, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
+    let staged = editor::stage_import(&path, std::str::from_utf8(&original).unwrap()).unwrap();
+    let staged = staged.explanation.unwrap();
+    let upload = staged["upload"].as_str().unwrap().to_owned();
+    let preview = &staged["preview"];
+    let commit = || Action::CommitImport {
+        upload: upload.clone(),
+        revision: preview["revision"].as_str().unwrap().into(),
+        candidate: preview["candidate_sha256"].as_str().unwrap().into(),
+    };
+    assert!(call(&path, commit()).error.is_some());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(call(&path, Action::AbortImport { upload }).error.is_none());
+    assert!(!path.with_extension("passgo-upload").exists());
+    drop(active);
+    let staged = editor::stage_import(&path, std::str::from_utf8(&original).unwrap()).unwrap();
+    let staged = staged.explanation.unwrap();
+    assert!(
+        call(
+            &path,
+            Action::CommitImport {
+                upload: staged["upload"].as_str().unwrap().into(),
+                revision: staged["preview"]["revision"].as_str().unwrap().into(),
+                candidate: staged["preview"]["candidate_sha256"]
+                    .as_str()
+                    .unwrap()
+                    .into(),
+            }
+        )
+        .error
+        .is_none()
+    );
+}
+
 #[test]
 fn chunked_import_rejects_expiry_conflict_oversize_and_invalid_toml() {
     let path = fixture();

@@ -1,4 +1,5 @@
 #![allow(clippy::unwrap_used)]
+use super::super::update::download;
 use super::*;
 use passgo_rules::catalog::{self, Group, Kind};
 use std::time::Duration;
@@ -149,11 +150,14 @@ async fn custom_https_download_can_skip_external_pin_but_still_checks_format_and
         Some("outdated"),
         false,
         &[],
+        None,
     )
     .await
     .unwrap();
     assert_eq!(downloaded, sites);
-    let kept = fetch_direct(&http, None, None, false, &ip).await.unwrap();
+    let kept = fetch_direct(&http, None, None, false, &ip, None)
+        .await
+        .unwrap();
     assert_eq!(kept, ip);
     Packs::decode(downloaded, kept).unwrap();
     task.await.unwrap();
@@ -164,16 +168,24 @@ async fn custom_https_download_can_skip_external_pin_but_still_checks_format_and
             Some(&format!("{base}/sites.pgr")),
             Some(&"0".repeat(64)),
             true,
-            &[]
+            &[],
+            None,
         )
         .await
         .is_err()
     );
     task.await.unwrap();
     let (base, http, task) = peer(vec![b"<html>not a dataset</html>".to_vec()]).await;
-    let bad = fetch_direct(&http, Some(&format!("{base}/sites.pgr")), None, false, &[])
-        .await
-        .unwrap();
+    let bad = fetch_direct(
+        &http,
+        Some(&format!("{base}/sites.pgr")),
+        None,
+        false,
+        &[],
+        None,
+    )
+    .await
+    .unwrap();
     assert!(Packs::decode(bad, ip.clone()).is_err());
     task.await.unwrap();
     assert_eq!(
@@ -191,7 +203,7 @@ async fn custom_manifest_uses_relative_package_names_without_release_labels_or_d
     let manifest =
         serde_json::to_vec(&serde_json::json!({"packages":{"sites.pgr":{},"ip.pgr":{}}})).unwrap();
     let (base, http, task) = peer(vec![manifest, sites.clone(), ip.clone()]).await;
-    let result = fetch_custom(&http, &format!("{base}/manifest.json"), false)
+    let result = fetch_custom(&http, &format!("{base}/manifest.json"), false, None)
         .await
         .unwrap();
     assert_eq!(result.sites, sites);

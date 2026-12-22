@@ -21,12 +21,25 @@ function entry(raw){
         MISSING_CREDENTIAL:'节点缺少认证信息。',DENIED:'目标访问被规则拒绝。',FLOW_CLOSED:'连接已结束。',
         NETWORK_CHANGED:'网络发生变化，后续连接将重新选择路径。',LISTENER_RESTART_REQUIRED:'监听或缓存范围已改变，请重新启动核心。'};
     var code=message.split(/\s/,1)[0];
+    if(code.startsWith('DOWNLOAD_')) {
+        var fields=Object.fromEntries(Array.from(message.matchAll(/([a-z]+)=([^ ]+)/g),m=>[m[1],m[2]]));
+        var stages={STARTED:'开始下载',PROGRESS:'正在下载',RETRY:'准备重试',COMPLETE:'下载完成',FAILED:'下载失败'};
+        var resources={sites:'域名规则',ip:'IP 规则',manifest:'规则清单',metadata:'发布信息',subscription:'订阅配置'};
+        var causes={REQUEST:'请求失败',REFUSED:'来源拒绝请求',TIMEOUT:'下载超时',INTERRUPTED:'正文中断',TOO_LARGE:'正文超限',INCOMPLETE:'响应不完整'};
+        message=(resources[fields.resource] || '配置或规则')+'：'+(stages[code.slice(9)] || '下载状态')+'，第 '+fields.attempt+'/'+fields.attempts+' 次，已下载 '+pg.bytes(Number(fields.received))+
+            (fields.total==='unknown'?'（总大小未知）':' / '+pg.bytes(Number(fields.total)))+(fields.cause && fields.cause!=='NONE'?'；'+(causes[fields.cause] || fields.cause):'');
+    }
     var faults={OPEN_LIMIT:'开流额度不足，请检查并发连接与服务端设备限额。',OPEN_DENIED:'目标被出口规则拒绝。',
         OPEN_TIMEOUT:'开流超时，请检查节点链路。',OPEN_TLS:'节点证书验证失败。',OPEN_AUTH:'节点认证失败。',
         DIAL:'目标连接失败。',TIMEOUT:'连接无进展，已超时。',EXPIRED:'恢复期限已到，连接已结束。',
-        ANCHOR_REATTACHED:'连接已重附着；频繁出现时请检查链路稳定性。',LOG_CAPACITY:'日志事件较多，已合并或丢弃超额事件。',
+        ANCHOR_REATTACHED:'原连接已恢复。',LOG_CAPACITY:'日志事件较多，已合并或丢弃超额事件。',
         RULE_UPDATE_FAILED:'规则更新失败，继续使用当前规则。',RULES_UPDATED:'规则更新完成，新连接使用新规则。'};
     if(known[code] || faults[code])message=(known[code] || faults[code])+message.slice(code.length);
+    if(code.startsWith('ANCHOR_RECOVERY_')) {
+        var cause=code.slice('ANCHOR_RECOVERY_'.length);
+        message='正在恢复原连接，原因：'+(({QUIC_TIMEOUT:'QUIC 连接超时',PEER_CLOSED:'对端关闭了承载',PEER_TRANSPORT_CLOSED:'对端关闭了 QUIC 连接',
+            QUIC_PROTOCOL_ERROR:'QUIC 协议错误',LOCAL_CLOSED:'本端关闭了承载',PEER_RESET:'对端重置了承载',TRANSPORT_CLOSED:'可靠承载已结束',TIMEOUT:'承载操作超时'})[cause] || cause)+message.slice(code.length);
+    }
     var stages={'admission':'准入','restore-target':'还原目标','routing':'匹配规则','capacity':'分配连接名额',
         'direct-connect':'直连解析与建连','node-connect':'节点解析与建连','target-open':'远端目标开流','forward':'收发数据','recovery':'恢复连接'};
     message=message.replace(/kind=(TCP|UDP)/g,'[$1]').replace(/route=(DIRECT|PROXY|REJECT|UNKNOWN)/g,(_,v)=>({DIRECT:'直连',PROXY:'代理',REJECT:'规则拒绝',UNKNOWN:'路径未选定'})[v])

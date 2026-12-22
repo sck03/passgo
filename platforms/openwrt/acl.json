@@ -33,6 +33,7 @@
           "save_profile",
           "profile_editor",
           "fetch_profile",
+          "fetch_profile_status",
           "credentials",
           "set",
           "close_flow",

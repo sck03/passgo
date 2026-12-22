@@ -1,7 +1,7 @@
 //! Download one immutable published pair; compilation remains an offline tool.
 use super::{
     catalogs::Packs,
-    update::{download, release_http},
+    update::{download_with_progress, release_http},
 };
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,13 @@ fn verify(manifest: &Manifest, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub async fn fetch_packs(proxy: Option<&str>) -> Result<PublishedPacks> {
-    tokio::time::timeout(super::update::RULE_UPDATE_TIMEOUT, fetch(proxy))
+    fetch_packs_with_progress(proxy, None).await
+}
+pub async fn fetch_packs_with_progress(
+    proxy: Option<&str>,
+    observer: Option<crate::download::Observer>,
+) -> Result<PublishedPacks> {
+    tokio::time::timeout(super::update::RULE_UPDATE_TIMEOUT, fetch(proxy, observer))
         .await
         .map_err(|_| Error::Config("rule release timed out"))?
 }
@@ -88,12 +94,13 @@ pub async fn fetch_configured_packs(
     proxy: Option<&str>,
     settings: &super::update::Settings,
     current: (&[u8], &[u8]),
+    observer: Option<crate::download::Observer>,
 ) -> Result<PublishedPacks> {
     tokio::time::timeout(super::update::RULE_UPDATE_TIMEOUT, async {
         if let Some(url) = settings.source_url.as_deref() {
             let url = crate::subscription::source_without_pin(url)?;
             let http = super::update::custom_http(proxy)?;
-            fetch_custom(&http, url.as_str(), settings.verify_sha256).await
+            fetch_custom(&http, url.as_str(), settings.verify_sha256, observer).await
         } else if settings.sites_url.is_some() || settings.ip_url.is_some() {
             let http = super::update::custom_http(proxy)?;
             let sites = fetch_direct(
@@ -102,6 +109,7 @@ pub async fn fetch_configured_packs(
                 settings.sites_sha256.as_deref(),
                 settings.verify_sha256,
                 current.0,
+                observer.clone(),
             )
             .await?;
             let ip = fetch_direct(
@@ -110,6 +118,7 @@ pub async fn fetch_configured_packs(
                 settings.ip_sha256.as_deref(),
                 settings.verify_sha256,
                 current.1,
+                observer,
             )
             .await?;
             Packs::decode(sites.clone(), ip.clone())?;
@@ -119,7 +128,7 @@ pub async fn fetch_configured_packs(
                 publication: None,
             })
         } else {
-            fetch(proxy).await
+            fetch(proxy, observer).await
         }
     })
     .await
@@ -159,6 +168,7 @@ async fn fetch_direct(
     hash: Option<&str>,
     strict: bool,
     current: &[u8],
+    observer: Option<crate::download::Observer>,
 ) -> Result<Vec<u8>> {
     let Some(url) = url else {
         return Ok(current.to_vec());
@@ -173,14 +183,21 @@ async fn fetch_direct(
     {
         return Err(Error::Config("custom SHA-256 missing or malformed"));
     }
-    let bytes = download(http, url, passgo_rules::catalog::MAX_CATALOG).await?;
+    let bytes =
+        download_with_progress(http, url, passgo_rules::catalog::MAX_CATALOG, observer).await?;
     if strict && hash.is_none_or(|h| hex::encode(Sha256::digest(&bytes)) != h) {
         return Err(Error::Config("custom SHA-256 mismatch or missing"));
     }
     Ok(bytes)
 }
-async fn fetch_custom(http: &reqwest::Client, url: &str, strict: bool) -> Result<PublishedPacks> {
-    let manifest = custom_manifest(&download(http, url, 1024 * 1024).await?)?;
+async fn fetch_custom(
+    http: &reqwest::Client,
+    url: &str,
+    strict: bool,
+    observer: Option<crate::download::Observer>,
+) -> Result<PublishedPacks> {
+    let manifest =
+        custom_manifest(&download_with_progress(http, url, 1024 * 1024, observer.clone()).await?)?;
     let site = &manifest.packages["sites.pgr"];
     let address = &manifest.packages["ip.pgr"];
     let base = crate::subscription::source_without_pin(url)?;
@@ -201,6 +218,7 @@ async fn fetch_custom(http: &reqwest::Client, url: &str, strict: bool) -> Result
         site.sha256.as_deref(),
         strict,
         &[],
+        observer.clone(),
     )
     .await?;
     let ip = fetch_direct(
@@ -209,6 +227,7 @@ async fn fetch_custom(http: &reqwest::Client, url: &str, strict: bool) -> Result
         address.sha256.as_deref(),
         strict,
         &[],
+        observer,
     )
     .await?;
     Packs::decode(sites.clone(), ip.clone())?;
@@ -218,12 +237,16 @@ async fn fetch_custom(http: &reqwest::Client, url: &str, strict: bool) -> Result
         publication: None,
     })
 }
-async fn fetch(proxy: Option<&str>) -> Result<PublishedPacks> {
+async fn fetch(
+    proxy: Option<&str>,
+    observer: Option<crate::download::Observer>,
+) -> Result<PublishedPacks> {
     let http = release_http(proxy)?;
-    let latest = download(
+    let latest = download_with_progress(
         &http,
         "https://api.github.com/repos/sck03/pgr/releases/latest",
         262_144,
+        observer.clone(),
     )
     .await?;
     let release: Release =
@@ -244,19 +267,27 @@ async fn fetch(proxy: Option<&str>) -> Result<PublishedPacks> {
         release.tag_name
     );
     let manifest: Manifest = serde_json::from_slice(
-        &download(&http, &(base.clone() + "manifest.json"), 1024 * 1024).await?,
+        &download_with_progress(
+            &http,
+            &(base.clone() + "manifest.json"),
+            1024 * 1024,
+            observer.clone(),
+        )
+        .await?,
     )
     .map_err(|_| Error::Config("invalid release manifest"))?;
-    let sites = download(
+    let sites = download_with_progress(
         &http,
         &(base.clone() + "sites.pgr"),
         passgo_rules::catalog::MAX_CATALOG,
+        observer.clone(),
     )
     .await?;
-    let ip = download(
+    let ip = download_with_progress(
         &http,
         &(base + "ip.pgr"),
         passgo_rules::catalog::MAX_CATALOG,
+        observer,
     )
     .await?;
     verify(&manifest, "sites.pgr", &sites)?;

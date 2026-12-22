@@ -53,7 +53,10 @@ impl Store {
 }
 pub(super) fn acquire_owner(path: &Path) -> Result<File> {
     let lock = path.with_extension("passgo-lock");
-    if std::fs::symlink_metadata(&lock).is_ok_and(|m| !m.is_file()) {
+    acquire_lock(&lock)
+}
+pub(super) fn acquire_lock(lock: &Path) -> Result<File> {
+    if std::fs::symlink_metadata(lock).is_ok_and(|m| !m.is_file()) {
         return Err(Error::Config("configuration lock must be a regular file"));
     }
     let mut options = OpenOptions::new();

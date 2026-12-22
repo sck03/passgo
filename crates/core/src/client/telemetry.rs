@@ -158,6 +158,14 @@ impl FlowRecord {
     }
 }
 impl Client {
+    pub(super) fn download_observer(self: &Arc<Self>) -> crate::download::Observer {
+        let client = Arc::downgrade(self);
+        Arc::new(move |progress| {
+            if let Some(client) = client.upgrade() {
+                client.event(None, &progress.log_record());
+            }
+        })
+    }
     /// One bounded process logger; forwarding never waits for its consumer.
     pub fn subscribe_event_log(&self) -> tokio::sync::mpsc::Receiver<passgo_control::EventView> {
         let (sender, receiver) = tokio::sync::mpsc::channel(64);
@@ -246,6 +254,22 @@ pub(super) fn code(error: &Error) -> String {
     }
 }
 impl FlowGuard {
+    pub(super) fn recovering(&self, link: &Link, error: &Error) {
+        let mut context = self.log_context;
+        context.protocol = Some(link.n.p);
+        context.carrier = Some(link.stream.carrier);
+        context.stage = "recovery";
+        let reason = link
+            .stream
+            .connection_failure_reason()
+            .map(str::to_owned)
+            .unwrap_or_else(|| code(error));
+        self.client.event_context(
+            Some(self.id),
+            &format!("ANCHOR_RECOVERY_{reason}"),
+            Some(context),
+        );
+    }
     pub fn datagrams(&self, link: &Link) {
         if let Some(record) = self
             .client

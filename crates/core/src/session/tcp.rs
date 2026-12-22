@@ -5,7 +5,7 @@ use crate::Result;
 use bytes::Bytes;
 use passgo_protocol::{
     anchor::{ReceiveCursor, ReplayBuffer},
-    folio::{Effects, Repairs, parity},
+    folio::{AdaptiveRepair, Effects, Repairs, parity},
     quota::Credit,
     wire::Value as V,
     *,
@@ -32,6 +32,7 @@ struct SentPage {
     symbols: Vec<Bytes>,
     end: u64,
     parity: Option<Bytes>,
+    holes_observed: bool,
 }
 pub(crate) struct TcpState {
     reader: ReadHalf<BoxIo>,
@@ -43,6 +44,7 @@ pub(crate) struct TcpState {
     pages: BTreeMap<u64, SentPage>,
     next_page: u64,
     repairs: Repairs,
+    adaptive: AdaptiveRepair,
     pending_fin: Option<u64>,
     buffer: crate::memory::Buffer,
     pending: VecDeque<u8>,
@@ -63,6 +65,7 @@ impl TcpState {
             pages: BTreeMap::new(),
             next_page: 0,
             repairs: Repairs::new(Kind::Tcp, super::native_payload(link.stream.native_limit())),
+            adaptive: AdaptiveRepair::default(),
             pending_fin: None,
             buffer: link.budget.buffer(),
             pending: VecDeque::new(),
@@ -119,11 +122,18 @@ impl TcpState {
             cap = cap.min(self.credit.available())
         }
         if link.n.repair {
+            let now = std::time::Instant::now();
+            if self.adaptive.needs_sample(now)
+                && let Some(sample) = link.stream.path_sample()
+            {
+                self.adaptive.observe(sample, now);
+                self.repairs.set_tcp_wait(self.adaptive.repair_wait());
+            }
             let payload = super::native_payload(link.stream.native_limit());
             if payload == 0 {
                 return Err(Error::ModeUnavailable.into());
             }
-            cap = cap.min(payload * 4);
+            cap = cap.min(payload * self.adaptive.sources());
             if self.pages.len() >= 8 {
                 cap = 0
             }
@@ -170,6 +180,7 @@ impl TcpState {
             Input::Parity => {
                 if let Some((id, page)) = self.pages.iter_mut().find(|(_, p)| p.parity.is_some())
                     && let Some(b) = page.parity.take()
+                    && self.adaptive.parity_allowed()
                 {
                     link.parity(&link.frame("PARITY", vec![V::U(*id), V::B(b)]))
                         .await;
@@ -251,9 +262,13 @@ impl TcpState {
                     "NEED" if link.n.repair => {
                         let id = fields[0].u()?;
                         let bits = fields[1].u()?;
-                        let page = self.pages.get(&id).ok_or(Error::Offset)?;
+                        let page = self.pages.get_mut(&id).ok_or(Error::Offset)?;
                         if bits == 0 || bits >= (1 << page.symbols.len()) {
                             return Err(Error::Protocol.into());
+                        }
+                        if !page.holes_observed {
+                            self.adaptive.holes(page.symbols.len(), bits.count_ones());
+                            page.holes_observed = true;
                         }
                         for (i, b) in page.symbols.iter().enumerate() {
                             if bits & (1 << i) != 0 {
@@ -326,7 +341,7 @@ impl TcpState {
             ],
         ))
         .await?;
-        let redundant = if symbols.len() > 1 {
+        let redundant = if symbols.len() > 1 && self.adaptive.parity_allowed() {
             Some(parity(&symbols)?)
         } else {
             None
@@ -337,6 +352,7 @@ impl TcpState {
                 symbols,
                 end: at,
                 parity: redundant,
+                holes_observed: false,
             },
         );
         Ok(())

@@ -59,6 +59,7 @@ async fn forward_proxy(
                 return Err(e);
             }
             // Keep the same socket and absolute deadline through STATUS, ATTACH and replay.
+            guard.recovering(&link, &e);
             quality = None;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
             loop {

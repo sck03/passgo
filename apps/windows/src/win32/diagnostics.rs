@@ -41,7 +41,7 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .iter()
         .map(|p| {
             format!(
-                "{} / {}：{} · 对端协议 [{}] · 原生 UDP {} · 修复 {} · 续接 {} · {}\n原生载荷上限 {:?} B；可靠载包本地上限 {:?} B（关联以协商值为准）；{}",
+                "{} / {}：{} · 对端协议 [{}] · 原生 UDP {} · 修复 {} · 续接 {} · {}\n原生载荷上限 {:?} B；可靠载包本地上限 {:?} B（关联以协商值为准）；{}\n{}",
                 p.node,
                 p.carrier,
                 p.reason,
@@ -54,7 +54,8 @@ pub(super) fn describe(s: &Snapshot) -> String {
                     .map_or("未验证", |v| if v { "支持" } else { "不支持" }),
                 p.verified_seconds_ago
                     .map_or_else(|| "尚未测量".into(), |age| format!("{age} 秒前")),
-                p.native_payload, p.reliable_payload, p.udp_reason
+                p.native_payload, p.reliable_payload, p.udp_reason,
+                p.quality.as_ref().map_or_else(|| "QUIC 路径测量未取得".into(), |q| format!("QUIC RTT {} ms，累计丢失/发送 {}/{}，UDP 载荷 MTU {} B；不等于业务数据报丢包率", q.rtt_ms, q.lost_packets, q.sent_packets, q.datagram_mtu))
             )
         })
         .collect::<Vec<_>>()

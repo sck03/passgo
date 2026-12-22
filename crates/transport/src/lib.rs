@@ -141,6 +141,29 @@ impl ClientTls {
     }
 }
 impl ClientConnection {
+    pub fn path_sample(&self) -> Option<passgo_protocol::folio::PathSample> {
+        match &self.inner {
+            ClientInner::H3 { conn, .. } if conn.close_reason().is_none() => {
+                Some(path_sample(conn))
+            }
+            _ => None,
+        }
+    }
+    /// Static local reason only; never exposes a peer's raw QUIC reason bytes.
+    pub fn failure_reason(&self) -> Option<&'static str> {
+        match &self.inner {
+            ClientInner::H2(_) => None,
+            ClientInner::H3 { conn, .. } => conn.close_reason().map(|reason| match reason {
+                quinn::ConnectionError::TimedOut => "QUIC_TIMEOUT",
+                quinn::ConnectionError::ApplicationClosed(_) => "PEER_CLOSED",
+                quinn::ConnectionError::ConnectionClosed(_) => "PEER_TRANSPORT_CLOSED",
+                quinn::ConnectionError::TransportError(_) => "QUIC_PROTOCOL_ERROR",
+                quinn::ConnectionError::LocallyClosed => "LOCAL_CLOSED",
+                quinn::ConnectionError::Reset => "PEER_RESET",
+                _ => "QUIC_CONNECTION_FAILED",
+            }),
+        }
+    }
     /// Inspect established transport state without sending traffic.
     pub async fn is_closed(&self) -> bool {
         match &self.inner {
@@ -214,6 +237,16 @@ impl ClientConnection {
         })
         .await
         .map_err(|_| Error::Timeout)?
+    }
+}
+fn path_sample(conn: &quinn::Connection) -> passgo_protocol::folio::PathSample {
+    let path = conn.stats().path;
+    passgo_protocol::folio::PathSample {
+        sent_packets: path.sent_packets,
+        lost_packets: path.lost_packets,
+        rtt: path.rtt,
+        min_rtt: path.min_rtt,
+        datagram_mtu: path.current_mtu,
     }
 }
 pub(crate) fn request(

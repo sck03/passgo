@@ -55,41 +55,51 @@ pub(crate) fn source_without_pin(input: &str) -> Result<reqwest::Url> {
     }
     Ok(url)
 }
-pub async fn download(http: &reqwest::Client, mut url: reqwest::Url) -> Result<Vec<u8>> {
+pub async fn download(http: &reqwest::Client, url: reqwest::Url) -> Result<Vec<u8>> {
+    download_with_progress(http, url, None, false).await
+}
+pub async fn download_with_progress(
+    http: &reqwest::Client,
+    mut url: reqwest::Url,
+    observer: Option<crate::download::Observer>,
+    retry_connect: bool,
+) -> Result<Vec<u8>> {
     // Certificate pins are local trust metadata, never HTTP parameters.
     url.set_fragment(None);
-    let mut response = http
-        .get(url)
-        .send()
-        .await
-        .map_err(|_| Error::Config("subscription unavailable"))?;
-    // Redirects, partial responses and cache-only responses are not complete feeds.
-    if response.status() != reqwest::StatusCode::OK
-        || response
-            .content_length()
-            .is_some_and(|n| n > MAX_CONFIG as u64)
-    {
-        return Err(Error::Config("subscription refused or too large"));
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| Error::Config("subscription interrupted"))?
-    {
-        if chunk.len() > MAX_CONFIG - bytes.len() {
-            return Err(Error::Config("subscription too large"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    Ok(bytes)
+    crate::download::get(
+        http,
+        url,
+        MAX_CONFIG,
+        std::time::Duration::from_secs(120),
+        retry_connect,
+        observer,
+        "subscription",
+    )
+    .await
+    .map_err(|failure| {
+        Error::Config(match failure {
+            crate::download::Failure::TooLarge => "subscription too large",
+            crate::download::Failure::Refused | crate::download::Failure::Incomplete => {
+                "subscription refused or too large"
+            }
+            crate::download::Failure::Interrupted => "subscription interrupted",
+            crate::download::Failure::Timeout => "subscription timed out",
+            crate::download::Failure::Request => "subscription unavailable",
+        })
+    })
 }
 
 /// Explicit user-initiated bootstrap, outside proxy routing; never follows redirects.
 pub async fn bootstrap(input: &str) -> Result<Vec<u8>> {
+    bootstrap_with_progress(input, None).await
+}
+pub async fn bootstrap_with_progress(
+    input: &str,
+    observer: Option<crate::download::Observer>,
+) -> Result<Vec<u8>> {
     let url = source(input)?;
     let client = http(&url, None)?;
-    download(&client, url).await
+    download_with_progress(&client, url, observer, true).await
 }
 /// Pins fix the source leaf; sources without pins use the built-in public roots.
 /// Explicit bootstrap and routed periodic updates use the same TLS policy.
@@ -104,7 +114,9 @@ pub fn http(url: &reqwest::Url, proxy: Option<&str>) -> Result<reqwest::Client> 
         .https_only(true)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(15));
+        .connect_timeout(std::time::Duration::from_secs(8))
+        .read_timeout(std::time::Duration::from_secs(20))
+        .timeout(std::time::Duration::from_secs(120));
     if let Some(pin) = url.fragment().and_then(|f| f.strip_prefix("pin-sha256=")) {
         let tls = passgo_transport::tls::client_pinned(pin)?;
         builder = builder.tls_backend_preconfigured((*tls).clone());
