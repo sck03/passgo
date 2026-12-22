@@ -71,8 +71,10 @@ impl<K: Eq + Send + 'static, V: Clone + Send + 'static> Cache<K, V> {
     }
     pub(crate) fn suppress(&self, duration: Duration) {
         let mut state = self.state.lock().expect("cache");
-        state.entries.clear();
-        state.generation = state.generation.wrapping_add(1);
+        if !duration.is_zero() {
+            state.entries.clear();
+            state.generation = state.generation.wrapping_add(1);
+        }
         state.suppressed = (!duration.is_zero()).then(|| Instant::now() + duration);
         self.wake.changed.notify_one();
     }

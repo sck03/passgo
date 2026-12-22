@@ -104,6 +104,9 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
             assert text(307) == heading and shown(field) and not shown(101)
         click(109)
         assert shown(132) and shown(133) and '诊断详情' in text(307)
+        report_class=C.create_unicode_buffer(64)
+        assert classname(child(hwnd,132),report_class,len(report_class)) and report_class.value=='Edit'
+        assert child(hwnd,128)!=child(hwnd,132),'memory action and report must have distinct native identities'
         assert style(child(hwnd, 132), -16) & 0x00200804 == 0x00200804  # scroll, read-only, multiline
         assert msg(child(hwnd, 132), 0x000e) > 512
         click(133)

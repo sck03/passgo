@@ -117,7 +117,7 @@ const SUBSCRIPTION_LABEL: usize = 418;
 const ADVANCED: usize = 126;
 const RULE_EDITOR: usize = 129;
 const SYSTEM_PROXY: usize = 130;
-const RELEASE_MEMORY: usize = 132;
+const RELEASE_MEMORY: usize = 128;
 const RESET_DRAFT: usize = 131;
 const REPORT: usize = 132;
 const BACK: usize = 133;
@@ -499,6 +499,10 @@ impl App {
             .map_or(null_mut(), |c| c.window)
     }
     unsafe fn add(&mut self, parent: HWND, id: usize, class: &str, text: &str, style: u32) {
+        assert!(
+            !self.controls.iter().any(|control| control.id == id),
+            "duplicate native control ID"
+        );
         unsafe {
             let window = CreateWindowExW(
                 if class == "EDIT" { WS_EX_CLIENTEDGE } else { 0 },
