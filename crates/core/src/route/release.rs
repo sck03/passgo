@@ -6,7 +6,7 @@ use super::{
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, time::Duration};
+use std::collections::BTreeMap;
 #[derive(Deserialize)]
 struct Release {
     tag_name: String,
@@ -80,7 +80,7 @@ fn verify(manifest: &Manifest, name: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub async fn fetch_packs(proxy: Option<&str>) -> Result<PublishedPacks> {
-    tokio::time::timeout(Duration::from_secs(90), fetch(proxy))
+    tokio::time::timeout(super::update::RULE_UPDATE_TIMEOUT, fetch(proxy))
         .await
         .map_err(|_| Error::Config("rule release timed out"))?
 }
@@ -89,7 +89,7 @@ pub async fn fetch_configured_packs(
     settings: &super::update::Settings,
     current: (&[u8], &[u8]),
 ) -> Result<PublishedPacks> {
-    tokio::time::timeout(Duration::from_secs(90), async {
+    tokio::time::timeout(super::update::RULE_UPDATE_TIMEOUT, async {
         if let Some(url) = settings.source_url.as_deref() {
             let url = crate::subscription::source_without_pin(url)?;
             let http = super::update::custom_http(proxy)?;

@@ -8,6 +8,8 @@ use std::{
     time::Duration,
 };
 
+pub(super) const RULE_UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -154,10 +156,10 @@ fn client(proxy: Option<&str>, redirects: Redirects) -> Result<reqwest::Client> 
 }
 pub(super) fn download_timeouts(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     // Large packs may take longer than 20 seconds while making steady progress.
-    // Keep both a read-stall bound and the existing whole-update deadline.
+    // Keep a read-stall bound and a whole-update deadline for the complete pair.
     builder
         .read_timeout(Duration::from_secs(20))
-        .timeout(Duration::from_secs(90))
+        .timeout(RULE_UPDATE_TIMEOUT)
 }
 pub(crate) fn raw(repo: &str, rev: &str, path: &str) -> String {
     format!("https://raw.githubusercontent.com/{repo}/{rev}/{path}")

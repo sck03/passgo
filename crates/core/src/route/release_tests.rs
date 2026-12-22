@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use passgo_rules::catalog::{self, Group, Kind};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn pair() -> (Vec<u8>, Vec<u8>) {
