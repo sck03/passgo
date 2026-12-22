@@ -121,7 +121,8 @@ return view.extend({
                 E('a',{'class':'pg-action',href:L.url('admin','services','passgo','profiles')},'管理配置与订阅')])]),
             E('p',{'class':'pg-help'},'速率与流量来自当前核心，内存与 CPU 来自核心进程。'),
             E('details',{'class':'pg-fold'},[E('summary',{},'诊断信息'),technical,E('div',{'class':'pg-actions'},[
-                pg.button('读取资源详情',resources,'pg-action pg-refresh'),pg.button('依赖与恢复诊断',showDiagnostics,'pg-action pg-refresh')]),extra,diagnostics])
+                pg.button('读取资源详情',resources,'pg-action pg-refresh'),pg.button('依赖与恢复诊断',showDiagnostics,'pg-action pg-refresh')]),
+                E('p',{'class':'pg-help'},'点击“依赖与恢复诊断”核对保存配置和系统接管；结论仅对应本次实例与核验时间。'),extra,diagnostics])
         ])],E('div',{'class':'pg-approval'},[version,approval.element,
             pg.button('刷新状态',async function(){modeSnapshot=(await pg.status()).core;await refresh();syncModes();},'pg-action pg-refresh'),
             pg.button('启动',async function(){try{await pg.call('start');startupStatus(null);}catch(error){startupStatus(error.details || {ready:false,message:error.message});throw error;}modeSnapshot=(await pg.status()).core;await refresh();},'pg-primary'),

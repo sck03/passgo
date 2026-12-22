@@ -83,6 +83,35 @@ pub struct EventView {
     pub flow_id: Option<u64>,
     pub reason: String,
 }
+impl EventView {
+    /// Reason-coded process logging. Routine per-flow success stays in diagnostics.
+    pub fn log_level(&self) -> Option<&'static str> {
+        let reason = self.reason.split_whitespace().next().unwrap_or("");
+        match reason {
+            "OPENED" | "COMPLETED" | "CANCELLED" | "CANCEL_REQUESTED" | "UDP_PATH" => None,
+            "NETWORK_MONITOR_READY"
+            | "NETWORK_CHANGED"
+            | "CONFIGURATION_APPLIED"
+            | "LIFECYCLE_CHANGED"
+            | "PLATFORM_CONFIRMED"
+            | "MEMORY_CACHE_RELEASED"
+            | "MEMORY_PRESSURE_NORMAL"
+            | "SUBSCRIPTION_APPLIED"
+            | "RULES_UPDATED" => Some("info"),
+            "ANCHOR_REATTACHED"
+            | "MEMORY_PRESSURE_APPLIED"
+            | "DNS_CAPACITY"
+            | "DENIED"
+            | "OPEN_DENIED"
+            | "LIMIT"
+            | "OPEN_LIMIT"
+            | "UDP_QUEUE_DROP"
+            | "UDP_APP_DROP"
+            | "UDP_TOO_LARGE" => Some("warning"),
+            _ => Some("error"),
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct PathView {
     pub node: String,

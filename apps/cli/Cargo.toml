@@ -17,7 +17,7 @@ passgo-network-watch = { path = "../../crates/network-watch", optional = true }
 passgo-control.workspace = true
 passgo-protocol.workspace = true
 passgo-transport.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
 tokio-util.workspace = true
 clap.workspace = true
 serde_json.workspace = true

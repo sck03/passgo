@@ -6,6 +6,8 @@ use passgo_control::{Command, ipc};
 use passgo_core::client::Client;
 #[cfg(test)]
 use passgo_core::config::ServerConfig;
+#[cfg(feature = "client")]
+mod event_log;
 mod server_runtime;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use server_runtime::SERVER_STARTUP_HINTS;
@@ -79,6 +81,13 @@ async fn run_client(
     let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let cancel = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
+    let events = client.subscribe_event_log();
+    let logging = client.clone();
+    let log_stop = cancel.clone();
+    tasks.spawn(async move {
+        event_log::run(logging, events, log_stop).await;
+        Ok(())
+    });
     let proxy = Arc::new(super::system_proxy::Manager::default());
     let platform_commands = Arc::new(tokio::sync::Semaphore::new(16));
     let platform_lock = Arc::new(tokio::sync::Mutex::new(()));

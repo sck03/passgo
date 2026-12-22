@@ -3,7 +3,7 @@
 'require passgo as pg';
 'require passgo_editor as editor';
 return view.extend({
-    load:function(){return Promise.all([pg.summary(),editor.load().catch(function(){return null;})]).then(function(v){v[0].settings=v[1];return v[0];});},
+    load:function(){return Promise.all([pg.status(),editor.load().catch(function(){return null;})]).then(function(v){v[0].settings=v[1];return v[0];});},
     render:function(data){
         var current=null,epoch=0,pending=false;
         var coreInfo=E('div'),rulesInfo=E('div'),settings=E('div'),feedback=E('p',{'class':'pg-status-note',role:'status'});

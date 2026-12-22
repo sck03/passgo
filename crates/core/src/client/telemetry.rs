@@ -51,6 +51,8 @@ pub(super) struct Counters {
 pub(super) struct Diagnostics {
     next: u64,
     pub events: VecDeque<passgo_control::EventView>,
+    logger: Option<tokio::sync::mpsc::Sender<passgo_control::EventView>>,
+    log_dropped: u64,
 }
 pub(super) struct FlowRecord {
     pub view: FlowView,
@@ -83,6 +85,15 @@ impl FlowRecord {
     }
 }
 impl Client {
+    /// One bounded process logger; forwarding never waits for its consumer.
+    pub fn subscribe_event_log(&self) -> tokio::sync::mpsc::Receiver<passgo_control::EventView> {
+        let (sender, receiver) = tokio::sync::mpsc::channel(64);
+        self.diagnostics.write().expect("diagnostics").logger = Some(sender);
+        receiver
+    }
+    pub fn take_event_log_dropped(&self) -> u64 {
+        std::mem::take(&mut self.diagnostics.write().expect("diagnostics").log_dropped)
+    }
     /// A concurrent measurement must not attribute another flow's counters to itself.
     pub fn flow_view(&self, id: u64) -> Option<FlowView> {
         self.flows
@@ -110,11 +121,23 @@ impl Client {
         if diagnostics.events.len() == 64 {
             diagnostics.events.pop_front();
         }
-        diagnostics.events.push_back(passgo_control::EventView {
+        let event = passgo_control::EventView {
             id,
             flow_id,
             reason: reason.into(),
-        });
+        };
+        if event.log_level().is_some()
+            && let Some(logger) = &diagnostics.logger
+        {
+            match logger.try_send(event.clone()) {
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    diagnostics.log_dropped = diagnostics.log_dropped.saturating_add(1);
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => diagnostics.logger = None,
+                Ok(()) => {}
+            }
+        }
+        diagnostics.events.push_back(event);
         drop(diagnostics);
         self.changed();
     }
@@ -233,6 +256,36 @@ impl AsyncWrite for Metered {
 #[cfg(test)]
 mod rate_tests {
     use super::*;
+    #[test]
+    fn a_slow_logger_cannot_block_forwarding_or_expand_the_event_ring() {
+        let config = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TOKEN'").expect("config");
+        let client =
+            Client::with_credentials(config, Arc::new(|_| Some("11".repeat(32)))).expect("client");
+        let mut events = client.subscribe_event_log();
+        client.event(None, "OPENED");
+        assert!(events.try_recv().is_err());
+        for _ in 0..100 {
+            client.event(None, "OPEN_LIMIT");
+        }
+        assert_eq!(events.len(), 64);
+        assert_eq!(client.take_event_log_dropped(), 36);
+        assert_eq!(client.take_event_log_dropped(), 0);
+        assert_eq!(client.snapshot().events.len(), 64);
+        assert_eq!(
+            events.try_recv().expect("failure").log_level(),
+            Some("warning")
+        );
+        drop(events);
+        client.event(None, "DNS_UNAVAILABLE");
+        assert!(
+            client
+                .diagnostics
+                .read()
+                .expect("diagnostics")
+                .logger
+                .is_none()
+        );
+    }
     #[test]
     fn rates_require_fresh_monotonic_samples_and_reset_when_stopped() {
         let mut meter = RateMeter::default();

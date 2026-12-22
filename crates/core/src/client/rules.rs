@@ -70,15 +70,22 @@ impl Client {
             }
             .await;
             client.rule_updates.running.store(false, Ordering::Release);
-            client.rule_status(if result.is_ok() && custom && !strict {
-                "自定义规则已更新，格式/类型已检查；未核验外部 SHA-256"
-            } else if result.is_ok() && custom {
-                "自定义规则已更新，外部 SHA-256 与格式/类型已核验"
-            } else if result.is_ok() {
-                "规则已更新，新连接立即生效"
-            } else {
-                "更新未应用，继续使用当前规则（源不可达、校验失败或配置已变更）"
+            client.rule_status(match &result {
+                Ok(_) if custom && !strict => {
+                    "自定义规则已更新，格式/类型已检查；未核验外部 SHA-256"
+                }
+                Ok(_) if custom => "自定义规则已更新，外部 SHA-256 与格式/类型已核验",
+                Ok(_) => "规则已更新，新连接立即生效",
+                Err(error) => update_failure(error),
             });
+            client.event(
+                None,
+                if result.is_ok() {
+                    "RULES_UPDATED"
+                } else {
+                    "RULE_UPDATE_FAILED"
+                },
+            );
         });
         Response::ok(self.snapshot())
     }
@@ -147,6 +154,26 @@ impl Client {
                 }
             }
         }
+    }
+}
+
+fn update_failure(error: &Error) -> &'static str {
+    match error {
+        Error::Cancelled => "规则更新已取消，继续使用当前规则",
+        Error::Io(_) => "规则缓存读写失败，请检查空间与权限；继续使用当前规则",
+        Error::Config("configuration changed") => {
+            "更新期间配置已改变，继续使用当前规则，请刷新状态"
+        }
+        Error::Config("rule download timed out" | "rule release timed out") => {
+            "规则下载超时，请检查节点链路与共享限速；继续使用当前规则"
+        }
+        Error::Config("rule download interrupted") => {
+            "规则下载中断，请检查节点链路；继续使用当前规则"
+        }
+        Error::Config("rule source unavailable; retained previous rules") => {
+            "规则源连接失败或拒绝请求，继续使用当前规则"
+        }
+        _ => "规则数据或发布校验失败，继续使用当前规则",
     }
 }
 

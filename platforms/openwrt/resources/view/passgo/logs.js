@@ -12,13 +12,21 @@ function entry(raw){
     var parts=raw.match(/^(.*?)\s+(?:[\w-]+\.)?(emerg|alert|crit|info|notice|warn|warning|err|error|debug)\s+(passgo(?:-(?:core|supervisor))?)(?:\[\d+\])?:\s*(.*)$/i);
     if(!parts)return null;
     var message=parts[4],time=parts[1],level=parts[2].toLowerCase(),tag=parts[3].toLowerCase();
+    var event=message.match(/^PASSGO_EVENT (info|warning|error) (.*)$/);
+    if(event){level=event[1];message=event[2];tag='passgo-core';}
     var parsed=new Date(time);if(time && Number.isFinite(parsed.getTime()))time=parsed.toLocaleString('zh-CN',{hour12:false});
     level=({emerg:'error',alert:'error',crit:'error',err:'error',warn:'warning',notice:'info'})[level] || level;
     message=explanations[message] || message;
     var known={DNS_CAPACITY:'DNS 请求较多，已限制新增请求。',DNS_UNAVAILABLE:'DNS 查询失败，请检查解析设置。',
         MISSING_CREDENTIAL:'节点缺少认证信息。',DENIED:'目标访问被规则拒绝。',FLOW_CLOSED:'连接已结束。',
         NETWORK_CHANGED:'网络发生变化，后续连接将重新选择路径。',LISTENER_RESTART_REQUIRED:'监听或缓存范围已改变，请重新启动核心。'};
-    if(known[message])message=known[message];
+    var code=message.split(/\s/,1)[0];
+    var faults={OPEN_LIMIT:'开流额度不足，请检查并发连接与服务端设备限额。',OPEN_DENIED:'目标被出口规则拒绝。',
+        OPEN_TIMEOUT:'开流超时，请检查节点链路。',OPEN_TLS:'节点证书验证失败。',OPEN_AUTH:'节点认证失败。',
+        DIAL:'目标连接失败。',TIMEOUT:'连接无进展，已超时。',EXPIRED:'恢复期限已到，连接已结束。',
+        ANCHOR_REATTACHED:'连接已重附着；频繁出现时请检查链路稳定性。',LOG_CAPACITY:'日志事件较多，已合并或丢弃超额事件。',
+        RULE_UPDATE_FAILED:'规则更新失败，继续使用当前规则。',RULES_UPDATED:'规则更新完成，新连接使用新规则。'};
+    if(known[code] || faults[code])message=(known[code] || faults[code])+message.slice(code.length);
     return {time:time,level:level,source:tag==='passgo-supervisor' || explanations[parts[4]]?'管理':tag==='passgo-core'?'核心':'程序',message:message};
 }
 return view.extend({

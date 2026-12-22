@@ -37,6 +37,8 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const view={extend:x=>x};const poll={add:fn=>poll.tick=fn};
   const logs=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/logs.js','utf8'))(view,poll,pg,E);
   const logPage=logs.render({text:[
+    'Sun Dec 21 02:01:39 2026 daemon.err passgo[123]: PASSGO_EVENT warning OPEN_LIMIT event=7 flow=none count=3',
+    'Sun Dec 21 02:01:40 2026 daemon.info passgo[123]: PASSGO_EVENT error OPEN_TLS event=8 flow=none count=1',
     'Sun Dec 21 02:01:42 2026 user.notice passgo-supervisor: 核心与隧道已就绪，正在设置设备接管',
     'Sun Dec 21 02:01:43 2026 daemon.err passgo-core[123]: DNS_UNAVAILABLE',
     'Sun Dec 21 02:01:44 2026 daemon.crit passgo[456]: <script>alert(1)</script>',
@@ -46,7 +48,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     'malformed passgo[123]: not a syslog entry'
   ].join('\n')});
   const logRows=walk(logPage,n=>n.tagName==='TBODY').children;
-  assert.equal(logRows.length,3,'only exact PassGo syslog tags reach the log table');
+  assert.equal(logRows.length,5,'only exact PassGo syslog tags reach the log table');
   assert.equal(logRows[0].children[1].children[0].attrs['data-level'],'error','critical syslog priorities remain errors');
   assert.equal(logRows[0].children[2].textContent,'程序');
   assert.equal(logRows[0].children[3].textContent,'<script>alert(1)</script>','log content remains literal text');
@@ -54,6 +56,14 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(logRows[1].children[3].textContent,'DNS 查询失败，请检查解析设置。');
   assert.equal(logRows[2].children[2].textContent,'管理');
   assert.equal(logRows[2].children[1].children[0].attrs['data-level'],'info');
+  assert.equal(logRows[3].children[1].children[0].attrs['data-level'],'error','event severity survives procd stream priority');
+  assert.equal(logRows[4].children[1].children[0].attrs['data-level'],'warning');
+  assert.match(logRows[4].children[3].textContent,/开流额度不足/);
+  const logLevel=walk(logPage,n=>n.tagName==='SELECT');
+  logLevel.value='warning';logLevel.onchange();
+  assert.equal(walk(logPage,n=>n.tagName==='TBODY').children.length,1);
+  logLevel.value='error';logLevel.onchange();
+  assert.equal(walk(logPage,n=>n.tagName==='TBODY').children.length,3);
   const gateway=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,pg,E);
   const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});
   assert.equal(gatewayPage.attrs.class,'pg-page');
@@ -222,6 +232,14 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].read.ubus.passgo.includes('core_diagnostics'));
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"release_memory":{"instance":"","generation":""}'));
   const maintenance=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,pg,{load:async()=>({}),render:()=>E('div')},E);
+  current={...current,rule_set_count:2,cn_rules_ready:true,rule_update_status:'规则已更新'};
+  const beforeRulesLoad=calls.length,loadedRules=await maintenance.load();
+  assert.deepEqual(calls.slice(beforeRulesLoad).map(c=>c.method),['status'],'dataset page loads the full rule status');
+  const loadedRulesPage=maintenance.render(loadedRules);
+  walk(loadedRulesPage,n=>n.attrs.role==='tab' && n.textContent==='规则数据集').attrs.click();
+  assert.equal(cell(loadedRulesPage,'已加载规则类别'),'2');
+  assert.equal(cell(loadedRulesPage,'CN 类别'),'可用');
+  assert.equal(cell(loadedRulesPage,'更新状态'),'规则已更新');
   const memoryCore={...current,running:true,generation:7,resources:{memory:{cached_bytes:16384,cache_limit_bytes:131072,in_use_bytes:16384}}};
   let memoryObserved;
   const memoryPg={...pg,mutate:async(name,args,params,observed)=>{assert.equal(name,'release_memory');memoryObserved=observed;return {...memoryCore,resources:{memory:{cached_bytes:0,cache_limit_bytes:131072,in_use_bytes:16384}}};}};

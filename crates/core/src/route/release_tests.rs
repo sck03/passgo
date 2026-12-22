@@ -46,6 +46,12 @@ fn custom_sources_allow_self_edited_data_without_publication_or_external_checksu
 }
 
 async fn peer(replies: Vec<Vec<u8>>) -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
+    peer_with_progress(replies, None).await
+}
+async fn peer_with_progress(
+    replies: Vec<Vec<u8>>,
+    delay: Option<Duration>,
+) -> (String, reqwest::Client, tokio::task::JoinHandle<()>) {
     let identity = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
     let certificate = identity.cert.der().to_vec();
     let tls = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
@@ -62,13 +68,17 @@ async fn peer(replies: Vec<Vec<u8>>) -> (String, reqwest::Client, tokio::task::J
     )
     .unwrap();
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let http = reqwest::Client::builder()
+    let builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(5))
-        .add_root_certificate(reqwest::Certificate::from_der(&certificate).unwrap())
-        .build()
-        .unwrap();
+        .add_root_certificate(reqwest::Certificate::from_der(&certificate).unwrap());
+    let http = if delay.is_some() {
+        super::super::update::download_timeouts(builder)
+    } else {
+        builder.timeout(Duration::from_secs(5))
+    }
+    .build()
+    .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("https://{}", listener.local_addr().unwrap());
     let task = tokio::spawn(async move {
@@ -91,11 +101,33 @@ async fn peer(replies: Vec<Vec<u8>>) -> (String, reqwest::Client, tokio::task::J
                 )
                 .await
                 .unwrap();
-            stream.write_all(&bytes).await.unwrap();
+            if let Some(delay) = delay {
+                for byte in bytes {
+                    tokio::time::sleep(delay).await;
+                    stream.write_all(&[byte]).await.unwrap();
+                }
+            } else {
+                stream.write_all(&bytes).await.unwrap();
+            }
             let _ = stream.shutdown().await;
         }
     });
     (base, http, task)
+}
+
+#[tokio::test]
+async fn a_rule_download_with_progress_can_outlast_twenty_seconds() {
+    let bytes = b"twenty-one-byte-body!".to_vec();
+    assert_eq!(bytes.len(), 21);
+    let (base, http, task) =
+        peer_with_progress(vec![bytes.clone()], Some(Duration::from_secs(1))).await;
+    let started = std::time::Instant::now();
+    let result = download(&http, &format!("{base}/sites.pgr"), 1024)
+        .await
+        .unwrap();
+    assert_eq!(result, bytes);
+    assert!(started.elapsed() >= Duration::from_secs(20));
+    task.await.unwrap();
 }
 
 #[tokio::test]

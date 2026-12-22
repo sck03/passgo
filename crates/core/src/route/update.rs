@@ -140,7 +140,6 @@ fn client(proxy: Option<&str>, redirects: Redirects) -> Result<reqwest::Client> 
             reqwest::redirect::Policy::none()
         })
         .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(20))
         .user_agent("PassGo-rule-updater/0.1");
     if let Some(url) = proxy {
         if !url.starts_with("socks5h://") {
@@ -149,9 +148,16 @@ fn client(proxy: Option<&str>, redirects: Redirects) -> Result<reqwest::Client> 
         builder = builder
             .proxy(reqwest::Proxy::all(url).map_err(|_| Error::Config("invalid rule proxy"))?);
     }
-    builder
+    download_timeouts(builder)
         .build()
         .map_err(|_| Error::Config("cannot initialize rule downloader"))
+}
+pub(super) fn download_timeouts(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    // Large packs may take longer than 20 seconds while making steady progress.
+    // Keep both a read-stall bound and the existing whole-update deadline.
+    builder
+        .read_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(90))
 }
 pub(crate) fn raw(repo: &str, rev: &str, path: &str) -> String {
     format!("https://raw.githubusercontent.com/{repo}/{rev}/{path}")
@@ -193,11 +199,13 @@ pub(crate) async fn download(http: &reqwest::Client, url: &str, limit: usize) ->
         return Err(Error::Config("rule download too large"));
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| Error::Config("rule download interrupted"))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        Error::Config(if error.is_timeout() {
+            "rule download timed out"
+        } else {
+            "rule download interrupted"
+        })
+    })? {
         if chunk.len() > limit.saturating_sub(bytes.len()) {
             return Err(Error::Config("rule download too large"));
         }
