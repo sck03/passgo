@@ -205,8 +205,19 @@ async fn forward_udp(
                         .await;
                 }
                 for packet in packets {
-                    if incoming.capacity() > 1 {
-                        let _ = incoming.try_send(Ok(packet));
+                    // Ready transport work can starve an application consumer.
+                    // Bound the handoff wait to 1 ms and reserve two slots so
+                    // terminal errors retain their existing dedicated capacity.
+                    let slots = if incoming.capacity() > 1 {
+                        incoming.try_reserve_many(2).ok()
+                    } else {
+                        tokio::time::timeout(Duration::from_millis(1), incoming.reserve_many(2))
+                            .await
+                            .ok()
+                            .and_then(std::result::Result::ok)
+                    };
+                    if let Some(mut slots) = slots {
+                        slots.next().expect("two reserved slots").send(Ok(packet));
                     } else {
                         guard.counters.udp_dropped.fetch_add(1, Ordering::Relaxed);
                     }

@@ -154,33 +154,39 @@ impl Stream {
         bytes: Bytes,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<()> {
-        let (done, wait) = oneshot::channel();
-        let message = Outgoing {
-            bytes: Some(bytes),
-            done,
-            deadline,
-        };
-        if let Some(deadline) = deadline {
-            match tokio::time::timeout_at(deadline, self.tx.send(message)).await {
-                Err(_) => return Ok(()),
-                Ok(result) => result.map_err(|_| Error::Closed)?,
+        self.bounded_send(async {
+            let (done, wait) = oneshot::channel();
+            let message = Outgoing {
+                bytes: Some(bytes),
+                done,
+                deadline,
+            };
+            if let Some(deadline) = deadline {
+                match tokio::time::timeout_at(deadline, self.tx.send(message)).await {
+                    Err(_) => return Ok(()),
+                    Ok(result) => result.map_err(|_| Error::Closed)?,
+                }
+            } else {
+                self.tx.send(message).await.map_err(|_| Error::Closed)?;
             }
-        } else {
-            self.tx.send(message).await.map_err(|_| Error::Closed)?;
-        }
-        wait.await.map_err(|_| Error::Closed)?
+            // Packet age can skip an unstarted record. Once started, the writer
+            // must complete it or reset this request at the transport stall bound.
+            wait.await.map_err(|_| Error::Closed)?
+        })
+        .await
     }
     pub async fn finish(&self) -> Result<()> {
         self.send_record(None).await
     }
     async fn send_record(&self, bytes: Option<Bytes>) -> Result<()> {
+        self.bounded_send(self.submit_record(bytes)).await
+    }
+    async fn bounded_send(
+        &self,
+        sending: impl std::future::Future<Output = Result<()>>,
+    ) -> Result<()> {
         self.check_live()?;
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            self.submit_record(bytes),
-        )
-        .await
-        {
+        match tokio::time::timeout(std::time::Duration::from_secs(30), sending).await {
             Ok(result) => result,
             Err(_) => {
                 self.failed.store(true, Ordering::Relaxed);

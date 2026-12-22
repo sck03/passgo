@@ -7,21 +7,28 @@ use futures_util::future::poll_fn;
 use h3::ConnectionState;
 use passgo_protocol::wire::Decoder;
 use tokio::sync::Semaphore;
+#[cfg(test)]
+mod tests;
 
 fn transport_config() -> Arc<quinn::TransportConfig> {
-    let mut t = quinn::TransportConfig::default();
-    t.max_concurrent_bidi_streams(32u32.into())
-        .max_concurrent_uni_streams(8u32.into())
-        .stream_receive_window(65536u32.into())
-        .receive_window((2 * 1024 * 1024u32).into())
-        .send_window(2 * 1024 * 1024)
-        .datagram_receive_buffer_size(Some(256 * 1024))
-        .datagram_send_buffer_size(256 * 1024)
-        // Request ownership bounds live sessions. A silent but live TCP stream
-        // must not be cut off by QUIC's default idle timer or require keepalives.
-        .max_idle_timeout(None)
-        .keep_alive_interval(None);
-    Arc::new(t)
+    static CONFIG: std::sync::OnceLock<Arc<quinn::TransportConfig>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let mut t = quinn::TransportConfig::default();
+            t.max_concurrent_bidi_streams(32u32.into())
+                .max_concurrent_uni_streams(8u32.into())
+                .stream_receive_window(65536u32.into())
+                .receive_window((2 * 1024 * 1024u32).into())
+                .send_window(2 * 1024 * 1024)
+                .datagram_receive_buffer_size(Some(256 * 1024))
+                .datagram_send_buffer_size(256 * 1024)
+                // Request ownership bounds live sessions. A silent but live TCP stream
+                // must not be cut off by QUIC's default idle timer or require keepalives.
+                .max_idle_timeout(None)
+                .keep_alive_interval(None);
+            Arc::new(t)
+        })
+        .clone()
 }
 pub fn endpoint(addr: SocketAddr, tls: Arc<rustls::ServerConfig>) -> Result<quinn::Endpoint> {
     endpoint_from_socket(crate::socket::udp_socket(addr)?, tls)
@@ -284,6 +291,38 @@ pub async fn serve(
     while tasks.join_next().await.is_some() {}
     Ok(())
 }
+async fn respond<S: h3::quic::SendStream<Bytes>>(
+    admission: &crate::admission::Admission,
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    response: http::Response<()>,
+    body: Option<Bytes>,
+    finish: bool,
+) -> Result<bool> {
+    let result = admission
+        .wait(tokio::time::timeout(Duration::from_secs(5), async {
+            stream
+                .send_response(response)
+                .await
+                .map_err(|_| Error::Closed)?;
+            if let Some(body) = body {
+                stream.send_data(body).await.map_err(|_| Error::Closed)?;
+            }
+            if finish {
+                stream.finish().await.map_err(|_| Error::Closed)?;
+            }
+            Ok::<_, Error>(())
+        }))
+        .await;
+    match result {
+        Ok(Ok(Ok(()))) => Ok(true),
+        result => {
+            // Authentication removes the connection admission timer, not the
+            // per-request write bound. A stalled response must not block accept.
+            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+            result.map(|_| false)
+        }
+    }
+}
 async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
     let conn = tokio::time::timeout(Duration::from_secs(5), incoming)
         .await
@@ -340,29 +379,16 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
                 Ok(Ok(None)) => {}
                 _ => return Err(Error::Http),
             }
-            // The shared pre-authentication deadline also bounds slow readers.
-            admission
-                .wait(async {
-                    stream
-                        .send_response(crate::download_response(body.len()))
-                        .await
-                        .map_err(|_| Error::Closed)?;
-                    stream.send_data(body).await.map_err(|_| Error::Closed)?;
-                    stream.finish().await.map_err(|_| Error::Closed)
-                })
-                .await??;
+            let response = crate::download_response(body.len());
+            respond(&admission, &mut stream, response, Some(body), true).await?;
             continue;
         }
         let Some(identity) = admission.authorize(&gateway, request.headers()) else {
-            let _ = stream
-                .send_response(
-                    http::Response::builder()
-                        .status(401)
-                        .body(())
-                        .expect("constant response"),
-                )
-                .await;
-            let _ = stream.finish().await;
+            let response = http::Response::builder()
+                .status(401)
+                .body(())
+                .expect("constant response");
+            respond(&admission, &mut stream, response, None, true).await?;
             if admission.exhausted() {
                 break;
             }
@@ -375,15 +401,14 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
                 Ok(Ok(None)) => {}
                 _ => return Err(Error::Http),
             }
-            stream
-                .send_response(http::Response::new(()))
-                .await
-                .map_err(|_| Error::Closed)?;
-            stream
-                .send_data((gateway.capabilities)(&identity))
-                .await
-                .map_err(|_| Error::Closed)?;
-            stream.finish().await.map_err(|_| Error::Closed)?;
+            respond(
+                &admission,
+                &mut stream,
+                http::Response::new(()),
+                Some((gateway.capabilities)(&identity)),
+                true,
+            )
+            .await?;
             continue;
         }
         let p = request
@@ -393,33 +418,32 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
         let Some(protocol) = p.filter(|_| {
             request.method() == http::Method::CONNECT && request.uri().path() == gateway.path
         }) else {
-            let _ = stream
-                .send_response(
-                    http::Response::builder()
-                        .status(404)
-                        .body(())
-                        .expect("constant response"),
-                )
-                .await;
-            let _ = stream.finish().await;
+            let response = http::Response::builder()
+                .status(404)
+                .body(())
+                .expect("constant response");
+            respond(&admission, &mut stream, response, None, true).await?;
             continue;
         };
         let Ok(slot) = gateway.incoming.try_reserve() else {
-            let _ = stream
-                .send_response(
-                    http::Response::builder()
-                        .status(429)
-                        .body(())
-                        .expect("constant response"),
-                )
-                .await;
-            let _ = stream.finish().await;
+            let response = http::Response::builder()
+                .status(429)
+                .body(())
+                .expect("constant response");
+            respond(&admission, &mut stream, response, None, true).await?;
             continue;
         };
-        stream
-            .send_response(http::Response::new(()))
-            .await
-            .map_err(|_| Error::Closed)?;
+        if !respond(
+            &admission,
+            &mut stream,
+            http::Response::new(()),
+            None,
+            false,
+        )
+        .await?
+        {
+            continue;
+        }
         let native = driver.settings().enable_datagram();
         let stream = bridge!(stream, conn.clone(), routes.clone(), native, peer);
         slot.send(Incoming {
