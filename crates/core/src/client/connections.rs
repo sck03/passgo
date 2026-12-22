@@ -73,7 +73,9 @@ impl Client {
         options: FlowOptions,
         node: Option<&str>,
         p: Option<Protocol>,
+        log: &mut super::telemetry::LogContext,
     ) -> Result<Ready> {
+        log.stage = "node-connect";
         let Prepared {
             conn,
             caps,
@@ -84,6 +86,14 @@ impl Client {
             scope,
             ..
         } = self.prepare(state, &options, node, p, true).await?;
+        log.protocol = Some(p);
+        log.node = state
+            .config
+            .nodes
+            .iter()
+            .position(|candidate| candidate.name == node.name);
+        log.carrier = Some(conn.carrier);
+        log.stage = "target-open";
         let started = Instant::now();
         let config = &state.config;
         let authority = authority(&node);

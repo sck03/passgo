@@ -37,7 +37,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const view={extend:x=>x};const poll={add:fn=>poll.tick=fn};
   const logs=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/logs.js','utf8'))(view,poll,pg,E);
   const logPage=logs.render({text:[
-    'Sun Dec 21 02:01:39 2026 daemon.err passgo[123]: PASSGO_EVENT warning OPEN_LIMIT event=7 flow=none count=3',
+    'Sun Dec 21 02:01:39 2026 daemon.err passgo[123]: PASSGO_EVENT warning OPEN_LIMIT kind=TCP route=PROXY rule=1 protocol=Anchor carrier=H3 stage=capacity last_event=7 last_flow=none occurrences=3',
     'Sun Dec 21 02:01:40 2026 daemon.info passgo[123]: PASSGO_EVENT error OPEN_TLS event=8 flow=none count=1',
     'Sun Dec 21 02:01:42 2026 user.notice passgo-supervisor: 核心与隧道已就绪，正在设置设备接管',
     'Sun Dec 21 02:01:43 2026 daemon.err passgo-core[123]: DNS_UNAVAILABLE',
@@ -59,6 +59,8 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(logRows[3].children[1].children[0].attrs['data-level'],'error','event severity survives procd stream priority');
   assert.equal(logRows[4].children[1].children[0].attrs['data-level'],'warning');
   assert.match(logRows[4].children[3].textContent,/开流额度不足/);
+  for(const detail of ['[TCP]','代理','规则 #1','协议：Anchor','承载：H3','阶段：分配连接名额','同类次数：3'])
+    assert.ok(logRows[4].children[3].textContent.includes(detail),detail);
   const logLevel=walk(logPage,n=>n.tagName==='SELECT');
   logLevel.value='warning';logLevel.onchange();
   assert.equal(walk(logPage,n=>n.tagName==='TBODY').children.length,1);

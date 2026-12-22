@@ -122,6 +122,7 @@ pub(super) struct FlowGuard {
     counters: Arc<telemetry::Counters>,
     cancel: CancellationToken,
     reason: Option<String>,
+    log_context: telemetry::LogContext,
 }
 impl Drop for FlowGuard {
     fn drop(&mut self) {
@@ -131,7 +132,18 @@ impl Drop for FlowGuard {
             .write()
             .ok()
             .and_then(|mut flows| flows.remove(&self.id));
-        if let Some(d) = closed.and_then(|record| record.snapshot().datagrams) {
+        let mut log = self.log_context;
+        log.carrier = closed
+            .as_ref()
+            .and_then(|record| match record.view.carrier.as_str() {
+                "H2" => Some(Carrier::H2),
+                "H3" => Some(Carrier::H3),
+                _ => None,
+            });
+        if let Some(d) = closed
+            .as_ref()
+            .and_then(|record| record.snapshot().datagrams)
+        {
             self.client.event(
                 Some(self.id),
                 &format!("UDP_PATH sent={} recv={}", d.sent, d.received),
@@ -143,13 +155,19 @@ impl Drop for FlowGuard {
                 ("UDP_APP_DROP", d.application_dropped),
             ] {
                 if count != 0 {
-                    self.client
-                        .event(Some(self.id), &format!("{reason} count={count}"));
+                    self.client.event_context(
+                        Some(self.id),
+                        &format!("{reason} count={count}"),
+                        Some(log),
+                    );
                 }
             }
         }
-        self.client
-            .event(Some(self.id), self.reason.as_deref().unwrap_or("CANCELLED"));
+        self.client.event_context(
+            Some(self.id),
+            self.reason.as_deref().unwrap_or("CANCELLED"),
+            Some(log),
+        );
     }
 }
 impl Client {
@@ -325,14 +343,15 @@ impl Client {
         }
         let cancel = state.cancel.clone();
         let network = state.network_cancel.clone();
+        let mut log = telemetry::LogContext::new(Kind::Tcp, state.generation);
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
             _ = network.cancelled() => Err(Error::Cancelled),
             _ = tokio::time::sleep(crate::dial::FLOW_OPEN_TIMEOUT) => Err(Reject::Timeout.into()),
-            result = self.open_tcp_inner(target, options, force_proxy, state) => result,
+            result = self.open_tcp_inner(target, options, force_proxy, state, &mut log) => result,
         };
-        self.opening_result(result)
+        self.opening_result(result, log)
     }
     async fn open_tcp_inner(
         self: &Arc<Self>,
@@ -340,25 +359,29 @@ impl Client {
         mut options: FlowOptions,
         force_proxy: bool,
         state: ClientState,
+        log: &mut telemetry::LogContext,
     ) -> Result<TcpTunnel> {
         let (target, path, permit) =
-            self.admit(&state, target, &mut options, Kind::Tcp, force_proxy)?;
+            self.admit(&state, target, &mut options, Kind::Tcp, force_proxy, log)?;
         match path {
             admission::Path::Direct => {
+                log.stage = "direct-connect";
                 let socket = tokio::time::timeout(
                     Duration::from_secs(8),
                     crate::dns::direct::connect(&target, state.config.dns.as_ref()),
                 )
                 .await
                 .map_err(|_| Reject::Timeout)??;
-                let guard = self.track_direct(permit, "tcp", socket.peer_addr()?, &state);
+                log.stage = "forward";
+                let guard = self.track_direct(permit, "tcp", socket.peer_addr()?, &state, *log);
                 Ok(TcpTunnel::direct(socket, guard, options.class))
             }
             admission::Path::Proxy(node, protocol) => {
                 let ready = self
-                    .open_link(&state, &target, options, node, protocol)
+                    .open_link(&state, &target, options, node, protocol, log)
                     .await?;
-                let guard = self.track(&ready, permit);
+                log.stage = "forward";
+                let guard = self.track(&ready, permit, *log);
                 Ok(TcpTunnel::proxy(ready.link, ready.context, guard))
             }
         }
@@ -392,14 +415,15 @@ impl Client {
         }
         let cancel = state.cancel.clone();
         let network = state.network_cancel.clone();
+        let mut log = telemetry::LogContext::new(Kind::Udp, state.generation);
         let result = tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
             _ = network.cancelled() => Err(Error::Cancelled),
             _ = tokio::time::sleep(crate::dial::FLOW_OPEN_TIMEOUT) => Err(Reject::Timeout.into()),
-            result = self.open_udp_inner(target, options, force_proxy, state) => result,
+            result = self.open_udp_inner(target, options, force_proxy, state, &mut log) => result,
         };
-        self.opening_result(result)
+        self.opening_result(result, log)
     }
     async fn open_udp_inner(
         self: &Arc<Self>,
@@ -407,21 +431,25 @@ impl Client {
         mut options: FlowOptions,
         force_proxy: bool,
         state: ClientState,
+        log: &mut telemetry::LogContext,
     ) -> Result<UdpTunnel> {
         let (target, path, permit) =
-            self.admit(&state, target, &mut options, Kind::Udp, force_proxy)?;
+            self.admit(&state, target, &mut options, Kind::Udp, force_proxy, log)?;
         match path {
             admission::Path::Direct => {
+                log.stage = "direct-connect";
                 let socket =
                     crate::dns::direct::connect_udp(&target, state.config.dns.as_ref()).await?;
-                let guard = self.track_direct(permit, "udp", socket.peer_addr()?, &state);
+                log.stage = "forward";
+                let guard = self.track_direct(permit, "udp", socket.peer_addr()?, &state, *log);
                 Ok(UdpTunnel::direct(socket, guard, options.class))
             }
             admission::Path::Proxy(node, protocol) => {
                 let ready = self
-                    .open_link(&state, &target, options, node, protocol)
+                    .open_link(&state, &target, options, node, protocol, log)
                     .await?;
-                let guard = self.track(&ready, permit);
+                log.stage = "forward";
+                let guard = self.track(&ready, permit, *log);
                 Ok(UdpTunnel::proxy(ready.link, ready.context, guard))
             }
         }
@@ -441,6 +469,7 @@ impl Client {
         kind: &str,
         peer: std::net::SocketAddr,
         state: &ClientState,
+        log_context: telemetry::LogContext,
     ) -> FlowGuard {
         self.register(
             FlowView {
@@ -455,12 +484,14 @@ impl Client {
             },
             permit,
             state,
+            log_context,
         )
     }
     fn track(
         self: &Arc<Self>,
         ready: &Ready,
         permit: tokio::sync::OwnedSemaphorePermit,
+        log_context: telemetry::LogContext,
     ) -> FlowGuard {
         let flow = FlowView {
             node: ready.node_name.clone(),
@@ -477,7 +508,7 @@ impl Client {
             selection_reason: ready.reason.clone(),
             ..FlowView::default()
         };
-        let guard = self.register(flow, permit, &ready.context.state);
+        let guard = self.register(flow, permit, &ready.context.state, log_context);
         guard.datagrams(&ready.link);
         guard
     }
@@ -486,6 +517,7 @@ impl Client {
         mut view: FlowView,
         permit: tokio::sync::OwnedSemaphorePermit,
         state: &ClientState,
+        log_context: telemetry::LogContext,
     ) -> FlowGuard {
         let id = self.next_flow.fetch_add(1, Ordering::Relaxed);
         view.id = id;
@@ -510,6 +542,7 @@ impl Client {
             counters,
             cancel,
             reason: None,
+            log_context,
         }
     }
 }

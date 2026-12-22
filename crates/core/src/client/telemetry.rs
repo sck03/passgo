@@ -41,6 +41,79 @@ use std::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+#[derive(Clone, Copy)]
+pub(super) struct LogContext {
+    pub kind: Kind,
+    pub route: &'static str,
+    pub rule: Option<usize>,
+    pub fallback_rule: &'static str,
+    pub generation: u64,
+    pub node: Option<usize>,
+    pub protocol: Option<Protocol>,
+    pub carrier: Option<Carrier>,
+    pub stage: &'static str,
+}
+impl LogContext {
+    pub fn new(kind: Kind, generation: u64) -> Self {
+        Self {
+            kind,
+            route: "UNKNOWN",
+            rule: None,
+            fallback_rule: "default",
+            generation,
+            node: None,
+            protocol: None,
+            carrier: None,
+            stage: "admission",
+        }
+    }
+    fn summary(&self) -> String {
+        format!(
+            "kind={} route={} rule={} protocol={} carrier={} stage={} node={} config_generation={}",
+            if self.kind == Kind::Tcp { "TCP" } else { "UDP" },
+            self.route,
+            self.rule.map_or_else(
+                || if self.route == "UNKNOWN" {
+                    "unknown"
+                } else {
+                    self.fallback_rule
+                }
+                .into(),
+                |index| (index + 1).to_string()
+            ),
+            self.protocol.map_or_else(
+                || if self.route == "DIRECT" {
+                    "direct"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                |protocol| format!("{protocol:?}")
+            ),
+            self.carrier.map_or_else(
+                || if self.route == "DIRECT" {
+                    "local"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                |carrier| format!("{carrier:?}")
+            ),
+            self.stage,
+            self.node.map_or_else(
+                || if self.route == "DIRECT" {
+                    "local"
+                } else {
+                    "unknown"
+                }
+                .into(),
+                |index| (index + 1).to_string()
+            ),
+            self.generation
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Counters {
     pub upload: AtomicU64,
@@ -115,6 +188,14 @@ impl Client {
         )
     }
     pub(crate) fn event(&self, flow_id: Option<u64>, reason: &str) {
+        self.event_context(flow_id, reason, None);
+    }
+    pub(super) fn event_context(
+        &self,
+        flow_id: Option<u64>,
+        reason: &str,
+        context: Option<LogContext>,
+    ) {
         let mut diagnostics = self.diagnostics.write().expect("diagnostics");
         diagnostics.next = diagnostics.next.saturating_add(1);
         let id = diagnostics.next;
@@ -129,7 +210,11 @@ impl Client {
         if event.log_level().is_some()
             && let Some(logger) = &diagnostics.logger
         {
-            match logger.try_send(event.clone()) {
+            let mut logged = event.clone();
+            if let Some(context) = context {
+                logged.reason = format!("{reason} {}", context.summary());
+            }
+            match logger.try_send(logged) {
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
                     diagnostics.log_dropped = diagnostics.log_dropped.saturating_add(1);
                 }
@@ -141,9 +226,9 @@ impl Client {
         drop(diagnostics);
         self.changed();
     }
-    pub(super) fn opening_result<T>(&self, result: Result<T>) -> Result<T> {
+    pub(super) fn opening_result<T>(&self, result: Result<T>, context: LogContext) -> Result<T> {
         if let Err(error) = &result {
-            self.event(None, &format!("OPEN_{}", code(error)));
+            self.event_context(None, &format!("OPEN_{}", code(error)), Some(context));
         }
         result
     }
@@ -205,7 +290,12 @@ impl FlowGuard {
             .into();
             record.view.network_generation = generation;
         }
-        self.client.event(Some(self.id), "ANCHOR_REATTACHED");
+        let mut context = self.log_context;
+        context.protocol = Some(link.n.p);
+        context.carrier = Some(link.stream.carrier);
+        context.stage = "recovery";
+        self.client
+            .event_context(Some(self.id), "ANCHOR_REATTACHED", Some(context));
     }
 }
 struct Metered {
@@ -256,6 +346,39 @@ impl AsyncWrite for Metered {
 #[cfg(test)]
 mod rate_tests {
     use super::*;
+    #[tokio::test]
+    async fn rejected_and_failed_direct_opens_log_the_rule_and_stage_without_addresses() {
+        for action in ["reject", "direct"] {
+            let config = toml::from_str(&format!("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TOKEN'\n[[rules]]\nname='private-rule'\naction='{action}'")).expect("config");
+            let client = Client::with_credentials(config, Arc::new(|_| Some("11".repeat(32))))
+                .expect("client");
+            let mut log = client.subscribe_event_log();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listen");
+            let address = listener.local_addr().expect("address");
+            drop(listener);
+            let target = Target::new(address.ip().to_string(), address.port()).expect("target");
+            assert!(client.open_tcp(target, FlowOptions::tcp()).await.is_err());
+            let event = log.try_recv().expect("opening failure");
+            assert!(event.reason.contains("kind=TCP"));
+            assert!(event.reason.contains("rule=1"));
+            assert!(event.reason.contains(if action == "reject" {
+                "route=REJECT"
+            } else {
+                "route=DIRECT"
+            }));
+            assert!(event.reason.contains(if action == "reject" {
+                "stage=routing"
+            } else {
+                "stage=direct-connect"
+            }));
+            assert!(!event.reason.contains(&address.to_string()));
+            assert!(!event.reason.contains("private-rule"));
+            let events = client.snapshot().events;
+            assert!(!events.last().expect("diagnostic").reason.contains("kind="));
+        }
+    }
     #[test]
     fn a_slow_logger_cannot_block_forwarding_or_expand_the_event_ring() {
         let config = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TOKEN'").expect("config");

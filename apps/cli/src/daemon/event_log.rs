@@ -16,12 +16,11 @@ impl Batch {
             self.dropped = self.dropped.saturating_add(1);
             return;
         }
-        let code = event.reason.split_whitespace().next().unwrap_or("");
-        if let Some((last, count)) = self.entries.get_mut(code) {
+        if let Some((last, count)) = self.entries.get_mut(&event.reason) {
             *last = event;
             *count = count.saturating_add(1);
         } else if self.entries.len() < 32 {
-            self.entries.insert(code.into(), (event, 1));
+            self.entries.insert(event.reason.clone(), (event, 1));
         } else {
             self.dropped = self.dropped.saturating_add(1);
         }
@@ -94,7 +93,7 @@ pub(super) async fn run(
                 }
                 for (_, (event, count)) in std::mem::take(&mut batch.entries) {
                     if let Some(level) = event.log_level() {
-                        let message = format!("{} event={} flow={} count={count}", event.reason,
+                        let message = format!("{} last_event={} last_flow={} occurrences={count}", event.reason,
                             event.id, event.flow_id.map_or_else(|| "none".into(), |id| id.to_string()));
                         sink.emit(level, &message, &stop).await;
                     }

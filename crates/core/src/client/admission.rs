@@ -17,11 +17,14 @@ impl Client {
         options: &mut FlowOptions,
         kind: Kind,
         force_proxy: bool,
+        log: &mut super::telemetry::LogContext,
     ) -> Result<(Target, Path<'a>, OwnedSemaphorePermit)> {
         if options.kind != kind {
             return Err(Reject::Protocol.into());
         }
+        log.stage = "restore-target";
         let target = self.restore(target)?;
+        log.stage = "routing";
         let config = &state.config;
         let rule = if force_proxy {
             None
@@ -30,6 +33,28 @@ impl Client {
                 .routing
                 .decide_flow_metadata(&config.rules, &target, kind, &options.metadata)
         };
+        log.rule = rule.and_then(|rule| {
+            config
+                .rules
+                .iter()
+                .position(|candidate| std::ptr::eq(candidate, rule))
+        });
+        log.route = match rule.map(|rule| rule.action).unwrap_or_default() {
+            Action::Reject => "REJECT",
+            Action::Direct => "DIRECT",
+            Action::Proxy => "PROXY",
+        };
+        if log.rule.is_none()
+            && let Some(rule) = rule
+        {
+            log.fallback_rule = match rule.name.as_str() {
+                "builtin-cn" => "builtin-cn",
+                "builtin-lan" => "builtin-lan",
+                "builtin-invalid-target" => "builtin-invalid-target",
+                "default-direct" => "default-direct",
+                _ => "default",
+            };
+        }
         if let Some(rule) = rule {
             rule.requirements.apply(options)?;
         }
@@ -54,6 +79,7 @@ impl Client {
                 rule.and_then(|r| r.protocol),
             ),
         };
+        log.stage = "capacity";
         let permit = self
             .slots
             .clone()

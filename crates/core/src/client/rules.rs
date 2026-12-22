@@ -78,14 +78,13 @@ impl Client {
                 Ok(_) => "规则已更新，新连接立即生效",
                 Err(error) => update_failure(error),
             });
-            client.event(
-                None,
-                if result.is_ok() {
-                    "RULES_UPDATED"
-                } else {
-                    "RULE_UPDATE_FAILED"
-                },
-            );
+            match result {
+                Ok(_) => client.event(None, "RULES_UPDATED"),
+                Err(error) => client.event(
+                    None,
+                    &format!("RULE_UPDATE_FAILED detail={}", update_failure(&error)),
+                ),
+            }
         });
         Response::ok(self.snapshot())
     }
