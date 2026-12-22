@@ -14,6 +14,7 @@ impl Client {
             state.running,
         );
         Snapshot {
+            backpressure: None,
             proxy_groups: config
                 .proxy_groups
                 .iter()

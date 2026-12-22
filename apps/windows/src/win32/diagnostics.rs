@@ -1,5 +1,6 @@
 use passgo_control::Snapshot;
 pub(super) fn describe(s: &Snapshot) -> String {
+    let backpressure=s.backpressure.as_ref().map_or_else(||"背压累计尚未主动读取；打开诊断可读取当前计数。".into(),|p|format!("本次主动读取的背压累计：预算等待 {} μs；承载提交 {} μs；TCP 窗口 {} μs；本地待写 {} μs；实际写入 {} B；待写高水位 {} B。累计等待可能重叠，不能相加。",p.budget_wait_micros,p.transport_send_wait_micros,p.tcp_window_blocked_micros,p.tcp_write_pending_micros,p.tcp_socket_written_bytes,p.tcp_pending_peak_bytes));
     let r = &s.resources;
     let resources = format!(
         "资源占用：业务 {}/{}（含建连），测速 {}/{}，配置操作 {}/{}；上行排队 {} 项\n{}\n本机 UDP 入口丢弃 {} 包 / {} B（队列满 {}，队列关闭 {}，关联上限 {}，DNS 名额 {}）",
@@ -119,7 +120,7 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     let paths = format!(
-        "{resources}\n\n{}\n\n{paths}\n\n活动流选择依据（只影响新流）：\n{choices}",
+        "{resources}\n\n{backpressure}\n\n{}\n\n{paths}\n\n活动流选择依据（只影响新流）：\n{choices}",
         s.selection_policy
     );
     let fake = s.fake_ip.as_ref().map_or_else(

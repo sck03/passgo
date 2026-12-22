@@ -156,47 +156,43 @@ impl Condition {
     }
     pub(crate) fn validate(&self, budget: &mut Validation, dns: bool) -> Result<()> {
         let sizes = [
-            self.domain.len(),
-            self.domain_suffix.len(),
-            self.domain_keyword.len(),
-            self.domain_regex.len(),
-            self.ip_cidr.len(),
-            self.ip_version.len(),
-            self.port.len(),
-            self.port_range.len(),
-            self.network.len(),
-            self.rule_set.len(),
-            self.source_ip_cidr.len(),
-            self.source_port.len(),
-            self.ingress.len(),
-            self.application.len(),
-            self.process.len(),
+            ("domain", self.domain.len()),
+            ("domain_suffix", self.domain_suffix.len()),
+            ("domain_keyword", self.domain_keyword.len()),
+            ("domain_regex", self.domain_regex.len()),
+            ("ip_cidr", self.ip_cidr.len()),
+            ("ip_version", self.ip_version.len()),
+            ("port", self.port.len()),
+            ("port_range", self.port_range.len()),
+            ("network", self.network.len()),
+            ("rule_set", self.rule_set.len()),
+            ("source_ip_cidr", self.source_ip_cidr.len()),
+            ("source_port", self.source_port.len()),
+            ("ingress", self.ingress.len()),
+            ("application", self.application.len()),
+            ("process", self.process.len()),
         ];
-        let terms: usize = sizes.iter().sum();
+        let terms: usize = sizes.iter().map(|(_, size)| size).sum();
         budget.nodes += 1;
         budget.terms += terms;
         budget.regexes += self.domain_regex.len();
         if budget.nodes > 2048
             || budget.terms > 16384
             || budget.regexes > 64
-            || sizes.iter().any(|n| *n > 1024)
+            || sizes.iter().any(|(_, n)| *n > 1024)
             || self.domain_regex.len() > 16
             || (terms == 0 && self.all.is_empty() && self.any.is_empty() && self.not.is_none())
         {
             return Err(Error::Config("empty or oversized match expression"));
         }
         if dns
-            && (!self.ip_cidr.is_empty()
-                || !self.ip_version.is_empty()
-                || !self.port.is_empty()
-                || !self.port_range.is_empty()
-                || !self.network.is_empty()
-                || !self.source_ip_cidr.is_empty()
-                || !self.source_port.is_empty()
-                || !self.ingress.is_empty()
-                || !self.application.is_empty()
-                || !self.process.is_empty()
-                || self.rule_set.iter().any(|s| s.starts_with("ip:")))
+            && (sizes.iter().any(|(key, size)| {
+                *size != 0
+                    && !passgo_control::profile::rules::condition_field_allowed(
+                        passgo_control::profile::rules::Kind::Dns,
+                        key,
+                    )
+            }) || self.rule_set.iter().any(|s| s.starts_with("ip:")))
         {
             return Err(Error::Config(
                 "DNS match requires domain metadata, not connection metadata",

@@ -1670,9 +1670,12 @@ dependencies = [
  "passgo-control",
  "passgo-core",
  "passgo-net",
+ "passgo-transport",
  "quircs",
+ "rcgen",
  "serde_json",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
 ]
 

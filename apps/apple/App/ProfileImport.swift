@@ -109,7 +109,7 @@ struct ProfileImport: View {
         guard !busy else { return };busy=true
         Task {
             do {
-                let result=try await Task.detached { try ProfileAPI.request(["type":"export"]) }.value
+                let result=try await Task.detached { try ProfileAPI.request(["type":"backup"]) }.value
                 guard let value=result["explanation"] as? [String:Any], let text=value["text"] as? String else { throw ProfileStore.failure("备份未确认") }
                 backup=ProfileBackup(data:Data(text.utf8));status=value["note"] as? String ?? "";exporting=true
             } catch { status=error.localizedDescription;busy=false }

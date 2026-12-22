@@ -45,8 +45,6 @@ pub enum Action {
         revision: Option<String>,
         offset: usize,
     },
-    /// Explicit private configuration backup. Never includes credential-store contents.
-    Export {},
     ImportChunk {
         upload: Option<String>,
         offset: usize,

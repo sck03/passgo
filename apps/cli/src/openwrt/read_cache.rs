@@ -33,7 +33,6 @@ fn readonly(input: &[u8]) -> bool {
                 request.action,
                 Action::Inspect {}
                     | Action::InspectPage { .. }
-                    | Action::Export {}
                     | Action::ExportChunk { .. }
                     | Action::Rules { .. }
                     | Action::Rule { .. }

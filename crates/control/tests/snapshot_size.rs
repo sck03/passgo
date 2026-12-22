@@ -4,7 +4,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
     // Configured node names are <=64 UTF-8 bytes without control characters.
     // Quotes exercise the worst permitted JSON escaping overhead.
     let node = "\"".repeat(64);
-    let snapshot = Snapshot {
+    let mut snapshot = Snapshot {
         proxy_groups: (0..8)
             .map(|_| NodeGroupView {
                 name: node.clone(),
@@ -128,10 +128,23 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         }),
         ..Default::default()
     };
-    let bytes = serde_json::to_vec(&Response::ok(snapshot)).expect("valid telemetry");
+    let bytes = serde_json::to_vec(&Response::ok(snapshot.clone())).expect("valid telemetry");
     assert!(
         bytes.len() < 63 * 1024,
         "{} bytes must leave room below 64 KiB",
         bytes.len()
+    );
+    snapshot.backpressure = Some(BackpressureView {
+        budget_wait_micros: u64::MAX,
+        transport_send_wait_micros: u64::MAX,
+        tcp_window_blocked_micros: u64::MAX,
+        tcp_write_pending_micros: u64::MAX,
+        tcp_socket_written_bytes: u64::MAX,
+        tcp_pending_peak_bytes: u64::MAX,
+    });
+    let diagnostic = serde_json::to_vec(&Response::ok(snapshot)).expect("diagnostic telemetry");
+    assert!(
+        diagnostic.len() < 64 * 1024,
+        "explicit diagnostics must remain within the message limit"
     );
 }

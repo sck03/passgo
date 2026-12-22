@@ -11,6 +11,7 @@ use std::{
 mod dependencies;
 pub mod document;
 pub mod groups;
+mod validation;
 pub use groups::NodeGroup;
 pub mod editor;
 pub mod explain;
@@ -190,12 +191,8 @@ fn rate() -> u64 {
     2_500_000
 }
 fn check_common(path: &str, rate: u64, protocols: &[Protocol]) -> Result<()> {
-    if !path.starts_with('/')
-        || path.len() > 128
-        || !(1024..=1_000_000_000).contains(&rate)
-        || protocols.is_empty()
-        || protocols.len() > 3
-    {
+    validation::path(path)?;
+    if !(1024..=1_000_000_000).contains(&rate) || protocols.is_empty() || protocols.len() > 3 {
         return Err(Error::Config("invalid path/rate/protocol list"));
     }
     for (i, p) in protocols.iter().enumerate() {
@@ -225,17 +222,7 @@ impl ServerConfig {
         if self.listen.is_empty() || self.listen.len() > 4 || self.devices.len() > 16 {
             return Err(Error::Config("invalid listener/device count"));
         }
-        for (i, d) in self.devices.iter().enumerate() {
-            if d.id.is_empty()
-                || d.id.len() > 64
-                || hex::decode(&d.token_sha256).map_or(true, |v| v.len() != 32)
-                || self.devices[..i]
-                    .iter()
-                    .any(|x| x.id == d.id || x.token_sha256 == d.token_sha256)
-            {
-                return Err(Error::Config("invalid/duplicate device identity"));
-            }
-        }
+        validation::devices(&self.devices)?;
         Ok(())
     }
     pub fn load(path: &Path) -> Result<Self> {
@@ -325,6 +312,12 @@ impl ClientConfig {
             return Err(Error::Config("invalid local listeners/nodes/carriers"));
         }
         for (i, n) in self.nodes.iter().enumerate() {
+            passgo_transport::tls::validate_server_name(&n.server_name).map_err(|_| {
+                Error::ConfigField {
+                    key: format!("nodes.{i}.server_name"),
+                    reason: "TLS 服务名须为有效 DNS 名称或数值 IP，不包含端口、空格或路径",
+                }
+            })?;
             if n.token.as_ref().is_some_and(|token| {
                 token.len() != 64 || !token.bytes().all(|byte| byte.is_ascii_hexdigit())
             }) {

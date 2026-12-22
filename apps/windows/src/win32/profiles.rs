@@ -44,8 +44,7 @@ pub(super) unsafe fn backup(owner: HWND, source: PathBuf) {
     std::thread::spawn(move || unsafe {
         let owner = window as HWND;
         let result = (|| -> Result<Option<()>, String> {
-            let response =
-                network_editor::exchange(source, passgo_control::profile::Action::Export {})?;
+            let response = network_editor::backup(source)?;
             if let Some(error) = response.error {
                 return Err(error);
             }

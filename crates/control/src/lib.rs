@@ -182,6 +182,9 @@ pub struct NodeGroupView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    /// Explicit diagnostics only; omitted from periodic snapshots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backpressure: Option<BackpressureView>,
     #[serde(default)]
     pub proxy_groups: Vec<NodeGroupView>,
     #[serde(default)]
@@ -272,6 +275,11 @@ pub enum Command {
     Health,
     /// Explicit, read-only comparison with the daemon's saved profile. No file contents returned.
     VerifySavedConfig,
+    /// Read cumulative backpressure using the exact observed configuration.
+    Diagnostics {
+        expected_instance: String,
+        expected_generation: u64,
+    },
     SystemProxy {
         expected_instance: String,
         expected_generation: u64,
@@ -382,6 +390,9 @@ impl Command {
         match self {
             Self::Health | Self::VerifySavedConfig | Self::Snapshot | Self::Watch { .. } => None,
             Self::Start {
+                expected_instance, ..
+            }
+            | Self::Diagnostics {
                 expected_instance, ..
             }
             | Self::SystemProxy {

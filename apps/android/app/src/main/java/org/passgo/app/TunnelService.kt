@@ -21,6 +21,8 @@ class TunnelService : VpnService() {
         val state = MutableStateFlow("已断开")
         // A replacement Service must wait for the previous core's stop to finish.
         private val lifecycle = Executors.newSingleThreadExecutor()
+        private val maintenance = Executors.newSingleThreadExecutor()
+        private val networkChanges = Executors.newSingleThreadExecutor()
         @Volatile private var owner: TunnelService? = null
     }
     private var tunnel: ParcelFileDescriptor? = null
@@ -30,10 +32,25 @@ class TunnelService : VpnService() {
     private data class Pressure(val handle:Long,val generation:Long,val level:Int)
     private val pendingPressure=AtomicReference<Pressure?>()
     private val pressureQueued=AtomicBoolean()
+    private data class NetworkSignal(val handle:Long,val generation:Long)
+    private val pendingNetwork=AtomicReference<NetworkSignal?>()
+    private val networkQueued=AtomicBoolean()
     @Volatile private var lastStartId = 0
     private var packets = Executors.newFixedThreadPool(2)
     private val main = Handler(Looper.getMainLooper())
-    private val changed = Runnable { val h = handle; if (h > 0) lifecycle.execute { Native.networkChanged(h) } }
+    private val changed = Runnable {
+        val id=ownedHandle
+        if(id>0 && owner===this) {pendingNetwork.set(NetworkSignal(id,ownedGeneration));scheduleNetworkChange()}
+    }
+    private fun scheduleNetworkChange() {
+        if(!networkQueued.compareAndSet(false,true))return
+        networkChanges.execute {
+            try {
+                val signal=pendingNetwork.getAndSet(null)
+                if(signal!=null && owner===this && ownedHandle==signal.handle && generation.get()==signal.generation) Native.networkChanged(signal.handle)
+            } finally {networkQueued.set(false);if(pendingNetwork.get()!=null)scheduleNetworkChange()}
+        }
+    }
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onAvailable(network: Network) = notifyChange()
         override fun onLost(network: Network) = notifyChange()
@@ -141,7 +158,7 @@ class TunnelService : VpnService() {
     }
     private fun schedulePressure() {
         if(!pressureQueued.compareAndSet(false,true))return
-        lifecycle.execute {
+        maintenance.execute {
             try {val signal=pendingPressure.getAndSet(null)
                 if(signal!=null && owner===this && ownedHandle==signal.handle && generation.get()==signal.generation) Native.memoryPressure(signal.handle,signal.level)
             } finally {pressureQueued.set(false);if(pendingPressure.get()!=null)schedulePressure()}
@@ -157,6 +174,7 @@ class TunnelService : VpnService() {
         val request = generation.incrementAndGet()
         if (owner === this) state.value = "正在断开"
         main.removeCallbacks(changed)
+        pendingNetwork.set(null);pendingPressure.set(null)
         lifecycle.execute {
             if (expected != null && ownedHandle != expected) return@execute
             if (monitoring) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback) }

@@ -110,6 +110,14 @@ const DNS: &[Spec] = &[
     ("domains", "精确域名", "lines"),
     ("suffixes", "域名后缀", "lines"),
 ];
+/// Field scope shared with the core validator; DNS never consumes connection identity.
+pub fn condition_field_allowed(kind: Kind, key: &str) -> bool {
+    kind == Kind::Route
+        || matches!(
+            key,
+            "domain" | "domain_suffix" | "domain_keyword" | "domain_regex" | "rule_set"
+        )
+}
 fn specs(kind: Kind, root: bool) -> Vec<Spec> {
     if root {
         return if kind == Kind::Route { ROUTE } else { DNS }.to_vec();
@@ -117,10 +125,7 @@ fn specs(kind: Kind, root: bool) -> Vec<Spec> {
     CONDITIONS
         .iter()
         .copied()
-        .filter(|(key, _, _)| {
-            kind == Kind::Route
-                || !["ip_cidr", "ip_version", "port", "port_range", "network"].contains(key)
-        })
+        .filter(|(key, _, _)| condition_field_allowed(kind, key))
         .collect()
 }
 fn at<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {

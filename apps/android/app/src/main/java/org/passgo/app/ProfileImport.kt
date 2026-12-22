@@ -68,7 +68,7 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
     Column {
         OutlinedButton(onClick={busy=true;scope.launch {
             try {
-                val exported=ProfileApi.request(store,JSONObject().put("type","export")).getJSONObject("explanation")
+                val exported=ProfileApi.request(store,JSONObject().put("type","backup")).getJSONObject("explanation")
                 session.backup.value=exported.getString("text").toByteArray(Charsets.UTF_8)
                 status=exported.getString("note")
                 backup.launch("passgo-backup.yaml")

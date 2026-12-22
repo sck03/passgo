@@ -26,6 +26,27 @@ fn regular(path: &Path) -> Result<bool> {
         _ => Err(Error::Config("DRAFT_FILE_INVALID")),
     }
 }
+fn fields(
+    config: &ClientConfig,
+    revision: String,
+    rule: Option<&passgo_control::profile::RuleDraft>,
+) -> Result<Vec<Field>> {
+    if let Some(rule) = rule {
+        if rule.index.is_some_and(|i| i >= 1024) {
+            return Err(Error::Config("DRAFT_RULE_INDEX_INVALID"));
+        }
+        Ok(passgo_control::profile::rules::present(
+            rule.kind,
+            rule.document.clone(),
+            rule.selection.clone(),
+            None,
+        )
+        .map_err(Error::Config)?
+        .fields)
+    } else {
+        Ok(view(config, revision)?.fields)
+    }
+}
 pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
     let (slot, action, rule) = match action {
         Action::SaveRuleDraft {
@@ -80,7 +101,10 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
                 return Ok(response);
             }
             let (config, revision) = load(path)?;
-            let fields = view(&config, revision.clone())?.fields;
+            if (slot == "rule-draft") != draft.rule.is_some() {
+                return Err(Error::Config("DRAFT_INVALID"));
+            }
+            let fields = fields(&config, revision.clone(), draft.rule.as_ref())?;
             if draft.values.keys().any(|key| {
                 fields
                     .iter()
@@ -100,21 +124,7 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
                 return Err(Error::Config("DRAFT_REVISION_INVALID"));
             }
             let (config, current) = load(path)?;
-            let schema_fields = if let Some(rule) = &rule {
-                if rule.index.is_some_and(|i| i >= 1024) {
-                    return Err(Error::Config("DRAFT_RULE_INDEX_INVALID"));
-                }
-                passgo_control::profile::rules::present(
-                    rule.kind,
-                    rule.document.clone(),
-                    rule.selection.clone(),
-                    None,
-                )
-                .map_err(Error::Config)?
-                .fields
-            } else {
-                view(&config, current)?.fields
-            };
+            let schema_fields = fields(&config, current, rule.as_ref())?;
             if values.len() > 1024
                 || values.iter().any(|(k, v)| {
                     v.len() > 8192 || !schema_fields.iter().any(|f| &f.key == k && !f.sensitive)

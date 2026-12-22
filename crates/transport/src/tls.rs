@@ -7,6 +7,23 @@ use std::{io::BufReader, sync::Arc};
 pub const MAX_TRUST_BYTES: usize = 16 * 1024;
 pub const MAX_TRUST_CERTIFICATES: usize = 16;
 
+/// Validate the same DNS/IP server name used by TLS handshakes, without network I/O.
+pub fn validate_server_name(name: &str) -> Result<()> {
+    rustls::pki_types::ServerName::try_from(name)
+        .map(|_| ())
+        .map_err(|_| Error::Tls)
+}
+pub(crate) fn handshake_error(error: std::io::Error) -> Error {
+    if error
+        .get_ref()
+        .is_some_and(|source| source.is::<rustls::Error>())
+    {
+        Error::Tls
+    } else {
+        Error::Io(error)
+    }
+}
+
 fn bounded_ca(bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.is_empty() || bytes.len() > MAX_TRUST_BYTES {
         return Err(Error::Tls);

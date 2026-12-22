@@ -17,5 +17,10 @@ tokio-util.workspace = true
 serde_json.workspace = true
 quircs = "0.10"
 
+[dev-dependencies]
+passgo-transport.workspace = true
+rcgen.workspace = true
+tokio-rustls.workspace = true
+
 [lints.clippy]
 unwrap_used = "warn"

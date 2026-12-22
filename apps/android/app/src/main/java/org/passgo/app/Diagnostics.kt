@@ -43,13 +43,23 @@ internal object Diagnostics {
         .replace("OPEN_LATENCY", "开流延迟").replace("FIRST_BYTE_P95", "首响应 p95")
         .replace("APPLICATION_GOODPUT", "应用有效速率").replace("UDP_SEQUENCE_COVERAGE", "UDP 序列覆盖率")
     fun label(key: String) = when(key) {
-        "manual", "selector" -> "手动选择"; "fallback" -> "顺序回退"; "urltest" -> "响应延迟优选"; "auto" -> "自动"
+        "manual" -> "手动选择"; "fallback" -> "顺序回退"; "urltest" -> "响应延迟优选"; "auto" -> "自动"
         "ipv4-only" -> "仅 IPv4"; "ipv6-only" -> "仅 IPv6"
-        "rule" -> "规则分流"; "global" -> "全局代理"; "direct" -> "直连"; else -> key
+        "rule" -> "规则分流"; "global" -> "全局代理"; "direct" -> "直连"
+        "bypass-cn" -> "大陆直连"; "proxy-all" -> "全部代理"; "balanced" -> "默认规则"
+        else -> key
     }
     fun uploadBytes(value: String): Long? = value.toBigDecimalOrNull()?.multiply(java.math.BigDecimal(125000))?.let {
         runCatching { it.longValueExact() }.getOrNull()?.takeIf { bytes -> bytes in 1024L..1000000000L }
     }
+    fun budget(state:JSONObject?) = state?.optJSONObject("budget")?.let {b ->
+        listOf("encoded_data_bytes" to "编码数据","control_bytes" to "控制","repair_bytes" to "可靠补洞","redundancy_bytes" to "校验","recovery_control_bytes" to "恢复控制").joinToString("\n"){(key,label)->"$label · ${traffic(b,key)}"} +
+            "\n预算前过期 UDP ${b.opt("udp_expired_before_send") ?: "未知"}；可选发送未确认 ${b.opt("optional_send_unconfirmed") ?: "未知"}；等待任务 ${b.opt("pending_jobs") ?: "未知"}\n提交与预算计费不代表 WAN 字节或对端交付。"
+    } ?: "未知"
+    fun backpressure(state:JSONObject?) = state?.optJSONObject("backpressure")?.let {b ->
+        listOf("budget_wait_micros" to "预算等待","transport_send_wait_micros" to "承载提交等待","tcp_window_blocked_micros" to "TCP 窗口等待","tcp_write_pending_micros" to "本地待写时间").joinToString("\n"){(key,label)->"$label · ${b.opt(key) ?: "未知"} μs"} +
+            "\n实际写入 ${traffic(b,"tcp_socket_written_bytes")}；待写高水位 ${traffic(b,"tcp_pending_peak_bytes")}\n累计等待可能重叠，不能相加；只代表上次主动读取。"
+    } ?: "尚未主动读取"
     fun datagrams(value: JSONObject?) = value?.let {
         val inactive = if (it.isNull("inactive_dropped")) "未知" else it.optString("inactive_dropped")
         "原生数据报：提交 ${it.optLong("sent")}，匹配 ${it.optLong("received")}，激活前丢弃 $inactive，" +

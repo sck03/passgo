@@ -69,6 +69,20 @@ impl ReplayBuffer {
         self.bytes.extend_from_slice(data);
         Ok(start)
     }
+    /// Track a non-resumable sender whose independent credit owns the window.
+    /// Existing retained bytes cannot be discarded through this operation.
+    pub fn append_unretained(&mut self, size: usize) -> Result<u64> {
+        if self.fin.is_some() || self.base != self.next || !self.bytes.is_empty() {
+            return Err(Error::Offset);
+        }
+        if size > self.limit {
+            return Err(Error::Limit);
+        }
+        let start = self.next;
+        self.next = checked_add(self.next, size)?;
+        self.base = self.next;
+        Ok(start)
+    }
     pub fn acknowledge(&mut self, cursor: u64, fin: bool) -> Result<()> {
         if cursor < self.base || cursor > self.next || fin && self.fin != Some(cursor) {
             return Err(Error::Offset);
@@ -101,6 +115,34 @@ impl ReplayBuffer {
     pub fn finish(&mut self) -> u64 {
         self.fin = Some(self.next);
         self.next
+    }
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+    #[test]
+    fn unretained_credit_sender_keeps_offsets_and_fin_without_allocating_replay() {
+        let mut sender = ReplayBuffer::new(65536);
+        for index in 0..8 {
+            assert_eq!(sender.append_unretained(16384), Ok(index * 16384));
+            assert_eq!(sender.available(), 65536);
+            assert_eq!(sender.bytes.capacity(), 0);
+        }
+        assert_eq!(sender.replay(0), Err(Error::Offset));
+        let offset = sender.finish();
+        assert_eq!(sender.append_unretained(1), Err(Error::Offset));
+        sender
+            .acknowledge(offset, true)
+            .expect("final actual write acknowledgement");
+        assert!(sender.fin_acked);
+        let mut retained = ReplayBuffer::new(8);
+        retained.append(b"keep").expect("retained bytes");
+        assert_eq!(retained.append_unretained(1), Err(Error::Offset));
+        assert_eq!(
+            retained.replay(0).expect("preserved replay"),
+            Bytes::from_static(b"keep")
+        );
     }
 }
 

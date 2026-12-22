@@ -90,15 +90,6 @@ pub fn encode_for_path(path: &std::path::Path, config: &ClientConfig) -> Result<
             }
         }
     }
-    if let Some(Value::Array(groups)) = object.get_mut("proxy_groups") {
-        for group in groups {
-            match group["type"].as_str() {
-                Some("manual") => group["type"] = Value::String("select".into()),
-                Some("urltest") => group["type"] = Value::String("url-test".into()),
-                _ => {}
-            }
-        }
-    }
     prune(&mut raw);
     let raw = keys(raw, true, 0)?;
     let text = if path

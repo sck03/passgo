@@ -8,11 +8,39 @@ pub const MAX_GROUPS: usize = 8;
 #[serde(deny_unknown_fields)]
 pub struct NodeGroup {
     pub name: String,
-    #[serde(rename = "type")]
+    #[serde(
+        rename = "type",
+        serialize_with = "serialize_strategy",
+        deserialize_with = "deserialize_strategy"
+    )]
     pub strategy: Strategy,
     pub proxies: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected: Option<String>,
+}
+fn serialize_strategy<S: serde::Serializer>(
+    strategy: &Strategy,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    serializer.serialize_str(match strategy {
+        Strategy::Manual => "select",
+        Strategy::Fallback => "fallback",
+        Strategy::UrlTest => "url-test",
+        Strategy::Auto => "auto",
+    })
+}
+fn deserialize_strategy<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<Strategy, D::Error> {
+    match String::deserialize(deserializer)?.as_str() {
+        "select" => Ok(Strategy::Manual),
+        "fallback" => Ok(Strategy::Fallback),
+        "url-test" => Ok(Strategy::UrlTest),
+        "auto" => Ok(Strategy::Auto),
+        _ => Err(serde::de::Error::custom(
+            "expected select, fallback, url-test or auto",
+        )),
+    }
 }
 impl NodeGroup {
     pub fn members<'a>(&'a self, config: &'a ClientConfig) -> Vec<&'a super::Node> {

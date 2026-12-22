@@ -83,10 +83,7 @@ impl Drop for RunningServer {
     }
 }
 fn device(d: &config::Device) -> Result<Arc<DeviceState>> {
-    let hash = hex::decode(&d.token_sha256)
-        .map_err(|_| Error::Config("invalid token hash"))?
-        .try_into()
-        .map_err(|_| Error::Config("invalid token hash"))?;
+    let hash = d.verifier()?;
     Ok(Arc::new(DeviceState {
         hash,
         identity: Identity {

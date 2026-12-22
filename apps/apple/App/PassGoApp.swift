@@ -272,6 +272,13 @@ private struct ToolsView: View {
     }
     private var network: some View {
         Section("网络与带宽") {
+            let profiles=["bypass-cn":"大陆直连","proxy-all":"全部代理","balanced":"默认规则"]
+            let profile=model.snapshot["routing_profile"] as? String ?? ""
+            Menu("中国大陆流量 · " + (profiles[profile] ?? "未知")) {
+                ForEach(["bypass-cn","proxy-all","balanced"],id:\.self) {value in
+                    Button(profiles[value] ?? value) {Task {await model.command("routing",values:["profile":value])}}
+                }
+            }.disabled(model.snapshot["routing_profile"] == nil)
             let families = ["auto": "自动", "ipv4-only": "仅 IPv4", "ipv6-only": "仅 IPv6"]
             let current = model.snapshot["node_family"] as? String ?? ""
             Menu("到节点地址族 · " + (families[current] ?? "未知")) {
@@ -419,6 +426,27 @@ private extension ToolsView {
         if !model.confirmed { Text("核心状态待核对") }
         Button("释放空闲内存") {Task {await model.command("release_memory")}}.disabled(!model.confirmed || model.busy)
         Text("释放可重建缓存，正在使用的连接和稳定 Fake-IP 映射保留。").font(.caption)
+        if let budget=model.snapshot["budget"] as? [String:Any] {
+            DisclosureGroup("共享预算") {
+                ForEach(["encoded_data_bytes","control_bytes","repair_bytes","redundancy_bytes","recovery_control_bytes"],id:\.self) {key in
+                    let labels=["encoded_data_bytes":"编码数据","control_bytes":"控制","repair_bytes":"可靠补洞","redundancy_bytes":"校验","recovery_control_bytes":"恢复控制"]
+                    LabeledContent(labels[key] ?? key,value:trafficText(budget,key))
+                }
+                Text("预算前过期 UDP \(budget["udp_expired_before_send"] ?? "未知")；可选发送未确认 \(budget["optional_send_unconfirmed"] ?? "未知")；等待任务 \(budget["pending_jobs"] ?? "未知")")
+                Text("提交与预算计费不代表 WAN 字节或对端交付。").font(.caption)
+            }
+        }
+        Button("读取背压累计") {Task {await model.command("diagnostics")}}.disabled(!model.confirmed || model.busy)
+        if let pressure=model.snapshot["backpressure"] as? [String:Any] {
+            DisclosureGroup("上次主动读取的背压累计") {
+                ForEach(["budget_wait_micros","transport_send_wait_micros","tcp_window_blocked_micros","tcp_write_pending_micros"],id:\.self) {key in
+                    let labels=["budget_wait_micros":"预算等待","transport_send_wait_micros":"承载提交等待","tcp_window_blocked_micros":"TCP 窗口等待","tcp_write_pending_micros":"本地待写时间"]
+                    LabeledContent(labels[key] ?? key,value:"\(pressure[key] ?? "未知") μs")
+                }
+                Text("实际写入 \(trafficText(pressure,"tcp_socket_written_bytes"))；待写高水位 \(trafficText(pressure,"tcp_pending_peak_bytes"))")
+                Text("累计等待可能重叠，不能相加；只代表上次主动读取。").font(.caption)
+            }
+        }
         if let r = model.snapshot["resources"] as? [String: Any] {
             DisclosureGroup("资源占用") {
                 if let memory=r["memory"] as? [String:Any] {

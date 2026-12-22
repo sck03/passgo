@@ -18,7 +18,7 @@ pub(crate) async fn connect(
     let tls = tokio_rustls::TlsConnector::from(config)
         .connect(name, tcp)
         .await
-        .map_err(|_| Error::Tls)?;
+        .map_err(tls::handshake_error)?;
     if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(Error::Capability);
     }

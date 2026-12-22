@@ -60,6 +60,57 @@ impl Drop for Profile {
     }
 }
 
+#[test]
+fn dns_editor_exposes_only_fields_accepted_by_the_dns_validator() {
+    let profile = Profile::new();
+    let base = profile.call(Action::Rule {
+        kind: passgo_control::profile::rules::Kind::Dns,
+        index: None,
+    });
+    let document = base["rule"]["document"].clone();
+    let presented = profile.call(Action::Draft {
+        kind: passgo_control::profile::rules::Kind::Dns,
+        document: document.clone(),
+        selection: vec!["match".into()],
+        edit: None,
+    });
+    let keys: Vec<_> = presented["rule"]["fields"]
+        .as_array()
+        .expect("fields")
+        .iter()
+        .map(|f| f["key"].as_str().expect("key"))
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "domain",
+            "domain_suffix",
+            "domain_keyword",
+            "domain_regex",
+            "rule_set"
+        ]
+    );
+    for key in [
+        "source_ip_cidr",
+        "source_port",
+        "ingress",
+        "application",
+        "process",
+        "ip_cidr",
+        "network",
+    ] {
+        let rejected = profile.call(Action::Draft {
+            kind: passgo_control::profile::rules::Kind::Dns,
+            document: document.clone(),
+            selection: vec!["match".into()],
+            edit: Some(passgo_control::profile::rules::Edit::Fields {
+                values: BTreeMap::from([(key.into(), "tun".into())]),
+            }),
+        });
+        assert_eq!(rejected["error"], "RULE_FIELD_UNKNOWN");
+    }
+}
+
 #[tokio::test]
 async fn process_collection_requirement_changes_with_the_same_configuration_snapshot() {
     let profile = Profile::new();

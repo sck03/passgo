@@ -24,6 +24,18 @@ impl Client {
         {
             return Response::error("INSTANCE_CONFLICT");
         }
+        if let Command::Diagnostics {
+            expected_generation,
+            ..
+        } = command
+        {
+            let mut snapshot = self.snapshot();
+            if snapshot.generation != expected_generation {
+                return Response::error("CONFLICT");
+            }
+            snapshot.backpressure = Some(self.budget.backpressure());
+            return Response::ok(snapshot);
+        }
         if let Command::UpdateSubscription {
             expected_generation,
             ..

@@ -1,5 +1,6 @@
 //! Shared client/server policy, scheduling and socket ownership.
 pub mod budget;
+mod cache;
 pub mod client;
 pub mod config;
 mod datagram;

@@ -55,6 +55,9 @@ fn call(path: &Path, action: Action) -> Response {
     ))
     .unwrap()
 }
+fn export_backup(path: &Path) -> Response {
+    passgo_control::profile::transfer::export(&mut |action| Ok(call(path, action))).unwrap()
+}
 fn inspect(path: &Path) -> View {
     call(path, Action::Inspect {}).profile.unwrap()
 }
@@ -121,7 +124,7 @@ fn inline_credentials_survive_page_edits_without_entering_ordinary_views() {
         ClientConfig::load(&path).unwrap().nodes[0].token,
         Some(token.clone())
     );
-    let backup = call(&path, Action::Export {});
+    let backup = export_backup(&path);
     assert!(
         backup.explanation.unwrap()["text"]
             .as_str()
@@ -489,7 +492,7 @@ fn explicit_backup_round_trips_without_comments_or_sidecar_credentials() {
     std::fs::write(path.with_file_name("secrets.json"), "never-export-sidecar").unwrap();
     let inspected = call(&path, Action::Inspect {});
     assert!(inspected.explanation.is_none());
-    let exported = call(&path, Action::Export {});
+    let exported = export_backup(&path);
     assert!(exported.error.is_none());
     let value = exported.explanation.unwrap();
     let text = value["text"].as_str().unwrap();
@@ -507,7 +510,7 @@ fn explicit_backup_round_trips_without_comments_or_sidecar_credentials() {
     assert!(passgo_core::config::import::preview(&path, text.as_bytes()).is_ok());
     assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
     assert_eq!(value["revision"], inspect(&path).revision);
-    let missing = call(&path.with_file_name("absent.toml"), Action::Export {});
+    let missing = export_backup(&path.with_file_name("absent.toml"));
     assert_eq!(missing.error.as_deref(), Some("PROFILE_NOT_FOUND"));
 }
 
@@ -1109,7 +1112,7 @@ fn large_lists_pages_sparse_save_and_chunked_backup_round_trip() {
     });
     // A large whole-form request is deliberately rejected at the wire limit.
     assert!(response.error.is_some());
-    let backup = complete(Action::Export {}).explanation.unwrap();
+    let backup = export_backup(&path).explanation.unwrap();
     let bytes = backup["text"].as_str().unwrap().as_bytes();
     assert!(bytes.len() > 65536);
     use sha2::{Digest, Sha256};
@@ -1422,7 +1425,7 @@ fn private_drafts_are_bounded_revision_bound_expiring_and_never_apply() {
             Action::SaveRuleDraft {
                 revision: view.revision,
                 rule,
-                values: BTreeMap::new()
+                values: BTreeMap::from([("name".into(), "uncommitted-rule-input".into())])
             }
         )
         .error
@@ -1431,6 +1434,10 @@ fn private_drafts_are_bounded_revision_bound_expiring_and_never_apply() {
     assert_eq!(
         call(&path, Action::ReadRuleDraft {}).explanation.unwrap()["rule"]["document"]["name"],
         "draft"
+    );
+    assert_eq!(
+        call(&path, Action::ReadRuleDraft {}).explanation.unwrap()["values"]["name"],
+        "uncommitted-rule-input"
     );
     assert_eq!(
         call(&path, Action::ReadDraft {}).explanation.unwrap()["state"],

@@ -19,6 +19,13 @@ mod paging;
 mod preview;
 mod upload;
 use fields::{edit, view};
+/// Reclaim immutable display/export caches without changing profiles or drafts.
+pub fn release_read_cache() {
+    paging::release();
+}
+pub(crate) fn memory_pressure(level: u8) {
+    paging::pressure(level);
+}
 
 fn invalid() -> Error {
     Error::Config("PROFILE_FIELDS_INVALID")
@@ -338,22 +345,6 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
             }),
             Action::ExportChunk { revision, offset } => {
                 paging::export(path, revision.as_deref(), offset)
-            }
-            Action::Export {} => {
-                let (config, revision) = load(path)?;
-                if revision == "absent" {
-                    return Err(Error::Config("PROFILE_NOT_FOUND"));
-                }
-                // Serialize validated fields, not comments or unrelated secret files.
-                let text = crate::config::document::encode(&config).map_err(|_| invalid())?;
-                Ok(Response {
-                    explanation: Some(serde_json::json!({
-                        "revision": revision,
-                        "text": text,
-                        "note": "私密配置备份；可能含订阅地址和本机路径，请妥善保管。凭据库、CA、规则包和运行数据库不包含在内，跨设备恢复须单独准备。导入先预览并校验，不会自动连接。分块读取绑定同一文件修订和内容摘要。"
-                    })),
-                    ..Response::empty()
-                })
             }
             Action::Preview {
                 revision,

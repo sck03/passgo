@@ -144,7 +144,8 @@ unsafe fn bytes<'a>(data: *const u8, len: usize, max: usize) -> Option<&'a [u8]>
     Some(unsafe { std::slice::from_raw_parts(data, len) })
 }
 unsafe fn copy(data: &[u8], out: *mut u8, capacity: usize) -> isize {
-    if out.is_null() || capacity > MAX_MESSAGE {
+    // Each ABI validates its own capacity before calling this buffer primitive.
+    if out.is_null() {
         return ERROR;
     }
     if data.len() > capacity {

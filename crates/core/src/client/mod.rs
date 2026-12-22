@@ -91,7 +91,7 @@ pub struct Client {
     slots: Arc<Semaphore>,
     ingress_slots: Arc<Semaphore>,
     probe_slots: Semaphore,
-    tls_configs: Mutex<HashMap<String, (Instant, passgo_transport::ClientTls)>>,
+    tls_configs: crate::cache::Cache<String, passgo_transport::ClientTls>,
     pub fake_ip: Arc<crate::dns::FakeIp>,
     rule_updates: rules::UpdateState,
     subscription_updates: rules::UpdateState,
@@ -261,7 +261,7 @@ impl Client {
             slots: Arc::new(Semaphore::new(FLOW_SLOTS)),
             ingress_slots: Arc::new(Semaphore::new(INGRESS_SLOTS)),
             probe_slots: Semaphore::new(PROBE_SLOTS),
-            tls_configs: Mutex::new(HashMap::new()),
+            tls_configs: crate::cache::Cache::new(32, usize::MAX, Duration::from_secs(5)),
             fake_ip,
             rule_updates: rules::UpdateState::default(),
             subscription_updates: rules::UpdateState::default(),
@@ -329,6 +329,7 @@ impl Client {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
             _ = network.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep(crate::dial::FLOW_OPEN_TIMEOUT) => Err(Reject::Timeout.into()),
             result = self.open_tcp_inner(target, options, force_proxy, state) => result,
         };
         self.opening_result(result)
@@ -395,6 +396,7 @@ impl Client {
             biased;
             _ = cancel.cancelled() => Err(Error::Cancelled),
             _ = network.cancelled() => Err(Error::Cancelled),
+            _ = tokio::time::sleep(crate::dial::FLOW_OPEN_TIMEOUT) => Err(Reject::Timeout.into()),
             result = self.open_udp_inner(target, options, force_proxy, state) => result,
         };
         self.opening_result(result)

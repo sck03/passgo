@@ -2,8 +2,8 @@
 use super::*;
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex, OnceLock},
-    time::{Duration, Instant},
+    sync::{Arc, LazyLock},
+    time::Duration,
 };
 const PAGE_BYTES: usize = 48 * 1024;
 const CACHE_BYTES: usize = 2 * super::super::MAX_CONFIG;
@@ -13,13 +13,14 @@ struct ReadView {
     text: String,
     sha256: String,
 }
-struct Cached {
-    path: PathBuf,
-    until: Instant,
-    bytes: usize,
-    value: Arc<ReadView>,
+static READS: LazyLock<crate::cache::Cache<(PathBuf, String), Arc<ReadView>>> =
+    LazyLock::new(|| crate::cache::Cache::new(2, CACHE_BYTES, CACHE_TTL));
+pub(super) fn release() {
+    READS.clear();
 }
-static READS: OnceLock<Mutex<Vec<Cached>>> = OnceLock::new();
+pub(super) fn pressure(level: u8) {
+    READS.suppress(Duration::from_secs(30 * u64::from(level)));
+}
 
 fn read(path: &Path) -> Result<Arc<ReadView>> {
     if !path.try_exists()? {
@@ -31,16 +32,10 @@ fn read(path: &Path) -> Result<Arc<ReadView>> {
     // I/O, parsing and serialization never hold the shared cache lock.
     let bytes = read_bytes(&path)?;
     let revision = hex::encode(Sha256::digest(&bytes));
-    let reads = READS.get_or_init(|| Mutex::new(Vec::new()));
-    {
-        let mut entries = reads.lock().expect("profile reads");
-        entries.retain(|entry| entry.until > Instant::now());
-        if let Some(entry) = entries
-            .iter()
-            .find(|entry| entry.path == path && entry.value.view.revision == revision)
-        {
-            return Ok(entry.value.clone());
-        }
+    let generation = READS.generation();
+    let key = (path, revision.clone());
+    if let Some(value) = READS.get(&key) {
+        return Ok(value);
     }
     let config = crate::config::document::decode(&bytes)?;
     let value = build(&config, revision)?;
@@ -48,22 +43,7 @@ fn read(path: &Path) -> Result<Arc<ReadView>> {
         + serde_json::to_vec(&value.view)
             .map_err(|_| invalid())?
             .len();
-    if size <= CACHE_BYTES {
-        let mut entries = reads.lock().expect("profile reads");
-        entries.retain(|entry| entry.path != path && entry.until > Instant::now());
-        while !entries.is_empty()
-            && (entries.len() >= 2
-                || entries.iter().map(|e| e.bytes).sum::<usize>() + size > CACHE_BYTES)
-        {
-            entries.remove(0);
-        }
-        entries.push(Cached {
-            path,
-            until: Instant::now() + CACHE_TTL,
-            bytes: size,
-            value: value.clone(),
-        });
-    }
+    READS.insert(key, value.clone(), size, generation);
     Ok(value)
 }
 fn build(config: &ClientConfig, revision: String) -> Result<Arc<ReadView>> {
@@ -163,6 +143,7 @@ pub(super) fn export(path: &Path, revision: Option<&str>, offset: usize) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
     #[test]
     fn display_reads_work_without_datasets_but_saving_still_validates() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

@@ -50,6 +50,8 @@ class MainActivity : ComponentActivity() {
         val revision = remember { ControlRevision() }
         fun publish(next: JSONObject) {
             val previous = state
+            if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("backpressure") && previous.has("backpressure"))
+                next.put("backpressure", previous.getJSONObject("backpressure"))
             if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("last_probe") && previous.has("last_probe"))
                 next.put("last_probe", previous.getJSONObject("last_probe"))
             if (previous == null || previous.optString("instance") != next.optString("instance") ||
@@ -196,6 +198,7 @@ class MainActivity : ComponentActivity() {
                 }
                 ClientPage.NETWORK -> {
                     item { SectionTitle("网络与带宽") }
+                    item { Choice("中国大陆流量",state?.optString("routing_profile").orEmpty(),listOf("bypass-cn","proxy-all","balanced"),writable && state?.has("routing_profile")==true,Diagnostics::label) {send("routing",mapOf("profile" to it))} }
                     item { Choice("到节点地址族", state?.optString("node_family").orEmpty(), listOf("auto", "ipv4-only", "ipv6-only"), writable, Diagnostics::label) { send("family", mapOf("family" to it)) } }
                     item { Text("共享上限 · ${Diagnostics.traffic(state, "upload_bytes_per_second", true)}\n已计预算 · ${Diagnostics.traffic(state, "upload_bytes")}") }
                     val conflict = uploadLimit.isNotEmpty() && limitBase != limitRevision()
@@ -242,6 +245,9 @@ class MainActivity : ComponentActivity() {
                     item { OutlinedButton(onClick={send("release_memory")},enabled=writable){Text("释放空闲内存")} }
                     item { Text("释放可重建缓存，正在使用的连接和稳定 Fake-IP 映射保留。",style=MaterialTheme.typography.bodySmall) }
                     item(key = "resources") { DiagnosticGroup("资源占用") { Diagnostics.resources(state) } }
+                    item(key = "budget") { DiagnosticGroup("共享预算") { Diagnostics.budget(state) } }
+                    item { OutlinedButton(onClick={send("diagnostics")},enabled=writable){Text("读取背压累计")} }
+                    item(key = "backpressure") { DiagnosticGroup("上次主动读取的背压累计") { Diagnostics.backpressure(state) } }
                     item(key = "paths") { DiagnosticGroup("路径能力") { Diagnostics.paths(state) } }
                     item(key = "cooldowns") { DiagnosticGroup("作用域冷却") { Diagnostics.cooldowns(state) } }
                     item(key = "events") { DiagnosticGroup("最近原因码") { Diagnostics.events(state) } }

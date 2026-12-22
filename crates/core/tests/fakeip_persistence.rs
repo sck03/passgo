@@ -98,4 +98,9 @@ fn restart_preserves_ids_and_a_second_owner_cannot_open_the_journal() {
     drop(map);
     std::fs::write(&path, "1 first.example\n1 second.example\n").unwrap();
     assert!(FakeIp::persistent(10, &path).is_err());
+    assert!(FakeIp::clear_persistent(&path).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "1 first.example\n1 second.example\n"
+    );
 }

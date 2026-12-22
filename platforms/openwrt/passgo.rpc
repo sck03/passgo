@@ -48,7 +48,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"profile":{},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
@@ -84,6 +84,7 @@ call)
         json_add_string last_recovery_reason "$reason"
         json_add_string capture_scope '仅接管选定接口及设备；不替换现有 SQM，不据配置推断双栈接管成功'
         json_dump ;;
+    core_diagnostics) load_input; precondition; mutate diagnostics ;;
     gateway)
         revision=$(file_revision /etc/config/passgo)
         value=$(ubus call uci get '{"config":"passgo"}')
@@ -91,23 +92,13 @@ call)
         lan_device=$(printf '%s' "$lan_status" | jsonfilter -e '@.l3_device' 2>/dev/null || true)
         [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
         json_load "$value"; json_add_string revision "$revision"; json_add_string lan_device "$lan_device"; json_dump ;;
-    profile)
-        path=/etc/passgo/client.toml
-        [ -f "$path" ] && [ ! -L "$path" ] || { reply 0 PROFILE_NOT_FOUND; exit 0; }
-        exec 8>/var/run/passgo-profile-read.lock
-        flock -n 8 || { reply 0 BUSY; exit 0; }
-        snap=$(mktemp /var/run/passgo-read.XXXXXX); trap 'rm -f "$snap"' EXIT
-        head -c 65537 "$path" > "$snap"
-        [ "$(wc -c < "$snap")" -le 65536 ] || { reply 0 PROFILE_RAW_LIMIT; exit 0; }
-        revision=$(file_revision "$snap"); value=$(cat "$snap"; printf .); value=${value%.}
-        json_init; json_add_string text "$value"; json_add_string revision "$revision"; json_dump ;;
     profile_editor)
         load_input; json_get_var value text
         json_load "$value"; json_select action; json_get_var output output || output=''
         [ -z "$output" ] || { reply 0 IN_PLACE_ONLY; exit 0; }
         json_get_var action type
         case "$action" in
-            inspect|inspect_page|export|export_chunk|rules|rule)
+            inspect|inspect_page|export_chunk|rules|rule)
                 printf '%s' "$value" | "$CORE" openwrt profile 2>/dev/null ;;
             *)
                 exec 8>/var/run/passgo-rpc.lock

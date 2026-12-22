@@ -39,6 +39,28 @@ async fn reclamation_and_platform_pressure_keep_active_flows_and_stable_fake_ips
             app.read_exact(&mut bytes).await.unwrap();
             assert_eq!(&bytes, b"before");
             let before = client.snapshot();
+            let diagnostics = client
+                .command(Command::Diagnostics {
+                    expected_instance: before.instance.clone(),
+                    expected_generation: before.generation,
+                })
+                .await
+                .snapshot
+                .unwrap();
+            assert!(diagnostics.backpressure.is_some());
+            assert_eq!(diagnostics.generation, before.generation);
+            assert!(client.snapshot().backpressure.is_none());
+            assert_eq!(
+                client
+                    .command(Command::Diagnostics {
+                        expected_instance: before.instance.clone(),
+                        expected_generation: 0
+                    })
+                    .await
+                    .error
+                    .as_deref(),
+                Some("CONFLICT")
+            );
             assert!(before.resources.memory.in_use_bytes > 0);
             let rejected = client
                 .command(Command::ReleaseMemory {

@@ -192,6 +192,15 @@ impl App {
                     return;
                 }
                 DIAGNOSTICS | FLOW_DETAIL => {
+                    self.report_diagnostics = id == DIAGNOSTICS;
+                    if id == DIAGNOSTICS
+                        && let Some(snapshot) = &self.snapshot
+                    {
+                        let _ = self.tx.try_send(Work::Control(Command::Diagnostics {
+                            expected_instance: snapshot.instance.clone(),
+                            expected_generation: snapshot.generation,
+                        }));
+                    }
                     let content = if id == FLOW_DETAIL {
                         let Some(flow) = self.selected_flow() else {
                             self.set(DETAIL, "请先选择一条活动连接");

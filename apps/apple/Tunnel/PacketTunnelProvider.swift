@@ -4,6 +4,9 @@ import Dispatch
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let lifecycle = DispatchQueue(label: "org.passgo.lifecycle")
+    private let maintenance = DispatchQueue(label: "org.passgo.maintenance")
+    private let networkChanges = DispatchQueue(label: "org.passgo.network-changes")
+    private let networkSlots = DispatchSemaphore(value: 1)
     private let output = DispatchQueue(label: "org.passgo.output")
     private let commands = DispatchQueue(label: "org.passgo.commands")
     private let commandSlots = DispatchSemaphore(value: 2)
@@ -19,6 +22,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     private func current() -> Core? { lock.lock(); defer { lock.unlock() }; return core }
     private func setCore(_ value: Core?) { lock.lock(); core = value; lock.unlock() }
+    private func setMemorySource(_ value:DispatchSourceMemoryPressure?) {lock.lock();memorySource=value;lock.unlock()}
+    private func takeMemorySource()->DispatchSourceMemoryPressure? {lock.lock();defer {lock.unlock()};let source=memorySource;memorySource=nil;return source}
+    private func memoryEvent(ownedBy expected:Core) {
+        lock.lock();let event=core === expected ? memorySource?.data : nil;lock.unlock()
+        if let event {expected.memoryPressure(event.contains(.critical) ? 2 : event.contains(.warning) ? 1 : 0)}
+    }
 
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         lifecycle.async {
@@ -56,18 +65,18 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         monitor.pathUpdateHandler = { _ in
                             if first { first = false; return }
                             self.pathWork?.cancel()
-                            let task = DispatchWorkItem { if self.current() === core { core.changed() } }
+                            let task = DispatchWorkItem {self.networkChanged(ownedBy:core)}
                             self.pathWork = task
                             self.lifecycle.asyncAfter(deadline: .now() + 0.3, execute: task)
                         }
                         self.monitor = monitor
                         monitor.start(queue: self.lifecycle)
-                        let pressure=DispatchSource.makeMemoryPressureSource(eventMask:[.normal,.warning,.critical],queue:self.lifecycle)
+                        let pressure=DispatchSource.makeMemoryPressureSource(eventMask:[.normal,.warning,.critical],queue:self.maintenance)
                         pressure.setEventHandler { [weak self,weak core] in
-                            guard let self,let core,self.current()===core,let event=self.memorySource?.data else {return}
-                            core.memoryPressure(event.contains(.critical) ? 2 : event.contains(.warning) ? 1 : 0)
+                            guard let self,let core else {return}
+                            self.memoryEvent(ownedBy:core)
                         }
-                        self.memorySource=pressure;pressure.resume()
+                        self.setMemorySource(pressure);pressure.resume()
                         completionHandler(nil)
                     }
                 }
@@ -108,7 +117,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         if let expected, current() !== expected { return }
         monitor?.cancel(); monitor = nil
         pathWork?.cancel(); pathWork = nil
-        memorySource?.cancel();memorySource=nil
+        let source=takeMemorySource();source?.cancel()
         let old = current(); setCore(nil); old?.stop()
     }
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {
@@ -120,7 +129,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               let command = request["command"] as? [String: Any], let type = command["type"] as? String else {
             completionHandler?(nil); return
         }
-        let read = ["snapshot", "watch", "health"].contains(type)
+        let read = ["snapshot", "watch", "health", "diagnostics"].contains(type)
         let measurement = type == "test_node"
         let slots = read ? readSlots : (measurement ? measurementSlots : commandSlots)
         let queue = read ? reads : (measurement ? measurements : commands)
@@ -133,8 +142,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
             completionHandler?(self.current() === core ? reply : nil)
         }
     }
-    override func wake() { lifecycle.async { self.current()?.changed() } }
+    private func networkChanged(ownedBy expected:Core) {
+        guard networkSlots.wait(timeout:.now()) == .success else {return}
+        networkChanges.async {
+            defer {self.networkSlots.signal()}
+            if self.current()===expected {expected.changed()}
+        }
+    }
+    override func wake() {if let core=current() {networkChanged(ownedBy:core)}}
     func memoryPressure(ownedBy expected: Core,level:UInt8) {
-        lifecycle.async {if self.current()===expected {expected.memoryPressure(level)}}
+        maintenance.async {if self.current()===expected {expected.memoryPressure(level)}}
     }
 }

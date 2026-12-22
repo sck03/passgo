@@ -66,6 +66,15 @@ pub(super) fn exchange(path: PathBuf, action: Action) -> Result<Response, String
         exchange_one(target, action)
     })
 }
+pub(super) fn backup(path: PathBuf) -> Result<Response, String> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    passgo_control::profile::transfer::export(&mut |action| {
+        if Instant::now() >= deadline {
+            return Err("配置读取超时".into());
+        }
+        exchange_one(path.clone(), action)
+    })
+}
 fn exchange_one(path: PathBuf, action: Action) -> Result<Response, String> {
     if let Action::Draft {
         kind,

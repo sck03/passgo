@@ -20,7 +20,7 @@ function schema(profile) {
   profile.fields=profile.fields.map(field=>({...field,section:field.key.split('.')[0],sensitive:field.input==='password',removable:field.boolean===true && field.key.endsWith('.enabled')}));
   return profile;
 }
-let current={instance:'a'.repeat(32),generation:1,node_strategy:'Fallback',protocol_strategy:'URLTest',nodes:['one'],protocol_order:['Quota'],flows:[],events:[]};
+let current={instance:'a'.repeat(32),generation:1,node_strategy:'fallback',protocol_strategy:'urltest',nodes:['one'],protocol_order:['quota'],flows:[],events:[]};
 let failStatus=false;
 const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
 const ui={addNotification:()=>{}};
@@ -28,7 +28,7 @@ const pg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/open
 const styleLinks=[];
 global.L={resource:path=>'/luci-static/resources/'+path,url:(...paths)=>'/cgi-bin/luci/'+paths.join('/')};
 global.document={hidden:false,head:{appendChild:link=>styleLinks.push(link)},createElement:tag=>new Element(tag),getElementById:id=>styleLinks.find(link=>link.id===id)};
-for(const key of ['Manual','Fallback','URLTest','Auto','Selector']) {
+for(const key of ['manual','fallback','urltest','auto']) {
   const select=pg.select(['manual','fallback','urltest','auto'].map(x=>[x,x]),pg.strategyKey(key));
   assert.equal(select.children.filter(c=>c.attrs.selected!=null).length,1,key);
 }
@@ -170,7 +170,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     {key:'subscription.url',value:'https://source.invalid/nodes',group:'节点订阅',label:'节点订阅'}
   ]};
   const profilesPg={...pg,configuration:async()=>({nodes:[]}),summary:async()=>({core:current}),
-    profile:async(action)=>{assert.equal(action.type,'export');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},
+    profile:async(action)=>{assert.equal(action.type,'backup');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},
     call:async()=>({core:current})};
   const profiles=new Function('view','ui','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))
     (view,ui,profilesPg,{load:async()=>{editorLoads++;return {profile:loadedProfile};},render:(data,groups,options)=>E('div',{},options?.actions || [])},E);
@@ -205,7 +205,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   await new Promise(resolve=>setTimeout(resolve,0));
   assert.equal(profileReloads,1,'a confirmed full subscription update automatically shows the new configuration');
   window.location=previousLocation;
-  profilesPg.profile=async(action)=>{assert.equal(action.type,'export');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};};
+  profilesPg.profile=async(action)=>{assert.equal(action.type,'backup');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};};
   delayRead=true;const lateRead=click(profilePage,'重新加载');await Promise.resolve();
   codeEditor.value='edited while reading';codeEditor.attrs.input();finishRead();await lateRead;
   assert.equal(codeEditor.value,'edited while reading','late reads preserve newer edits');
@@ -219,6 +219,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('test_node'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('fetch_profile'));
   assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].write.ubus.passgo.includes('release_memory'));
+  assert.ok(JSON.parse(fs.readFileSync('platforms/openwrt/acl.json','utf8'))['luci-app-passgo'].read.ubus.passgo.includes('core_diagnostics'));
   assert.ok(fs.readFileSync('platforms/openwrt/passgo.rpc','utf8').includes('"release_memory":{"instance":"","generation":""}'));
   const maintenance=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,pg,{load:async()=>({}),render:()=>E('div')},E);
   const memoryCore={...current,running:true,generation:7,resources:{memory:{cached_bytes:16384,cache_limit_bytes:131072,in_use_bytes:16384}}};
@@ -228,6 +229,10 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const memoryPage=memoryView.render({core:memoryCore});await click(memoryPage,'释放空闲内存');
   assert.equal(memoryObserved.generation,7);assert.equal(cell(memoryPage,'缓冲缓存'),'0 B / 128 KiB（独立于 RSS）');
   assert.equal(cell(memoryPage,'缓冲使用中'),'16 KiB');
+  const diagnosticsPg={...pg,call:async(name,args)=>{assert.equal(name,'core_diagnostics');assert.deepEqual(args,[memoryCore.instance,'7']);return {...memoryCore,backpressure:{budget_wait_micros:21,transport_send_wait_micros:42,tcp_window_blocked_micros:0,tcp_write_pending_micros:0}};}};
+  const diagnosticsView=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,diagnosticsPg,{render:()=>E('div')},E);
+  const diagnosticsPage=diagnosticsView.render({core:memoryCore});await click(diagnosticsPage,'读取预算与背压');
+  assert.equal(cell(diagnosticsPage,'上次读取的预算 / 承载等待 μs'),'21 / 42');
   const paused=maintenance.render({gateway:{version:'0.2.0-test'}});
   walk(paused,n=>n.attrs.role==='tab' && n.textContent==='规则数据集').attrs.click();
   assert.equal(walk(paused,n=>n.tagName==='BUTTON'&&n.textContent==='更新 PGR 数据集').disabled,true);
@@ -294,9 +299,9 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   }};
   const transfer=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(transport,ui,{extend:x=>x},E);
   assert.equal((await transfer.profile({type:'inspect'})).profile.fields.length,2);
-  assert.equal((await transfer.profile({type:'export'})).explanation.text,'abcd');
+  assert.equal((await transfer.profile({type:'backup'})).explanation.text,'abcd');
   const abort=new AbortController(),beforeChunks=transferCalls.length;
-  await assert.rejects(transfer.profile({type:'export'},{signal:abort.signal,progress(){abort.abort();}}),/取消/);
+  await assert.rejects(transfer.profile({type:'backup'},{signal:abort.signal,progress(){abort.abort();}}),/取消/);
   assert.equal(transferCalls.length-beforeChunks,1,'no more chunk RPCs after cancellation');
   wrong=true;await assert.rejects(transfer.profile({type:'save'}),/保存已确认/);
   assert.equal(transferCalls.filter(t=>t==='save').length,1);

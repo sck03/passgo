@@ -12,7 +12,7 @@ class CoreControl {
     private val probes = Mutex()
     suspend fun request(command: JSONObject): JSONObject {
         val gate = when (command.optString("type")) {
-            "snapshot", "watch", "health" -> reads
+            "snapshot", "watch", "health", "diagnostics" -> reads
             "test_node" -> probes
             else -> writes
         }

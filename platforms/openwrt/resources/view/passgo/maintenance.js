@@ -19,6 +19,13 @@ return view.extend({
             } finally {pending=false;update.disabled=!current?.running || current.rule_update_running;}
         },'pg-action pg-refresh pg-primary',()=>!!current?.running && !current.rule_update_running && !pending);
         var lastGateway={};
+        var diagnostics=pg.button('读取预算与背压',async function(){
+            var observed=current;if(!observed?.instance || pending)return;
+            var ticket=++epoch;
+            var next=await pg.call('core_diagnostics',[observed.instance,String(observed.generation)],['instance','generation']);
+            if(ticket!==epoch || current?.instance!==observed.instance || current?.generation!==observed.generation || next.instance!==observed.instance || next.generation!==observed.generation || next.network_generation!==observed.network_generation)return;
+            draw({core:next,gateway:lastGateway});
+        },'pg-action pg-refresh',()=>!!current?.instance && !pending);
         var release=pg.button('释放空闲内存',async function(){
             var observed=current;if(!observed || pending)return;
             pending=true;++epoch;
@@ -33,6 +40,15 @@ return view.extend({
                 ['配置代数',Number.isSafeInteger(current?.generation)?current.generation:'未知'],
                 ['缓冲缓存',pg.bytes(current?.resources?.memory?.cached_bytes)+' / '+pg.bytes(current?.resources?.memory?.cache_limit_bytes)+'（独立于 RSS）'],
                 ['缓冲使用中',pg.bytes(current?.resources?.memory?.in_use_bytes)],
+                ['编码数据 / 控制',pg.bytes(current?.budget?.encoded_data_bytes)+' / '+pg.bytes(current?.budget?.control_bytes)],
+                ['可靠补洞 / 校验',pg.bytes(current?.budget?.repair_bytes)+' / '+pg.bytes(current?.budget?.redundancy_bytes)],
+                ['恢复控制',pg.bytes(current?.budget?.recovery_control_bytes)],
+                ['预算前过期 UDP / 可选发送未确认',(current?.budget?.udp_expired_before_send ?? '未知')+' / '+(current?.budget?.optional_send_unconfirmed ?? '未知')],
+                ['等待预算任务',current?.budget?.pending_jobs ?? '未知'],
+                ['上次读取的预算 / 承载等待 μs',(current?.backpressure?.budget_wait_micros ?? '尚未读取')+' / '+(current?.backpressure?.transport_send_wait_micros ?? '尚未读取')],
+                ['上次读取的窗口 / 本地待写 μs',(current?.backpressure?.tcp_window_blocked_micros ?? '尚未读取')+' / '+(current?.backpressure?.tcp_write_pending_micros ?? '尚未读取')],
+                ['实际写入 / 待写高水位',pg.bytes(current?.backpressure?.tcp_socket_written_bytes)+' / '+pg.bytes(current?.backpressure?.tcp_pending_peak_bytes)],
+                ['观测范围','提交不代表 WAN 或对端交付；累计等待可能重叠，不能相加'],
                 ['升级范围','Rust 核心与 LuCI 使用同一个 PassGo 软件包'],
                 ['配置保护','升级保留私有配置、凭据、规则和 FakeIP 数据；仍需核对启动与网络接管']
             ]));
@@ -44,6 +60,7 @@ return view.extend({
             ]));
             update.disabled=!current?.running || current.rule_update_running || pending;
             release.disabled=!current?.instance || pending;
+            diagnostics.disabled=!current?.instance || pending;
         }
         async function refresh(){
             if(pending)return;
@@ -55,7 +72,7 @@ return view.extend({
         draw(data);
         return pg.page('更新管理',null,[
             pg.section('插件更新','核心与界面使用同一个 PassGo 软件包。',[
-                coreInfo,E('div',{'class':'pg-actions'},[release,
+                coreInfo,E('div',{'class':'pg-actions'},[release,diagnostics,
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','system','package-manager')},'系统软件包管理'),
                     E('a',{'class':'pg-action pg-download',href:'https://github.com/sck03/passgo/releases',target:'_blank',rel:'noopener noreferrer'},'官方版本与软件包')
                 ]),E('p',{'class':'pg-status-note'},'本页尚不提供自动核心安装。请使用匹配设备架构、附带校验清单的完整包升级；文件版本、运行实例与接管确认分别核对。')]),

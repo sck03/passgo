@@ -370,13 +370,29 @@ pub async fn serve(
 ) -> Result<()> {
     config.validate()?;
     let (udp, tcp) = bind_listeners(config.listen, TcpListener::bind).await?;
+    serve_bound(client, udp, tcp, cancel).await
+}
+async fn serve_bound(
+    client: Arc<Client>,
+    udp: UdpSocket,
+    tcp: TcpListener,
+    cancel: CancellationToken,
+) -> Result<()> {
     let udp = Arc::new(udp);
     let slots = Arc::new(Semaphore::new(32));
     let mut tasks = tokio::task::JoinSet::new();
     let mut buffer = vec![0; 4097];
     loop {
         tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},packet=udp.recv_from(&mut buffer)=>{
-         let(n,peer)=packet?;if n>4096||!peer.ip().is_loopback(){continue}let Ok(slot)=slots.clone().try_acquire_owned()else{continue};let query=Bytes::copy_from_slice(&buffer[..n]);let udp=udp.clone();let c=client.clone();tasks.spawn(async move{let _slot=slot;if let Ok(reply)=resolve_query(c,query,false).await{let _=udp.send_to(&reply,peer).await;}});
+         let(n,peer)=match packet {
+             Ok(packet)=>packet,
+             Err(error) if crate::datagram::message_too_large(&error)=>{
+                 client.record_ingress_drop(crate::client::IngressDrop::UdpPayload,buffer.len());continue;
+             },
+             Err(error)=>return Err(error.into()),
+         };
+         if n>4096 {client.record_ingress_drop(crate::client::IngressDrop::UdpPayload,n);continue}
+         if !peer.ip().is_loopback(){continue}let Ok(slot)=slots.clone().try_acquire_owned()else{continue};let query=Bytes::copy_from_slice(&buffer[..n]);let udp=udp.clone();let c=client.clone();tasks.spawn(async move{let _slot=slot;if let Ok(reply)=resolve_query(c,query,false).await{let _=udp.send_to(&reply,peer).await;}});
         },accepted=tcp.accept()=>{
          let(mut socket,peer)=accepted?;if !peer.ip().is_loopback(){continue}let Ok(slot)=slots.clone().try_acquire_owned()else{continue};let c=client.clone();tasks.spawn(async move{let _slot=slot;let _=tokio::time::timeout(Duration::from_secs(10),async{let n=socket.read_u16().await? as usize;if n>4096{return Err(Error::Protocol(Reject::TooLarge))}let mut query=vec![0;n];socket.read_exact(&mut query).await?;let reply=resolve_query(c,query.into(),true).await?;socket.write_u16(reply.len() as u16).await?;socket.write_all(&reply).await?;Ok(())}).await;});
         }}
@@ -389,6 +405,42 @@ pub async fn serve(
 #[cfg(test)]
 mod listener_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_datagram_keeps_dns_listener_and_existing_mappings_alive() {
+        let (udp, tcp) = bind_listeners(([127, 0, 0, 1], 0).into(), TcpListener::bind)
+            .await
+            .expect("listeners");
+        let address = udp.local_addr().expect("address");
+        let config = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='fixture'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken='1111111111111111111111111111111111111111111111111111111111111111'\n[dns]\nlisten='127.0.0.1:1053'\ndirect_resolver='127.0.0.1:9'\nproxy_resolver='127.0.0.1:9'\nfake_ip=true\n").expect("config");
+        let client = Client::with_credentials(config, Arc::new(|_| None)).expect("client");
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve_bound(client.clone(), udp, tcp, stop.clone()));
+        let socket = UdpSocket::bind("127.0.0.1:0").await.expect("sender");
+        let query = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x07invalid\x00\x00\x01\x00\x01";
+        let exchange = async || {
+            socket.send_to(query, address).await.expect("query");
+            let mut response = [0; 512];
+            let (size, _) =
+                tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut response))
+                    .await
+                    .expect("DNS response deadline")
+                    .expect("answer");
+            response[..size].to_vec()
+        };
+        let before = exchange().await;
+        socket
+            .send_to(&[0; 5000], address)
+            .await
+            .expect("oversized packet");
+        let after = exchange().await;
+        assert_eq!(before, after);
+        assert!(!task.is_finished());
+        assert_eq!(client.fake_ip.status().used, Some(1));
+        assert_eq!(client.snapshot().resources.udp_ingress.packets, 1);
+        stop.cancel();
+        task.await.expect("DNS task").expect("shutdown");
+    }
 
     #[tokio::test]
     async fn dns_requires_both_protocols_without_changing_fixed_ports() {

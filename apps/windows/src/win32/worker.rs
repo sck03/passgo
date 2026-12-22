@@ -76,6 +76,7 @@ pub fn start(
             let mut busy = [false; 3];
             let mut revision = 0u64;
             let mut refresh = true;
+            let mut pending_read=None;
             let mut idle_stamp: Option<(String, u64, u64, u64, bool)> = None;
             let mut last_full = std::time::Instant::now();
             let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -85,7 +86,7 @@ pub fn start(
                     refresh = false;
                     busy[Kind::Read as usize] = true;
                     let endpoint = endpoint.clone();
-                    let command = if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot };
+                    let command = pending_read.take().unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
                     jobs.spawn(async move { (Kind::Read, revision, request(&endpoint, command).await) });
                 }
                 let work = tokio::select! {
@@ -97,6 +98,7 @@ pub fn start(
                     result = jobs.join_next(), if !jobs.is_empty() => {
                         if let Some(Ok((kind, observed, result))) = result {
                             busy[kind as usize] = false;
+                            if kind==Kind::Read && pending_read.is_some() {refresh=true;}
                             if kind == Kind::Operation {
                                 revision = revision.wrapping_add(1);
                                 idle_stamp = None;
@@ -148,12 +150,12 @@ pub fn start(
                         continue;
                     }
                     Work::Control(command) => {
-                        let kind = match command { Command::Snapshot | Command::Watch { .. } => Kind::Read, Command::TestNode { .. } => Kind::Measurement, _ => Kind::Operation };
+                        let kind = match command { Command::Snapshot | Command::Watch { .. } | Command::Diagnostics { .. } => Kind::Read, Command::TestNode { .. } => Kind::Measurement, _ => Kind::Operation };
                         (command, kind)
                     }
                 };
                 if busy[kind as usize] {
-                    if kind == Kind::Read { refresh = true; }
+                    if kind == Kind::Read { if matches!(command,Command::Diagnostics {..}) {pending_read=Some(command);} refresh = true; }
                     else { publish(window, &tx, Err("控制任务繁忙".into()), kind); }
                     continue;
                 }

@@ -223,7 +223,9 @@ impl FakeIp {
         if !contents.is_empty() && contents.as_bytes().last() != Some(&10) {
             return Err(Error::Config("truncated FakeIP journal"));
         }
-        let records = if let Some(header) = contents.strip_prefix("PGFAKE1 ") {
+        let records = if contents.is_empty() {
+            ""
+        } else if let Some(header) = contents.strip_prefix("PGFAKE1 ") {
             let (stored, records) = header
                 .split_once('\n')
                 .ok_or(Error::Config("truncated FakeIP header"))?;
@@ -234,12 +236,7 @@ impl FakeIp {
             }
             records
         } else {
-            if !contents.is_empty() && map.range != Self::IPV4_POOL {
-                return Err(Error::Config(
-                    "Fake-IP range changed; stop the core and clear the saved cache",
-                ));
-            }
-            contents.as_str()
+            return Err(Error::Config("unsupported Fake-IP journal format"));
         };
         let maps = map.maps.get_mut().map_err(|_| Error::Cancelled)?;
         let journal = map.journal.get_mut().map_err(|_| Error::Cancelled)?;
@@ -280,7 +277,9 @@ impl FakeIp {
         std::fs::File::open(path)?
             .take(128)
             .read_to_string(&mut prefix)?;
-        let range = if let Some(header) = prefix.strip_prefix("PGFAKE1 ") {
+        let range = if prefix.is_empty() {
+            Self::IPV4_POOL
+        } else if let Some(header) = prefix.strip_prefix("PGFAKE1 ") {
             header
                 .lines()
                 .next()
@@ -288,7 +287,7 @@ impl FakeIp {
                 .parse()
                 .map_err(|_| Error::Config("invalid FakeIP header"))?
         } else {
-            Self::IPV4_POOL
+            return Err(Error::Config("unsupported Fake-IP journal format"));
         };
         let mut map = Self::open_persistent(32768, path, range, false)?;
         let file = map

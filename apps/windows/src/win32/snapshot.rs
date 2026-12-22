@@ -239,6 +239,12 @@ impl App {
                         .snapshot
                         .as_ref()
                         .is_none_or(|old| old.instance != s.instance);
+                    if self.page == Page::Report
+                        && self.report_diagnostics
+                        && s.backpressure.is_some()
+                    {
+                        self.set(REPORT, &diagnostics::describe(&s).replace('\n', "\r\n"));
+                    }
                     self.snapshot = Some(s);
                     if self.page == Page::Connections || (new_instance && self.page == Page::Report)
                     {

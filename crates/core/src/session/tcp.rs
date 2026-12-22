@@ -278,17 +278,18 @@ impl TcpState {
         self.finish_receive(link).await
     }
     async fn send_bytes(&mut self, data: Bytes, link: &Link) -> Result<()> {
-        let offset = self.tx.append(&data)?;
-        if link.n.p == Protocol::Quota {
+        let offset = if link.n.p == Protocol::Quota {
+            // Quota has independent credit and no resume. Do not copy data
+            // into a replay buffer that would be discarded immediately.
             self.credit.spend(data.len())?;
-        }
+            self.tx.append_unretained(data.len())?
+        } else {
+            self.tx.append(&data)?
+        };
         let size = super::native_payload(link.stream.native_limit());
         if !link.n.repair || data.len() <= size && self.pages.is_empty() {
             link.send(&link.bound("BYTES", vec![V::U(offset), V::B(data)]))
                 .await?;
-            if link.n.p == Protocol::Quota {
-                self.tx.acknowledge(self.tx.next, false)?;
-            }
             return Ok(());
         }
         if size == 0 {

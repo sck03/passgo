@@ -11,8 +11,8 @@
           "preflight",
           "logs",
           "gateway",
-          "profile",
-          "diagnostics"
+          "diagnostics",
+          "core_diagnostics"
         ]
       },
       "uci": [

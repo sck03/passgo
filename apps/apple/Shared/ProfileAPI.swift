@@ -32,7 +32,7 @@ enum ProfileAPI {
             guard Date() < deadline else { throw ProfileStore.failure("配置读取超时") }
             return try decode(data(action))
         }
-        if action["type"] as? String == "export" {
+        if action["type"] as? String == "backup" {
             var text = Data(), revision: String?, digest: String?, expected: Int?
             for _ in 0..<256 {
                 var response = try read(["type":"export_chunk", "revision": revision as Any? ?? NSNull(), "offset":text.count])

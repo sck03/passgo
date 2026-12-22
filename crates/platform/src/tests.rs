@@ -1,4 +1,69 @@
 use super::*;
+static LIFECYCLE: Mutex<()> = Mutex::new(());
+
+#[test]
+fn profile_download_succeeds_through_the_bounded_abi_and_tls_verifier() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _serial = LIFECYCLE.lock().expect("lifecycle fixture");
+    let certificate =
+        rcgen::generate_simple_self_signed(vec!["localhost".into()]).expect("certificate");
+    let pem = certificate.cert.pem();
+    let pin = passgo_transport::tls::certificate_pin(pem.as_bytes()).expect("pin");
+    let tls = passgo_transport::tls::server(
+        pem.as_bytes(),
+        certificate.signing_key.serialize_pem().as_bytes(),
+        b"http/1.1",
+    )
+    .expect("TLS");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("listener");
+    let address = listener.local_addr().expect("address");
+    listener.set_nonblocking(true).expect("async listener");
+    let serving = std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+                let (socket, _) = listener.accept().await.expect("accept");
+                let mut socket = tokio_rustls::TlsAcceptor::from(tls).accept(socket).await.expect("TLS handshake");
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(socket.read_u8().await.expect("header"));
+                    assert!(request.len() <= 8192);
+                }
+                assert!(request.starts_with(b"GET /profile HTTP/1.1\r\n"));
+                let body = b"listen: [127.0.0.1:1080]\nproxies:\n- name: fixture\n  host: 127.0.0.1\n  port: 443\n  server-name: localhost\n";
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.expect("headers");
+                socket.write_all(body).await.expect("profile");
+                socket.shutdown().await.expect("finish");
+            }).await.expect("bounded serving");
+        });
+    });
+    let url = format!(
+        "https://localhost:{}/profile#pin-sha256={pin}",
+        address.port()
+    );
+    let mut output = vec![0; 1048576];
+    let size = unsafe {
+        profile::pg_fetch_profile(url.as_ptr(), url.len(), output.as_mut_ptr(), output.len())
+    };
+    serving.join().expect("HTTPS peer");
+    assert!(size > 0, "valid profile download failed: {size}");
+    let downloaded =
+        passgo_core::config::document::decode(&output[..size as usize]).expect("downloaded config");
+    assert_eq!(downloaded.nodes[0].name, "fixture");
+    assert_eq!(
+        downloaded.profile_source.expect("remembered source").url,
+        url
+    );
+    assert_eq!(
+        unsafe { copy(&vec![7; 70000], output.as_mut_ptr(), output.len()) },
+        70000
+    );
+    assert_eq!(unsafe { copy(&[1, 2], output.as_mut_ptr(), 1) }, TOO_SMALL);
+}
 #[test]
 fn stale_memory_pressure_callbacks_cannot_target_a_replacement_engine() {
     assert_eq!(pg_memory_pressure(u64::MAX, 2), ERROR);
@@ -52,6 +117,7 @@ fn profile_qr_bounds_reject_before_reading_oversized_frames() {
 
 #[test]
 fn lifecycle_bounds_credentials_stale_handles_and_cancelled_reads() {
+    let _serial = LIFECYCLE.lock().expect("lifecycle fixture");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests/platform");
     std::fs::create_dir_all(&root).expect("platform test");
     let path = root.join("client.toml");

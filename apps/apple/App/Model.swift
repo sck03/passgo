@@ -84,7 +84,7 @@ import NetworkExtension
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
         let measurement = type == "test_node"
         let submittedLimit = limitDraft
-        let read = ["snapshot", "watch", "health"].contains(type)
+        let read = ["snapshot", "watch", "health", "diagnostics"].contains(type)
         let mutation = !measurement && !read
         let reconcile = type == "snapshot" && !confirmed
         guard !busy || reconcile, !(measurement && measuring), !(read && readingRevision == writeRevision) else { return }
@@ -102,7 +102,7 @@ import NetworkExtension
         let observedSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
         do {
             var command = values; command["type"] = type
-            if !read { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
+            if !read || type == "diagnostics" { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
             let data = try JSONSerialization.data(withJSONObject: ["version": 2, "command": command])
             let response = try await CoreControl.request(session, data: data)
             guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
@@ -119,13 +119,13 @@ import NetworkExtension
                 return
             }
 
-            guard let next = object["snapshot"] as? [String: Any],
+            guard var next = object["snapshot"] as? [String: Any],
                   let instance = next["instance"] as? String, !instance.isEmpty,
                   let generation = next["generation"] as? NSNumber,
                   let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value else {
                 throw ProfileStore.failure("控制回执不完整，请只读核对")
             }
-            if !read {
+            if !read || type == "diagnostics" {
                 guard instance == command["expected_instance"] as? String,
                       let expected = command["expected_generation"] as? NSNumber,
                       generation.uint64Value >= expected.uint64Value else { throw ProfileStore.failure("实例或版本已变化，请只读核对") }
@@ -137,6 +137,8 @@ import NetworkExtension
                 next["generation"] as? NSNumber != snapshot["generation"] as? NSNumber ||
                 next["network_generation"] as? NSNumber != snapshot["network_generation"] as? NSNumber {
                 probe = "未测量（配置或网络已变化）"
+            } else if next["backpressure"] == nil {
+                next["backpressure"] = snapshot["backpressure"]
             }
             snapshot = next
             if type == "upload_limit" && limitDraft == submittedLimit { limitDraft = ""; limitBase = nil }

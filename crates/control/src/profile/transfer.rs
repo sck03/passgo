@@ -8,9 +8,6 @@ pub fn exchange(
     action: Action,
     mut call: impl FnMut(Action) -> Result<Response, String>,
 ) -> Result<Response, String> {
-    if matches!(action, Action::Export {}) {
-        return export(&mut call);
-    }
     let committed = matches!(
         action,
         Action::Save { .. } | Action::ImportCa { .. } | Action::ClearCa { .. }
@@ -62,7 +59,10 @@ pub fn exchange(
     }
     Ok(response)
 }
-fn export(call: &mut impl FnMut(Action) -> Result<Response, String>) -> Result<Response, String> {
+/// Assemble a private backup exclusively through revision-bound chunks.
+pub fn export(
+    call: &mut impl FnMut(Action) -> Result<Response, String>,
+) -> Result<Response, String> {
     let mut revision: Option<String> = None;
     let mut digest = String::new();
     let mut expected = None;
@@ -165,7 +165,7 @@ mod tests {
     }
     #[test]
     fn rejects_backup_content_that_does_not_match_its_digest() {
-        let result = exchange(Action::Export {}, |_| {
+        let result = export(&mut |_| {
             Ok(Response {
                 explanation: Some(
                     serde_json::json!({"revision":"same","sha256":"0".repeat(64),"offset":0,"next":4,"total":4,"text":"test"}),

@@ -87,11 +87,11 @@ return view.extend({
         async function readRaw(){
             if(pending)return;
             if(raw.value && !window.confirm('放弃当前编辑内容，重新加载设备配置？'))return;
-            var version=epoch,p=await pg.profile({type:'export'});if(version!==epoch)return;
+            var version=epoch,p=await pg.profile({type:'backup'});if(version!==epoch)return;
             raw.value=p.explanation.text;base=p.explanation.revision;status.textContent='已重新加载设备配置。';
         }
         async function exportRaw(){
-            var p=(await pg.profile({type:'export'})).explanation;if(!p?.text)throw new Error('配置导出失败。');
+            var p=(await pg.profile({type:'backup'})).explanation;if(!p?.text)throw new Error('配置导出失败。');
             var url=URL.createObjectURL(new Blob([p.text],{type:'application/yaml;charset=utf-8'})),link=E('a',{href:url,download:'passgo-config.yaml'});
             document.body.appendChild(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
         }

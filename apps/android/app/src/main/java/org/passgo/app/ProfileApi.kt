@@ -26,7 +26,7 @@ internal object ProfileApi {
             check(android.os.SystemClock.elapsedRealtime() < deadline) { "配置读取超时" }
             return once(store, a)
         }
-        if (action.getString("type") == "export") {
+        if (action.getString("type") == "backup") {
             val text = StringBuilder(); var size = 0; var revision: String? = null; var digest: String? = null; var total = -1
             var result: JSONObject? = null
             for (i in 0 until 256) {

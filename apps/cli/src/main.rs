@@ -3,6 +3,7 @@ mod daemon;
 mod explain;
 #[cfg(feature = "client")]
 mod health;
+mod offline;
 #[cfg(feature = "client")]
 mod openwrt;
 #[cfg(feature = "client")]
@@ -26,7 +27,7 @@ use std::{path::PathBuf, process::ExitCode};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 #[cfg(feature = "client")]
-const STRATEGY_HELP: &str = "Selector (pin a member, alias: manual), Fallback (configured order), URLTest (lowest latency to [url_test].url), or Auto (observed traffic).";
+const STRATEGY_HELP: &str = "manual (pin a member), fallback (configured order), urltest (response delay to [url_test].url), or auto (observed traffic).";
 const BUILD_LABEL: &str = match option_env!("PASSGO_LABEL") {
     Some(label) => label,
     None => concat!(env!("CARGO_PKG_VERSION"), "-dev"),
@@ -238,6 +239,8 @@ enum Control {
     UpdateSubscription,
     /// Release reconstructible caches without stopping active flows.
     ReleaseMemory,
+    /// Read cumulative local waits without changing configuration or probing the network.
+    Diagnostics,
     Routing {
         profile: String,
     },
@@ -265,7 +268,7 @@ enum Control {
     },
     SelectNode {
         name: String,
-        #[arg(long, default_value = "Selector", help = STRATEGY_HELP)]
+        #[arg(long, default_value = "manual", help = STRATEGY_HELP)]
         strategy: Strategy,
     },
     /// Set the shared upload ceiling in encoded bytes per second.
@@ -274,7 +277,7 @@ enum Control {
     },
     Select {
         protocol: String,
-        #[arg(long, default_value = "Selector", help = STRATEGY_HELP)]
+        #[arg(long, default_value = "manual", help = STRATEGY_HELP)]
         strategy: Strategy,
     },
     Apply {
@@ -287,21 +290,31 @@ enum Control {
 }
 fn main() -> ExitCode {
     let args = Args::parse();
+    let command = match passgo_socket::configure_from_env()
+        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
+        .and_then(|_| offline::run(args.command))
+    {
+        Ok(None) => return ExitCode::SUCCESS,
+        Ok(Some(command)) => command,
+        Err(error) => {
+            eprintln!("passgo: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     #[cfg(feature = "client")]
-    let lightweight = matches!(
-        &args.command,
-        Command::Openwrt { .. }
-            | Command::Control {
-                action: Control::Health | Control::Monitor,
-                ..
-            }
+    let daemon = matches!(
+        &command,
+        Command::Client { .. }
+            | Command::Server { .. }
+            | Command::Bench { .. }
+            | Command::Soak { .. }
     );
     #[cfg(not(feature = "client"))]
-    let lightweight = false;
-    let mut builder = if lightweight {
-        tokio::runtime::Builder::new_current_thread()
-    } else {
+    let daemon = matches!(&command, Command::Server { .. });
+    let mut builder = if daemon {
         tokio::runtime::Builder::new_multi_thread()
+    } else {
+        tokio::runtime::Builder::new_current_thread()
     };
     let runtime = match builder.enable_all().build() {
         Ok(runtime) => runtime,
@@ -310,7 +323,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(args)) {
+    match runtime.block_on(run(command)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("passgo: {e}");
@@ -318,9 +331,8 @@ fn main() -> ExitCode {
         }
     }
 }
-async fn run(args: Args) -> Result<()> {
-    passgo_socket::configure_from_env()?;
-    match args.command {
+async fn run(command: Command) -> Result<()> {
+    match command {
         #[cfg(feature = "client")]
         Command::ProxyRecover => Ok(passgo_system_proxy::run_owner(0)?),
         #[cfg(feature = "client")]
@@ -383,39 +395,6 @@ async fn run(args: Args) -> Result<()> {
         Command::FetchProfile { output } => profile::fetch(&output).await,
         #[cfg(feature = "client")]
         Command::FetchProfileImport { config } => profile::fetch_import(&config).await,
-        #[cfg(feature = "client")]
-        Command::EditProfile { config } => {
-            use std::io::{Read, Write};
-            let mut request = Vec::new();
-            std::io::stdin().take(65537).read_to_end(&mut request)?;
-            let response = passgo_core::config::editor::request(&config, &request);
-            std::io::stdout().write_all(&response)?;
-            Ok(())
-        }
-        #[cfg(feature = "client")]
-        Command::ImportProfile {
-            config,
-            revision,
-            candidate,
-        } => {
-            use std::io::Read;
-            let mut bytes = Vec::new();
-            std::io::stdin().take(1048577).read_to_end(&mut bytes)?;
-            let result = match (revision, candidate) {
-                (Some(revision), Some(candidate)) => {
-                    passgo_core::config::import::commit(&config, &bytes, &revision, &candidate)
-                }
-                _ => passgo_core::config::import::preview(&config, &bytes),
-            };
-            let response = match result {
-                Ok(value) => value,
-                Err(error) => {
-                    serde_json::json!({"error": match error {passgo_core::Error::Config(code)=>code,_=>"PROFILE_IMPORT_FAILED"}})
-                }
-            };
-            println!("{}", serde_json::to_string(&response)?);
-            Ok(())
-        }
         Command::Rules { action } => rules::run(action).await,
         #[cfg(target_os = "linux")]
         Command::ServerAdmin { action } => server_admin::run(action).await,
@@ -426,29 +405,6 @@ async fn run(args: Args) -> Result<()> {
             gateway_dns,
         } => daemon::client(config, reload, gateway_dns).await,
         Command::Server { config, reload } => daemon::server(config, reload).await,
-        Command::Check { role, config } => {
-            match role {
-                #[cfg(feature = "client")]
-                Role::Client => {
-                    passgo_core::client::Client::new(passgo_core::config::ClientConfig::load(
-                        &config,
-                    )?)?;
-                }
-                Role::Server => {
-                    let c = passgo_core::config::ServerConfig::load(&config)?;
-                    passgo_core::policy::Policy::new(c.egress)?;
-                    passgo_transport::tls::server(
-                        &std::fs::read(c.certificate)?,
-                        &std::fs::read(c.private_key)?,
-                        b"h2",
-                    )?;
-                }
-            }
-            println!("configuration validated");
-            Ok(())
-        }
-        Command::Keygen { out_dir } => tools::keygen(&out_dir),
-        Command::DevCert { out_dir, name } => tools::certificate(&out_dir, name),
         #[cfg(feature = "client")]
         Command::Control {
             endpoint,
@@ -479,6 +435,7 @@ async fn run(args: Args) -> Result<()> {
             })
             .await
         }
+        _ => unreachable!("synchronous commands were dispatched before runtime creation"),
     }
 }
 #[cfg(feature = "client")]
@@ -624,6 +581,10 @@ async fn control(
             expected_instance,
             expected_generation,
         },
+        Control::Diagnostics => ControlCommand::Diagnostics {
+            expected_instance,
+            expected_generation,
+        },
         Control::UpdateSubscription => ControlCommand::UpdateSubscription {
             expected_instance,
             expected_generation,
@@ -674,17 +635,15 @@ async fn control(
 mod tests {
     use super::*;
     #[test]
-    fn both_select_commands_accept_group_labels_and_legacy_keys() {
+    fn both_select_commands_accept_only_canonical_keys() {
         for (action, member) in [("select", "anchor"), ("select-node", "Primary")] {
             let base = ["passgo", "control", "--endpoint", "fixture", action, member];
             for (arg, expected) in [
                 (None, Strategy::Manual),
                 (Some("manual"), Strategy::Manual),
-                (Some("Selector"), Strategy::Manual),
-                (Some("Fallback"), Strategy::Fallback),
-                (Some("URLTest"), Strategy::UrlTest),
-                (Some("url-test"), Strategy::UrlTest),
-                (Some("Auto"), Strategy::Auto),
+                (Some("fallback"), Strategy::Fallback),
+                (Some("urltest"), Strategy::UrlTest),
+                (Some("auto"), Strategy::Auto),
             ] {
                 let args = base
                     .into_iter()

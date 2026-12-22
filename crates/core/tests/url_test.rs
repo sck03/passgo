@@ -515,13 +515,13 @@ async fn both_groups_reject_missing_url_atomically() {
             expected_instance: client.snapshot().instance,
             expected_generation: old.generation,
             name: old.nodes[0].clone(),
-            strategy: "URLTest".into(),
+            strategy: "urltest".into(),
         },
         Command::Select {
             expected_instance: client.snapshot().instance,
             expected_generation: old.generation,
             protocol: "quota".into(),
-            strategy: "url-test".into(),
+            strategy: "urltest".into(),
         },
     ] {
         assert_eq!(

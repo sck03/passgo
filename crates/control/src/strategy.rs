@@ -69,19 +69,10 @@ pub fn selection_explanation(reason: &str) -> String {
 #[derive(Clone, Copy, Default, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Strategy {
-    #[serde(
-        alias = "select",
-        alias = "selector",
-        alias = "Selector",
-        alias = "Manual"
-    )]
     Manual,
     #[default]
-    #[serde(alias = "Fallback")]
     Fallback,
-    #[serde(alias = "Auto")]
     Auto,
-    #[serde(alias = "URLTest", alias = "url-test")]
     UrlTest,
 }
 
@@ -104,7 +95,7 @@ impl Strategy {
     }
     pub const ALL: [Self; 4] = [Self::Manual, Self::Fallback, Self::UrlTest, Self::Auto];
 
-    /// Canonical spelling in TOML and v1 commands, including commands to older daemons.
+    /// Canonical spelling in configuration and local control commands.
     pub const fn key(self) -> &'static str {
         match self {
             Self::Manual => "manual",
@@ -128,21 +119,23 @@ impl FromStr for Strategy {
     type Err = &'static str;
 
     fn from_str(input: &str) -> Result<Self, Self::Err> {
-        if input.eq_ignore_ascii_case("url-test") {
-            return Ok(Self::UrlTest);
-        }
         Self::ALL
             .into_iter()
-            .find(|s| input.eq_ignore_ascii_case(s.key()) || input.eq_ignore_ascii_case(s.label()))
-            .ok_or("expected Selector, Fallback, URLTest or Auto")
+            .find(|s| input == s.key())
+            .ok_or("expected manual, fallback, urltest or auto")
     }
 }
 
 pub fn selection_policy(node: Strategy, protocol: Strategy) -> String {
     format!(
-        "节点：{}。协议：{}。排名和策略调整只影响新连接；已有连接保持原路径。能力来自认证握手，5 秒后显示未知；对端未公布的协议不合格，原生 UDP 还需 H3 数据报，补页需 Folio，续接需 Anchor。规则硬要求和业务冷却仍须分别满足。HTTP 延迟不代表 UDP 质量；Auto 只使用业务样本。当前未采集进程身份。",
+        "节点：{}。协议：{}。策略只影响新连接；已有连接保持原路径。仅用认证公布的协议，观测 5 秒有效；原生 UDP/补页须 H3 数据报，续接须 Anchor。规则硬要求和冷却优先。HTTP 延迟不代表 UDP 质量；Auto 只用业务样本。{}",
         node.description(),
-        protocol.description()
+        protocol.description(),
+        if cfg!(windows) {
+            "进程身份仅 Windows TUN TCP 按需采集；其他入口保持未知。"
+        } else {
+            "本平台尚无系统身份采集；未提供的身份保持未知。"
+        }
     )
 }
 
@@ -151,25 +144,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn group_labels_round_trip_through_v1_keys_and_snapshot_spellings() {
-        for (strategy, label, key, snapshot) in [
-            (Strategy::Manual, "Selector", "manual", "Manual"),
-            (Strategy::Fallback, "Fallback", "fallback", "Fallback"),
-            (Strategy::Auto, "Auto", "auto", "Auto"),
-            (Strategy::UrlTest, "URLTest", "urltest", "URLTest"),
-        ] {
-            assert_eq!((strategy.label(), strategy.key()), (label, key));
-            for spelling in [label, key, snapshot, &label.to_ascii_lowercase()] {
-                assert_eq!(spelling.parse(), Ok(strategy));
-                let value = serde_json::Value::from(spelling);
-                assert_eq!(
-                    serde_json::from_value::<Strategy>(value).expect("config spelling"),
-                    strategy
-                );
-            }
+    fn canonical_keys_round_trip_and_obsolete_aliases_are_rejected() {
+        for strategy in Strategy::ALL {
+            let key = strategy.key();
+            assert_eq!(key.parse(), Ok(strategy));
+            assert_eq!(
+                serde_json::from_value::<Strategy>(key.into()).expect("canonical config"),
+                strategy
+            );
             assert_eq!(serde_json::to_value(strategy).expect("canonical key"), key);
         }
-        assert_eq!("url-test".parse(), Ok(Strategy::UrlTest));
-        assert!("unknown".parse::<Strategy>().is_err());
+        for spelling in [
+            "unknown", "Selector", "Manual", "Fallback", "Auto", "URLTest", "selector", "select",
+            "url-test",
+        ] {
+            assert!(spelling.parse::<Strategy>().is_err());
+            assert!(serde_json::from_value::<Strategy>(spelling.into()).is_err());
+        }
     }
 }

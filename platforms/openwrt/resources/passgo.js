@@ -31,7 +31,7 @@ function profileRequest(action, transfer) {
             throw e;
         });
     }
-    if(action.type==='export') {
+    if(action.type==='backup') {
         var text='',size=0,revision=null,digest=null,total=null,pages=0;
         function chunk() {return read({type:'export_chunk',revision:revision,offset:size}).then(function(r){
             checkRead();
@@ -247,8 +247,7 @@ return baseclass.extend({
     },
     select: function(values, current) { return E('select', {'class':'cbi-input-select'}, values.map(function(v) { return E('option', {value:v[0], selected:v[0] === current ? '' : null}, [v[1]]); })); },
     strategyKey: function(value) {
-        value = String(value || '').toLowerCase();
-        return value === 'selector' ? 'manual' : value === 'url-test' ? 'urltest' : value;
+        return ['manual','fallback','urltest','auto'].includes(value)?value:'';
     },
     selection: function(value, labels) {
         var names={DIRECT_RULE:'规则直连',RULE_PIN:'规则指定',PINNED:'手动固定',ELIGIBLE_ORDER:'合格候选顺序',INSUFFICIENT_SAMPLES:'样本不足，保留顺序',STABILITY_HOLD:'容差或保持期内保留',HTTP_DELAY_TOLERANCE:'HTTP 延迟及容差',OPEN_LATENCY:'开流延迟',FIRST_BYTE_P95:'首响应 p95',APPLICATION_GOODPUT:'应用有效速率',UDP_SEQUENCE_COVERAGE:'UDP 序列覆盖率'};

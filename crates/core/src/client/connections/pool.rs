@@ -7,12 +7,9 @@ impl Client {
         node: &Node,
         carrier: Carrier,
     ) -> Result<passgo_transport::ClientTls> {
-        {
-            let mut cache = self.tls_configs.lock().await;
-            cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(5));
-            if let Some((_, tls)) = cache.get(key) {
-                return Ok(tls.clone());
-            }
+        let generation = self.tls_configs.generation();
+        if let Some(tls) = self.tls_configs.get(key) {
+            return Ok(tls);
         }
         // Disk I/O and parsing never hold the cache lock. The key includes
         // configuration/network revisions; old flows retain their own trust.
@@ -22,14 +19,11 @@ impl Client {
             node.ca_pem.as_ref().map(|pem| pem.as_bytes().to_vec())
         };
         let tls = passgo_transport::ClientTls::new(ca.as_deref(), carrier)?;
-        let mut cache = self.tls_configs.lock().await;
         if self.budget.under_memory_pressure() {
             return Ok(tls);
         }
-        if cache.len() >= 32 {
-            cache.clear();
-        }
-        cache.insert(key.into(), (Instant::now(), tls.clone()));
+        self.tls_configs
+            .insert(key.into(), tls.clone(), 1, generation);
         Ok(tls)
     }
     pub(in crate::client) async fn connection(
