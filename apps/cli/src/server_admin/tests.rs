@@ -260,7 +260,7 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         assert!(config.url_test.is_some());
         assert_eq!(
             config.protocol_strategy,
-            passgo_core::selector::Strategy::Auto
+            passgo_core::config::Strategy::Auto
         );
         assert_eq!(config.proxy_groups.len(), 2);
         for (host, action, group) in [
