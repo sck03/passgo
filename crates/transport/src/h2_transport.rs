@@ -202,6 +202,7 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
     })
     .abort_handle();
     Stream {
+        failed: Default::default(),
         carrier: crate::Carrier::H2,
         tx,
         rx,

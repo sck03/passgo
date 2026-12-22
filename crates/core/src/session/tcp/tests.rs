@@ -7,6 +7,88 @@ fn bytes(link: &Link, offset: u64, data: Bytes) -> Input {
         native: false,
     })
 }
+#[tokio::test]
+async fn stalled_peer_feedback_expires_without_pending_socket_writes_and_duplicates_do_not_extend_it()
+ {
+    for protocol in Protocol::ALL {
+        let mut h = harness(protocol, session::Options::tcp()).await;
+        let (_, io) = tokio::io::duplex(16);
+        let mut state = TcpState::new(Box::new(io), &h.link).unwrap();
+        state
+            .process(Input::Data(Bytes::from_static(b"sent")), &h.link)
+            .await
+            .unwrap();
+        assert_eq!(h.remote.recv().await.unwrap().frame.op, "BYTES");
+        assert!(state.pending.is_empty());
+        state.feedback_progress = tokio::time::Instant::now() - Duration::from_secs(31);
+        let duplicate = if protocol == Protocol::Quota {
+            h.link.bound("GRANT", vec![V::U(h.link.n.window as u64)])
+        } else {
+            h.link.bound(
+                "COMMIT",
+                if protocol == Protocol::Anchor {
+                    vec![V::U(0), V::Bool(false)]
+                } else {
+                    vec![V::U(0)]
+                },
+            )
+        };
+        assert!(matches!(
+            state
+                .process(
+                    Input::Wire(Event {
+                        frame: duplicate,
+                        native: false
+                    }),
+                    &h.link
+                )
+                .await,
+            Err(crate::Error::Transport(passgo_transport::Error::Timeout))
+        ));
+        assert!(matches!(
+            state.next(&mut h.link).await,
+            Err(crate::Error::Transport(passgo_transport::Error::Timeout))
+        ));
+    }
+}
+#[tokio::test]
+async fn actual_peer_write_progress_can_refresh_an_expired_feedback_clock() {
+    for protocol in Protocol::ALL {
+        let mut h = harness(protocol, session::Options::tcp()).await;
+        let (_, io) = tokio::io::duplex(16);
+        let mut state = TcpState::new(Box::new(io), &h.link).unwrap();
+        state
+            .process(Input::Data(Bytes::from_static(b"sent")), &h.link)
+            .await
+            .unwrap();
+        h.remote.recv().await.unwrap();
+        state.feedback_progress = tokio::time::Instant::now() - Duration::from_secs(31);
+        let frame = if protocol == Protocol::Quota {
+            h.link
+                .bound("GRANT", vec![V::U(h.link.n.window as u64 + 4)])
+        } else {
+            h.link.bound(
+                "COMMIT",
+                if protocol == Protocol::Anchor {
+                    vec![V::U(4), V::Bool(false)]
+                } else {
+                    vec![V::U(4)]
+                },
+            )
+        };
+        state
+            .process(
+                Input::Wire(Event {
+                    frame,
+                    native: false,
+                }),
+                &h.link,
+            )
+            .await
+            .unwrap();
+        assert!(!state.awaiting_feedback(&h.link));
+    }
+}
 
 #[tokio::test]
 async fn tiny_frames_bound_storage_and_acknowledge_only_short_writes() {

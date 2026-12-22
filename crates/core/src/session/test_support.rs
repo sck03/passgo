@@ -71,6 +71,7 @@ pub(crate) async fn harness(protocol: Protocol, mut options: session::Options) -
             stream,
             n,
             budget: Budget::new(100_000_000),
+            budget_wait_micros: Default::default(),
         },
         remote,
         serving,

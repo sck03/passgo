@@ -51,6 +51,7 @@ pub(crate) struct TcpState {
     accepted: u64,
     write_progress: tokio::time::Instant,
     commit_pending: bool,
+    feedback_progress: tokio::time::Instant,
 }
 impl TcpState {
     pub fn new(io: BoxIo, link: &Link) -> Result<Self> {
@@ -72,6 +73,7 @@ impl TcpState {
             accepted: 0,
             write_progress: tokio::time::Instant::now(),
             commit_pending: false,
+            feedback_progress: tokio::time::Instant::now(),
         })
     }
     pub fn finished(&self) -> bool {
@@ -134,7 +136,7 @@ impl TcpState {
                 return Err(Error::ModeUnavailable.into());
             }
             cap = cap.min(payload * self.adaptive.sources());
-            if self.pages.len() >= 8 {
+            if self.pages.len() >= passgo_protocol::folio::MAX_REPAIR_PAGES {
                 cap = 0
             }
         }
@@ -144,17 +146,39 @@ impl TcpState {
             .budget
             .wait_for_tcp(cap == 0 && self.tx.fin.is_none(), self.pending.len());
         let deadline = self.repairs.deadline().map(tokio::time::Instant::from_std);
+        let awaiting_feedback = self.awaiting_feedback(link);
         tokio::select! {biased;
          _=tokio::time::sleep_until(deadline.unwrap_or(self.write_progress+Duration::from_secs(30))),if link.n.repair&&deadline.is_some()=>Ok(Input::Tick),
          _=tokio::time::sleep_until(self.write_progress+Duration::from_secs(30)),if !pending.is_empty()=>Err(Error::Timeout.into()),
          n=self.writer.write(pending),if !pending.is_empty()=>Ok(Input::Written(n?)),
          frame=link.stream.recv()=>Ok(Input::Wire(frame?)),
+         _=tokio::time::sleep_until(self.feedback_progress+Duration::from_secs(30)),if awaiting_feedback=>Err(passgo_transport::Error::Timeout.into()),
          _=std::future::ready(()),if self.commit_pending=>Ok(Input::Commit),
          _=std::future::ready(()),if has_parity=>Ok(Input::Parity),
          read=self.reader.read(&mut self.buffer[..cap]),if cap>0&&self.tx.fin.is_none()=>{let n=read?;if n==0{Ok(Input::Eof)}else{Ok(Input::Data(Bytes::copy_from_slice(&self.buffer[..n])))}} ,
         }
     }
     pub async fn process(&mut self, input: Input, link: &Link) -> Result<()> {
+        let committed = self.committed_upload(&link.n);
+        let awaiting = self.awaiting_feedback(link);
+        let budget_before = link.local_budget_wait();
+        let result = self.process_inner(input, link).await;
+        let wait = Duration::from_micros(link.local_budget_wait().saturating_sub(budget_before));
+        self.feedback_progress = self
+            .feedback_progress
+            .checked_add(wait)
+            .unwrap_or_else(tokio::time::Instant::now);
+        result?;
+        if self.committed_upload(&link.n) > committed || !awaiting {
+            self.feedback_progress = tokio::time::Instant::now();
+        } else if self.awaiting_feedback(link)
+            && tokio::time::Instant::now() >= self.feedback_progress + Duration::from_secs(30)
+        {
+            return Err(passgo_transport::Error::Timeout.into());
+        }
+        Ok(())
+    }
+    async fn process_inner(&mut self, input: Input, link: &Link) -> Result<()> {
         match input {
             Input::Written(n) => {
                 if n == 0 {
@@ -291,6 +315,9 @@ impl TcpState {
             }
         }
         self.finish_receive(link).await
+    }
+    fn awaiting_feedback(&self, link: &Link) -> bool {
+        self.tx.next > self.committed_upload(&link.n) || self.tx.fin.is_some() && !self.tx.fin_acked
     }
     async fn send_bytes(&mut self, data: Bytes, link: &Link) -> Result<()> {
         let offset = if link.n.p == Protocol::Quota {
@@ -447,6 +474,7 @@ impl TcpState {
         {
             link.send(&link.bound("FIN", vec![V::U(offset)])).await?;
         }
+        self.feedback_progress = tokio::time::Instant::now();
         Ok(())
     }
 }

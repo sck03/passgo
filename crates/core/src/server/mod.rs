@@ -427,6 +427,7 @@ impl Server {
             stream: request.stream,
             n,
             budget: self.budget.clone(),
+            budget_wait_micros: Default::default(),
         };
         // Authorization and target allocation are complete. Arm the inbox
         // before publishing readiness, so an immediate native reply cannot race it.

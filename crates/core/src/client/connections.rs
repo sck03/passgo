@@ -18,6 +18,8 @@ struct Prepared {
     protocol: Protocol,
     token: String,
     stream: passgo_transport::Stream,
+    node_opening: Option<crate::selector::Opening>,
+    path_opening: Option<crate::selector::Opening>,
 }
 fn terminal_identity(e: &Error) -> bool {
     matches!(
@@ -84,6 +86,8 @@ impl Client {
             stream,
             reason,
             scope,
+            node_opening,
+            path_opening,
             ..
         } = self.prepare(state, &options, node, p, true).await?;
         log.protocol = Some(p);
@@ -101,16 +105,19 @@ impl Client {
         let node_key = format!("{scope}/{}", node.name);
         let elapsed = started.elapsed();
         let now = Instant::now();
-        self.selector.lock().await.success_in(
+        let mut selector = self.selector.lock().await;
+        drop(path_opening);
+        selector.success_in(
             &node_key,
             candidate_key(&node_key, p, conn.carrier),
             elapsed,
             now,
         );
-        self.node_selector
-            .lock()
-            .await
-            .success_in(&scope, node_key, elapsed, now);
+        drop(selector);
+        let mut selector = self.node_selector.lock().await;
+        drop(node_opening);
+        selector.success_in(&scope, node_key, elapsed, now);
+        drop(selector);
         let carrier = conn.carrier;
         let node_name = node.name.clone();
         let context = Context {
@@ -157,6 +164,7 @@ impl Client {
             stream,
             n,
             budget: self.budget.clone(),
+            budget_wait_micros: Default::default(),
         })
     }
     async fn prepare(
@@ -191,7 +199,7 @@ impl Client {
             .filter(|n| group.is_some() || node_filter.is_none_or(|name| name == n.name))
             .map(|n| (format!("{scope}/{}", n.name), n))
             .collect();
-        let node_reason = self.node_selector.lock().await.rank(
+        let mut node_reason = self.node_selector.lock().await.rank(
             &scope,
             &mut nodes,
             node_strategy,
@@ -246,6 +254,19 @@ impl Client {
             .map_err(|_| Reject::Timeout)??;
         }
         let mut last = Error::Protocol(Reject::ModeUnavailable);
+        let mut first_node_opening = None;
+        if new_flow && node_strategy == Strategy::Auto {
+            let mut ranked: Vec<_> = plans
+                .into_iter()
+                .map(|plan| (plan.key.clone(), plan))
+                .collect();
+            let mut selector = self.node_selector.lock().await;
+            node_reason = selector.rank(&scope, &mut ranked, node_strategy, goal, Instant::now());
+            first_node_opening = ranked
+                .first()
+                .map(|(key, _)| (key.clone(), selector.opening(key, Instant::now())));
+            plans = ranked.into_iter().map(|(_, plan)| plan).collect();
+        }
         for mut plan in plans {
             if test_paths
                 && !test_nodes
@@ -262,9 +283,29 @@ impl Client {
             let url_test::Plan {
                 node,
                 key: node_key,
-                paths: candidates,
-                reason,
+                paths: mut candidates,
+                mut reason,
             } = plan;
+            let node_opening = if new_flow && node_strategy == Strategy::Auto {
+                Some(match first_node_opening.take() {
+                    Some((key, opening)) if key == node_key => opening,
+                    _ => self
+                        .node_selector
+                        .lock()
+                        .await
+                        .opening(&node_key, Instant::now()),
+                })
+            } else {
+                None
+            };
+            let mut first_path_opening = None;
+            if new_flow && config.protocol_strategy == Strategy::Auto {
+                let mut selector = self.selector.lock().await;
+                reason = selector.rank(&node_key, &mut candidates, strategy, goal, Instant::now());
+                first_path_opening = candidates
+                    .first()
+                    .map(|(key, _)| (key.clone(), selector.opening(key, Instant::now())));
+            }
             let token = token(node, &self.credentials)?;
             let Some(node_probe) = self
                 .node_selector
@@ -277,6 +318,14 @@ impl Client {
             let mut failed_carriers = Vec::new();
             let mut authenticated = false;
             for (health, (p, carrier)) in candidates {
+                let path_opening = if new_flow && config.protocol_strategy == Strategy::Auto {
+                    Some(match first_path_opening.take() {
+                        Some((key, opening)) if key == health => opening,
+                        _ => self.selector.lock().await.opening(&health, Instant::now()),
+                    })
+                } else {
+                    None
+                };
                 if failed_carriers.contains(&carrier) {
                     continue;
                 }
@@ -354,6 +403,8 @@ impl Client {
                             protocol: p,
                             token,
                             stream,
+                            node_opening,
+                            path_opening,
                         });
                     }
                     Ok(_) => continue,

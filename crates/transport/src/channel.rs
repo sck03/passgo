@@ -1,4 +1,7 @@
 use crate::{Error, Result};
+#[cfg(test)]
+#[path = "channel_tests.rs"]
+mod tests;
 use bytes::{Buf, Bytes};
 use passgo_protocol::wire::{Decoder, Frame};
 use std::{
@@ -53,11 +56,16 @@ impl Drop for Route {
     }
 }
 pub(crate) struct Tasks(pub Vec<AbortHandle>);
-impl Drop for Tasks {
-    fn drop(&mut self) {
+impl Tasks {
+    fn abort(&self) {
         for task in &self.0 {
             task.abort();
         }
+    }
+}
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        self.abort();
     }
 }
 /// Cancelling an H3 writer must reset it; dropping Quinn's send half alone can
@@ -98,8 +106,16 @@ pub struct Stream {
     pub(crate) _connection: Option<Arc<crate::ClientConnection>>,
     pub peer: std::net::SocketAddr,
     pub datagram_counters: Arc<crate::DatagramCounters>,
+    pub(crate) failed: AtomicBool,
 }
 impl Stream {
+    fn check_live(&self) -> Result<()> {
+        if self.failed.load(Ordering::Relaxed) {
+            Err(Error::Closed)
+        } else {
+            Ok(())
+        }
+    }
     pub fn path_sample(&self) -> Option<passgo_protocol::folio::PathSample> {
         self.datagram
             .as_ref()
@@ -114,8 +130,10 @@ impl Stream {
     /// Admit bounded native bytes after local authorization. A client waiting
     /// for OPEN/ATTACH must use recv_control until the peer's reply is validated.
     pub fn activate_datagrams(&self) {
-        self.native_active
-            .store(self.datagram.is_some(), Ordering::Release);
+        self.native_active.store(
+            self.datagram.is_some() && !self.failed.load(Ordering::Relaxed),
+            Ordering::Release,
+        );
     }
     pub fn native_limit(&self) -> usize {
         self.datagram
@@ -156,6 +174,23 @@ impl Stream {
         self.send_record(None).await
     }
     async fn send_record(&self, bytes: Option<Bytes>) -> Result<()> {
+        self.check_live()?;
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            self.submit_record(bytes),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                self.failed.store(true, Ordering::Relaxed);
+                self.native_active.store(false, Ordering::Release);
+                self._tasks.abort();
+                Err(Error::Timeout)
+            }
+        }
+    }
+    async fn submit_record(&self, bytes: Option<Bytes>) -> Result<()> {
         let (done, wait) = oneshot::channel();
         self.tx
             .send(Outgoing {
@@ -171,6 +206,7 @@ impl Stream {
         self.send_datagram(frame.encode()?).await
     }
     pub async fn send_datagram(&self, payload: Bytes) -> Result<()> {
+        self.check_live()?;
         let (conn, id) = self.datagram.as_ref().ok_or(Error::Capability)?;
         if payload.len() > self.native_limit() {
             self.datagram_counters
@@ -180,10 +216,20 @@ impl Stream {
         }
         let mut d = h3_datagram::datagram::Datagram::new(*id, payload).encode();
         let started = std::time::Instant::now();
-        let result = conn
-            .send_datagram_wait(d.copy_to_bytes(d.remaining()))
-            .await
-            .map_err(|_| Error::Closed);
+        let result = match tokio::time::timeout(
+            std::time::Duration::from_secs(30),
+            conn.send_datagram_wait(d.copy_to_bytes(d.remaining())),
+        )
+        .await
+        {
+            Ok(result) => result.map_err(|_| Error::Closed),
+            Err(_) => {
+                self.failed.store(true, Ordering::Relaxed);
+                self.native_active.store(false, Ordering::Release);
+                self._tasks.abort();
+                Err(Error::Timeout)
+            }
+        };
         self.datagram_counters.send_wait_micros.fetch_add(
             started.elapsed().as_micros().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
@@ -198,6 +244,7 @@ impl Stream {
         result
     }
     pub async fn recv(&mut self) -> Result<Event> {
+        self.check_live()?;
         if let Some(native) = &mut self.native_rx {
             tokio::select! {
                 biased;
@@ -212,6 +259,7 @@ impl Stream {
     /// early native replies quarantined instead of dropping or interpreting
     /// them as OPEN/ATTACH responses.
     pub async fn recv_control(&mut self) -> Result<Event> {
+        self.check_live()?;
         self.rx.recv().await.ok_or(Error::Closed)?
     }
 }

@@ -74,9 +74,14 @@ struct Health {
     touched: Option<Instant>,
     last_probe: Option<Instant>,
     checking: Weak<()>,
+    opening: Vec<Weak<()>>,
 }
 /// A cancelled request releases its reservation without holding the selector lock across I/O.
 pub(crate) struct Probe(Option<Arc<()>>);
+/// An in-flight OPEN counts toward bootstrap scheduling; cancellation releases it immediately.
+pub(crate) struct Opening {
+    _hold: Arc<()>,
+}
 impl Probe {
     pub(crate) fn fresh(&self) -> bool {
         self.0.is_some()
@@ -176,7 +181,15 @@ impl Selector {
         if candidates.iter().any(|(key, _)| score(key, goal).is_none()) {
             // Bootstrap using new application flows only, before any target OPEN.
             // Stable ordering preserves configured order among equally unknown paths.
-            candidates.sort_by_key(|(key, _)| self.health.get(key).map_or(0, |h| h.open.len(now)));
+            candidates.sort_by_key(|(key, _)| {
+                self.health.get(key).map_or(0, |h| {
+                    h.open.len(now)
+                        + h.opening
+                            .iter()
+                            .filter(|pending| pending.strong_count() != 0)
+                            .count()
+                })
+            });
             return "PASSIVE_BOOTSTRAP";
         }
         let mut costs = HashMap::with_capacity(candidates.len());
@@ -205,6 +218,13 @@ impl Selector {
     }
     pub fn success(&mut self, key: String, elapsed: Duration, now: Instant) {
         self.success_in("", key, elapsed, now);
+    }
+    pub(crate) fn opening(&mut self, key: &str, now: Instant) -> Opening {
+        let health = self.entry(key.into(), now);
+        health.opening.retain(|pending| pending.strong_count() != 0);
+        let hold = Arc::new(());
+        health.opening.push(Arc::downgrade(&hold));
+        Opening { _hold: hold }
     }
     pub(crate) fn success_in(&mut self, scope: &str, key: String, elapsed: Duration, now: Instant) {
         let h = self.entry(key.clone(), now);
@@ -315,6 +335,36 @@ impl Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn concurrent_bootstrap_counts_inflight_opens_and_cancellation_releases_their_place() {
+        let now = Instant::now();
+        let mut selector = Selector::default();
+        let rank = |selector: &Selector| {
+            let mut candidates = vec![("a".into(), ()), ("b".into(), ())];
+            selector.rank(
+                "scope",
+                &mut candidates,
+                Strategy::Auto,
+                Objective::FirstByte,
+                now,
+            );
+            candidates[0].0.clone()
+        };
+        assert_eq!(rank(&selector), "a");
+        let a = selector.opening("a", now);
+        assert_eq!(rank(&selector), "b");
+        let b = selector.opening("b", now);
+        drop(a);
+        assert_eq!(rank(&selector), "a");
+        drop(b);
+        assert_eq!(rank(&selector), "a");
+        assert!(
+            selector
+                .health
+                .values()
+                .all(|health| health.open.len(now) == 0)
+        );
+    }
     #[test]
     fn passive_bootstrap_samples_each_candidate_and_expires_stale_results() {
         let mut selector = Selector::default();

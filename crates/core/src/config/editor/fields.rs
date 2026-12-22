@@ -40,6 +40,16 @@ pub(super) fn edit(
     merged.extend(values);
     let values = merged;
     let mut json = document(config)?;
+    json["default_udp_mode"] = match values["transport.udp_mode"].trim() {
+        "auto" => serde_json::Value::Null,
+        "stream-dgram" | "native-dgram" => serde_json::json!(values["transport.udp_mode"].trim()),
+        _ => {
+            return Err(field_error(
+                "transport.udp_mode",
+                "应为 auto、stream-dgram 或 native-dgram",
+            ));
+        }
+    };
     let mut listeners = Vec::new();
     for line in values["inbound.listen"]
         .lines()

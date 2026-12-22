@@ -2,7 +2,7 @@
 use super::*;
 
 pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -> Result<View> {
-    let json = serde_json::json!({"inbound":{"listen":config.listen},"dns": config.dns, "tun": config.tun, "url_test": config.url_test,
+    let json = serde_json::json!({"transport":{"udp_mode":config.default_udp_mode},"inbound":{"listen":config.listen},"dns": config.dns, "tun": config.tun, "url_test": config.url_test,
             "profile_source":config.profile_source,"subscription":config.subscription,"updates":config.routing.updates});
     let fields: Vec<Field> = FIELDS
         .iter()
@@ -13,6 +13,7 @@ pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -
             } else {
                 match &json[section][name] {
                     serde_json::Value::Null => match key {
+                        "transport.udp_mode" => "auto".into(),
                         "url_test.interval_secs" => "180".into(),
                         "url_test.tolerance_ms" => "50".into(),
                         "tun.mtu" => "1500".into(),
@@ -49,6 +50,8 @@ pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -
                 .into(),
                 hint: if key == "inbound.listen" {
                     "同一 TCP 端口同时接受 SOCKS5、HTTP CONNECT 和 HTTP 转发；仅允许本机回环地址。0 为启动时自动分配；节点订阅须使用固定的首个监听端口。LAN 接管接口、TUN 与远端节点端口在各自分组配置。"
+                } else if section == "transport" {
+                    "推荐 stream-dgram：可靠载包支持后续较大包，最多 16000 B。auto 按首包容量选择；native-dgram 原生载荷当前最多 1000 B。只影响新代理关联；显式规则、native-only 与修复要求保持优先，直连不改变。"
                 } else if section == "profile_source" {
                     "完整配置下载先预览，再确认替换；只保存来源，不自动覆盖运行配置。链接可能含私密查询参数，仅保存在私有配置和显式编辑页中。"
                 } else if section == "subscription" {

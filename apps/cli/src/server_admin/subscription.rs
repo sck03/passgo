@@ -125,15 +125,18 @@ pub(super) fn templates(
             "listen": ["127.0.0.1:1080"], "nodes": [node.clone()], "path": server.path,
             "protocols": server.protocols, "carriers": ["h3", "h2"],
             "node_strategy": "fallback", "protocol_strategy": "auto",
+            "default_udp_mode": "stream-dgram",
             "proxy_groups": [
                 {"name":"自动出口", "type":"auto", "proxies":["my-vps"]},
                 {"name":"固定 VPS", "type":"select", "proxies":["my-vps"], "selected":"my-vps"}
             ],
             "rules": [
                 {"name":"国内网站直连", "action":"direct", "match":{"domain_suffix":["baidu.com"]}},
+                {"name":"视频下载自动选择", "action":"proxy", "node":"自动出口", "match":{"domain_suffix":["youtube.com","googlevideo.com"]}, "requirements":{"class":"bulk","udp_mode":"stream-dgram","udp_min_packet":1200}},
                 {"name":"浏览器 QUIC 可靠载包", "action":"proxy", "node":"自动出口", "match":{"all":[{"network":["udp"],"port":[443]},{"domain_suffix":WEB_DOMAINS}]}, "requirements":{"udp_mode":"stream-dgram","udp_min_packet":1200}},
                 {"name":"网页与视频自动选择", "action":"proxy", "node":"自动出口", "match":{"domain_suffix":WEB_DOMAINS}},
-                {"name":"代码托管固定出口", "action":"proxy", "node":"固定 VPS", "match":{"domain_suffix":["github.com","githubusercontent.com"]}}
+                {"name":"代码接口固定出口", "action":"proxy", "node":"固定 VPS", "match":{"domain_suffix":["api.github.com"]}},
+                {"name":"代码托管固定出口", "action":"proxy", "node":"固定 VPS", "match":{"domain_suffix":["github.com","githubusercontent.com"]}, "requirements":{"class":"bulk"}}
             ],
             "url_test": {"url":"https://www.gstatic.com/generate_204", "interval_secs":180, "tolerance_ms":50},
             "routing": {"profile": "bypass-cn"},

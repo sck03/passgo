@@ -48,6 +48,44 @@ dns_hijack=true
     .unwrap();
     path
 }
+#[test]
+fn shared_udp_default_field_roundtrips_and_rejects_tcp_modes_without_changing_the_file() {
+    let path = fixture();
+    let before = inspect(&path);
+    let field = before
+        .fields
+        .iter()
+        .find(|field| field.key == "transport.udp_mode")
+        .unwrap();
+    assert_eq!(field.value, "auto");
+    let response = call(
+        &path,
+        Action::Save {
+            revision: before.revision,
+            values: BTreeMap::from([("transport.udp_mode".into(), "stream-dgram".into())]),
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert!(response.error.is_none());
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(
+        ClientConfig::load(&path).unwrap().default_udp_mode,
+        Some(passgo_protocol::Mode::StreamDgram)
+    );
+    let current = inspect(&path);
+    let invalid = call(
+        &path,
+        Action::Save {
+            revision: current.revision,
+            values: BTreeMap::from([("transport.udp_mode".into(), "stream".into())]),
+            output: None,
+            confirm_remove: vec![],
+        },
+    );
+    assert_eq!(invalid.error_field.as_deref(), Some("transport.udp_mode"));
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+}
 fn call(path: &Path, action: Action) -> Response {
     serde_json::from_slice(&editor::request(
         path,

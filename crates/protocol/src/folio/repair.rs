@@ -8,10 +8,12 @@ use std::{
     collections::BTreeMap,
     time::{Duration, Instant},
 };
-const MAX_PAGES: usize = 8;
+pub const MAX_PAGES: usize = 32;
+const MAX_CACHE_BYTES: usize = 128 * 1024;
 struct Early {
     symbols: BTreeMap<usize, (u64, Bytes)>,
     parity: Option<Bytes>,
+    at: Instant,
 }
 struct Sealed {
     page: Page,
@@ -29,6 +31,7 @@ pub struct Repairs {
     early: BTreeMap<u64, Early>,
     pages: BTreeMap<u64, Sealed>,
     tcp_wait: Duration,
+    cache_bytes: usize,
 }
 pub struct Effects {
     pub data: Vec<(u64, Bytes)>,
@@ -47,7 +50,8 @@ impl Repairs {
         !self.pages.is_empty()
     }
     pub fn deadline(&self) -> Option<Instant> {
-        self.pages
+        let pages = self
+            .pages
             .values()
             .filter(|page| self.kind == Kind::Udp || !page.requested && page.page.missing() != 0)
             .map(|page| {
@@ -57,7 +61,16 @@ impl Repairs {
                     page.at + Duration::from_millis(100)
                 }
             })
-            .min()
+            .min();
+        let early = (self.kind == Kind::Tcp)
+            .then(|| {
+                self.early
+                    .values()
+                    .map(|page| page.at + Duration::from_secs(30))
+                    .min()
+            })
+            .flatten();
+        pages.into_iter().chain(early).min()
     }
     pub fn expected_end(&self) -> u64 {
         self.next_base
@@ -72,11 +85,40 @@ impl Repairs {
             early: BTreeMap::new(),
             pages: BTreeMap::new(),
             tcp_wait: Duration::from_millis(15),
+            cache_bytes: 0,
         }
     }
     /// Only newly sealed TCP pages take this wait; existing absolute deadlines stay fixed.
     pub fn set_tcp_wait(&mut self, wait: Duration) {
         self.tcp_wait = wait.clamp(Duration::from_millis(15), Duration::from_millis(100));
+    }
+    fn charge(&mut self, old: usize, new: usize) -> Result<()> {
+        let next = self
+            .cache_bytes
+            .checked_sub(old)
+            .and_then(|value| value.checked_add(new))
+            .ok_or(Error::Limit)?;
+        if next > MAX_CACHE_BYTES {
+            return Err(Error::Limit);
+        }
+        self.cache_bytes = next;
+        Ok(())
+    }
+    fn sealed_bytes(page: &Sealed) -> usize {
+        page.page
+            .symbols
+            .iter()
+            .flatten()
+            .map(Bytes::len)
+            .sum::<usize>()
+            + page.parity.as_ref().map_or(0, Bytes::len)
+    }
+    fn early_bytes(page: &Early) -> usize {
+        page.symbols
+            .values()
+            .map(|(_, bytes)| bytes.len())
+            .sum::<usize>()
+            + page.parity.as_ref().map_or(0, Bytes::len)
     }
     pub fn plain(&mut self, end: u64) -> Result<()> {
         if !self.pages.is_empty() || end < self.next_base {
@@ -107,8 +149,24 @@ impl Repairs {
                 return Err(Error::Protocol);
             }
             self.floor = id - MAX_PAGES as u64 + 1;
-            self.pages.retain(|id, _| *id >= self.floor);
-            self.early.retain(|id, _| *id >= self.floor);
+            let mut removed = 0;
+            self.pages.retain(|id, page| {
+                if *id < self.floor {
+                    removed += Self::sealed_bytes(page);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.early.retain(|id, page| {
+                if *id < self.floor {
+                    removed += Self::early_bytes(page);
+                    false
+                } else {
+                    true
+                }
+            });
+            self.cache_bytes -= removed;
         }
         match f.op.as_str() {
             "SYMBOL" => {
@@ -120,6 +178,17 @@ impl Repairs {
                 let b = f.data(4)?;
                 if i >= 8 || b.len() > self.max || f.uint(3)? != b.len() as u64 {
                     return Err(Error::TooLarge);
+                }
+                let exists = self
+                    .pages
+                    .get(&id)
+                    .is_some_and(|page| page.page.symbols.get(i).is_some_and(Option::is_some))
+                    || self
+                        .early
+                        .get(&id)
+                        .is_some_and(|page| page.symbols.contains_key(&i));
+                if !exists {
+                    self.charge(0, b.len())?;
                 }
                 if let Some(sealed) = self.pages.get_mut(&id) {
                     let expected = if self.kind == Kind::Tcp {
@@ -140,6 +209,7 @@ impl Repairs {
                     let e = self.early.entry(id).or_insert_with(|| Early {
                         symbols: BTreeMap::new(),
                         parity: None,
+                        at: now,
                     });
                     if let Some((old_offset, old)) = e.symbols.get(&i) {
                         if *old_offset != offset || old != &b {
@@ -161,6 +231,13 @@ impl Repairs {
                 if b.len() > self.max {
                     return Err(Error::TooLarge);
                 }
+                let previous = self
+                    .pages
+                    .get(&id)
+                    .and_then(|page| page.parity.as_ref())
+                    .or_else(|| self.early.get(&id).and_then(|page| page.parity.as_ref()))
+                    .map_or(0, Bytes::len);
+                self.charge(previous, b.len())?;
                 if let Some(sealed) = self.pages.get_mut(&id) {
                     sealed.parity = Some(b);
                 } else {
@@ -169,6 +246,7 @@ impl Repairs {
                         .or_insert_with(|| Early {
                             symbols: BTreeMap::new(),
                             parity: None,
+                            at: now,
                         })
                         .parity = Some(b);
                 }
@@ -235,6 +313,10 @@ impl Repairs {
                 }
                 let i = usize::try_from(f.uint(1)?).map_err(|_| Error::TooLarge)?;
                 let b = f.data(2)?;
+                let page = self.pages.get(&id).ok_or(Error::Protocol)?;
+                if page.page.symbols.get(i).is_some_and(Option::is_none) {
+                    self.charge(0, b.len())?;
+                }
                 self.pages
                     .get_mut(&id)
                     .ok_or(Error::Protocol)?
@@ -247,6 +329,9 @@ impl Repairs {
             && let Some(parity) = &sealed.parity
             && let Some(i) = sealed.page.repair(parity.clone())?
         {
+            let old = sealed.parity.as_ref().map_or(0, Bytes::len);
+            let new = sealed.page.symbols[i].as_ref().map_or(0, Bytes::len);
+            self.cache_bytes = self.cache_bytes - old + new;
             sealed.parity = None;
             if self.kind == Kind::Udp
                 && let Some(b) = sealed.page.take_new(i)
@@ -264,6 +349,7 @@ impl Repairs {
             }
             let id = self.floor;
             let sealed = self.pages.remove(&id).ok_or(Error::Protocol)?;
+            self.cache_bytes -= Self::sealed_bytes(&sealed);
             if self.kind == Kind::Tcp {
                 effects.data.push((sealed.page.base, sealed.page.joined()?))
             }
@@ -277,6 +363,13 @@ impl Repairs {
     pub fn tick(&mut self, now: Instant) -> Result<Effects> {
         let mut effects = Effects::new();
         if self.kind == Kind::Tcp {
+            if self
+                .early
+                .values()
+                .any(|page| now.saturating_duration_since(page.at) >= Duration::from_secs(30))
+            {
+                return Err(Error::Timeout);
+            }
             for (id, sealed) in &mut self.pages {
                 if !sealed.requested && sealed.page.missing() != 0 && now >= sealed.request_at {
                     sealed.requested = true;
@@ -293,8 +386,12 @@ impl Repairs {
                 .get(&self.floor)
                 .is_some_and(|p| now.duration_since(p.at) >= Duration::from_millis(100))
             {
-                self.pages.remove(&self.floor);
-                self.early.remove(&self.floor);
+                if let Some(page) = self.pages.remove(&self.floor) {
+                    self.cache_bytes -= Self::sealed_bytes(&page);
+                }
+                if let Some(page) = self.early.remove(&self.floor) {
+                    self.cache_bytes -= Self::early_bytes(&page);
+                }
                 self.floor += 1;
             }
             self.drain(&mut effects)?;
@@ -310,6 +407,98 @@ mod tests {
     use crate::{Protocol, folio::parity};
     fn frame(op: &str, fields: Vec<V>) -> Frame {
         Frame::new(Protocol::Folio, op, fields)
+    }
+    #[test]
+    fn unsealed_tcp_data_has_a_fixed_deadline_and_duplicate_symbols_cannot_extend_it() {
+        let now = Instant::now();
+        let mut r = Repairs::new(Kind::Tcp, 1000);
+        let symbol = frame(
+            "SYMBOL",
+            vec![
+                V::U(0),
+                V::U(0),
+                V::U(0),
+                V::U(1),
+                V::B(Bytes::from_static(b"x")),
+            ],
+        );
+        r.input(&symbol, true, now).unwrap();
+        r.input(&symbol, true, now + Duration::from_secs(29))
+            .unwrap();
+        assert_eq!(r.deadline(), Some(now + Duration::from_secs(30)));
+        assert!(matches!(
+            r.tick(now + Duration::from_secs(30)),
+            Err(Error::Timeout)
+        ));
+    }
+    #[test]
+    fn repair_cache_has_a_byte_budget_even_with_many_small_pages_and_frees_retired_data() {
+        let now = Instant::now();
+        let mut r = Repairs::new(Kind::Tcp, 1000);
+        for page in 0..32u64 {
+            for index in 0..4u64 {
+                r.input(
+                    &frame(
+                        "SYMBOL",
+                        vec![
+                            V::U(page),
+                            V::U(index),
+                            V::U(page * 4000 + index * 1000),
+                            V::U(1000),
+                            V::B(vec![7; 1000].into()),
+                        ],
+                    ),
+                    true,
+                    now,
+                )
+                .unwrap();
+            }
+        }
+        assert_eq!(r.cache_bytes, 128000);
+        for page in 0..3 {
+            r.input(
+                &frame("PARITY", vec![V::U(page), V::B(vec![0; 1000].into())]),
+                true,
+                now,
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            r.input(
+                &frame("PARITY", vec![V::U(3), V::B(vec![0; 1000].into())]),
+                true,
+                now
+            ),
+            Err(Error::Limit)
+        ));
+        let effects = r
+            .input(
+                &frame(
+                    "SEAL",
+                    vec![V::U(0), V::U(0), V::A(vec![V::U(1000); 4]), V::from("tcp")],
+                ),
+                false,
+                now,
+            )
+            .unwrap();
+        assert_eq!(effects.data[0].1.len(), 4000);
+        assert_eq!(r.cache_bytes, 126000);
+        r.input(
+            &frame(
+                "SYMBOL",
+                vec![
+                    V::U(32),
+                    V::U(0),
+                    V::U(128000),
+                    V::U(1000),
+                    V::B(vec![1; 1000].into()),
+                ],
+            ),
+            true,
+            now,
+        )
+        .unwrap();
+        assert!(r.cache_bytes <= MAX_CACHE_BYTES);
     }
     fn seal(kind: Kind) -> Frame {
         frame(

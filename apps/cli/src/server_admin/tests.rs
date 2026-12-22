@@ -263,6 +263,27 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
             passgo_core::config::Strategy::Auto
         );
         assert_eq!(config.proxy_groups.len(), 2);
+        assert_eq!(
+            config.default_udp_mode,
+            Some(passgo_protocol::Mode::StreamDgram)
+        );
+        for (host, class) in [
+            ("www.youtube.com", passgo_protocol::quota::Class::Bulk),
+            ("r1.googlevideo.com", passgo_protocol::quota::Class::Bulk),
+            ("github.com", passgo_protocol::quota::Class::Bulk),
+            ("api.github.com", passgo_protocol::quota::Class::Normal),
+        ] {
+            let decision = config
+                .routing
+                .decide_flow(
+                    &config.rules,
+                    &passgo_protocol::Target::new(host, 443).unwrap(),
+                    passgo_protocol::Kind::Tcp,
+                )
+                .unwrap();
+            assert_eq!(decision.action, passgo_core::route::Action::Proxy);
+            assert_eq!(decision.requirements.class.unwrap_or_default(), class);
+        }
         for (host, action, group) in [
             ("www.baidu.com", passgo_core::route::Action::Direct, None),
             (

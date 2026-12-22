@@ -104,6 +104,9 @@ pub struct ClientConfig {
     pub node_strategy: Strategy,
     #[serde(default)]
     pub protocol_strategy: Strategy,
+    /// Default for flexible proxy UDP offers; explicit rules/native-only/repair keep their requirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_udp_mode: Option<passgo_protocol::Mode>,
     pub url_test: Option<UrlTestConfig>,
     pub subscription: Option<crate::subscription::Settings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +279,11 @@ impl ClientConfig {
     }
     pub fn validate(&self) -> Result<()> {
         check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
+        if self.default_udp_mode == Some(passgo_protocol::Mode::Stream) {
+            return Err(Error::Config(
+                "default UDP mode must be native-dgram or stream-dgram",
+            ));
+        }
         if let Some(source) = &self.profile_source {
             crate::subscription::source(&source.url)?;
         }

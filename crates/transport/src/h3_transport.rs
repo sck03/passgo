@@ -181,6 +181,7 @@ macro_rules! bridge {
         })
         .abort_handle();
         Stream {
+            failed: Default::default(),
             carrier: crate::Carrier::H3,
             tx,
             rx,

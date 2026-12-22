@@ -176,6 +176,7 @@ pub(crate) struct Link {
     pub stream: Stream,
     pub n: Negotiated,
     pub budget: Arc<Budget>,
+    pub budget_wait_micros: std::sync::atomic::AtomicU64,
 }
 /// Opening and lease-control records use the same exit budget as live streams.
 pub(crate) async fn send_control(
@@ -192,6 +193,16 @@ pub(crate) async fn send_control(
     Ok(stream.send_encoded(record).await?)
 }
 impl Link {
+    pub fn local_budget_wait(&self) -> u64 {
+        self.budget_wait_micros
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+    fn waited(&self, at: tokio::time::Instant) {
+        self.budget_wait_micros.fetch_add(
+            at.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
     fn traffic(&self, f: &Frame) -> Traffic {
         if !["BYTES", "PACKET", "SYMBOL", "PARITY", "FILL"].contains(&f.op.as_str()) {
             return Traffic::Control;
@@ -207,9 +218,11 @@ impl Link {
         if record.len() > self.n.max_record {
             return Err(passgo_protocol::Error::TooLarge.into());
         }
+        let budget_started = tokio::time::Instant::now();
         self.budget
             .acquire_for(record.len(), self.n.budget_owner.clone(), self.traffic(f))
             .await;
+        self.waited(budget_started);
         let started = std::time::Instant::now();
         self.budget.submitted(&f.op, record.len());
         let result = {
@@ -223,6 +236,7 @@ impl Link {
     }
     pub async fn native(&self, f: &Frame) -> Result<()> {
         let bytes = f.encode()?;
+        let budget_started = tokio::time::Instant::now();
         self.budget
             .acquire_for(
                 bytes.len() + 8,
@@ -230,6 +244,7 @@ impl Link {
                 self.traffic(f),
             )
             .await;
+        self.waited(budget_started);
         self.budget.submitted(&f.op, bytes.len() + 8);
         Ok(self.stream.send_datagram(bytes).await?)
     }
@@ -593,6 +608,7 @@ pub(crate) fn read_ok(f: &Frame, p: Protocol, options: &Options) -> Result<Negot
 }
 pub(crate) fn reason(error: &Error) -> passgo_protocol::Error {
     match error {
+        Error::Transport(passgo_transport::Error::Timeout) => passgo_protocol::Error::Timeout,
         Error::Protocol(e) => *e,
         Error::Transport(passgo_transport::Error::Wire(e)) => *e,
         Error::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {

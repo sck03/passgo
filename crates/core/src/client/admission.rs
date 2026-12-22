@@ -74,10 +74,21 @@ impl Client {
                 return Err(Reject::ModeUnavailable.into());
             }
             Action::Direct => Path::Direct,
-            Action::Proxy => Path::Proxy(
-                rule.and_then(|r| r.node.as_deref()),
-                rule.and_then(|r| r.protocol),
-            ),
+            Action::Proxy => {
+                if kind == Kind::Udp
+                    && options.modes.len() == 2
+                    && !options.repair
+                    && !options.require_repair
+                    && rule.is_none_or(|r| r.requirements.udp_mode.is_none())
+                    && let Some(mode) = config.default_udp_mode
+                {
+                    options.modes.retain(|candidate| *candidate == mode);
+                }
+                Path::Proxy(
+                    rule.and_then(|r| r.node.as_deref()),
+                    rule.and_then(|r| r.protocol),
+                )
+            }
         };
         log.stage = "capacity";
         let permit = self

@@ -149,6 +149,7 @@ async fn attach(
         stream,
         n: n.clone(),
         budget,
+        budget_wait_micros: Default::default(),
     };
     link.stream.activate_datagrams();
     tokio::time::timeout(

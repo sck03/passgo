@@ -1,6 +1,12 @@
 //! Shared field definitions; frontends consume emitted metadata.
 pub(super) const FIELDS: &[(&str, &str, &str, bool)] = &[
     (
+        "transport.udp_mode",
+        "默认 UDP 传递（auto / stream-dgram / native-dgram）",
+        "UDP 传递",
+        false,
+    ),
+    (
         "inbound.listen",
         "SOCKS5 / HTTP 混合监听（每行 IP:端口，最多 4 个）",
         "入站监听",
