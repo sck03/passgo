@@ -2,15 +2,19 @@
 use passgo_control::EventView;
 #[cfg(feature = "client")]
 use passgo_core::client::Client;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+#[cfg(any(feature = "client", test))]
+use std::collections::BTreeMap;
+use std::{sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
 #[derive(Default)]
+#[cfg(any(feature = "client", test))]
 struct Batch {
     entries: BTreeMap<String, (EventView, u64)>,
     dropped: u64,
 }
+#[cfg(any(feature = "client", test))]
 impl Batch {
     fn push(&mut self, event: EventView) {
         if event.reason.len() > 256 {
