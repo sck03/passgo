@@ -116,6 +116,37 @@ pub struct Frame {
     pub op: String,
     pub fields: Vec<Value>,
 }
+/// A validated, immutable frame. Admission can use its exact size without
+/// allocating a body or trusting a length supplied by the caller.
+pub struct PreparedFrame<'a> {
+    frame: &'a Frame,
+    body_len: usize,
+}
+impl PreparedFrame<'_> {
+    pub fn body_len(&self) -> usize {
+        self.body_len
+    }
+    pub fn record_len(&self) -> Result<usize> {
+        Ok(self.body_len + varint(self.body_len as u64)?.1)
+    }
+    pub fn record(self) -> Result<Bytes> {
+        let (prefix, width) = varint(self.body_len as u64)?;
+        self.encode_after(&prefix.to_be_bytes()[8 - width..])
+    }
+    /// Copy the body once, directly behind a bounded caller-owned prefix.
+    /// Neither the prefix nor its width changes the body limit.
+    pub fn encode_after(self, prefix: &[u8]) -> Result<Bytes> {
+        if prefix.len() > 8 {
+            return Err(Error::TooLarge);
+        }
+        let len = prefix.len() + self.body_len;
+        let mut out = Vec::with_capacity(len);
+        out.extend_from_slice(prefix);
+        self.frame.write_body(&mut out)?;
+        debug_assert_eq!(out.len(), len);
+        Ok(out.into())
+    }
+}
 // Syntax belongs to the wire layer; negotiated limits and state transitions do not.
 enum Field {
     Uint,
@@ -204,27 +235,19 @@ impl Frame {
         Ok(())
     }
     pub fn encode(&self) -> Result<Bytes> {
-        self.encode_frame(false)
+        self.prepare()?.encode_after(&[])
     }
     pub fn record(&self) -> Result<Bytes> {
-        self.encode_frame(true)
+        self.prepare()?.record()
     }
-    fn encode_frame(&self, reliable: bool) -> Result<Bytes> {
+    pub fn prepare(&self) -> Result<PreparedFrame<'_>> {
         self.validate()?;
-        // Size and validate the entire body before allocating. Only the second
-        // pass copies payload bytes, directly after the optional record prefix.
         let mut len = BodySize(0);
         self.write_body(&mut len)?;
-        let (prefix, width) = if reliable {
-            varint(len.0 as u64)?
-        } else {
-            (0, 0)
-        };
-        let mut out = Vec::with_capacity(len.0 + width);
-        out.extend_from_slice(&prefix.to_be_bytes()[8 - width..]);
-        self.write_body(&mut out)?;
-        debug_assert_eq!(out.len(), len.0 + width);
-        Ok(out.into())
+        Ok(PreparedFrame {
+            frame: self,
+            body_len: len.0,
+        })
     }
     fn write_body(&self, out: &mut impl CborSink) -> Result<()> {
         head(4, (self.fields.len() + 1) as u64, out)?;

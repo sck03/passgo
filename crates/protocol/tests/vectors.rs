@@ -97,6 +97,16 @@ fn record_widths_exclude_the_prefix_from_the_body_limit() -> passgo_protocol::Re
     ] {
         let frame = packet(payload);
         let record = frame.record()?;
+        let prepared = frame.prepare()?;
+        assert_eq!(prepared.body_len(), body);
+        assert_eq!(prepared.record_len()?, record.len());
+        let wrapped = prepared.encode_after(&[0xa5; 8])?;
+        assert_eq!(&wrapped[..8], &[0xa5; 8]);
+        assert_eq!(&wrapped[8..], &record[width..]);
+        assert!(matches!(
+            frame.prepare()?.encode_after(&[0; 9]),
+            Err(Error::TooLarge)
+        ));
         assert_eq!(get_varint(&record)?, Some((body as u64, width)));
         assert_eq!(record.len(), body + width);
         assert_eq!(&record[width..], frame.encode()?);
@@ -108,6 +118,7 @@ fn record_widths_exclude_the_prefix_from_the_body_limit() -> passgo_protocol::Re
         decoder.finish()?;
     }
     let too_big = packet(MAX_RECORD - 13);
+    assert!(matches!(too_big.prepare(), Err(Error::TooLarge)));
     assert!(matches!(too_big.encode(), Err(Error::TooLarge)));
     assert!(matches!(too_big.record(), Err(Error::TooLarge)));
     Ok(())

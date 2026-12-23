@@ -42,6 +42,22 @@ async fn authenticated_native_window_survives_delayed_consumer() {
         .expect("authenticated request");
     let mut receiver = requests.recv().await.expect("incoming request").stream;
     receiver.activate_datagrams();
+    let oversized = Frame::new(
+        Protocol::Folio,
+        "PACKET",
+        vec![V::U(0), V::B(vec![0; 16_000].into())],
+    );
+    assert!(matches!(
+        sender.send_native(&oversized).await,
+        Err(Error::Wire(passgo_protocol::Error::TooLarge))
+    ));
+    assert_eq!(
+        sender
+            .datagram_counters
+            .too_large
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     // Eight pages of four originals and one parity fit the sender's bounded
     // window. Pause the application consumer, as during a paced socket write.
     for sequence in 0..40 {

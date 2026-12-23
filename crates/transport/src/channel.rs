@@ -3,7 +3,7 @@ use crate::{Error, Result};
 #[path = "channel_tests.rs"]
 mod tests;
 use bytes::{Buf, Bytes};
-use passgo_protocol::wire::{Decoder, Frame};
+use passgo_protocol::wire::{Decoder, Frame, PreparedFrame};
 use std::{
     collections::HashMap,
     sync::{
@@ -217,22 +217,22 @@ impl Stream {
         wait.await.map_err(|_| Error::Closed)?
     }
     pub async fn send_native(&self, frame: &Frame) -> Result<()> {
-        self.send_datagram(frame.encode()?).await
+        self.send_datagram(frame.prepare()?).await
     }
-    pub async fn send_datagram(&self, payload: Bytes) -> Result<()> {
+    pub async fn send_datagram(&self, payload: PreparedFrame<'_>) -> Result<()> {
         self.check_live()?;
         let (conn, id) = self.datagram.as_ref().ok_or(Error::Capability)?;
-        if payload.len() > self.native_limit() {
+        if payload.body_len() > self.native_limit() {
             self.datagram_counters
                 .too_large
                 .fetch_add(1, Ordering::Relaxed);
             return Err(Error::Wire(passgo_protocol::Error::TooLarge));
         }
-        let mut d = h3_datagram::datagram::Datagram::new(*id, payload).encode();
+        let bytes = encode_datagram(*id, payload)?;
         let started = std::time::Instant::now();
         let result = match tokio::time::timeout(
             std::time::Duration::from_secs(30),
-            conn.send_datagram_wait(d.copy_to_bytes(d.remaining())),
+            conn.send_datagram_wait(bytes),
         )
         .await
         {
@@ -277,6 +277,15 @@ impl Stream {
         self.rx.recv().await.ok_or(Error::Closed)?
     }
 }
+fn encode_datagram(id: h3::quic::StreamId, payload: PreparedFrame<'_>) -> Result<Bytes> {
+    // Ask the HTTP/3 codec for just the quarter-stream ID. Keep the header
+    // on the stack and serialize the body into Quinn's final buffer.
+    let mut header = h3_datagram::datagram::Datagram::new(id, Bytes::new()).encode();
+    let n = header.remaining();
+    let mut prefix = [0; 8];
+    header.copy_to_slice(prefix.get_mut(..n).ok_or(Error::Capability)?);
+    Ok(payload.encode_after(&prefix[..n])?)
+}
 pub(crate) fn native_limit(conn: &quinn::Connection) -> usize {
     conn.max_datagram_size().unwrap_or(0).saturating_sub(8)
 }
@@ -306,7 +315,7 @@ pub(crate) fn datagram_router(conn: quinn::Connection, routes: Routes) -> AbortH
             let id = d.stream_id().into_inner();
             let route = routes.lock().ok().and_then(|m| m.get(&id).cloned());
             if let Some(route) = route {
-                route.deliver(d.payload().clone());
+                route.deliver(d.into_payload());
             }
         }
     })

@@ -10,7 +10,7 @@ use crate::{
 };
 use passgo_protocol::{
     quota::{Class, Contract},
-    wire::{self, Frame, Value as V},
+    wire::{self, Frame, PreparedFrame, Value as V},
     *,
 };
 use passgo_transport::Stream;
@@ -235,25 +235,25 @@ impl Link {
         Ok(result?)
     }
     pub async fn native(&self, f: &Frame) -> Result<()> {
-        let bytes = self.charge_native(f).await?;
-        self.submit_native(f, bytes).await
+        let body = self.charge_native(f).await?;
+        self.submit_native(f, body).await
     }
-    async fn charge_native(&self, f: &Frame) -> Result<bytes::Bytes> {
-        let bytes = f.encode()?;
+    async fn charge_native<'a>(&self, f: &'a Frame) -> Result<PreparedFrame<'a>> {
+        let body = f.prepare()?;
         let budget_started = tokio::time::Instant::now();
         self.budget
             .acquire_for(
-                bytes.len() + 8,
+                body.body_len() + 8,
                 self.n.budget_owner.clone(),
                 self.traffic(f),
             )
             .await;
         self.waited(budget_started);
-        Ok(bytes)
+        Ok(body)
     }
-    async fn submit_native(&self, f: &Frame, bytes: bytes::Bytes) -> Result<()> {
-        self.budget.submitted(&f.op, bytes.len() + 8);
-        Ok(self.stream.send_datagram(bytes).await?)
+    async fn submit_native(&self, f: &Frame, body: PreparedFrame<'_>) -> Result<()> {
+        self.budget.submitted(&f.op, body.body_len() + 8);
+        Ok(self.stream.send_datagram(body).await?)
     }
     pub async fn parity(&self, f: &Frame) {
         // Redundancy is optional. Under contention, keep budget and transport
@@ -273,15 +273,18 @@ impl Link {
                 .map(tokio::time::Instant::from_std)
         };
         let native = self.n.mode == Mode::NativeDgram;
-        let bytes = if native { f.encode()? } else { f.record()? };
-        if !native && bytes.len() > self.n.max_record {
+        let body = f.prepare()?;
+        let size = if native {
+            body.body_len() + 8
+        } else {
+            body.record_len()?
+        };
+        if !native && size > self.n.max_record {
             return Err(passgo_protocol::Error::TooLarge.into());
         }
-        let charge = self.budget.acquire_for(
-            bytes.len() + if native { 8 } else { 0 },
-            self.n.budget_owner.clone(),
-            self.traffic(f),
-        );
+        let charge = self
+            .budget
+            .acquire_for(size, self.n.budget_owner.clone(), self.traffic(f));
         if let Some(deadline) = deadline {
             if tokio::time::Instant::now() >= deadline
                 || tokio::time::timeout_at(deadline, charge).await.is_err()
@@ -291,27 +294,25 @@ impl Link {
                 self.budget.expired_udp();
                 return Ok(());
             }
-            if native {
-                self.budget.submitted(&f.op, bytes.len() + 8);
-                return match tokio::time::timeout_at(deadline, self.stream.send_datagram(bytes))
-                    .await
-                {
-                    Ok(result) => Ok(result?),
-                    Err(_) => {
-                        self.budget.optional_unconfirmed();
-                        Ok(())
-                    }
-                };
-            }
         } else {
             charge.await;
         }
-        if native {
-            self.budget.submitted(&f.op, bytes.len() + 8);
-            Ok(self.stream.send_datagram(bytes).await?)
+        if !native {
+            let record = body.record()?;
+            self.budget.submitted(&f.op, size);
+            return Ok(self.stream.send_expiring(record, deadline).await?);
+        }
+        let send = self.submit_native(f, body);
+        if let Some(deadline) = deadline {
+            match tokio::time::timeout_at(deadline, send).await {
+                Ok(result) => result,
+                Err(_) => {
+                    self.budget.optional_unconfirmed();
+                    Ok(())
+                }
+            }
         } else {
-            self.budget.submitted(&f.op, bytes.len());
-            Ok(self.stream.send_expiring(bytes, deadline).await?)
+            send.await
         }
     }
     pub fn frame(&self, op: &str, fields: Vec<V>) -> Frame {

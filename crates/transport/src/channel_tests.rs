@@ -3,6 +3,37 @@ use super::*;
 use passgo_protocol::wire::Value as V;
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn prepared_native_bytes_match_http_datagrams_at_every_id_width() {
+    use passgo_protocol::Protocol;
+    for quarter in [
+        0,
+        63,
+        64,
+        16_383,
+        16_384,
+        (1 << 30) - 1,
+        1 << 30,
+        (1u64 << 60) - 1,
+    ] {
+        let id = h3::quic::StreamId::try_from(quarter * 4).unwrap();
+        for protocol in Protocol::ALL {
+            let mut fields = vec![V::U(42), V::B(vec![0xab; 1000].into())];
+            if protocol == Protocol::Anchor {
+                fields.insert(0, V::U(1));
+            }
+            let frame = Frame::new(protocol, "PACKET", fields);
+            let mut standard =
+                h3_datagram::datagram::Datagram::new(id, frame.encode().unwrap()).encode();
+            let bytes = encode_datagram(id, frame.prepare().unwrap()).unwrap();
+            assert_eq!(bytes, standard.copy_to_bytes(standard.remaining()));
+            let decoded = h3_datagram::datagram::Datagram::decode(bytes).unwrap();
+            assert_eq!(decoded.stream_id(), id);
+            assert!(Frame::decode(&decoded.into_payload()).unwrap().fields == frame.fields);
+        }
+    }
+}
+
 async fn expiring_packet_stall(
     carrier: crate::Carrier,
     protocol: passgo_protocol::Protocol,

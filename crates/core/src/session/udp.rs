@@ -42,10 +42,10 @@ impl Pending {
         // Bound budget and transport together. A ready budget can win a poll
         // at its timeout; recheck before counting any transport submission.
         tokio::time::timeout_at(until.into(), async {
-            let Ok(bytes) = link.charge_native(&frame).await else {
+            let Ok(body) = link.charge_native(&frame).await else {
                 return false;
             };
-            eligible() && link.submit_native(&frame, bytes).await.is_ok()
+            eligible() && link.submit_native(&frame, body).await.is_ok()
         })
         .await
         .unwrap_or(false)

@@ -23,8 +23,8 @@ struct Sealed {
     requested: bool,
     request_at: Instant,
 }
-// Once XOR expires, an original may still be queued behind its reliable SEAL.
-// Keep only its validation/duplicate metadata, never a payload or a timer.
+// After XOR expires or runs out of space, originals can still arrive once.
+// Keep only validation/duplicate metadata, never a payload or a timer.
 #[derive(Default)]
 struct UdpReceipt {
     base: u64,
@@ -100,6 +100,11 @@ enum Feedback {
         // Disjoint from live pages. At most MAX_PAGES on either side of next_seal.
         receipts: BTreeMap<u64, UdpReceipt>,
     },
+}
+enum UdpAdmission {
+    Repair,
+    ReceiptOnly,
+    Ignore,
 }
 pub struct Repairs {
     feedback: Feedback,
@@ -201,8 +206,7 @@ impl Repairs {
         self.cache_bytes = next;
         Ok(())
     }
-    // Refuse a best-effort datagram on pressure, not the whole association.
-    // TCP cannot skip a symbol: its existing hard limit remains terminal.
+    // UDP can dispense with XOR on pressure. TCP's hard limit remains terminal.
     fn admit_native(&mut self, old: usize, new: usize) -> Result<bool> {
         if self.kind() == Kind::Udp && new.saturating_sub(old) > MAX_CACHE_BYTES - self.cache_bytes
         {
@@ -236,13 +240,45 @@ impl Repairs {
     }
     // A hole is local to its UDP page. It must not pin later completed pages
     // or move the native admission window behind the reliable SEAL stream.
-    fn accepts_udp(&self, id: u64) -> bool {
-        if id < self.next_seal {
-            return self.pages.contains_key(&id);
+    fn udp_admission(&self, id: u64) -> UdpAdmission {
+        if let Feedback::Udp { receipts, .. } = &self.feedback
+            && receipts.contains_key(&id)
+        {
+            return UdpAdmission::ReceiptOnly;
         }
-        let ahead = id - self.next_seal;
-        ahead < MAX_PAGES as u64
-            && (self.early.len() + self.pages.len() < MAX_PAGES || self.early.contains_key(&id))
+        if id < self.next_seal {
+            return if self.pages.contains_key(&id) {
+                UdpAdmission::Repair
+            } else {
+                UdpAdmission::Ignore
+            };
+        }
+        if id - self.next_seal >= MAX_PAGES as u64 {
+            UdpAdmission::Ignore
+        } else if self.early.len() + self.pages.len() == MAX_PAGES && !self.early.contains_key(&id)
+        {
+            UdpAdmission::ReceiptOnly
+        } else {
+            UdpAdmission::Repair
+        }
+    }
+    // Called only within the SEAL horizon. Never evict an unrelated page to
+    // make room for an original, or restart a receipt's XOR after space frees up.
+    fn keep_udp_receipt(&mut self, id: u64) -> Result<&mut UdpReceipt> {
+        let Feedback::Udp { receipts, .. } = &mut self.feedback else {
+            return Err(Error::Protocol);
+        };
+        Ok(receipts.entry(id).or_insert_with(|| {
+            if let Some(p) = self.pages.remove(&id) {
+                self.cache_bytes -= Self::sealed_bytes(&p);
+                UdpReceipt::sealed(&p.page, p.page.delivered)
+            } else if let Some(p) = self.early.remove(&id) {
+                self.cache_bytes -= Self::early_bytes(&p);
+                UdpReceipt::early(&p)
+            } else {
+                UdpReceipt::default()
+            }
+        }))
     }
     fn retire_udp(&mut self, id: u64) {
         if let Some(page) = self.pages.remove(&id) {
@@ -280,7 +316,7 @@ impl Repairs {
             return Err(Error::Protocol);
         }
         let kind = self.kind();
-        let mut retired = None;
+        let mut receipt_only = false;
         if let Feedback::Tcp { floor, .. } = self.feedback {
             if id < floor {
                 return Ok(effects);
@@ -299,17 +335,10 @@ impl Repairs {
                 self.expire_udp(now);
             }
             if native {
-                let accepted = self.accepts_udp(id);
-                if let Feedback::Udp { receipts, .. } = &mut self.feedback
-                    && !receipts.is_empty()
-                    && let std::collections::btree_map::Entry::Occupied(entry) = receipts.entry(id)
-                {
-                    if f.op != "SYMBOL" {
-                        return Ok(effects);
-                    }
-                    retired = Some(entry);
-                } else if !accepted {
-                    return Ok(effects);
+                match self.udp_admission(id) {
+                    UdpAdmission::Repair => {}
+                    UdpAdmission::ReceiptOnly if f.op == "SYMBOL" => receipt_only = true,
+                    _ => return Ok(effects),
                 }
             }
         }
@@ -324,6 +353,14 @@ impl Repairs {
                 if i >= 8 || b.len() > self.max || f.uint(3)? != b.len() as u64 {
                     return Err(Error::TooLarge);
                 }
+                let exists = self
+                    .pages
+                    .get(&id)
+                    .is_some_and(|page| page.page.symbols.get(i).is_some_and(Option::is_some))
+                    || self
+                        .early
+                        .get(&id)
+                        .is_some_and(|page| page.symbols.contains_key(&i));
                 if kind == Kind::Udp {
                     let length = u16::try_from(b.len()).map_err(|_| Error::TooLarge)?;
                     let base = offset.checked_sub(i as u64).ok_or(Error::Offset)?;
@@ -339,26 +376,20 @@ impl Repairs {
                             return Err(Error::Offset);
                         }
                     }
-                    if let Some(mut entry) = retired {
-                        if entry.get_mut().original(i, base, length)? {
+                    if receipt_only || !exists && !self.admit_native(0, b.len())? {
+                        let receipt = self.keep_udp_receipt(id)?;
+                        if receipt.original(i, base, length)? {
                             effects.data.push((offset, b));
                         }
-                        if entry.get().complete() {
-                            entry.remove();
+                        if receipt.complete()
+                            && let Feedback::Udp { receipts, .. } = &mut self.feedback
+                        {
+                            receipts.remove(&id);
                         }
                         return Ok(effects);
                     }
-                }
-                let exists = self
-                    .pages
-                    .get(&id)
-                    .is_some_and(|page| page.page.symbols.get(i).is_some_and(Option::is_some))
-                    || self
-                        .early
-                        .get(&id)
-                        .is_some_and(|page| page.symbols.contains_key(&i));
-                if !exists && !self.admit_native(0, b.len())? {
-                    return Ok(effects);
+                } else if !exists {
+                    self.charge(0, b.len())?;
                 }
                 if let Some(sealed) = self.pages.get_mut(&id) {
                     let expected = if kind == Kind::Tcp {
@@ -476,13 +507,15 @@ impl Repairs {
                 self.next_seal = next_seal;
                 if kind == Kind::Udp {
                     // Only an ordered, validated SEAL can displace a live page.
-                    if let Some((&oldest, _)) = self.pages.first_key_value()
-                        && (id - oldest >= MAX_PAGES as u64
-                            || !expired
-                                && !self.early.contains_key(&id)
-                                && self.pages.len() + self.early.len() == MAX_PAGES)
-                    {
-                        self.retire_udp(oldest);
+                    if let Some((&oldest, _)) = self.pages.first_key_value() {
+                        if id - oldest >= MAX_PAGES as u64 {
+                            self.retire_udp(oldest);
+                        } else if !expired
+                            && !self.early.contains_key(&id)
+                            && self.pages.len() + self.early.len() == MAX_PAGES
+                        {
+                            self.keep_udp_receipt(oldest)?;
+                        }
                     }
                     if expired {
                         return Ok(effects);
@@ -931,7 +964,9 @@ mod tests {
             "SYMBOL",
             vec![V::U(16), V::U(0), V::U(128), V::U(1000), V::B(payload)],
         );
-        assert!(r.input(&next, true, now).unwrap().data.is_empty());
+        assert_eq!(r.input(&next, true, now).unwrap().data.len(), 1);
+        assert!(!r.early.contains_key(&16));
+        assert_eq!(receipt_count(&r), 1);
         assert_eq!(r.cache_bytes, 131_000);
         let seal = frame(
             "SEAL",
@@ -939,10 +974,77 @@ mod tests {
         );
         assert_eq!(r.input(&seal, false, now).unwrap().control.len(), 1);
         assert_eq!(r.cache_bytes, 122_000);
-        assert_eq!(r.input(&next, true, now).unwrap().data.len(), 1);
+        // Free space must not restart XOR or redeliver the first original.
+        assert!(r.input(&next, true, now).unwrap().data.is_empty());
+        assert_eq!(r.cache_bytes, 122_000);
         r.tick(now + UDP_TTL).unwrap();
         assert_eq!(r.cache_bytes, 0);
         assert!(!r.pending());
+    }
+    #[test]
+    fn udp_sheds_only_the_pressured_pages_xor_and_checks_later_metadata() {
+        let now = Instant::now();
+        for sealed in [false, true] {
+            let mut r = Repairs::new(Kind::Udp, 1000);
+            if sealed {
+                r.input(&udp_seal(0), false, now).unwrap();
+            }
+            let first = udp_symbol(0, 0);
+            r.input(&first, true, now).unwrap();
+            // Fill with real payloads from other pages, leaving a single byte.
+            let mut remaining = MAX_CACHE_BYTES - r.cache_bytes - 1;
+            let mut seq = 2;
+            for id in 1..=17 {
+                for i in 0..8 {
+                    let n = remaining.min(1000);
+                    let original = frame(
+                        "SYMBOL",
+                        vec![
+                            V::U(id),
+                            V::U(i),
+                            V::U(seq),
+                            V::U(n as u64),
+                            V::B(vec![9; n].into()),
+                        ],
+                    );
+                    assert_eq!(r.input(&original, true, now).unwrap().data.len(), 1);
+                    remaining -= n;
+                    seq += 1;
+                    if remaining == 0 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(r.cache_bytes, MAX_CACHE_BYTES - 1);
+            // A full cache must not turn a duplicate into a fresh delivery.
+            assert!(r.input(&first, true, now).unwrap().data.is_empty());
+            let next = udp_symbol(0, 1);
+            let result = r.input(&next, true, now).unwrap();
+            assert_eq!(result.data, vec![(1, Bytes::from_static(b"de"))]);
+            assert!(result.control.is_empty());
+            assert_eq!(r.cache_bytes, MAX_CACHE_BYTES - 4);
+            assert!(r.input(&next, true, now).unwrap().data.is_empty());
+            assert_eq!(r.early.len(), 17);
+            assert!(r.pages.is_empty());
+            if !sealed {
+                let mut malformed = udp_seal(0);
+                malformed.fields[2] = V::A(vec![V::U(3), V::U(4)]);
+                assert!(matches!(
+                    r.input(&malformed, false, now),
+                    Err(Error::Protocol)
+                ));
+                assert!(
+                    r.input(&udp_seal(0), false, now)
+                        .unwrap()
+                        .control
+                        .is_empty()
+                );
+            }
+            assert_eq!(receipt_count(&r), 0);
+            r.tick(now + UDP_TTL).unwrap();
+            assert_eq!(r.cache_bytes, 0);
+            assert!(!r.pending());
+        }
     }
     #[test]
     fn udp_native_input_cannot_evict_a_hole_or_allocate_beyond_the_window() {
@@ -953,7 +1055,7 @@ mod tests {
             r.input(&udp_symbol(id, 0), true, now).unwrap();
         }
         assert_eq!(r.pages.len() + r.early.len(), MAX_PAGES);
-        for id in [1, 33, 1_000_000] {
+        for id in [33, 1_000_000] {
             assert!(
                 r.input(&udp_symbol(id, 1), true, now)
                     .unwrap()
@@ -962,18 +1064,54 @@ mod tests {
             );
             assert!(r.pages.contains_key(&0));
         }
-        r.input(&udp_seal(1), false, now).unwrap();
+        assert_eq!(receipt_count(&r), 0);
+        let first = udp_symbol(1, 1);
+        assert_eq!(
+            r.input(&first, true, now).unwrap().data,
+            vec![(3, Bytes::from_static(b"de"))]
+        );
+        assert!(!r.early.contains_key(&1));
+        assert!(r.pages.contains_key(&0));
+        assert_eq!(receipt_count(&r), 1);
+        assert!(
+            r.input(&udp_seal(1), false, now)
+                .unwrap()
+                .control
+                .is_empty()
+        );
         assert_eq!(r.pages.len() + r.early.len(), MAX_PAGES);
+        assert!(r.pages.contains_key(&0));
+        assert!(r.input(&first, true, now).unwrap().data.is_empty());
+        assert_eq!(r.input(&udp_symbol(1, 0), true, now).unwrap().data[0].0, 2);
+        assert_eq!(receipt_count(&r), 0);
+        r.tick(now + Duration::from_millis(100)).unwrap();
+        assert_eq!(r.cache_bytes, 0);
+        assert!(!r.pending());
+    }
+    #[test]
+    fn udp_pressure_retains_delivery_bits_when_an_ordered_seal_needs_space() {
+        let now = Instant::now();
+        let mut r = Repairs::new(Kind::Udp, 1000);
+        r.input(&udp_seal(0), false, now).unwrap();
+        r.input(&udp_symbol(0, 0), true, now).unwrap();
+        for id in 2..=MAX_PAGES as u64 {
+            r.input(&udp_symbol(id, 0), true, now).unwrap();
+        }
+        r.input(&udp_seal(1), false, now).unwrap();
         assert!(!r.pages.contains_key(&0));
+        assert_eq!(r.cache_bytes, (MAX_PAGES - 1) * 3);
         assert!(
             r.input(&udp_symbol(0, 0), true, now)
                 .unwrap()
                 .data
                 .is_empty()
         );
-        r.tick(now + Duration::from_millis(100)).unwrap();
-        assert_eq!(r.cache_bytes, 0);
-        assert!(!r.pending());
+        let late = udp_symbol(0, 1);
+        let delivered = r.input(&late, true, now).unwrap();
+        assert_eq!(delivered.data, vec![(1, Bytes::from_static(b"de"))]);
+        assert!(delivered.control.is_empty());
+        assert!(r.input(&late, true, now).unwrap().data.is_empty());
+        assert_eq!(receipt_count(&r), 0);
     }
     #[test]
     fn unsealed_tcp_data_has_a_fixed_deadline_and_duplicate_symbols_cannot_extend_it() {
