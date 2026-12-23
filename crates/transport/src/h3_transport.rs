@@ -54,6 +54,7 @@ pub(crate) async fn connect(
     addr: SocketAddr,
     name: &str,
     config: Arc<rustls::ClientConfig>,
+    on_secure: impl FnOnce(),
 ) -> Result<Arc<ClientConnection>> {
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from((*config).clone())
         .map_err(|_| Error::Tls)?;
@@ -76,6 +77,7 @@ pub(crate) async fn connect(
         .map_err(|_| Error::Connect)?
         .await
         .map_err(handshake_error)?;
+    on_secure();
     let (mut driver, sender) = h3::client::builder()
         .enable_extended_connect(true)
         .enable_datagram(true)

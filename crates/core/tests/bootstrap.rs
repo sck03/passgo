@@ -34,6 +34,117 @@ async fn changed(client: &Arc<Client>) {
             .is_none()
     );
 }
+
+#[tokio::test]
+async fn h3_blackhole_reports_only_the_handshake_and_cancellation_is_not_a_timeout() {
+    let fixture = support::Fixture::new(false).await;
+    for cancel in [true, false] {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut config = fixture.config(Protocol::Anchor, Carrier::H3);
+        config.nodes[0].port = peer.local_addr().unwrap().port();
+        let token = fixture.token.clone();
+        let client =
+            Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+        let c = client.clone();
+        let attempt = tokio::spawn(async move {
+            c.open_udp(
+                Target::new("127.0.0.1", 42).unwrap(),
+                FlowOptions::udp(true),
+            )
+            .await
+        });
+        let mut packet = [0; 2048];
+        let (n, _) = timeout(Duration::from_secs(3), peer.recv_from(&mut packet))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n >= 1200);
+        if cancel {
+            changed(&client).await;
+            assert!(matches!(attempt.await.unwrap(), Err(Error::Cancelled)));
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(6)).await;
+            assert!(matches!(
+                attempt.await.unwrap(),
+                Err(Error::Protocol(passgo_protocol::Error::Timeout))
+            ));
+            tokio::time::resume();
+        }
+        let status = client.snapshot();
+        let events: Vec<_> = status
+            .events
+            .iter()
+            .map(|e| e.reason.as_str())
+            .filter(|s| s.starts_with("SETUP_"))
+            .collect();
+        if cancel {
+            assert!(events.is_empty());
+        } else {
+            assert_eq!(events, ["SETUP_TIMEOUT carrier=H3 stage=handshake"]);
+        }
+        assert!(status.flows.is_empty());
+        assert_eq!(status.budget.pending_jobs, 0);
+    }
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn verified_tls_without_connect_settings_is_unavailable_not_a_handshake_timeout() {
+    use tokio::io::AsyncReadExt;
+    let fixture = support::Fixture::new(false).await;
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut config = fixture.config(Protocol::Quota, Carrier::H2);
+    config.nodes[0].port = peer.local_addr().unwrap().port();
+    let token = fixture.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let accept = tokio_rustls::TlsAcceptor::from(
+        passgo_transport::tls::server(
+            &std::fs::read(&fixture.ca).unwrap(),
+            &std::fs::read(&fixture.server_config.private_key).unwrap(),
+            b"h2",
+        )
+        .unwrap(),
+    );
+    let c = client.clone();
+    let attempt = tokio::spawn(async move {
+        c.open_tcp(Target::new("127.0.0.1", 42).unwrap(), FlowOptions::tcp())
+            .await
+    });
+    let mut tls = timeout(Duration::from_secs(3), async {
+        let mut tls = accept.accept(peer.accept().await.unwrap().0).await.unwrap();
+        let mut preface = [0; 24];
+        tls.read_exact(&mut preface).await.unwrap();
+        assert_eq!(&preface, b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n");
+        tls
+    })
+    .await
+    .unwrap();
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(3)).await;
+    assert!(matches!(
+        attempt.await.unwrap(),
+        Err(Error::Transport(passgo_transport::Error::Capability))
+    ));
+    tokio::time::resume();
+    let status = client.snapshot();
+    let stages: Vec<_> = status
+        .events
+        .iter()
+        .map(|e| e.reason.as_str())
+        .filter(|s| s.starts_with("SETUP_"))
+        .collect();
+    assert_eq!(stages, ["SETUP_UNAVAILABLE carrier=H2 stage=http-setup"]);
+    // Dropping the unfinished setup must release the TLS socket, not detach a driver.
+    let mut buf = [0; 512];
+    timeout(Duration::from_secs(2), async {
+        while let Ok(1..) = tls.read(&mut buf).await {}
+    })
+    .await
+    .unwrap();
+    fixture.server.shutdown().await;
+}
+
 #[tokio::test]
 async fn explicit_bootstrap_refreshes_on_network_change_and_cancels_without_system_fallback() {
     let f = support::Fixture::new(false).await;

@@ -12,6 +12,7 @@ pub(crate) async fn connect(
     addr: SocketAddr,
     name: &str,
     config: Arc<rustls::ClientConfig>,
+    on_secure: impl FnOnce(),
 ) -> Result<Arc<ClientConnection>> {
     let tcp = passgo_socket::tcp(addr).await?;
     let name = rustls::pki_types::ServerName::try_from(name.to_owned()).map_err(|_| Error::Tls)?;
@@ -22,6 +23,7 @@ pub(crate) async fn connect(
     if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(Error::Capability);
     }
+    on_secure();
     let (sender, mut conn) = h2::client::Builder::new()
         .initial_window_size(65536)
         .initial_connection_window_size(2 * 1024 * 1024)

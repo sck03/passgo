@@ -1,8 +1,5 @@
+use super::setup::Setup;
 use super::*;
-
-// Leave time for an already proven carrier. Limit only speculative setup,
-// including the per-key lock, not authenticated HTTP or the sole target OPEN.
-const CARRIER_TRIAL: Duration = Duration::from_secs(2);
 
 impl Client {
     pub(super) async fn prepared_tls(
@@ -39,13 +36,7 @@ impl Client {
         family: Family,
         mode: ConnectionMode,
     ) -> Result<(Arc<ClientConnection>, Capabilities)> {
-        let started = tokio::time::Instant::now();
-        let deadline = started + crate::dial::OPEN_TIMEOUT;
-        let dial_deadline = if mode == ConnectionMode::CarrierTrial {
-            deadline.min(started + CARRIER_TRIAL)
-        } else {
-            deadline
-        };
+        let setup = &Setup::new(self, carrier, mode);
         let epoch = self.pool_epoch.load(Ordering::Acquire);
         let creation = {
             let mut pending = self.connecting.lock().await;
@@ -58,9 +49,7 @@ impl Client {
                 lock
             }
         };
-        let _creating = tokio::time::timeout_at(dial_deadline, creation.lock())
-            .await
-            .map_err(|_| Reject::Timeout)?;
+        let _creating = setup.wait("pool-wait", creation.lock()).await?;
         let cached = {
             let mut pool = self.pool.lock().await;
             pool.retain(|_, (c, _, _, _)| c.strong_count() > 0);
@@ -70,42 +59,44 @@ impl Client {
         };
         if let Some((conn, caps, at, created)) = cached
             && (node.bootstrap_resolver.is_none() || created.elapsed() < Duration::from_secs(60))
-            && !conn.is_closed().await
+            // H2 readiness may be contending for the request handle. It must
+            // not extend the per-key creation lease past the dial deadline.
+            && !setup.wait("reuse", conn.is_closed()).await?
         {
             if mode != ConnectionMode::FreshCapabilities && at.elapsed() < Duration::from_secs(5) {
                 return Ok((conn, caps));
             }
-            let caps =
-                tokio::time::timeout_at(deadline, self.read_capabilities(&conn, node, token))
-                    .await
-                    .map_err(|_| Reject::Timeout)??;
+            let caps = setup
+                .capabilities(self.read_capabilities(&conn, node, token))
+                .await??;
             self.pool.lock().await.insert(
                 key.into(),
                 (Arc::downgrade(&conn), caps.clone(), Instant::now(), created),
             );
             return Ok((conn, caps));
         }
-        let tls = tokio::time::timeout_at(dial_deadline, self.prepared_tls(key, node, carrier))
+        let tls = setup
+            .wait("tls-config", self.prepared_tls(key, node, carrier))
+            .await??;
+        let addresses = setup
+            .wait("resolve", async {
+                if let Ok(ip) = node.host.parse::<std::net::IpAddr>() {
+                    Ok(vec![std::net::SocketAddr::new(ip, node.port)])
+                } else if let Some(peer) = node.bootstrap_resolver {
+                    let target =
+                        Target::new(node.host.clone(), node.port).map_err(std::io::Error::other)?;
+                    crate::dns::direct::resolve_at(&target, peer).await
+                } else if passgo_socket::managed() {
+                    Err(std::io::ErrorKind::PermissionDenied.into())
+                } else {
+                    Ok(tokio::net::lookup_host((node.host.as_str(), node.port))
+                        .await?
+                        .take(8)
+                        .collect())
+                }
+            })
             .await
-            .map_err(|_| Reject::Timeout)??;
-        let addresses = tokio::time::timeout_at(dial_deadline, async {
-            if let Ok(ip) = node.host.parse::<std::net::IpAddr>() {
-                Ok(vec![std::net::SocketAddr::new(ip, node.port)])
-            } else if let Some(peer) = node.bootstrap_resolver {
-                let target =
-                    Target::new(node.host.clone(), node.port).map_err(std::io::Error::other)?;
-                crate::dns::direct::resolve_at(&target, peer).await
-            } else if passgo_socket::managed() {
-                Err(std::io::ErrorKind::PermissionDenied.into())
-            } else {
-                Ok(tokio::net::lookup_host((node.host.as_str(), node.port))
-                    .await?
-                    .take(8)
-                    .collect())
-            }
-        })
-        .await
-        .map_err(|_| Reject::Dns)??;
+            .map_err(|_| Reject::Dns)??;
         let mut addresses: Vec<_> = addresses
             .into_iter()
             .filter(|a| match family {
@@ -127,13 +118,15 @@ impl Client {
                 .order(&keys, Strategy::Fallback, Instant::now());
         addresses.retain(|a| order.contains(&path_key(a)));
         addresses.sort_by_key(|a| order.iter().position(|k| *k == path_key(a)));
-        let (conn, path) = crate::dial::connect(addresses, dial_deadline, 2, |addr| {
+        let (conn, path) = crate::dial::connect(addresses, setup.dial_by, 2, |addr| {
             let name = node.server_name.clone();
             let tls = tls.clone();
             let key = path_key(&addr);
             let health = self.address_selector.clone();
             async move {
-                match ClientConnection::connect_prepared(addr, &name, tls).await {
+                match ClientConnection::connect_observed(addr, &name, tls, || setup.verified())
+                    .await
+                {
                     Ok(conn) => Ok((conn, key)),
                     Err(e) => {
                         if !matches!(
@@ -147,10 +140,11 @@ impl Client {
                 }
             }
         })
-        .await?;
-        let caps = tokio::time::timeout_at(deadline, self.read_capabilities(&conn, node, token))
-            .await
-            .map_err(|_| Reject::Timeout)??;
+        .await
+        .inspect_err(|e| setup.dial_failed(e))?;
+        let caps = setup
+            .capabilities(self.read_capabilities(&conn, node, token))
+            .await??;
         self.address_selector.lock().await.path_reachable(&path);
         self.pool.lock().await.insert(
             key.into(),

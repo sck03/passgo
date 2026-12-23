@@ -1,21 +1,21 @@
 #![allow(clippy::unwrap_used)]
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;
 use passgo_control::profile::{Action, Request, Response, View};
 use passgo_core::{
     client::Client,
     config::{ClientConfig, editor},
 };
+use scratch::Scratch;
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
-fn fixture() -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!("editor-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("client.toml");
+fn fixture() -> (Scratch, PathBuf) {
+    let dir = Scratch::new();
+    let path = dir.path().join("client.toml");
     std::fs::write(
         &path,
         r#"
@@ -46,11 +46,11 @@ dns_hijack=true
 "#,
     )
     .unwrap();
-    path
+    (dir, path)
 }
 #[test]
 fn shared_udp_default_field_roundtrips_and_rejects_tcp_modes_without_changing_the_file() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let before = inspect(&path);
     let field = before
         .fields
@@ -107,7 +107,7 @@ fn values(view: &View) -> BTreeMap<String, String> {
 }
 #[test]
 fn inline_credentials_survive_page_edits_without_entering_ordinary_views() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let token = "3c".repeat(32);
     let mut config = ClientConfig::load(&path).unwrap();
     config.nodes[0].token = Some(token.clone());
@@ -181,7 +181,7 @@ fn inline_credentials_survive_page_edits_without_entering_ordinary_views() {
 
 #[test]
 fn listeners_sources_and_update_schedules_share_sparse_cas_validation() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let original = std::fs::read(&path).unwrap();
     let before = inspect(&path);
     for (key, value) in [
@@ -277,12 +277,11 @@ fn listeners_sources_and_update_schedules_share_sparse_cas_validation() {
     );
     assert!(stale.error.is_some());
     assert_eq!(std::fs::read(&path).unwrap(), saved);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn full_online_import_remembers_source_without_enabling_node_updates() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let original = std::fs::read(&path).unwrap();
     for url in [
         "http://source.invalid/full",
@@ -320,13 +319,12 @@ fn full_online_import_remembers_source_without_enabling_node_updates() {
     let config = ClientConfig::load(&path).unwrap();
     assert!(config.subscription.is_none());
     assert!(config.profile_source.is_some());
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn restore_dependencies_are_read_only_and_missing_rules_cannot_commit() {
     use passgo_core::config::import;
-    let path = fixture();
+    let (_dir, path) = fixture();
     let original = std::fs::read(&path).unwrap();
     let mut config: ClientConfig = toml::from_str(std::str::from_utf8(&original).unwrap()).unwrap();
     config.nodes[0].ca_file = Some("missing-private-ca.pem".into());
@@ -372,12 +370,11 @@ fn restore_dependencies_are_read_only_and_missing_rules_cannot_commit() {
         .is_err()
     );
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn chunked_import_is_inert_bounded_and_requires_one_confirmed_commit() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let original = std::fs::read_to_string(&path).unwrap();
     let candidate = original.clone() + &"\n# upload fixture".repeat(6000);
     let mut upload = None;
@@ -442,7 +439,7 @@ fn chunked_import_is_inert_bounded_and_requires_one_confirmed_commit() {
 
 #[tokio::test]
 async fn active_profile_can_stage_and_abort_but_cannot_commit_an_import() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let original = std::fs::read(&path).unwrap();
     let active =
         Client::from_file_with_credentials(&path, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
@@ -481,7 +478,7 @@ async fn active_profile_can_stage_and_abort_but_cannot_commit_an_import() {
 
 #[test]
 fn chunked_import_rejects_expiry_conflict_oversize_and_invalid_toml() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let original = std::fs::read_to_string(&path).unwrap();
     assert!(
         call(
@@ -563,7 +560,7 @@ fn chunked_import_rejects_expiry_conflict_oversize_and_invalid_toml() {
 
 #[test]
 fn explicit_backup_round_trips_without_comments_or_sidecar_credentials() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let old = std::fs::read_to_string(&path).unwrap() + "\n# private-comment-must-not-export\n";
     std::fs::write(&path, &old).unwrap();
     std::fs::write(path.with_file_name("secrets.json"), "never-export-sidecar").unwrap();
@@ -593,7 +590,7 @@ fn explicit_backup_round_trips_without_comments_or_sidecar_credentials() {
 
 #[test]
 fn structured_preview_shares_validation_is_bounded_and_does_not_write() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let old = std::fs::read(&path).unwrap();
     let view = inspect(&path);
     let preview = |key: &str, value: &str, revision: &str| {
@@ -627,7 +624,7 @@ fn structured_preview_shares_validation_is_bounded_and_does_not_write() {
 #[test]
 fn full_import_is_validated_revision_checked_and_digest_bound() {
     use passgo_core::config::import;
-    let path = fixture();
+    let (_dir, path) = fixture();
     let old = std::fs::read(&path).unwrap();
     let mut next = old.clone();
     next.extend_from_slice(b"\n# candidate\n");
@@ -657,7 +654,7 @@ fn full_import_is_validated_revision_checked_and_digest_bound() {
 #[test]
 fn explain_uses_the_same_unknown_semantics_without_dns_or_writes() {
     use passgo_control::profile::rules::Kind;
-    let path = fixture();
+    let (_dir, path) = fixture();
     let document = serde_json::json!({"name":"unknown-not","action":"reject","match":{"not":{"ip_cidr":["192.0.2.0/24"]}}});
     assert!(
         call(
@@ -694,7 +691,7 @@ fn explain_uses_the_same_unknown_semantics_without_dns_or_writes() {
 #[tokio::test]
 async fn full_import_respects_runtime_ownership() {
     use passgo_core::config::import;
-    let path = fixture();
+    let (_dir, path) = fixture();
     let data = std::fs::read(&path).unwrap();
     let preview = import::preview(&path, &data).unwrap();
     let _client =
@@ -714,7 +711,7 @@ async fn full_import_respects_runtime_ownership() {
 #[test]
 fn rule_transactions_validate_and_reorder_without_replacing_other_settings() {
     use passgo_control::profile::rules::Kind;
-    let path = fixture();
+    let (_dir, path) = fixture();
     let draft = call(
         &path,
         Action::Rule {
@@ -837,7 +834,7 @@ fn rule_transactions_validate_and_reorder_without_replacing_other_settings() {
 
 #[test]
 fn editor_validates_complete_groups_and_preserves_unedited_configuration() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let before = ClientConfig::load(&path).unwrap();
     let view = inspect(&path);
     let json = serde_json::to_string(&view).unwrap();
@@ -908,7 +905,7 @@ fn editor_validates_complete_groups_and_preserves_unedited_configuration() {
 
 #[tokio::test]
 async fn owned_profile_rejects_offline_mutations_but_can_stage_a_new_copy() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let client =
         Client::from_file_with_credentials(&path, Arc::new(|_| Some("11".repeat(32)))).unwrap();
     let view = inspect(&path);
@@ -942,7 +939,7 @@ async fn owned_profile_rejects_offline_mutations_but_can_stage_a_new_copy() {
 
 #[test]
 fn private_trust_import_is_bounded_validated_and_scoped_to_one_node() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let invalids = vec![
         vec![],
@@ -1015,7 +1012,7 @@ fn private_trust_import_is_bounded_validated_and_scoped_to_one_node() {
 
 #[test]
 fn malformed_or_oversized_editor_requests_have_no_side_effects() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let before = std::fs::read(&path).unwrap();
     for request in [
         vec![b' '; 65537],
@@ -1047,7 +1044,7 @@ fn malformed_or_oversized_editor_requests_have_no_side_effects() {
 
 #[test]
 fn daemon_replacement_preserves_one_fakeip_journal_and_cached_mappings() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let text = std::fs::read_to_string(&path)
         .unwrap()
         .replace("[dns]", "[dns]\nfake_ip_store=\"restart-fakeip.db\"");
@@ -1068,7 +1065,7 @@ fn daemon_replacement_preserves_one_fakeip_journal_and_cached_mappings() {
 }
 #[test]
 fn structured_nodes_urltest_first_profile_and_history_restore_are_transactional() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let fresh = path.with_file_name("new.toml");
     let v = inspect(&fresh);
     assert_eq!(v.revision, "absent");
@@ -1144,7 +1141,7 @@ fn structured_nodes_urltest_first_profile_and_history_restore_are_transactional(
 
 #[test]
 fn large_lists_pages_sparse_save_and_chunked_backup_round_trip() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let mut config = ClientConfig::load(&path).unwrap();
     let label = "a".repeat(60);
     config.dns.as_mut().unwrap().real_ip_domains = (0..400)
@@ -1223,7 +1220,7 @@ fn large_lists_pages_sparse_save_and_chunked_backup_round_trip() {
 
 #[test]
 fn save_response_is_bounded_before_mutating_large_node_forms() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let mut config = ClientConfig::load(&path).unwrap();
     let template = config.nodes[0].clone();
     config.nodes = (0..14)
@@ -1267,7 +1264,7 @@ fn save_response_is_bounded_before_mutating_large_node_forms() {
 
 #[test]
 fn node_removal_and_reordering_validate_references_transactionally() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let move_node = call(
         &path,
         Action::Save {
@@ -1310,7 +1307,7 @@ fn node_removal_and_reordering_validate_references_transactionally() {
 
 #[test]
 fn oversized_readback_rejects_save_without_changing_source_or_creating_copy() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let mut config = ClientConfig::load(&path).unwrap();
     config.nodes[0].ca_file = Some(format!("{}.pem", "a".repeat(50000)).into());
     let bytes = toml::to_string_pretty(&config).unwrap().into_bytes();
@@ -1336,7 +1333,7 @@ fn oversized_readback_rejects_save_without_changing_source_or_creating_copy() {
 
 #[test]
 fn four_hundred_domains_can_be_saved_without_changes() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let mut config = ClientConfig::load(&path).unwrap();
     let domains: Vec<_> = (0..400)
         .map(|i| format!("host-{i:04}.example.invalid"))
@@ -1366,7 +1363,7 @@ fn four_hundred_domains_can_be_saved_without_changes() {
 
 #[test]
 fn invalid_field_points_to_schema_key_without_echoing_input_or_mutating_file() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let before = std::fs::read(&path).unwrap();
     let revision = call(&path, Action::Inspect {}).profile.unwrap().revision;
     for key in [
@@ -1389,12 +1386,11 @@ fn invalid_field_points_to_schema_key_without_echoing_input_or_mutating_file() {
         assert!(!error.contains("SECRET-INVALID-INPUT"));
         assert_eq!(std::fs::read(&path).unwrap(), before);
     }
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
 #[test]
 fn node_impact_precedes_validation_and_outcomes_support_read_only_verification() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let mut config = ClientConfig::load(&path).unwrap();
     config.rules = toml::from_str::<ClientConfig>(&format!(
         "{}\n[[rules]]\nname='reference'\naction='proxy'\nnode='one'\n",
@@ -1440,11 +1436,10 @@ fn node_impact_precedes_validation_and_outcomes_support_read_only_verification()
         true
     );
     assert_eq!(std::fs::read(&path).unwrap(), original);
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 #[test]
 fn private_drafts_are_bounded_revision_bound_expiring_and_never_apply() {
-    let path = fixture();
+    let (_dir, path) = fixture();
     let view = inspect(&path);
     let original = std::fs::read(&path).unwrap();
     let changes = BTreeMap::from([("tun.mtu".into(), "invalid-but-recoverable".into())]);
@@ -1520,5 +1515,4 @@ fn private_drafts_are_bounded_revision_bound_expiring_and_never_apply() {
         call(&path, Action::ReadDraft {}).explanation.unwrap()["state"],
         "absent"
     );
-    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

@@ -5,6 +5,120 @@ use passgo_transport::{Gateway, Identity};
 use tokio::sync::mpsc;
 
 #[tokio::test]
+async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() {
+    use futures_util::poll;
+    use tokio::time::{advance, pause, timeout};
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let pem = cert.cert.pem();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let tls = passgo_transport::tls::server(
+        pem.as_bytes(),
+        cert.signing_key.serialize_pem().as_bytes(),
+        b"h2",
+    )
+    .unwrap();
+    let (first, seen) = tokio::sync::oneshot::channel();
+    let peer = tokio::spawn(async move {
+        let socket = listener.accept().await.unwrap().0;
+        let tls = tokio_rustls::TlsAcceptor::from(tls)
+            .accept(socket)
+            .await
+            .unwrap();
+        let mut peer = h2::server::Builder::new()
+            .enable_connect_protocol()
+            .max_concurrent_streams(1)
+            .handshake::<_, bytes::Bytes>(tls)
+            .await
+            .unwrap();
+        let (request, _withhold_reply) = peer.accept().await.unwrap().unwrap();
+        assert_eq!(request.uri().path(), "/capabilities");
+        first.send(()).unwrap();
+        assert!(peer.accept().await.is_none());
+    });
+    let conn = ClientConnection::connect(address, "localhost", Some(pem.as_bytes()), Carrier::H2)
+        .await
+        .unwrap();
+    let mut config: ClientConfig = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TEST_TOKEN'").unwrap();
+    config.nodes[0].port = address.port();
+    let node = config.nodes[0].clone();
+    let token = "ab".repeat(32);
+    let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
+    let caps = Capabilities {
+        instance: "ff".repeat(16),
+        generation: 1,
+        protocols: vec![Protocol::Anchor],
+        tcp: true,
+        udp: true,
+        anchor_attach: true,
+        folio_repair: false,
+    };
+    client.pool.lock().await.insert(
+        "key".into(),
+        (Arc::downgrade(&conn), caps, Instant::now(), Instant::now()),
+    );
+    let acquire =
+        |mode| client.connection("key", &node, &token, Carrier::H2, Family::Ipv4Only, mode);
+    {
+        let mut refresh = Box::pin(acquire(ConnectionMode::FreshCapabilities));
+        tokio::select! {
+            result = timeout(Duration::from_secs(3), seen) => result.unwrap().unwrap(),
+            _ = &mut refresh => panic!("capabilities completed without a reply"),
+        }
+        pause();
+        let mut blocked = Box::pin(acquire(ConnectionMode::CarrierTrial));
+        assert!(poll!(&mut blocked).is_pending());
+        advance(Duration::from_secs(2)).await;
+        assert!(matches!(
+            blocked.await,
+            Err(Error::Protocol(Reject::Timeout))
+        ));
+        assert!(poll!(&mut refresh).is_pending());
+        advance(Duration::from_secs(4)).await;
+        assert!(matches!(
+            refresh.await,
+            Err(Error::Protocol(Reject::Timeout))
+        ));
+    }
+    // Saturate the one H2 request slot, then its pending OPEN. The next
+    // request holds the sender mutex while waiting for submission credit.
+    let mut pending = Vec::new();
+    for _ in 0..3 {
+        let mut request = Box::pin(conn.capabilities("localhost", &token));
+        assert!(poll!(&mut request).is_pending());
+        pending.push(request);
+        if poll!(Box::pin(conn.is_closed())).is_pending() {
+            break;
+        }
+    }
+    assert!(poll!(Box::pin(conn.is_closed())).is_pending());
+    let mut reuse = Box::pin(acquire(ConnectionMode::CarrierTrial));
+    assert!(poll!(&mut reuse).is_pending());
+    advance(Duration::from_secs(2)).await;
+    assert!(matches!(reuse.await, Err(Error::Protocol(Reject::Timeout))));
+    drop(pending);
+    assert!(!conn.is_closed().await);
+    assert!(client.connecting.lock().await["key"].upgrade().is_none());
+    let snapshot = client.snapshot();
+    let stages: Vec<_> = snapshot
+        .events
+        .iter()
+        .map(|e| e.reason.as_str())
+        .filter(|e| e.starts_with("SETUP_"))
+        .collect();
+    assert_eq!(
+        stages,
+        [
+            "SETUP_TIMEOUT carrier=H2 stage=pool-wait",
+            "SETUP_TIMEOUT carrier=H2 stage=capabilities",
+            "SETUP_TIMEOUT carrier=H2 stage=reuse"
+        ]
+    );
+    peer.abort();
+    let _ = peer.await;
+}
+
+#[tokio::test]
 async fn native_response_before_open_ok_is_quarantined_until_control_validation() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let pem = cert.cert.pem();

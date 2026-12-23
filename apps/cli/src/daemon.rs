@@ -13,7 +13,7 @@ pub(crate) use server_runtime::SERVER_STARTUP_HINTS;
 pub use server_runtime::server;
 #[cfg(test)]
 use server_runtime::start_server;
-#[cfg(any(feature = "client", test))]
+#[cfg(feature = "client")]
 use std::path::PathBuf;
 #[cfg(feature = "client")]
 use std::sync::Arc;
@@ -263,12 +263,6 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    struct Directory(PathBuf);
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
     #[tokio::test]
     async fn occupied_tcp_or_udp_reports_the_conflict_and_releases_partial_bindings() {
         // Linux subprocess tests run concurrently in this test binary. A child
@@ -293,12 +287,8 @@ mod tests {
             );
             return;
         }
-        let root = std::env::temp_dir().join(format!(
-            "passgo-listen-test-{}",
-            hex::encode(rand::random::<[u8; 16]>())
-        ));
-        let directory = Directory(root);
-        crate::tools::certificate(&directory.0, vec!["localhost".into()]).expect("certificate");
+        let directory = crate::scratch::Scratch::new();
+        crate::tools::certificate(directory.path(), vec!["localhost".into()]).expect("certificate");
         for tcp in [true, false] {
             // Keep this fixture outside automatic ephemeral allocation. Other
             // parallel TCP/QUIC tests must not claim the port between release
@@ -335,8 +325,8 @@ mod tests {
                 .expect("one listener owner");
             let config = ServerConfig {
                 listen: vec![address],
-                certificate: directory.0.join("server.pem"),
-                private_key: directory.0.join("server-key.pem"),
+                certificate: directory.path().join("server.pem"),
+                private_key: directory.path().join("server-key.pem"),
                 devices: Vec::new(),
                 subscription: None,
                 egress: Default::default(),

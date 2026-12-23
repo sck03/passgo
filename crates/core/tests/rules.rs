@@ -1,3 +1,5 @@
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;
 use passgo_core::route::{
     Action, Profile, Routing,
     catalogs::{self, Packs},
@@ -11,10 +13,8 @@ use passgo_protocol::Target;
 use sha2::{Digest, Sha256};
 #[test]
 fn bundled_dual_stack_cn_and_atomic_failure_preserve_valid_data() {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!("rules-{}", hex::encode(rand::random::<[u8; 8]>())));
-    std::fs::create_dir_all(&root).expect("test directory");
+    let dir = scratch::Scratch::new();
+    let root = dir.path().to_path_buf();
     let mut routing = Routing::default();
     routing.load(&root).expect("bundled load");
     routing.profile = Profile::BypassCn;
@@ -84,18 +84,12 @@ fn bundled_dual_stack_cn_and_atomic_failure_preserve_valid_data() {
             "{name}/{host}"
         );
     }
-    std::fs::remove_file(&path).expect("cleanup fixture");
-    std::fs::remove_dir(&root).expect("cleanup directory");
 }
 
 #[test]
 fn pair_activation_cancellation_lock_retention_and_corruption_recovery() {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!(
-            "catalogs-{}",
-            hex::encode(rand::random::<[u8; 8]>())
-        ));
+    let dir = scratch::Scratch::new();
+    let root = dir.path().join("catalogs");
     let pack = |kind, text: &str| {
         catalog::compile(
             kind,

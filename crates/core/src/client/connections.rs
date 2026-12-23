@@ -2,6 +2,7 @@ use super::*;
 mod pool;
 mod resume;
 pub(super) mod retention;
+mod setup;
 pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> String {
     format!(
         "{}:{carrier:?}:{:?}:{}:{}",

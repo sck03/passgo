@@ -1589,6 +1589,7 @@ version = "0.2.0"
 dependencies = [
  "bytes",
  "futures-util",
+ "h2",
  "hex",
  "http",
  "http-body-util",

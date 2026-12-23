@@ -390,10 +390,9 @@ mod tests {
             return;
         }
         use std::os::unix::fs::PermissionsExt;
-        let root =
-            std::env::temp_dir().join(format!("passgo-acme-{:032x}", rand::random::<u128>()));
-        std::fs::create_dir(&root).expect("root");
-        let owner = challenge_file(&root, "token", "proof").expect("challenge");
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path();
+        let owner = challenge_file(root, "token", "proof").expect("challenge");
         for directory in [
             root.join(".well-known"),
             root.join(".well-known/acme-challenge"),
@@ -407,17 +406,16 @@ mod tests {
                 0o755
             );
         }
-        assert!(challenge_file(&root, "token", "replacement").is_err());
+        assert!(challenge_file(root, "token", "replacement").is_err());
         let path = owner.path.clone();
         drop(owner);
         assert!(!path.exists());
-        let owner = challenge_file(&root, "token", "proof").expect("challenge");
+        let owner = challenge_file(root, "token", "proof").expect("challenge");
         std::fs::write(&owner.path, "foreign").expect("external change");
         drop(owner);
         assert_eq!(
             std::fs::read_to_string(&path).expect("foreign file"),
             "foreign"
         );
-        std::fs::remove_dir_all(root).expect("test cleanup");
     }
 }

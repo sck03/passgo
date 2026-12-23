@@ -11,6 +11,9 @@ mod http_proxy;
 mod memory;
 pub mod policy;
 pub mod route;
+#[cfg(test)]
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;
 pub mod selector;
 pub mod server;
 mod session;

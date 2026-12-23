@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       platform:
-        description: Devices tests OpenWrt, VPS and Windows; reserve apple/all for final verification
+        description: non-apple tests all other platforms without publishing; reserve apple/all for final verification
         type: choice
         default: devices
-        options: [devices, installers, android, apple, openwrt, windows, linux, vps, all]
+        options: [devices, non-apple, installers, android, apple, openwrt, windows, linux, vps, all]
       verify:
         description: Run device/network acceptance in addition to building
         type: boolean
@@ -22,7 +22,7 @@ jobs:
     uses: ./.github/workflows/check.yml
   android:
     needs: checks
-    if: inputs.platform == 'all' || inputs.platform == 'android'
+    if: inputs.platform == 'all' || inputs.platform == 'non-apple' || inputs.platform == 'android'
     uses: ./.github/workflows/build-android.yml
     with:
       verify: ${{ inputs.verify }}
@@ -32,7 +32,7 @@ jobs:
     uses: ./.github/workflows/build-apple.yml
   openwrt:
     needs: checks
-    if: inputs.platform == 'all' || inputs.platform == 'openwrt' || inputs.platform == 'installers' || inputs.platform == 'devices'
+    if: inputs.platform == 'all' || inputs.platform == 'non-apple' || inputs.platform == 'openwrt' || inputs.platform == 'installers' || inputs.platform == 'devices'
     uses: ./.github/workflows/build-openwrt.yml
     permissions:
       contents: write
@@ -40,22 +40,22 @@ jobs:
       publish: ${{ inputs.publish && (inputs.platform == 'all' || inputs.platform == 'openwrt' || inputs.platform == 'installers') }}
   windows:
     needs: checks
-    if: inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'devices'
+    if: inputs.platform == 'all' || inputs.platform == 'non-apple' || inputs.platform == 'windows' || inputs.platform == 'devices'
     uses: ./.github/workflows/build-windows.yml
   linux:
     needs: checks
-    if: inputs.platform == 'all' || inputs.platform == 'linux'
+    if: inputs.platform == 'all' || inputs.platform == 'non-apple' || inputs.platform == 'linux'
     uses: ./.github/workflows/build-linux.yml
     with:
       verify: ${{ inputs.verify }}
   vps:
     needs: checks
-    if: inputs.platform == 'all' || inputs.platform == 'vps' || inputs.platform == 'installers' || inputs.platform == 'devices'
+    if: inputs.platform == 'all' || inputs.platform == 'non-apple' || inputs.platform == 'vps' || inputs.platform == 'installers' || inputs.platform == 'devices'
     uses: ./.github/workflows/build-vps.yml
     permissions:
       contents: write
     with:
-      publish: ${{ inputs.publish && inputs.platform != 'devices' }}
+      publish: ${{ inputs.publish && (inputs.platform == 'all' || inputs.platform == 'vps' || inputs.platform == 'installers') }}
   publish:
     needs: [android, apple, openwrt, windows, linux, vps]
     if: inputs.publish && inputs.platform == 'all' && inputs.verify && github.ref == 'refs/heads/main'

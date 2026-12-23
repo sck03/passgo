@@ -120,10 +120,21 @@ async fn unauthenticated_probes_are_uniform_and_never_reach_core() {
     for carrier in [Carrier::H2, Carrier::H3] {
         let authorized = format!("Bearer {token}");
         let wrong = format!("Bearer {}", "cd".repeat(32));
-        let connection =
-            ClientConnection::connect(address, "localhost", Some(pem.as_bytes()), carrier)
-                .await
-                .expect("loopback probe");
+        let tls = ClientTls::new(Some(pem.as_bytes()), carrier).expect("test roots");
+        let verified = AtomicUsize::new(0);
+        let observe = || {
+            verified.fetch_add(1, Ordering::Relaxed);
+        };
+        assert!(matches!(
+            ClientConnection::connect_observed(address, "wrong.invalid", tls.clone(), observe)
+                .await,
+            Err(Error::Tls)
+        ));
+        assert_eq!(verified.load(Ordering::Relaxed), 0);
+        let connection = ClientConnection::connect_observed(address, "localhost", tls, observe)
+            .await
+            .expect("loopback probe");
+        assert_eq!(verified.load(Ordering::Relaxed), 1);
         let mut cases = vec![
             ("/", None, None, false),
             ("/capabilities", Some(wrong.as_str()), None, false),

@@ -1,8 +1,17 @@
 # Disposable fixtures only; no cleanup touches the real workspace artifacts.
 $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
-$fixture = Join-Path $project ('.local/tests/cleanup-' + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path (Join-Path $fixture 'scripts') -Force | Out-Null
+$parent = $project
+foreach ($name in @('.local', 'tests')) {
+    $parent = Join-Path $parent $name
+    [void][IO.Directory]::CreateDirectory($parent)
+    if ((Get-Item -LiteralPath $parent -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Linked fixture parent.'
+    }
+}
+$fixture = Join-Path $parent ('cleanup-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $fixture | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $fixture 'scripts') | Out-Null
 $cleaner = Join-Path $fixture 'scripts/Clean-Workspace.ps1'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Clean-Workspace.ps1') -Destination $cleaner
 git -C $fixture init -q
@@ -119,4 +128,13 @@ try { & $cleaner -Apply -KeepTools -PruneOldArtifacts | Out-Null }
 catch { $rejected = $true }
 Require $rejected 'Invalid current package was accepted.'
 Require (Test-Path -LiteralPath (Join-Path $fixture '.local/cache/sentinel')) 'Cleanup mutated files before verification.'
+# Preserve failed fixtures for inspection. Only an entirely successful run can
+# release its own disposable Git repository, corrupt archives and mock binaries.
+$resolved = (Resolve-Path -LiteralPath $fixture).ProviderPath
+Require ((Split-Path -Parent $resolved) -eq (Resolve-Path -LiteralPath $parent).ProviderPath) 'Unexpected fixture parent.'
+Require ((Split-Path -Leaf $resolved) -cmatch '^cleanup-[0-9a-f]{32}$') 'Unexpected fixture name.'
+Require ($resolved -eq $fixture) 'Unexpected fixture path.'
+Require (!((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Linked fixture.'
+Require (!(Get-ChildItem -LiteralPath $resolved -Force -Recurse -Attributes ReparsePoint)) 'Linked fixture contents.'
+Remove-Item -LiteralPath $resolved -Recurse -Force
 Write-Output 'Cleanup: preview, preservation, duplicate comparison, missing files, traversal and checksum failure passed.'

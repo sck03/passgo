@@ -1,17 +1,17 @@
 #![allow(clippy::unwrap_used)]
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;
 use passgo_control::Command;
 use passgo_core::{
     client::Client,
     config::{ClientConfig, Family},
 };
+use scratch::Scratch;
 use std::{path::PathBuf, sync::Arc};
 
-fn file() -> PathBuf {
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!("config-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("client.toml");
+fn file() -> (Scratch, PathBuf) {
+    let dir = Scratch::new();
+    let path = dir.path().join("client.toml");
     std::fs::write(
         &path,
         r#"
@@ -25,7 +25,7 @@ token_env = "FIXTURE_TOKEN"
 "#,
     )
     .unwrap();
-    path
+    (dir, path)
 }
 fn open(path: &std::path::Path) -> Arc<Client> {
     Client::from_file_with_credentials(path, Arc::new(|_| Some("11".repeat(32)))).unwrap()
@@ -62,7 +62,7 @@ dns_hijack=true
 
 #[tokio::test]
 async fn saved_settings_survive_restart_and_file_is_exclusively_owned() {
-    let path = file();
+    let (_dir, path) = file();
     let client = open(&path);
     assert!(client.snapshot().persistent_configuration);
     assert!(
@@ -120,7 +120,7 @@ async fn saved_settings_survive_restart_and_file_is_exclusively_owned() {
 
 #[tokio::test]
 async fn disk_conflict_and_write_failure_preserve_live_state_until_explicit_reload() {
-    let path = file();
+    let (_dir, path) = file();
     let client = open(&path);
     let mut external = ClientConfig::load(&path).unwrap();
     external.upload_bytes_per_second = 43210;
@@ -179,7 +179,7 @@ async fn disk_conflict_and_write_failure_preserve_live_state_until_explicit_relo
 
 #[tokio::test]
 async fn platform_notification_and_saved_edit_keep_independent_revisions() {
-    let path = file();
+    let (_dir, path) = file();
     let client = open(&path);
     let (changed, edited) = tokio::join!(
         client.network_changed(),
@@ -199,7 +199,7 @@ async fn platform_notification_and_saved_edit_keep_independent_revisions() {
 
 #[tokio::test]
 async fn simultaneous_changes_cannot_overwrite_a_newer_saved_generation() {
-    let path = file();
+    let (_dir, path) = file();
     let client = open(&path);
     let (a, b) = tokio::join!(
         client.command(Command::UploadLimit {
@@ -223,7 +223,7 @@ async fn simultaneous_changes_cannot_overwrite_a_newer_saved_generation() {
 
 #[tokio::test]
 async fn oversized_configuration_and_relative_import_are_bounded_and_preserved() {
-    let path = file();
+    let (_dir, path) = file();
     let client = open(&path);
     let response = client
         .command(Command::Apply {
@@ -249,7 +249,7 @@ async fn oversized_configuration_and_relative_import_are_bounded_and_preserved()
 
 #[tokio::test]
 async fn invalid_nested_rules_preserve_disk_generation_and_live_routing() {
-    let path = file();
+    let (_dir, path) = file();
     let client = open(&path);
     let original = std::fs::read_to_string(&path).unwrap();
     // Validation must finish before publishing configuration or saving over the active file.

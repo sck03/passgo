@@ -107,7 +107,7 @@ fn isolated_terminal_wizard_and_menu() {
 fn dns_hook_failure_retains_durable_cleanup_intent() {
     let mut fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
-    let executable = fixture.root.join("dns-hook");
+    let executable = fixture.root.path().join("dns-hook");
     fs::write(&executable, "fixture hook").unwrap();
     let settings = acme_dns::Settings::Hook { executable };
     let previous = std::mem::replace(
@@ -253,7 +253,7 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
             assert!(!yaml.contains("routing:"));
             continue;
         }
-        let path = fixture.root.join(name);
+        let path = fixture.root.path().join(name);
         files::atomic(&path, yaml.as_bytes(), 0o600).unwrap();
         let config = passgo_core::config::ClientConfig::load(&path).unwrap();
         assert_eq!(config.nodes[0].token.as_deref(), Some(token.as_str()));
@@ -404,7 +404,7 @@ use std::{
 };
 
 struct Fixture {
-    root: PathBuf,
+    root: crate::scratch::Scratch,
     manager: Manager,
     events: Arc<Mutex<Vec<String>>>,
     active: Arc<AtomicBool>,
@@ -412,12 +412,8 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::env::temp_dir().join(format!(
-            "passgo-vps-{}",
-            hex::encode(rand::random::<[u8; 16]>())
-        ));
-        fs::create_dir(&root).unwrap();
-        let mut manager = Manager::new(&root);
+        let root = crate::scratch::Scratch::new();
+        let mut manager = Manager::new(root.path());
         fs::create_dir_all(manager.unit.parent().unwrap()).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let account = Arc::new(AtomicBool::new(false));
@@ -483,7 +479,7 @@ impl Fixture {
     }
     fn package(&self, character: char) -> PathBuf {
         let revision = character.to_string().repeat(40);
-        let package = self.root.join(&revision);
+        let package = self.root.path().join(&revision);
         fs::create_dir(&package).unwrap();
         fs::create_dir(package.join("vps")).unwrap();
         fs::write(package.join("passgo"), b"fixture executable").unwrap();
@@ -531,11 +527,6 @@ impl Fixture {
         files::manifest(&path).unwrap();
         files::atomic(&self.manager.config.join("current"), id.as_bytes(), 0o640).unwrap();
         path
-    }
-}
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
     }
 }
 
@@ -593,7 +584,7 @@ fn atomic_permissions_survive_private_umask() {
     }
     let fixture = Fixture::new();
     for mode in [0o755, 0o644, 0o640, 0o600] {
-        let file = fixture.root.join(format!("mode-{mode:o}"));
+        let file = fixture.root.path().join(format!("mode-{mode:o}"));
         for content in [b"first".as_slice(), b"replacement".as_slice()] {
             files::atomic(&file, content, mode).unwrap();
             assert_eq!(
@@ -725,7 +716,7 @@ fn private_backup_integrity_and_uninstall_preserve_credentials() {
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
     let profile = fixture.profile();
-    let backup = fixture.root.join("private-backup");
+    let backup = fixture.root.path().join("private-backup");
     fixture.manager.backup(&backup).unwrap();
     files::verify(&backup).unwrap();
     assert_eq!(

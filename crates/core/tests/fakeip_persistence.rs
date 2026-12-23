@@ -1,12 +1,13 @@
 #![allow(clippy::unwrap_used)]
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;
 use passgo_core::dns::FakeIp;
+use scratch::Scratch;
 #[test]
 fn cache_clear_observes_profile_revision_and_running_owner() {
     use sha2::{Digest, Sha256};
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!("fakeip-clear-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir_all(&root).unwrap();
+    let dir = Scratch::new();
+    let root = dir.path();
     let profile = root.join("client.toml");
     let text = format!(
         "listen=['127.0.0.1:1080']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken='{}'\n[dns]\nlisten='127.0.0.1:18553'\ndirect_resolver='127.0.0.1:15553'\nproxy_resolver='127.0.0.1:15553'\nfake_ip=true\nfake_ip_store='fakeip.db'\n",
@@ -35,21 +36,11 @@ fn cache_clear_observes_profile_revision_and_running_owner() {
     assert_eq!(result["outcome"], "saved");
     assert_eq!(result["explanation"]["cleared"], true);
     assert_eq!(std::fs::metadata(root.join("fakeip.db")).unwrap().len(), 0);
-    for entry in std::fs::read_dir(&root).unwrap() {
-        let entry = entry.unwrap();
-        if entry.file_type().unwrap().is_file() {
-            std::fs::remove_file(entry.path()).unwrap();
-        }
-    }
-    std::fs::remove_dir(root).unwrap();
 }
 #[test]
 fn custom_ranges_are_bounded_and_cache_reset_requires_exclusive_ownership() {
-    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!("fakeip-settings-{:032x}", rand::random::<u128>()));
-    std::fs::create_dir_all(&root).unwrap();
-    let path = root.join("fakeip.db");
+    let dir = Scratch::new();
+    let path = dir.path().join("fakeip.db");
     let range = "198.18.10.0/24".parse().unwrap();
     let map = FakeIp::persistent_with_range(32768, &path, range).unwrap();
     let ip = map.allocate("first.example", false).unwrap();
@@ -79,14 +70,11 @@ fn custom_ranges_are_bounded_and_cache_reset_requires_exclusive_ownership() {
     for invalid in ["10.0.0.0/16", "203.0.113.0/24", "198.18.0.0/25"] {
         assert!(FakeIp::with_range(32768, invalid.parse().unwrap()).is_err());
     }
-    std::fs::remove_file(path).unwrap();
-    std::fs::remove_dir(root).unwrap();
 }
 #[test]
 fn restart_preserves_ids_and_a_second_owner_cannot_open_the_journal() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!("fakeip-{:032x}.db", rand::random::<u128>()));
+    let dir = Scratch::new();
+    let path = dir.path().join("fakeip.db");
     let map = FakeIp::persistent(10, &path).unwrap();
     let a = map.allocate("first.example", false).unwrap();
     assert!(FakeIp::persistent(10, &path).is_err());
@@ -103,4 +91,6 @@ fn restart_preserves_ids_and_a_second_owner_cannot_open_the_journal() {
         std::fs::read_to_string(&path).unwrap(),
         "1 first.example\n1 second.example\n"
     );
+    drop(dir);
+    assert!(!path.exists());
 }

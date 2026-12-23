@@ -4,13 +4,10 @@ use passgo_rules::{
     Document, Metadata,
     catalog::{self, Group, Kind},
 };
-fn fixture() -> (Arc<Client>, std::path::PathBuf) {
+fn fixture() -> (Arc<Client>, crate::scratch::Scratch) {
     let config=toml::from_str("listen=['127.0.0.1:0']\n[routing]\nprofile='proxy-all'\n[[nodes]]\nname='local'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TOKEN'").unwrap();
     let client = Client::with_credentials(config, Arc::new(|_| Some("11".repeat(32)))).unwrap();
-    let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!("rule-transaction-{:016x}", rand::random::<u64>()));
-    (client, path)
+    (client, crate::scratch::Scratch::new())
 }
 fn prepare(
     client: &Client,
@@ -40,7 +37,8 @@ fn prepare(
 }
 #[tokio::test]
 async fn dropped_waiter_does_not_split_disk_and_live_publication() {
-    let (client, path) = fixture();
+    let (client, directory) = fixture();
+    let path = directory.path().join("rules");
     let generation = client.state().generation;
     let (prepared, routing) = prepare(&client, &path, "first.example");
     let id = prepared.packs.id.clone();
@@ -65,7 +63,8 @@ async fn dropped_waiter_does_not_split_disk_and_live_publication() {
 }
 #[tokio::test]
 async fn stale_generation_and_stopped_core_leave_current_pointer_unchanged() {
-    let (client, path) = fixture();
+    let (client, directory) = fixture();
+    let path = directory.path().join("rules");
     let generation = client.state().generation;
     let (prepared, routing) = prepare(&client, &path, "first.example");
     client

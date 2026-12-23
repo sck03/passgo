@@ -38,22 +38,16 @@ async fn monitor_exits_on_stopped_or_replaced_core() {
                 }
             })
         });
-        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/tests")
-            .join(format!("health-{}-{replaced}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("fixture directory");
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
-                .expect("private IPC directory");
-        }
-        let root = root.canonicalize().expect("fixture path");
-        let endpoint = if cfg!(windows) {
-            format!(r"\\.\pipe\passgo-health-{}-{replaced}", std::process::id())
-        } else {
-            root.join("control.sock").to_string_lossy().into_owned()
-        };
+        let directory = crate::scratch::Scratch::new();
+        #[cfg(unix)]
+        let endpoint = directory
+            .path()
+            .join("control.sock")
+            .to_string_lossy()
+            .into_owned();
+        #[cfg(windows)]
+        let endpoint = format!(r"\\.\pipe\passgo-health-{}-{replaced}", std::process::id());
         let server_endpoint = endpoint.clone();
         let server = tokio::spawn(async move { ipc::serve(&server_endpoint, handler).await });
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -73,8 +67,5 @@ async fn monitor_exits_on_stopped_or_replaced_core() {
         );
         server.abort();
         let _ = server.await;
-        if !cfg!(windows) {
-            let _ = std::fs::remove_file(endpoint);
-        }
     }
 }

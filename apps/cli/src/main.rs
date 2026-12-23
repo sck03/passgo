@@ -13,6 +13,9 @@ mod restart;
 #[cfg(feature = "client")]
 mod router;
 mod rules;
+#[cfg(test)]
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;
 #[cfg(target_os = "linux")]
 mod server_admin;
 #[cfg(feature = "client")]

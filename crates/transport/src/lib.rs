@@ -224,10 +224,20 @@ impl ClientConnection {
         name: &str,
         tls: ClientTls,
     ) -> Result<Arc<Self>> {
+        Self::connect_observed(addr, name, tls, || {}).await
+    }
+    /// Report the transition from verified TLS to HTTP setup. The observer
+    /// must not block; it receives no address, headers or peer-supplied data.
+    pub async fn connect_observed(
+        addr: SocketAddr,
+        name: &str,
+        tls: ClientTls,
+        on_secure: impl FnOnce(),
+    ) -> Result<Arc<Self>> {
         tokio::time::timeout(Duration::from_secs(8), async {
             match tls.carrier {
-                Carrier::H2 => h2_transport::connect(addr, name, tls.config).await,
-                Carrier::H3 => h3_transport::connect(addr, name, tls.config).await,
+                Carrier::H2 => h2_transport::connect(addr, name, tls.config, on_secure).await,
+                Carrier::H3 => h3_transport::connect(addr, name, tls.config, on_secure).await,
             }
         })
         .await
