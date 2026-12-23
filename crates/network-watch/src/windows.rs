@@ -63,10 +63,10 @@ impl Source {
     pub fn new() -> io::Result<Self> {
         let (tx, receiver) = mpsc::channel(1);
         let address = Registration::new(tx.clone(), |ctx, handle| unsafe {
-            NotifyUnicastIpAddressChange(AF_UNSPEC, Some(address_changed), ctx, false, handle)
+            NotifyUnicastIpAddressChange(AF_UNSPEC, Some(address_changed), ctx, 0, handle)
         })?;
         let route = Registration::new(tx, |ctx, handle| unsafe {
-            NotifyRouteChange2(AF_UNSPEC, Some(route_changed), ctx, false, handle)
+            NotifyRouteChange2(AF_UNSPEC, Some(route_changed), ctx, 0, handle)
         })?;
         Ok(Self {
             _address: address,

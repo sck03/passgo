@@ -6,11 +6,7 @@ on:
 permissions:
   contents: read
 jobs:
-  apple-lifecycle:
-    runs-on: macos-15-intel
-    steps:
-      - uses: actions/checkout@v7.0.1
-      - run: bash scripts/test_apple_lifecycle.sh
+  # The final Apple workflow runs the Swift lifecycle test before packaging.
   check:
     strategy:
       fail-fast: false
@@ -29,7 +25,7 @@ jobs:
       - name: Create project-local test directory
         shell: bash
         run: mkdir -p .local/tmp .local/tests .local/logs
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
       - run: cargo fmt --all -- --check

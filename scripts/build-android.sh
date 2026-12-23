@@ -6,7 +6,7 @@ export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK require
 export CARGO_TARGET_DIR="$PWD/target"
 export TMPDIR="$PWD/.local/tmp"
 mkdir -p "$TMPDIR" dist/android
-ndk="$ANDROID_SDK_ROOT/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/bin"
+ndk="$ANDROID_SDK_ROOT/ndk/30.0.16248370/toolchains/llvm/prebuilt/linux-x86_64/bin"
 test -x "$ndk/aarch64-linux-android26-clang"
 for entry in 'aarch64-linux-android:arm64-v8a:aarch64-linux-android' 'x86_64-linux-android:x86_64:x86_64-linux-android'; do
     IFS=: read -r target abi compiler <<< "$entry"

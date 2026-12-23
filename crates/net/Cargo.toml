@@ -18,7 +18,7 @@ passgo-socket.workspace = true
 [lints]
 workspace = true
 [dev-dependencies]
-etherparse = "0.16"
+etherparse = "0.21.1"
 toml.workspace = true
 passgo-transport.workspace = true
 sha2.workspace = true

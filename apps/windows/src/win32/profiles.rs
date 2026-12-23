@@ -189,7 +189,7 @@ pub(super) fn scan(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     #[test]
-    fn png_subscription_qr_is_decoded_locally() {
+    fn png_subscription_qr_is_decoded_locally() -> Result<(), Box<dyn std::error::Error>> {
         // QR modules for https://qr.example/feed, encoded independently with Segno.
         let modules: [u32; 25] = [
             0x1fc567f, 0x104c741, 0x174445d, 0x174e05d, 0x174675d, 0x1059241, 0x1fd557f, 0xc700,
@@ -198,7 +198,7 @@ mod tests {
             0x1fdd7e3,
         ];
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests");
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("qr-{}.png", std::process::id()));
         let size = 132;
         let mut pixels = vec![255; size * size];
@@ -209,17 +209,14 @@ mod tests {
                 }
             }
         }
-        let mut encoder = png::Encoder::new(File::create(&path).unwrap(), size as u32, size as u32);
+        let mut encoder = png::Encoder::new(File::create(&path)?, size as u32, size as u32);
         encoder.set_color(png::ColorType::Grayscale);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder
-            .write_header()
-            .unwrap()
-            .write_image_data(&pixels)
-            .unwrap();
+        encoder.write_header()?.write_image_data(&pixels)?;
         assert_eq!(scan(&path).as_deref(), Some("https://qr.example/feed"));
-        std::fs::write(&path, b"not an image").unwrap();
+        std::fs::write(&path, b"not an image")?;
         assert!(scan(&path).is_none());
-        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(path)?;
+        Ok(())
     }
 }

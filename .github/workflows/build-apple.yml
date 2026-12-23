@@ -13,7 +13,7 @@ jobs:
           fetch-depth: 0
       - name: Identify source version and date
         run: python scripts/build_version.py --github
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - run: brew install xcodegen
       - name: Check native UI driver under the system Bash before compiling
         run: bash scripts/test_apple_ui_shell.sh

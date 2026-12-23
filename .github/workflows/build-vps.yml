@@ -25,7 +25,7 @@ jobs:
           fetch-depth: 0
       - name: Identify source version and date
         run: python scripts/build_version.py --github
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
           targets: ${{ matrix.arch }}-unknown-linux-musl

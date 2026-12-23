@@ -3,10 +3,10 @@ on:
   workflow_dispatch:
     inputs:
       platform:
-        description: Platform to build
+        description: Devices tests OpenWrt, VPS and Windows; reserve apple/all for final verification
         type: choice
-        default: all
-        options: [all, installers, android, apple, openwrt, windows, linux, vps]
+        default: devices
+        options: [devices, installers, android, apple, openwrt, windows, linux, vps, all]
       verify:
         description: Run device/network acceptance in addition to building
         type: boolean
@@ -32,7 +32,7 @@ jobs:
     uses: ./.github/workflows/build-apple.yml
   openwrt:
     needs: checks
-    if: inputs.platform == 'all' || inputs.platform == 'openwrt' || inputs.platform == 'installers'
+    if: inputs.platform == 'all' || inputs.platform == 'openwrt' || inputs.platform == 'installers' || inputs.platform == 'devices'
     uses: ./.github/workflows/build-openwrt.yml
     permissions:
       contents: write
@@ -40,7 +40,7 @@ jobs:
       publish: ${{ inputs.publish && (inputs.platform == 'all' || inputs.platform == 'openwrt' || inputs.platform == 'installers') }}
   windows:
     needs: checks
-    if: inputs.platform == 'all' || inputs.platform == 'windows'
+    if: inputs.platform == 'all' || inputs.platform == 'windows' || inputs.platform == 'devices'
     uses: ./.github/workflows/build-windows.yml
   linux:
     needs: checks
@@ -50,12 +50,12 @@ jobs:
       verify: ${{ inputs.verify }}
   vps:
     needs: checks
-    if: inputs.platform == 'all' || inputs.platform == 'vps' || inputs.platform == 'installers'
+    if: inputs.platform == 'all' || inputs.platform == 'vps' || inputs.platform == 'installers' || inputs.platform == 'devices'
     uses: ./.github/workflows/build-vps.yml
     permissions:
       contents: write
     with:
-      publish: ${{ inputs.publish }}
+      publish: ${{ inputs.publish && inputs.platform != 'devices' }}
   publish:
     needs: [android, apple, openwrt, windows, linux, vps]
     if: inputs.publish && inputs.platform == 'all' && inputs.verify && github.ref == 'refs/heads/main'

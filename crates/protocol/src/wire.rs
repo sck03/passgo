@@ -204,25 +204,39 @@ impl Frame {
         Ok(())
     }
     pub fn encode(&self) -> Result<Bytes> {
-        self.validate()?;
-        let mut b = Vec::new();
-        head(4, (self.fields.len() + 1) as u64, &mut b);
-        encode_value(
-            &Value::T(format!("{}_{}", self.protocol.prefix(), self.op)),
-            &mut b,
-            1,
-        )?;
-        for value in &self.fields {
-            encode_value(value, &mut b, 1)?;
-        }
-        Ok(b.into())
+        self.encode_frame(false)
     }
     pub fn record(&self) -> Result<Bytes> {
-        let b = self.encode()?;
-        let mut out = Vec::with_capacity(b.len() + 8);
-        put_varint(b.len() as u64, &mut out)?;
-        out.extend_from_slice(&b);
+        self.encode_frame(true)
+    }
+    fn encode_frame(&self, reliable: bool) -> Result<Bytes> {
+        self.validate()?;
+        // Size and validate the entire body before allocating. Only the second
+        // pass copies payload bytes, directly after the optional record prefix.
+        let mut len = BodySize(0);
+        self.write_body(&mut len)?;
+        let (prefix, width) = if reliable {
+            varint(len.0 as u64)?
+        } else {
+            (0, 0)
+        };
+        let mut out = Vec::with_capacity(len.0 + width);
+        out.extend_from_slice(&prefix.to_be_bytes()[8 - width..]);
+        self.write_body(&mut out)?;
+        debug_assert_eq!(out.len(), len.0 + width);
         Ok(out.into())
+    }
+    fn write_body(&self, out: &mut impl CborSink) -> Result<()> {
+        head(4, (self.fields.len() + 1) as u64, out)?;
+        let prefix = self.protocol.prefix().as_bytes();
+        head(3, (prefix.len() + 1 + self.op.len()) as u64, out)?;
+        out.append_bytes(prefix)?;
+        out.append_bytes(b"_")?;
+        out.append_bytes(self.op.as_bytes())?;
+        for value in &self.fields {
+            encode_value(value, out, 1)?;
+        }
+        Ok(())
     }
     pub fn decode(b: &[u8]) -> Result<Self> {
         if b.len() > MAX_RECORD {
@@ -241,38 +255,60 @@ impl Frame {
         if a.is_empty() {
             return Err(Error::Protocol);
         }
-        let tag = a.remove(0);
-        let (p, op) = tag.t()?.split_once('_').ok_or(Error::Protocol)?;
-        let protocol = match p {
-            "A" => Protocol::Anchor,
-            "B" => Protocol::Quota,
-            "C" => Protocol::Folio,
+        let Value::T(mut op) = a.remove(0) else {
+            return Err(Error::Protocol);
+        };
+        let protocol = match op.as_bytes() {
+            [b'A', b'_', ..] => Protocol::Anchor,
+            [b'B', b'_', ..] => Protocol::Quota,
+            [b'C', b'_', ..] => Protocol::Folio,
             _ => return Err(Error::Protocol),
         };
-        let f = Self::new(protocol, op, a);
+        op.drain(..2);
+        let f = Self {
+            protocol,
+            op,
+            fields: a,
+        };
         f.validate()?;
         Ok(f)
     }
 }
-fn head(major: u8, n: u64, out: &mut Vec<u8>) {
-    let m = major << 5;
-    if n < 24 {
-        out.push(m | n as u8)
-    } else if n <= 255 {
-        out.extend_from_slice(&[m | 24, n as u8])
-    } else if n <= 65535 {
-        out.push(m | 25);
-        out.extend_from_slice(&(n as u16).to_be_bytes())
-    } else if n <= u32::MAX as u64 {
-        out.push(m | 26);
-        out.extend_from_slice(&(n as u32).to_be_bytes())
-    } else {
-        out.push(m | 27);
-        out.extend_from_slice(&n.to_be_bytes())
+// Both passes use exactly the same CBOR widths and validation rules. The
+// size limit excludes the reliable prefix, even for a full MAX_RECORD body.
+trait CborSink {
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<()>;
+}
+struct BodySize(usize);
+impl CborSink for BodySize {
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if bytes.len() > MAX_RECORD - self.0 {
+            return Err(Error::TooLarge);
+        }
+        self.0 += bytes.len();
+        Ok(())
     }
 }
-fn encode_value(v: &Value, o: &mut Vec<u8>, depth: usize) -> Result<()> {
-    if depth > 8 || o.len() >= MAX_RECORD {
+impl CborSink for Vec<u8> {
+    fn append_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+}
+fn head(major: u8, n: u64, out: &mut impl CborSink) -> Result<()> {
+    let m = major << 5;
+    let (additional, width) = match n {
+        0..=23 => return out.append_bytes(&[m | n as u8]),
+        24..=255 => return out.append_bytes(&[m | 24, n as u8]),
+        256..=65535 => (25, 2),
+        65536..=0xffff_ffff => (26, 4),
+        _ => (27, 8),
+    };
+    out.append_bytes(&[m | additional])?;
+    out.append_bytes(&n.to_be_bytes()[8 - width..])
+}
+fn encode_value(v: &Value, o: &mut impl CborSink, depth: usize) -> Result<()> {
+    if depth > 8 {
         return Err(Error::TooLarge);
     }
     match v {
@@ -283,35 +319,28 @@ fn encode_value(v: &Value, o: &mut Vec<u8>, depth: usize) -> Result<()> {
             head(0, *n, o)
         }
         Value::B(b) => {
-            if b.len() > MAX_RECORD.saturating_sub(o.len()) {
-                return Err(Error::TooLarge);
-            }
-            head(2, b.len() as u64, o);
-            o.extend_from_slice(b)
+            head(2, b.len() as u64, o)?;
+            o.append_bytes(b)
         }
         Value::T(s) => {
-            if s.len() > 1024 || s.len() > MAX_RECORD.saturating_sub(o.len()) {
+            if s.len() > 1024 {
                 return Err(Error::TooLarge);
             }
-            head(3, s.len() as u64, o);
-            o.extend_from_slice(s.as_bytes())
+            head(3, s.len() as u64, o)?;
+            o.append_bytes(s.as_bytes())
         }
         Value::A(a) => {
             if a.len() > 32 {
                 return Err(Error::TooLarge);
             }
-            head(4, a.len() as u64, o);
+            head(4, a.len() as u64, o)?;
             for v in a {
                 encode_value(v, o, depth + 1)?
             }
+            Ok(())
         }
-        Value::Bool(b) => o.push(if *b { 0xf5 } else { 0xf4 }),
-        Value::Null => o.push(0xf6),
-    }
-    if o.len() > MAX_RECORD {
-        Err(Error::TooLarge)
-    } else {
-        Ok(())
+        Value::Bool(b) => o.append_bytes(&[if *b { 0xf5 } else { 0xf4 }]),
+        Value::Null => o.append_bytes(&[0xf6]),
     }
 }
 fn take<'a>(b: &'a [u8], at: &mut usize, n: usize) -> Result<&'a [u8]> {
@@ -388,14 +417,18 @@ fn decode_value(b: &[u8], at: &mut usize, depth: usize) -> Result<Value> {
         _ => Err(Error::Protocol),
     }
 }
-pub fn put_varint(n: u64, o: &mut Vec<u8>) -> Result<()> {
+fn varint(n: u64) -> Result<(u64, usize)> {
     match n {
-        0..=63 => o.push(n as u8),
-        64..=16383 => o.extend_from_slice(&((n as u16) | 0x4000).to_be_bytes()),
-        16384..=1073741823 => o.extend_from_slice(&((n as u32) | 0x80000000).to_be_bytes()),
-        _ if n <= MAX_COUNTER => o.extend_from_slice(&(n | 0xc000000000000000).to_be_bytes()),
-        _ => return Err(Error::TooLarge),
+        0..=63 => Ok((n, 1)),
+        64..=16383 => Ok((n | 0x4000, 2)),
+        16384..=1073741823 => Ok((n | 0x80000000, 4)),
+        _ if n <= MAX_COUNTER => Ok((n | 0xc000000000000000, 8)),
+        _ => Err(Error::TooLarge),
     }
+}
+pub fn put_varint(n: u64, o: &mut Vec<u8>) -> Result<()> {
+    let (bits, width) = varint(n)?;
+    o.extend_from_slice(&bits.to_be_bytes()[8 - width..]);
     Ok(())
 }
 pub fn get_varint(b: &[u8]) -> Result<Option<(u64, usize)>> {

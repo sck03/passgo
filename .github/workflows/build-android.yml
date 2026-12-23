@@ -17,7 +17,7 @@ jobs:
           fetch-depth: 0
       - name: Identify source version and date
         run: python scripts/build_version.py --github
-      - uses: dtolnay/rust-toolchain@1.98.1
+      - uses: dtolnay/rust-toolchain@1.100.1
       - uses: actions/setup-java@v6.3.0
         with:
           distribution: temurin
@@ -28,7 +28,7 @@ jobs:
       - uses: android-actions/setup-android@v4.0.4
         with:
           packages: platform-tools
-      - run: sdkmanager 'platforms;android-35' 'build-tools;36.0.0' 'ndk;27.2.12479018' 'cmake;3.22.1'
+      - run: sdkmanager 'platforms;android-37.2' 'build-tools;37.0.0' 'ndk;30.0.16248370' 'cmake;4.4.5'
       - run: bash scripts/build-android.sh
         env:
           ANDROID_SDK_ROOT: ${{ env.ANDROID_HOME }}
