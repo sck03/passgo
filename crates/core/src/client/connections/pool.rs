@@ -118,22 +118,24 @@ impl Client {
                 .order(&keys, Strategy::Fallback, Instant::now());
         addresses.retain(|a| order.contains(&path_key(a)));
         addresses.sort_by_key(|a| order.iter().position(|k| *k == path_key(a)));
-        let (conn, path) = crate::dial::connect(addresses, setup.dial_by, 2, |addr| {
-            let name = node.server_name.clone();
-            let tls = tls.clone();
+        let capability_token = setup.overlap_capabilities(addresses.len()).then_some(token);
+        let (conn, path, response) = crate::dial::connect(addresses, setup.dial_by, 2, |addr| {
+            let attempt = setup.connect_candidate(addr, node, tls.clone(), capability_token);
             let key = path_key(&addr);
-            let health = self.address_selector.clone();
             async move {
-                match ClientConnection::connect_observed(addr, &name, tls, || setup.verified())
-                    .await
-                {
-                    Ok(conn) => Ok((conn, key)),
+                match attempt.await {
+                    Ok((conn, body)) => Ok((conn, key, body)),
                     Err(e) => {
-                        if !matches!(
-                            e,
-                            passgo_transport::Error::Tls | passgo_transport::Error::Auth
-                        ) {
-                            health.lock().await.failure(key, Instant::now());
+                        if !setup.waiting_for_capabilities()
+                            && !matches!(
+                                e,
+                                passgo_transport::Error::Tls | passgo_transport::Error::Auth
+                            )
+                        {
+                            self.address_selector
+                                .lock()
+                                .await
+                                .failure(key, Instant::now());
                         }
                         Err(e.into())
                     }
@@ -142,9 +144,14 @@ impl Client {
         })
         .await
         .inspect_err(|e| setup.dial_failed(e))?;
-        let caps = setup
-            .capabilities(self.read_capabilities(&conn, node, token))
-            .await??;
+        let caps = match response {
+            Some(body) => Capabilities::decode(&body)?,
+            None => {
+                setup
+                    .capabilities(self.read_capabilities(&conn, node, token))
+                    .await??
+            }
+        };
         self.address_selector.lock().await.path_reachable(&path);
         self.pool.lock().await.insert(
             key.into(),
@@ -164,9 +171,13 @@ impl Client {
         node: &Node,
         token: &str,
     ) -> Result<Capabilities> {
-        let caps: Capabilities =
-            serde_json::from_slice(&conn.capabilities(&authority(node), token).await?)
-                .map_err(|_| Reject::Capability)?;
+        Capabilities::decode(&conn.capabilities(&authority(node), token).await?)
+    }
+}
+
+impl Capabilities {
+    fn decode(body: &[u8]) -> Result<Self> {
+        let caps: Self = serde_json::from_slice(body).map_err(|_| Reject::Capability)?;
         if caps.instance.len() != 32
             || !caps.instance.bytes().all(|b| b.is_ascii_hexdigit())
             || caps.generation == 0

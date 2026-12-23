@@ -411,7 +411,7 @@ impl Client {
             let drive = async {
                 loop {
                     let input = state.next(&mut link).await?;
-                    state.process(input, &link).await?;
+                    state.process(input, &mut link).await?;
                     if state.finished() {
                         return Ok::<_, Error>(());
                     }

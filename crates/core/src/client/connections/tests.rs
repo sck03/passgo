@@ -5,6 +5,116 @@ use passgo_transport::{Gateway, Identity};
 use tokio::sync::mpsc;
 
 #[tokio::test]
+async fn only_a_single_non_trial_h3_peer_gets_overlapped_credentials() {
+    use super::setup::Setup;
+    let config = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='localhost'\nport=443\nserver_name='localhost'\ntoken_env='TEST_TOKEN'").unwrap();
+    let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
+    for mode in [
+        ConnectionMode::Normal,
+        ConnectionMode::FreshCapabilities,
+        ConnectionMode::CarrierTrial,
+    ] {
+        let setup = Setup::new(&client, Carrier::H3, mode);
+        assert!(!setup.overlap_capabilities(0));
+        assert!(!setup.overlap_capabilities(2));
+        assert_eq!(
+            setup.overlap_capabilities(1),
+            mode != ConnectionMode::CarrierTrial
+        );
+        assert!(!Setup::new(&client, Carrier::H2, mode).overlap_capabilities(1));
+    }
+    let setup = Setup::new(&client, Carrier::H3, ConnectionMode::Normal);
+    setup.verified();
+    setup.settings_received();
+    setup.dial_failed(&Reject::Timeout.into());
+    assert_eq!(
+        client.snapshot().events.last().unwrap().reason,
+        "SETUP_TIMEOUT carrier=H3 stage=capabilities"
+    );
+}
+
+#[tokio::test]
+async fn invalid_h3_capabilities_never_enter_the_pool_or_open_a_target() {
+    use std::sync::atomic::AtomicUsize;
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let tls = passgo_transport::tls::server(
+        cert.cert.pem().as_bytes(),
+        cert.signing_key.serialize_pem().as_bytes(),
+        b"h3",
+    )
+    .unwrap();
+    let endpoint = passgo_transport::h3_endpoint("127.0.0.1:0".parse().unwrap(), tls).unwrap();
+    let mut config: ClientConfig = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TEST_TOKEN'").unwrap();
+    config.nodes[0].port = endpoint.local_addr().unwrap().port();
+    config.nodes[0].ca_pem = Some(cert.cert.pem());
+    let node = config.nodes[0].clone();
+    let token = "ab".repeat(32);
+    let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let count = gets.clone();
+    let stop = CancellationToken::new();
+    let (incoming, mut requests) = mpsc::channel(1);
+    let gateway = Gateway {
+        download: None,
+        path: "/passgo".into(),
+        incoming,
+        authenticate: Arc::new(|t| {
+            (t == "ab".repeat(32)).then(|| Identity {
+                id: "test".into(),
+                cancel: CancellationToken::new(),
+            })
+        }),
+        capabilities: Arc::new(move |_| {
+            let index = count.fetch_add(1, Ordering::Relaxed);
+            let mut caps = Capabilities {
+                instance: "ff".repeat(16),
+                generation: 1,
+                protocols: vec![Protocol::Anchor],
+                tcp: true,
+                udp: true,
+                anchor_attach: true,
+                folio_repair: false,
+            };
+            match index {
+                0 => return bytes::Bytes::from_static(b"{"),
+                1 => caps.generation = 0,
+                2 => caps.folio_repair = true,
+                3 => caps.protocols.push(Protocol::Anchor),
+                4 => caps.instance.clear(),
+                _ => {}
+            }
+            serde_json::to_vec(&caps).unwrap().into()
+        }),
+    };
+    let serving = tokio::spawn(passgo_transport::serve_h3(endpoint, gateway, stop.clone()));
+    let acquire = || {
+        client.connection(
+            "key",
+            &node,
+            &token,
+            Carrier::H3,
+            Family::Ipv4Only,
+            ConnectionMode::Normal,
+        )
+    };
+    for attempt in 1..=5 {
+        assert!(matches!(
+            acquire().await,
+            Err(Error::Protocol(Reject::Capability))
+        ));
+        assert!(client.pool.lock().await.is_empty());
+        assert_eq!(gets.load(Ordering::Relaxed), attempt);
+    }
+    let (first, _) = acquire().await.unwrap();
+    let (second, _) = acquire().await.unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(gets.load(Ordering::Relaxed), 6);
+    assert!(requests.try_recv().is_err());
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() {
     use futures_util::poll;
     use tokio::time::{advance, pause, timeout};

@@ -16,17 +16,25 @@ impl Drop for Harness {
         self.serving.abort();
     }
 }
-pub(crate) async fn harness(protocol: Protocol, mut options: session::Options) -> Harness {
+pub(crate) async fn harness(protocol: Protocol, options: session::Options) -> Harness {
+    harness_on(protocol, options, Carrier::H2).await
+}
+pub(crate) async fn harness_on(
+    protocol: Protocol,
+    mut options: session::Options,
+    carrier: Carrier,
+) -> Harness {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let ca = cert.cert.pem();
     let tls = passgo_transport::tls::server(
         ca.as_bytes(),
         cert.signing_key.serialize_pem().as_bytes(),
-        b"h2",
+        match carrier {
+            Carrier::H2 => b"h2",
+            Carrier::H3 => b"h3",
+        },
     )
     .unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
         download: None,
@@ -40,16 +48,27 @@ pub(crate) async fn harness(protocol: Protocol, mut options: session::Options) -
         incoming,
         path: "/passgo".into(),
     };
-    let serving = tokio::spawn(passgo_transport::serve_h2(
-        listener,
-        tls,
-        gateway,
-        CancellationToken::new(),
-    ));
-    let connection =
-        ClientConnection::connect(address, "localhost", Some(ca.as_bytes()), Carrier::H2)
-            .await
-            .unwrap();
+    let stop = CancellationToken::new();
+    let (address, serving) = match carrier {
+        Carrier::H2 => {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            (
+                listener.local_addr().unwrap(),
+                tokio::spawn(passgo_transport::serve_h2(listener, tls, gateway, stop)),
+            )
+        }
+        Carrier::H3 => {
+            let endpoint =
+                passgo_transport::h3_endpoint("127.0.0.1:0".parse().unwrap(), tls).unwrap();
+            (
+                endpoint.local_addr().unwrap(),
+                tokio::spawn(passgo_transport::serve_h3(endpoint, gateway, stop)),
+            )
+        }
+    };
+    let connection = ClientConnection::connect(address, "localhost", Some(ca.as_bytes()), carrier)
+        .await
+        .unwrap();
     let stream = connection
         .open("localhost", "/passgo", &"a".repeat(64), protocol)
         .await

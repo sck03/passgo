@@ -67,13 +67,21 @@ async fn quic_sized_udp_selects_reliable_delivery_before_business_open() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn simultaneous_full_duplex_preserves_backpressure_and_half_closes() {
+    use std::cell::Cell;
+    #[derive(Debug, Default)]
+    struct Progress {
+        sent: Cell<usize>,
+        received: Cell<usize>,
+        shutdown: Cell<bool>,
+        eof: Cell<bool>,
+    }
     let fixture = support::Fixture::new(false).await;
     for carrier in [Carrier::H2, Carrier::H3] {
         for protocol in Protocol::ALL {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            let tunnel = fixture
-                .client(protocol, carrier)
+            let client = fixture.client(protocol, carrier);
+            let tunnel = client
                 .open_tcp(
                     Target::new(address.ip().to_string(), address.port()).unwrap(),
                     FlowOptions::tcp(),
@@ -82,31 +90,56 @@ async fn simultaneous_full_duplex_preserves_backpressure_and_half_closes() {
                 .unwrap();
             let (peer, _) = listener.accept().await.unwrap();
             let (app, io) = tokio::io::duplex(97);
-            let transfer = tokio::spawn(tunnel.forward_io(Box::new(io)));
+            let mut transfer = tokio::spawn(tunnel.forward_io(Box::new(io)));
             async fn endpoint<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
                 socket: T,
                 send: u8,
                 receive: u8,
+                progress: &Progress,
             ) {
                 let (mut read, mut write) = tokio::io::split(socket);
                 let outgoing = async {
                     let bytes = vec![send; 262_193];
-                    write.write_all(&bytes).await.unwrap();
+                    while progress.sent.get() < bytes.len() {
+                        let n = write.write(&bytes[progress.sent.get()..]).await.unwrap();
+                        assert_ne!(n, 0);
+                        progress.sent.update(|sent| sent + n);
+                    }
                     write.shutdown().await.unwrap();
+                    progress.shutdown.set(true);
                 };
                 let incoming = async {
                     let mut bytes = Vec::new();
-                    read.read_to_end(&mut bytes).await.unwrap();
+                    while read.read_buf(&mut bytes).await.unwrap() != 0 {
+                        progress.received.set(bytes.len());
+                        assert!(bytes.len() <= 262_193);
+                    }
+                    progress.eof.set(true);
                     assert_eq!(bytes, vec![receive; 262_193]);
                 };
                 tokio::join!(outgoing, incoming);
             }
-            tokio::time::timeout(Duration::from_secs(15), async {
-                tokio::join!(endpoint(app, 1, 2), endpoint(peer, 2, 1));
-                transfer.await.unwrap().unwrap();
+            let (local, remote) = (Progress::default(), Progress::default());
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(Duration::from_secs(15), async {
+                tokio::join!(endpoint(app, 1, 2, &local), endpoint(peer, 2, 1, &remote));
+                (&mut transfer).await.unwrap().unwrap();
             })
-            .await
-            .unwrap_or_else(|_| panic!("full duplex stalled: {protocol:?}/{carrier:?}"));
+            .await;
+            let budget = client.snapshot().budget;
+            eprintln!(
+                "{protocol:?}/{carrier:?} elapsed={:?} data={} control={}",
+                started.elapsed(),
+                budget.encoded_data_bytes,
+                budget.control_bytes
+            );
+            if result.is_err() {
+                let finished = transfer.is_finished();
+                transfer.abort();
+                panic!(
+                    "full duplex stalled: {protocol:?}/{carrier:?} app={local:?} peer={remote:?} forward_done={finished}"
+                );
+            }
         }
     }
     fixture.server.shutdown().await;

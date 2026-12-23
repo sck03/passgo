@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+mod startup;
 
 #[tokio::test]
 async fn stalled_open_does_not_lock_settings_or_poison_the_next_request() {

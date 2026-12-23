@@ -44,7 +44,7 @@ async fn forward_proxy(
                 if let Some(sample) = quality.as_mut().and_then(|q| q.input(&input, now)) {
                     context.observe(link.stream.carrier, sample).await;
                 }
-                let result = state.process(input, &link).await;
+                let result = state.process(input, &mut link).await;
                 if let Some(q) = &mut quality
                     && let Some(sample) = q.progress(
                         state.committed_upload(&link.n),

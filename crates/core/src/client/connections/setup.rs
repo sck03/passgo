@@ -1,6 +1,10 @@
 //! One absolute setup budget per pool acquisition, shared by both IP families.
-use super::{Carrier, Client, ConnectionMode, Duration, Error, Ordering, Reject};
-use std::sync::atomic::AtomicBool;
+use super::{Carrier, Client, ConnectionMode, Duration, Error, Node, Ordering, Reject, authority};
+use passgo_transport::{ClientConnection, ClientTls};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, atomic::AtomicBool},
+};
 use tokio::time::{Instant, timeout_at};
 
 const CARRIER_TRIAL: Duration = Duration::from_secs(2);
@@ -11,6 +15,7 @@ pub(super) struct Setup<'a> {
     pub dial_by: Instant,
     finish_by: Instant,
     secure: AtomicBool,
+    http_ready: AtomicBool,
 }
 
 impl<'a> Setup<'a> {
@@ -30,6 +35,7 @@ impl<'a> Setup<'a> {
             dial_by,
             finish_by,
             secure: AtomicBool::new(false),
+            http_ready: AtomicBool::new(false),
         }
     }
 
@@ -63,10 +69,53 @@ impl<'a> Setup<'a> {
         self.secure.store(true, Ordering::Relaxed);
     }
 
+    // Never send credentials to a losing address. Trials have a shorter
+    // transport deadline which must not also shorten capability exchange.
+    pub fn overlap_capabilities(&self, addresses: usize) -> bool {
+        addresses == 1 && self.carrier == Carrier::H3 && self.dial_by == self.finish_by
+    }
+
+    pub async fn connect_candidate(
+        &self,
+        addr: SocketAddr,
+        node: &Node,
+        tls: ClientTls,
+        capability_token: Option<&str>,
+    ) -> passgo_transport::Result<(Arc<ClientConnection>, Option<bytes::Bytes>)> {
+        let name = &node.server_name;
+        let verified = || self.verified();
+        if let Some(token) = capability_token {
+            let (conn, body) = ClientConnection::connect_h3_with_capabilities(
+                addr,
+                name,
+                tls,
+                &authority(node),
+                token,
+                verified,
+                || self.settings_received(),
+            )
+            .await?;
+            Ok((conn, Some(body)))
+        } else {
+            let conn = ClientConnection::connect_observed(addr, name, tls, verified).await?;
+            Ok((conn, None))
+        }
+    }
+
+    pub fn settings_received(&self) {
+        self.http_ready.store(true, Ordering::Relaxed);
+    }
+
+    pub fn waiting_for_capabilities(&self) -> bool {
+        self.http_ready.load(Ordering::Relaxed)
+    }
+
     // Only report a failed dial, not a losing address in a successful race.
     // This is the furthest verified milestone, not a per-address diagnosis.
     pub fn dial_failed(&self, error: &Error) {
-        let stage = if self.secure.load(Ordering::Relaxed) {
+        let stage = if self.waiting_for_capabilities() {
+            "capabilities"
+        } else if self.secure.load(Ordering::Relaxed) {
             "http-setup"
         } else {
             "handshake"

@@ -7,6 +7,8 @@ use futures_util::future::poll_fn;
 use h3::ConnectionState;
 use passgo_protocol::wire::Decoder;
 use tokio::sync::Semaphore;
+mod setup;
+pub(crate) use setup::connect;
 #[cfg(test)]
 mod tests;
 
@@ -49,77 +51,6 @@ pub(crate) fn endpoint_from_socket(
         socket,
         Arc::new(quinn::TokioRuntime),
     )?)
-}
-pub(crate) async fn connect(
-    addr: SocketAddr,
-    name: &str,
-    config: Arc<rustls::ClientConfig>,
-    on_secure: impl FnOnce(),
-) -> Result<Arc<ClientConnection>> {
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from((*config).clone())
-        .map_err(|_| Error::Tls)?;
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(transport_config());
-    let bind = if addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let mut endpoint = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        passgo_socket::udp_std(bind.parse().expect("constant address"))?,
-        Arc::new(quinn::TokioRuntime),
-    )?;
-    endpoint.set_default_client_config(config);
-    let conn = endpoint
-        .connect(addr, name)
-        .map_err(|_| Error::Connect)?
-        .await
-        .map_err(handshake_error)?;
-    on_secure();
-    let (mut driver, sender) = h3::client::builder()
-        .enable_extended_connect(true)
-        .enable_datagram(true)
-        .max_field_section_size(8192)
-        .build(h3_quinn::Connection::new(conn.clone()))
-        .await
-        .map_err(|_| Error::Connect)?;
-    wait_for_connect(
-        |cx| driver.poll_close(cx),
-        || sender.settings().enable_extended_connect(),
-    )
-    .await?;
-    let routes = channel::routes();
-    let datagrams = channel::datagram_router(conn.clone(), routes.clone());
-    let task = tokio::spawn(async move {
-        let _ = poll_fn(|cx| driver.poll_close(cx)).await;
-    })
-    .abort_handle();
-    Ok(Arc::new(ClientConnection {
-        inner: ClientInner::H3 {
-            sender,
-            conn,
-            routes,
-        },
-        _tasks: Tasks(vec![task, datagrams]),
-        _endpoint: Some(endpoint),
-        peer: addr,
-        carrier: Carrier::H3,
-    }))
-}
-fn handshake_error(error: quinn::ConnectionError) -> Error {
-    let code = match error {
-        quinn::ConnectionError::TransportError(e) => Some(u64::from(e.code)),
-        quinn::ConnectionError::ConnectionClosed(e) => Some(u64::from(e.error_code)),
-        quinn::ConnectionError::TimedOut => return Error::Timeout,
-        _ => None,
-    };
-    if code.is_some_and(|c| (0x100..0x200).contains(&c)) {
-        Error::Tls
-    } else {
-        Error::Connect
-    }
 }
 
 // Client/server H3 request halves expose the same operations with distinct types.
@@ -246,7 +177,14 @@ pub(crate) async fn capabilities(
     let ClientInner::H3 { sender, .. } = &c.inner else {
         return Err(Error::Capability);
     };
-    let mut sender = sender.clone();
+    fetch_capabilities(sender.clone(), authority, token).await
+}
+
+async fn fetch_capabilities(
+    mut sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    authority: &str,
+    token: &str,
+) -> Result<Bytes> {
     let mut stream = sender
         .send_request(request(authority, "/capabilities", token, None)?)
         .await

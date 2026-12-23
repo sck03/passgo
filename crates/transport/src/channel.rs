@@ -15,6 +15,29 @@ use tokio::{
     sync::{Notify, mpsc, oneshot},
     task::AbortHandle,
 };
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn invalidate(failed: &AtomicBool, active: &AtomicBool, tasks: &Tasks) {
+    failed.store(true, Ordering::Relaxed);
+    active.store(false, Ordering::Release);
+    tasks.abort();
+}
+
+// A racing input error or external cancellation may interrupt the wait after
+// the writer started a record. Only that request must become unusable.
+struct InFlight<'a> {
+    failed: &'a AtomicBool,
+    active: &'a AtomicBool,
+    tasks: &'a Tasks,
+    completed: bool,
+}
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            invalidate(self.failed, self.active, self.tasks);
+        }
+    }
+}
 pub(crate) struct Outgoing {
     pub deadline: Option<tokio::time::Instant>,
     pub bytes: Option<Bytes>,
@@ -155,6 +178,39 @@ impl Stream {
     pub async fn send_encoded(&self, record: Bytes) -> Result<()> {
         self.send_record(Some(record)).await
     }
+    /// While the writer waits for HTTP credit, let the owner consume reliable
+    /// records in order. No second queue, concurrent writer or native delivery.
+    /// Returning false leaves the rest (including EOF) for the normal reader.
+    pub async fn send_encoded_duplex<E: From<Error>>(
+        &mut self,
+        record: Bytes,
+        mut receive: impl FnMut(Frame) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<(), E> {
+        self.check_live()?;
+        let mut guard = InFlight {
+            failed: &self.failed,
+            active: &self.native_active,
+            tasks: &self._tasks,
+            completed: false,
+        };
+        let sending =
+            tokio::time::timeout(SEND_TIMEOUT, Self::submit_record(&self.tx, Some(record)));
+        tokio::pin!(sending);
+        let mut reading = true;
+        loop {
+            tokio::select! { biased;
+                result = &mut sending => {
+                    result.map_err(|_| Error::Timeout)??;
+                    guard.completed = true;
+                    return Ok(());
+                }
+                next = self.rx.recv(), if reading => {
+                    let event = next.ok_or(Error::Closed)??;
+                    reading = receive(event.frame)?;
+                }
+            }
+        }
+    }
     /// Drop an expired whole UDP record before the writer begins it. Never
     /// cancel/replay a reliable record after transmission has started.
     pub async fn send_expiring(
@@ -187,33 +243,31 @@ impl Stream {
         self.send_record(None).await
     }
     async fn send_record(&self, bytes: Option<Bytes>) -> Result<()> {
-        self.bounded_send(self.submit_record(bytes)).await
+        self.bounded_send(Self::submit_record(&self.tx, bytes))
+            .await
     }
     async fn bounded_send(
         &self,
         sending: impl std::future::Future<Output = Result<()>>,
     ) -> Result<()> {
         self.check_live()?;
-        match tokio::time::timeout(std::time::Duration::from_secs(30), sending).await {
+        match tokio::time::timeout(SEND_TIMEOUT, sending).await {
             Ok(result) => result,
             Err(_) => {
-                self.failed.store(true, Ordering::Relaxed);
-                self.native_active.store(false, Ordering::Release);
-                self._tasks.abort();
+                invalidate(&self.failed, &self.native_active, &self._tasks);
                 Err(Error::Timeout)
             }
         }
     }
-    async fn submit_record(&self, bytes: Option<Bytes>) -> Result<()> {
+    async fn submit_record(tx: &mpsc::Sender<Outgoing>, bytes: Option<Bytes>) -> Result<()> {
         let (done, wait) = oneshot::channel();
-        self.tx
-            .send(Outgoing {
-                bytes,
-                done,
-                deadline: None,
-            })
-            .await
-            .map_err(|_| Error::Closed)?;
+        tx.send(Outgoing {
+            bytes,
+            done,
+            deadline: None,
+        })
+        .await
+        .map_err(|_| Error::Closed)?;
         wait.await.map_err(|_| Error::Closed)?
     }
     pub async fn send_native(&self, frame: &Frame) -> Result<()> {
@@ -230,20 +284,13 @@ impl Stream {
         }
         let bytes = encode_datagram(*id, payload)?;
         let started = std::time::Instant::now();
-        let result = match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            conn.send_datagram_wait(bytes),
-        )
-        .await
-        {
-            Ok(result) => result.map_err(|_| Error::Closed),
-            Err(_) => {
-                self.failed.store(true, Ordering::Relaxed);
-                self.native_active.store(false, Ordering::Release);
-                self._tasks.abort();
-                Err(Error::Timeout)
-            }
-        };
+        let result = self
+            .bounded_send(async {
+                conn.send_datagram_wait(bytes)
+                    .await
+                    .map_err(|_| Error::Closed)
+            })
+            .await;
         self.datagram_counters.send_wait_micros.fetch_add(
             started.elapsed().as_micros().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,

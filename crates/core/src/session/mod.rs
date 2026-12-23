@@ -213,7 +213,7 @@ impl Link {
             Class::Interactive => Traffic::Interactive,
         }
     }
-    pub async fn send(&self, f: &Frame) -> Result<()> {
+    async fn charge_record(&self, f: &Frame) -> Result<bytes::Bytes> {
         let record = f.record()?;
         if record.len() > self.n.max_record {
             return Err(passgo_protocol::Error::TooLarge.into());
@@ -223,8 +223,12 @@ impl Link {
             .acquire_for(record.len(), self.n.budget_owner.clone(), self.traffic(f))
             .await;
         self.waited(budget_started);
-        let started = std::time::Instant::now();
         self.budget.submitted(&f.op, record.len());
+        Ok(record)
+    }
+    pub async fn send(&self, f: &Frame) -> Result<()> {
+        let record = self.charge_record(f).await?;
+        let started = std::time::Instant::now();
         let result = {
             let _wait = self.budget.wait_for_transport();
             self.stream.send_encoded(record).await
@@ -325,11 +329,16 @@ impl Link {
         self.frame(op, fields)
     }
     pub fn fields<'a>(&self, f: &'a Frame) -> Result<&'a [V]> {
-        if f.protocol != self.n.p {
+        self.n.fields(f)
+    }
+}
+impl Negotiated {
+    fn fields<'a>(&self, f: &'a Frame) -> Result<&'a [V]> {
+        if f.protocol != self.p {
             return Err(passgo_protocol::Error::Protocol.into());
         }
-        if self.n.p == Protocol::Anchor {
-            if f.uint(0)? != self.n.epoch {
+        if self.p == Protocol::Anchor {
+            if f.uint(0)? != self.epoch {
                 return Err(passgo_protocol::Error::StaleEpoch.into());
             }
             Ok(&f.fields[1..])

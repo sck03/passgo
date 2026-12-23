@@ -1,4 +1,5 @@
 use super::Link;
+mod reliable;
 #[cfg(test)]
 mod tests;
 use crate::Result;
@@ -158,7 +159,7 @@ impl TcpState {
          read=self.reader.read(&mut self.buffer[..cap]),if cap>0&&self.tx.fin.is_none()=>{let n=read?;if n==0{Ok(Input::Eof)}else{Ok(Input::Data(Bytes::copy_from_slice(&self.buffer[..n])))}} ,
         }
     }
-    pub async fn process(&mut self, input: Input, link: &Link) -> Result<()> {
+    pub async fn process(&mut self, input: Input, link: &mut Link) -> Result<()> {
         let committed = self.committed_upload(&link.n);
         let awaiting = self.awaiting_feedback(link);
         let budget_before = link.local_budget_wait();
@@ -178,7 +179,7 @@ impl TcpState {
         }
         Ok(())
     }
-    async fn process_inner(&mut self, input: Input, link: &Link) -> Result<()> {
+    async fn process_inner(&mut self, input: Input, link: &mut Link) -> Result<()> {
         match input {
             Input::Written(n) => {
                 if n == 0 {
@@ -199,7 +200,8 @@ impl TcpState {
             Input::Data(data) => self.send_bytes(data, link).await?,
             Input::Eof => {
                 let offset = self.tx.finish();
-                link.send(&link.bound("FIN", vec![V::U(offset)])).await?;
+                self.send_reliable(link.bound("FIN", vec![V::U(offset)]), link)
+                    .await?;
             }
             Input::Parity => {
                 if let Some((id, page)) = self.pages.iter_mut().find(|(_, p)| p.parity.is_some())
@@ -229,61 +231,9 @@ impl TcpState {
                 if event.native {
                     return Err(Error::Protocol.into());
                 }
-                let fields = link.fields(&f)?;
                 match f.op.as_str() {
-                    "BYTES" => {
-                        let offset = fields[0].u()?;
-                        let data = fields[1].b()?.clone();
-                        if link.n.p != Protocol::Anchor && offset != self.accepted {
-                            return Err(Error::Offset.into());
-                        }
-                        if link.n.p == Protocol::Quota
-                            && checked_add(offset, data.len())? > self.rx_limit
-                        {
-                            return Err(Error::Limit.into());
-                        }
-                        if link.n.repair {
-                            self.repairs.plain(checked_add(offset, data.len())?)?
-                        }
-                        self.write(offset, data, link).await?;
-                    }
-                    "COMMIT" => {
-                        let cursor = fields[0].u()?;
-                        let fin = if link.n.p == Protocol::Anchor {
-                            fields[1].boolean()?
-                        } else {
-                            false
-                        };
-                        self.tx.acknowledge(cursor, fin)?;
-                        self.pages.retain(|_, page| page.end > cursor);
-                    }
-                    "GRANT" if link.n.p == Protocol::Quota => {
-                        let grant = fields[0].u()?;
-                        if grant > checked_add(self.credit.sent, link.n.window)? {
-                            return Err(Error::Limit.into());
-                        }
-                        self.credit.grant(grant)?;
-                    }
-                    "FIN" => {
-                        let final_offset = fields[0].u()?;
-                        if final_offset < self.accepted
-                            || self.pending_fin.is_some_and(|old| old != final_offset)
-                            || (!link.n.repair && final_offset != self.accepted)
-                            || (link.n.repair && final_offset != self.repairs.expected_end())
-                        {
-                            return Err(Error::Offset.into());
-                        }
-                        self.pending_fin = Some(final_offset);
-                    }
-                    "FIN_ACK" => {
-                        let offset = fields[0].u()?;
-                        if self.tx.fin != Some(offset) {
-                            return Err(Error::Offset.into());
-                        }
-                        self.tx.acknowledge(offset, true)?;
-                        self.pages.clear();
-                    }
                     "NEED" if link.n.repair => {
+                        let fields = link.fields(&f)?;
                         let id = fields[0].u()?;
                         let bits = fields[1].u()?;
                         let page = self.pages.get_mut(&id).ok_or(Error::Offset)?;
@@ -305,12 +255,12 @@ impl TcpState {
                         }
                     }
                     "DONE" if link.n.repair => {
+                        let fields = link.fields(&f)?;
                         if let Some(page) = self.pages.get_mut(&fields[0].u()?) {
                             page.parity = None;
                         }
                     }
-                    "RESET" => return Err(Error::parse(fields[0].t()?).into()),
-                    _ => return Err(Error::Protocol.into()),
+                    _ => self.receive_reliable(&f, &link.n)?,
                 }
             }
         }
@@ -319,7 +269,7 @@ impl TcpState {
     fn awaiting_feedback(&self, link: &Link) -> bool {
         self.tx.next > self.committed_upload(&link.n) || self.tx.fin.is_some() && !self.tx.fin_acked
     }
-    async fn send_bytes(&mut self, data: Bytes, link: &Link) -> Result<()> {
+    async fn send_bytes(&mut self, data: Bytes, link: &mut Link) -> Result<()> {
         let offset = if link.n.p == Protocol::Quota {
             // Quota has independent credit and no resume. Do not copy data
             // into a replay buffer that would be discarded immediately.
@@ -330,9 +280,9 @@ impl TcpState {
         };
         let size = super::native_payload(link.stream.native_limit());
         if !link.n.repair || data.len() <= size && self.pages.is_empty() {
-            link.send(&link.bound("BYTES", vec![V::U(offset), V::B(data)]))
-                .await?;
-            return Ok(());
+            return self
+                .send_reliable(link.bound("BYTES", vec![V::U(offset), V::B(data)]), link)
+                .await;
         }
         if size == 0 {
             return Err(Error::ModeUnavailable.into());
@@ -384,7 +334,7 @@ impl TcpState {
         );
         Ok(())
     }
-    async fn write(&mut self, offset: u64, data: Bytes, link: &Link) -> Result<()> {
+    fn queue_bytes(&mut self, offset: u64, data: Bytes, window: usize) -> Result<()> {
         // Queue at most one advertised window, while polling both socket directions.
         // Only Written advances the committed cursor or releases Quota credit.
         let cursor = ReceiveCursor {
@@ -396,49 +346,49 @@ impl TcpState {
         if self.pending_fin.is_some_and(|fin| end > fin) {
             return Err(Error::Offset.into());
         }
-        if end > checked_add(self.rx.written, link.n.window)? {
+        if end > checked_add(self.rx.written, window)? {
             return Err(Error::Limit.into());
         }
         if data.is_empty() {
-            return self.commit(link).await;
+            self.commit_pending = true;
+            return Ok(());
         }
         if self.pending.is_empty() {
             self.write_progress = tokio::time::Instant::now();
         }
         self.accepted = end;
         if self.pending.capacity() == 0 {
-            self.pending.reserve_exact(link.n.window);
+            self.pending.reserve_exact(window);
         }
         self.pending.extend(data);
         Ok(())
     }
-    async fn commit(&mut self, link: &Link) -> Result<()> {
+    async fn commit(&mut self, link: &mut Link) -> Result<()> {
+        let granted = checked_add(self.rx.written, link.n.window)?;
         let f = match link.n.p {
             Protocol::Anchor => link.bound(
                 "COMMIT",
                 vec![V::U(self.rx.written), V::Bool(self.rx.fin.is_some())],
             ),
-            Protocol::Quota => link.frame(
-                "GRANT",
-                vec![V::U(checked_add(self.rx.written, link.n.window)?)],
-            ),
+            Protocol::Quota => link.frame("GRANT", vec![V::U(granted)]),
             Protocol::Folio => link.frame("COMMIT", vec![V::U(self.rx.written)]),
         };
-        link.send(&f).await?;
+        // A peer can act on this grant before the writer completion wakes us.
+        // Only actual writes contribute; a failed send ends the Quota request.
         self.commit_pending = false;
-        self.rx_limit = checked_add(self.rx.written, link.n.window)?;
-        Ok(())
+        self.rx_limit = granted;
+        self.send_reliable(f, link).await
     }
     async fn effects(&mut self, effects: Effects, link: &Link) -> Result<()> {
         for (offset, data) in effects.data {
-            self.write(offset, data, link).await?;
+            self.queue_bytes(offset, data, link.n.window)?;
         }
         for f in effects.control {
             link.send(&f).await?;
         }
         Ok(())
     }
-    async fn finish_receive(&mut self, link: &Link) -> Result<()> {
+    async fn finish_receive(&mut self, link: &mut Link) -> Result<()> {
         if let Some(offset) = self.pending_fin
             && offset == self.rx.written
         {
@@ -446,7 +396,7 @@ impl TcpState {
                 self.writer.shutdown().await?;
                 self.rx.finish(offset)?;
             }
-            link.send(&link.bound("FIN_ACK", vec![V::U(offset)]))
+            self.send_reliable(link.bound("FIN_ACK", vec![V::U(offset)]), link)
                 .await?;
             self.pending_fin = None;
         }

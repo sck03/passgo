@@ -34,11 +34,14 @@ fn prepared_native_bytes_match_http_datagrams_at_every_id_width() {
     }
 }
 
-async fn expiring_packet_stall(
-    carrier: crate::Carrier,
-    protocol: passgo_protocol::Protocol,
-    aged: bool,
-) {
+struct Loopback {
+    connection: Arc<crate::ClientConnection>,
+    requests: mpsc::Receiver<crate::Incoming>,
+    stop: CancellationToken,
+    serving: tokio::task::JoinHandle<Result<()>>,
+}
+
+async fn loopback(carrier: crate::Carrier) -> Loopback {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let alpn: &[u8] = if carrier == crate::Carrier::H2 {
         b"h2"
@@ -52,7 +55,7 @@ async fn expiring_packet_stall(
     )
     .unwrap();
     let stop = CancellationToken::new();
-    let (incoming, mut requests) = mpsc::channel(1);
+    let (incoming, requests) = mpsc::channel(1);
     let gateway = crate::Gateway {
         download: None,
         path: "/passgo".into(),
@@ -88,6 +91,25 @@ async fn expiring_packet_stall(
     )
     .await
     .unwrap();
+    Loopback {
+        connection,
+        requests,
+        stop,
+        serving,
+    }
+}
+
+async fn expiring_packet_stall(
+    carrier: crate::Carrier,
+    protocol: passgo_protocol::Protocol,
+    aged: bool,
+) {
+    let Loopback {
+        connection,
+        mut requests,
+        stop,
+        serving,
+    } = loopback(carrier).await;
     let stream = connection
         .open("localhost", "/passgo", &"a".repeat(64), protocol)
         .await
@@ -205,40 +227,94 @@ async fn expiring_udp_records_have_bounded_stalls_on_h3_for_all_protocols() {
 }
 
 #[tokio::test]
+async fn duplex_cancellation_and_input_error_only_reset_the_inflight_request() {
+    use passgo_protocol::Protocol;
+    use std::time::Duration;
+    async fn exercise(carrier: crate::Carrier) {
+        let Loopback {
+            connection,
+            mut requests,
+            stop,
+            serving,
+        } = loopback(carrier).await;
+        let protocol = Protocol::Folio;
+        let frame = Frame::new(protocol, "COMMIT", vec![V::U(0)]);
+        let token = "a".repeat(64);
+        let open = || connection.open("localhost", "/passgo", &token, protocol);
+        let survivor = open().await.unwrap();
+        let mut other = requests.recv().await.unwrap().stream;
+        for reject in [false, true] {
+            let mut stream = open().await.unwrap();
+            let peer = requests.recv().await.unwrap().stream;
+            stream.activate_datagrams();
+            if reject {
+                peer.send(&frame).await.unwrap();
+                while stream.rx.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+                let result = stream
+                    .send_encoded_duplex(frame.record().unwrap(), |f| {
+                        assert_eq!(f.op, "COMMIT");
+                        Err(Error::Capability)
+                    })
+                    .await;
+                assert!(matches!(result, Err(Error::Capability)));
+            } else {
+                // On this single-thread runtime the writer cannot acknowledge
+                // the record during its first poll. Cancel immediately after enqueue.
+                tokio::task::yield_now().await;
+                let tx = stream.tx.clone();
+                tokio::select! { biased;
+                    _ = stream.send_encoded_duplex(frame.record().unwrap(), |_| Ok::<_, Error>(true)) => panic!("unexpected completion"),
+                    _ = std::future::ready(()) => assert!(tx.capacity() < tx.max_capacity()),
+                }
+            }
+            stream.activate_datagrams();
+            assert!(!stream.native_active.load(Ordering::Acquire));
+            assert!(matches!(stream.recv().await, Err(Error::Closed)));
+            assert!(matches!(stream.send(&frame).await, Err(Error::Closed)));
+            assert!(matches!(stream.finish().await, Err(Error::Closed)));
+            survivor.send(&frame).await.unwrap();
+            assert_eq!(other.recv().await.unwrap().frame.op, "COMMIT");
+            assert!(!connection.is_closed().await);
+        }
+        // On successful completion keep the trailing EOF for normal shutdown.
+        let mut stream = open().await.unwrap();
+        let peer = requests.recv().await.unwrap().stream;
+        peer.send(&frame).await.unwrap();
+        peer.finish().await.unwrap();
+        while stream.rx.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        let mut seen = 0;
+        stream
+            .send_encoded_duplex(frame.record().unwrap(), |_| {
+                seen += 1;
+                Ok::<_, Error>(false)
+            })
+            .await
+            .unwrap();
+        assert_eq!(seen, 1);
+        assert!(matches!(stream.recv_control().await, Err(Error::Eof)));
+        stop.cancel();
+        serving.await.unwrap().unwrap();
+    }
+    for carrier in [crate::Carrier::H2, crate::Carrier::H3] {
+        tokio::time::timeout(Duration::from_secs(8), exercise(carrier))
+            .await
+            .unwrap_or_else(|_| panic!("bounded request shutdown: {carrier:?}"));
+    }
+}
+
+#[tokio::test]
 async fn a_stalled_record_resets_only_its_request_and_cannot_be_reused_or_deliver_a_partial_frame()
 {
-    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-    let tls = crate::tls::server(
-        cert.cert.pem().as_bytes(),
-        cert.signing_key.serialize_pem().as_bytes(),
-        b"h2",
-    )
-    .unwrap();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let stop = CancellationToken::new();
-    let (incoming, mut requests) = mpsc::channel(1);
-    let gateway = crate::Gateway {
-        download: None,
-        path: "/passgo".into(),
-        authenticate: Arc::new(|_| {
-            Some(crate::Identity {
-                id: "test".into(),
-                cancel: CancellationToken::new(),
-            })
-        }),
-        capabilities: Arc::new(|_| Bytes::new()),
-        incoming,
-    };
-    let serving = tokio::spawn(crate::serve_h2(listener, tls, gateway, stop.clone()));
-    let connection = crate::ClientConnection::connect(
-        address,
-        "localhost",
-        Some(cert.cert.pem().as_bytes()),
-        crate::Carrier::H2,
-    )
-    .await
-    .unwrap();
+    let Loopback {
+        connection,
+        mut requests,
+        stop,
+        serving,
+    } = loopback(crate::Carrier::H2).await;
     let mut stream = connection
         .open(
             "localhost",
@@ -263,22 +339,25 @@ async fn a_stalled_record_resets_only_its_request_and_cannot_be_reused_or_delive
     stream.send(&data).await.unwrap();
     // Keep the stalled future alive while exhausting the bounded receive window.
     let mut complete = 1usize;
-    let mut stalled = None;
+    let mut stalled = false;
     for _ in 0..32 {
-        let mut sending = Box::pin(stream.send(&data));
+        let sending = stream.send_encoded_duplex(data.record().unwrap(), |_| Ok::<_, Error>(true));
+        tokio::pin!(sending);
         tokio::select! {
             result = &mut sending => { result.unwrap();complete+=1; },
-            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => { stalled=Some(sending);break; },
+            _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => {
+                tokio::time::pause();
+                tokio::time::advance(SEND_TIMEOUT).await;
+                assert!(matches!(sending.await, Err(Error::Timeout)));
+                tokio::time::resume();
+                stalled = true;
+                break;
+            },
         }
     }
-    let sending = stalled.take().expect("bounded peer window must stall");
-    tokio::time::pause();
-    tokio::time::advance(std::time::Duration::from_secs(30)).await;
-    assert!(matches!(sending.await, Err(Error::Timeout)));
-    drop(stalled);
+    assert!(stalled, "bounded peer window must stall");
     assert!(matches!(stream.send(&status).await, Err(Error::Closed)));
     assert!(matches!(stream.recv().await, Err(Error::Closed)));
-    tokio::time::resume();
     assert_eq!(peer.recv().await.unwrap().frame.op, "STATUS");
     let mut delivered = 0;
     loop {
