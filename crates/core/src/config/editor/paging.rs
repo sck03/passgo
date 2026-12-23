@@ -13,8 +13,8 @@ struct ReadView {
     text: String,
     sha256: String,
 }
-static READS: LazyLock<crate::cache::Cache<(PathBuf, String), Arc<ReadView>>> =
-    LazyLock::new(|| crate::cache::Cache::new(2, CACHE_BYTES, CACHE_TTL));
+type ReadCache = crate::cache::Cache<(PathBuf, String), Arc<ReadView>>;
+static READS: LazyLock<ReadCache> = LazyLock::new(|| ReadCache::new(2, CACHE_BYTES, CACHE_TTL));
 pub(super) fn release() {
     READS.clear();
 }
@@ -23,6 +23,10 @@ pub(super) fn pressure(level: u8) {
 }
 
 fn read(path: &Path) -> Result<Arc<ReadView>> {
+    read_with(path, &READS)
+}
+
+fn read_with(path: &Path, cache: &ReadCache) -> Result<Arc<ReadView>> {
     if !path.try_exists()? {
         let (config, revision) = load(path)?;
         return build(&config, revision);
@@ -32,9 +36,9 @@ fn read(path: &Path) -> Result<Arc<ReadView>> {
     // I/O, parsing and serialization never hold the shared cache lock.
     let bytes = read_bytes(&path)?;
     let revision = hex::encode(Sha256::digest(&bytes));
-    let generation = READS.generation();
+    let generation = cache.generation();
     let key = (path, revision.clone());
-    if let Some(value) = READS.get(&key) {
+    if let Some(value) = cache.get(&key) {
         return Ok(value);
     }
     let config = crate::config::document::decode(&bytes)?;
@@ -43,7 +47,7 @@ fn read(path: &Path) -> Result<Arc<ReadView>> {
         + serde_json::to_vec(&value.view)
             .map_err(|_| invalid())?
             .len();
-    READS.insert(key, value.clone(), size, generation);
+    cache.insert(key, value.clone(), size, generation);
     Ok(value)
 }
 fn build(config: &ClientConfig, revision: String) -> Result<Arc<ReadView>> {
@@ -143,14 +147,12 @@ pub(super) fn export(path: &Path, revision: Option<&str>, offset: usize) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scratch::Scratch;
     use std::time::Instant;
     #[test]
     fn display_reads_work_without_datasets_but_saving_still_validates() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/tests")
-            .join(format!("display-read-{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&root).expect("directory");
-        let path = root.join("client.toml");
+        let root = Scratch::new();
+        let path = root.path().join("client.toml");
         let text = format!(
             "listen=['127.0.0.1:1080']\n[[nodes]]\nname='one'\nhost='node.invalid'\nport=443\nserver_name='node.invalid'\ntoken='{}'\n[[routing.rule_sets]]\nname='fixture'\npath='missing.pgr'\nsha256='0000000000000000000000000000000000000000000000000000000000000000'\n",
             "ab".repeat(32)
@@ -178,38 +180,63 @@ mod tests {
         let result: serde_json::Value = serde_json::from_slice(&preview).expect("response");
         assert!(result["error"].is_string());
         assert_eq!(std::fs::read_to_string(&path).expect("unchanged"), text);
-        std::fs::remove_file(path).expect("remove");
-        std::fs::remove_dir(root).expect("remove directory");
+    }
+
+    // A zero-byte cache runs the exact production miss path without retaining
+    // the result. Runtime parsing would resolve paths and load external files.
+    fn export_cache(cached: bool) -> ReadCache {
+        ReadCache::new(2, if cached { CACHE_BYTES } else { 0 }, CACHE_TTL)
+    }
+
+    #[test]
+    fn cold_and_warm_export_preserve_document_paths_and_revisions() {
+        let root = Scratch::new();
+        let path = root.path().join("client.toml");
+        let (mut draft, _) = load(&path).expect("draft");
+        draft.nodes[0].ca_file = Some("relative/ca.pem".into());
+        let text = toml::to_string_pretty(&draft).expect("serialize");
+        std::fs::write(&path, &text).expect("write");
+        let (document, revision) = load_display(&path).expect("display");
+        let expected = crate::config::document::encode(&document).expect("canonical YAML");
+        assert!(expected.contains("relative/ca.pem"));
+        for cached in [false, true] {
+            let cache = export_cache(cached);
+            let first = read_with(&path, &cache).expect("first");
+            let next = read_with(&path, &cache).expect("repeat");
+            assert_eq!(Arc::ptr_eq(&first, &next), cached);
+            for value in [first, next] {
+                assert_eq!(value.view.revision, revision);
+                assert_eq!(value.text, expected);
+                assert_eq!(
+                    value.sha256,
+                    hex::encode(Sha256::digest(expected.as_bytes()))
+                );
+            }
+        }
     }
     #[test]
     #[ignore = "opt-in local export CPU comparison; run with --ignored --nocapture"]
     fn export_cache_comparison() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/tests")
-            .join(format!("export-comparison-{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&root).expect("directory");
-        let root = root.canonicalize().expect("canonical root");
-        let path = root.join("client.toml");
+        let root = Scratch::new();
+        let path = root.path().join("client.toml");
         let (mut config, _) = load(&path).expect("draft");
         config.rules = (0..32).map(|index| serde_json::from_value(serde_json::json!({
             "name":format!("fixture-{index}"),"action":"proxy",
             "match":{"domain_suffix":(0..128).map(|i|format!("d{index}-{i}.benchmark.invalid")).collect::<Vec<_>>()}
         })).expect("rule")).collect();
         std::fs::write(&path, toml::to_string_pretty(&config).expect("serialize")).expect("write");
-        let warm = read(&path).expect("read");
+        let warm = read_with(&path, &export_cache(false)).expect("read");
         let chunks = warm.text.len().div_ceil(8192);
         let mut results = Vec::new();
         for cached in [false, true] {
+            let cache = export_cache(cached);
+            let baseline = read_with(&path, &cache).expect("prepare");
             let started = Instant::now();
             for _ in 0..3 {
                 for _ in 0..chunks {
-                    let value = if cached {
-                        read(&path).expect("cached")
-                    } else {
-                        let bytes = read_bytes(&path).expect("read");
-                        let config = ClientConfig::parse(&bytes, &root).expect("parse");
-                        build(&config, hex::encode(Sha256::digest(&bytes))).expect("build")
-                    };
+                    let value = read_with(&path, &cache).expect("read");
+                    assert_eq!(Arc::ptr_eq(&baseline, &value), cached);
+                    assert_eq!(value.view.revision, warm.view.revision);
                     assert_eq!(value.sha256, warm.sha256);
                 }
             }
@@ -221,27 +248,25 @@ mod tests {
             serde_json::json!({"scope":"local in-process repeated export preparation; not CLI, mobile or router results",
             "configuration_bytes":warm.text.len(),"chunks_per_export":chunks,"exports":3,"samples":results})
         );
-        std::fs::remove_file(&path).expect("remove");
-        std::fs::remove_dir(&root).expect("remove directory");
     }
     #[test]
     fn cached_reads_reuse_parsing_but_detect_equal_length_replacement() {
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/tests")
-            .join(format!("read-cache-{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&root).expect("directory");
-        let path = root.join("client.toml");
+        let root = Scratch::new();
+        let path = root.path().join("client.toml");
+        let cache = export_cache(true);
         let (config, _) = load(&path).expect("draft");
         let text = toml::to_string_pretty(&config).expect("serialize");
         std::fs::write(&path, &text).expect("write");
-        let first = read(&path).expect("read");
-        assert!(Arc::ptr_eq(&first, &read(&path).expect("cached")));
+        let first = read_with(&path, &cache).expect("read");
+        assert!(Arc::ptr_eq(
+            &first,
+            &read_with(&path, &cache).expect("cached")
+        ));
         std::fs::write(&path, text.replace("Primary", "Changed")).expect("replace");
-        let next = read(&path).expect("changed");
+        let next = read_with(&path, &cache).expect("changed");
         assert_ne!(first.view.revision, next.view.revision);
         assert!(export(&path, Some(&first.view.revision), 0).is_err());
         std::fs::remove_file(&path).expect("remove");
         assert!(export(&path, Some(&next.view.revision), 0).is_err());
-        std::fs::remove_dir(&root).expect("remove directory");
     }
 }

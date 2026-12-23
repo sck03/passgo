@@ -3,7 +3,11 @@ use crate::{
     Error, Result,
     budget::Budget,
     policy::{EgressTcp, EgressUdp, Policy},
-    session::{self, Link, Negotiated, tcp::TcpState, udp::UdpState},
+    session::{
+        self, Link, Negotiated,
+        tcp::TcpState,
+        udp::{Packets, UdpState},
+    },
 };
 use bytes::Bytes;
 use passgo_protocol::{
@@ -357,10 +361,10 @@ async fn udp(
                 Policy,
             }
             let next = tokio::select! {biased;_ = changes.changed()=>Next::Policy,command=commands.recv(),if n.p==Protocol::Anchor=>Next::Command(command),_ = tokio::time::sleep_until(state.deadline()),if state.pending()=>Next::Tick,event=active.stream.recv()=>Next::Wire(event),n=socket.recv(&mut buffer)=>Next::Packet(n),_=tokio::time::sleep_until(activity+Duration::from_secs(120))=>return Ok(())};
-            let result: Result<Vec<Bytes>> = match next {
+            let result: Result<Packets> = match next {
                 Next::Policy => {
                     policy.check(peer)?;
-                    Ok(vec![])
+                    Ok(Packets::EMPTY)
                 }
                 Next::Command(Some(LeaseCommand::Status { stream })) => {
                     status(stream, &owner, &budget, &n).await;
@@ -415,7 +419,7 @@ async fn udp(
                     state
                         .send(Bytes::copy_from_slice(&buffer[..size]), active)
                         .await
-                        .map(|_| vec![])
+                        .map(|_| Packets::EMPTY)
                 }
                 Next::Tick => state.tick(active).await,
             };

@@ -1,5 +1,5 @@
 use super::*;
-use crate::{policy::Policy, route::release::Publication};
+use crate::{policy::Policy, route::release::Publication, scratch::Scratch};
 use passgo_rules::{
     Document, Metadata,
     catalog::{self, Group, Kind},
@@ -7,29 +7,9 @@ use passgo_rules::{
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, fs, io::Write};
 
-struct Directory {
-    path: PathBuf,
-    base: PathBuf,
-}
-impl Drop for Directory {
-    fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-            && let Ok(path) = self.path.canonicalize()
-            && path.starts_with(&self.base)
-        {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
-}
-fn fixture(published_at: u64) -> (Directory, EgressConfig, PathBuf) {
-    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests");
-    fs::create_dir_all(&base).expect("test base");
-    let base = base.canonicalize().expect("absolute test base");
-    let path = base.join(format!(
-        "pgr-cache-{}",
-        hex::encode(rand::random::<[u8; 16]>())
-    ));
-    fs::create_dir(&path).expect("private fixture");
+fn fixture(published_at: u64) -> (Scratch, EgressConfig, PathBuf) {
+    let dir = Scratch::new();
+    let path = dir.path().canonicalize().expect("absolute test base");
     let sites = catalog::compile(
         Kind::Sites,
         Metadata::default(),
@@ -80,10 +60,10 @@ fn fixture(published_at: u64) -> (Directory, EgressConfig, PathBuf) {
     .expect("publication file");
     fs::write(path.join("current"), id).expect("current");
     let config = EgressConfig {
-        rule_cache: Some(path.clone()),
+        rule_cache: Some(path),
         ..EgressConfig::default()
     };
-    (Directory { path, base }, config, version)
+    (dir, config, version)
 }
 #[cfg(unix)]
 #[test]
@@ -177,9 +157,9 @@ fn expiration_is_checked_before_cached_source_reuse() {
 #[test]
 fn current_failure_never_falls_back_to_a_previous_generation() {
     let (dir, config, _) = fixture(now().expect("clock"));
-    let current = fs::read(dir.path.join("current")).expect("id");
-    fs::write(dir.path.join("previous"), current).expect("previous");
-    fs::write(dir.path.join("current"), "0".repeat(64)).expect("broken current");
+    let current = fs::read(dir.path().join("current")).expect("id");
+    fs::write(dir.path().join("previous"), current).expect("previous");
+    fs::write(dir.path().join("current"), "0".repeat(64)).expect("broken current");
     assert!(prepare(&config, None, None).is_err());
 }
 #[cfg(unix)]

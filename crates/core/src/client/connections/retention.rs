@@ -1,6 +1,9 @@
 //! Small, time-bounded reuse without keepalive traffic.
 use super::*;
 
+const RETAIN_FOR: Duration = Duration::from_secs(2);
+const MAX_WARM: usize = 4;
+
 pub(in crate::client) struct Warm {
     connection: Arc<ClientConnection>,
     expires: tokio::time::Instant,
@@ -34,7 +37,16 @@ impl Client {
         if self.pool_epoch.load(Ordering::Acquire) != epoch || self.budget.under_memory_pressure() {
             return;
         }
-        if warm.len() >= 4
+        let mut expires = tokio::time::Instant::now() + RETAIN_FOR;
+        if let Some(entry) = warm.get_mut(key)
+            && Arc::ptr_eq(&entry.connection, connection)
+        {
+            // Slide only the strong reference, not the capabilities timestamp
+            // or DNS lifetime. Reuse the existing sleeper even under bursts.
+            entry.expires = expires;
+            return;
+        }
+        if warm.len() >= MAX_WARM
             && !warm.contains_key(key)
             && let Some(oldest) = warm
                 .iter()
@@ -43,7 +55,6 @@ impl Client {
         {
             warm.remove(&oldest);
         }
-        let expires = tokio::time::Instant::now() + Duration::from_secs(2);
         let cancel = CancellationToken::new();
         warm.insert(
             key.into(),
@@ -55,18 +66,24 @@ impl Client {
         );
         let weak = Arc::downgrade(&self.warm);
         let key = key.to_owned();
-        let identity = Arc::downgrade(connection);
         tokio::spawn(async move {
-            tokio::select! { biased;
-                _ = cancel.cancelled() => {},
-                _ = tokio::time::sleep_until(expires) => {
-                    if let Some(warm) = weak.upgrade() {
-                        let mut warm = warm.lock().await;
-                        if warm.get(&key).is_some_and(|entry| entry.expires == expires && identity.ptr_eq(&Arc::downgrade(&entry.connection))) {
-                            warm.remove(&key);
-                        }
-                    }
-                },
+            loop {
+                tokio::select! { biased;
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep_until(expires) => {}
+                }
+                let Some(warm) = weak.upgrade() else { return };
+                let mut warm = warm.lock().await;
+                // Replacement/eviction cancels the old owner under this lock,
+                // even if its timer fired before it acquired the lock.
+                let Some(entry) = warm.get(&key).filter(|_| !cancel.is_cancelled()) else {
+                    return;
+                };
+                expires = entry.expires;
+                if expires <= tokio::time::Instant::now() {
+                    warm.remove(&key);
+                    return;
+                }
             }
         });
     }

@@ -200,11 +200,8 @@ url = "https://example.com/feed?secret=hidden"
     }
     #[tokio::test]
     async fn failed_disk_save_and_invalid_feed_preserve_previous_configuration() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/tests")
-            .join(format!("subscription-{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&dir).expect("directory");
-        let path = dir.join("client.toml");
+        let dir = crate::scratch::Scratch::new();
+        let path = dir.path().join("client.toml");
         let config = configuration();
         std::fs::write(&path, toml::to_string(&config).expect("serialize")).expect("write");
         let client = Client::from_file_with_credentials(&path, Arc::new(|_| Some("ab".repeat(32))))
@@ -228,7 +225,5 @@ url = "https://example.com/feed?secret=hidden"
             std::fs::read_to_string(&path).expect("disk"),
             "# concurrent external edit"
         );
-        drop(client);
-        std::fs::remove_dir_all(dir).expect("cleanup");
     }
 }

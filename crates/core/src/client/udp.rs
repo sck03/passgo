@@ -2,7 +2,10 @@ use super::flows::lost;
 use super::{Context, FlowGuard};
 use crate::{
     Error, Result,
-    session::{Link, udp::UdpState},
+    session::{
+        Link,
+        udp::{Packets, UdpState},
+    },
 };
 use bytes::Bytes;
 use passgo_protocol::{Error as Reject, Protocol};
@@ -206,7 +209,7 @@ async fn forward_udp(
                 };
                 state.send_at(data, link, packet.at).await?;
                 idle.touch();
-                Ok(Vec::new())
+                Ok(Packets::EMPTY)
             }
         }.map(Some)
         };

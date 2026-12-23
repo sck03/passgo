@@ -98,6 +98,40 @@ pub(crate) struct UdpState {
     pub closed: bool,
 }
 
+/// Keep the common single datagram inline. Folio already owns a bounded
+/// vector of sequenced effects; consume that storage rather than repacking it.
+pub(crate) enum Packets {
+    Single(Option<Bytes>),
+    Repaired(std::vec::IntoIter<(u64, Bytes)>),
+}
+
+impl Packets {
+    pub(crate) const EMPTY: Self = Self::Single(None);
+
+    fn repaired(mut data: Vec<(u64, Bytes)>, seen: &mut ReplayWindow) -> Self {
+        data.retain(|(seq, _)| seen.accept(*seq));
+        Self::Repaired(data.into_iter())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        match self {
+            Self::Single(packet) => packet.is_none(),
+            Self::Repaired(packets) => packets.len() == 0,
+        }
+    }
+}
+
+impl Iterator for Packets {
+    type Item = Bytes;
+
+    fn next(&mut self) -> Option<Bytes> {
+        match self {
+            Self::Single(packet) => packet.take(),
+            Self::Repaired(packets) => packets.next().map(|(_, packet)| packet),
+        }
+    }
+}
+
 // Only negotiated Folio native UDP flows need the page maps and timers.
 struct UdpRepair {
     page: u64,
@@ -281,22 +315,18 @@ impl UdpRepair {
     }
 }
 impl UdpState {
-    pub async fn tick(&mut self, link: &Link) -> Result<Vec<Bytes>> {
+    pub async fn tick(&mut self, link: &Link) -> Result<Packets> {
         let Some(repair) = &mut self.repair else {
-            return Ok(Vec::new());
+            return Ok(Packets::EMPTY);
         };
         let effects = repair.repairs.tick(repair_now())?;
         for f in effects.control {
             link.send(&f).await?;
         }
         repair.tick(link).await?;
-        Ok(effects
-            .data
-            .into_iter()
-            .filter_map(|(seq, b)| self.seen.accept(seq).then_some(b))
-            .collect())
+        Ok(Packets::repaired(effects.data, &mut self.seen))
     }
-    pub async fn receive(&mut self, event: Event, link: &Link) -> Result<Vec<Bytes>> {
+    pub async fn receive(&mut self, event: Event, link: &Link) -> Result<Packets> {
         let f = event.frame;
         if f.protocol != link.n.p {
             return Err(Error::Protocol.into());
@@ -316,11 +346,7 @@ impl UdpState {
             for f in effects.control {
                 link.send(&f).await?;
             }
-            return Ok(effects
-                .data
-                .into_iter()
-                .filter_map(|(seq, b)| self.seen.accept(seq).then_some(b))
-                .collect());
+            return Ok(Packets::repaired(effects.data, &mut self.seen));
         }
         let fields = link.fields(&f)?;
         match f.op.as_str() {
@@ -329,27 +355,23 @@ impl UdpState {
                     return Err(Error::Protocol.into());
                 }
                 let seq = fields[0].u()?;
-                let b = fields[1].b()?.clone();
+                let b = fields[1].b()?;
                 if b.len() > link.n.max_packet {
                     return Err(Error::TooLarge.into());
                 }
-                Ok(if self.seen.accept(seq) {
-                    vec![b]
-                } else {
-                    vec![]
-                })
+                Ok(Packets::Single(self.seen.accept(seq).then(|| b.clone())))
             }
             "DONE" if !event.native => {
                 let r = self.repair.as_mut().ok_or(Error::Protocol)?;
                 r.pending_parity.done(fields[0].u()?);
-                Ok(vec![])
+                Ok(Packets::EMPTY)
             }
             "CLOSE" if !event.native => {
                 if fields[0].t()? != "NORMAL" {
                     return Err(Error::parse(fields[0].t()?).into());
                 }
                 self.closed = true;
-                Ok(vec![])
+                Ok(Packets::EMPTY)
             }
             "RESET" if !event.native => Err(Error::parse(fields[0].t()?).into()),
             _ => Err(Error::Protocol.into()),
@@ -361,6 +383,59 @@ impl UdpState {
 mod tests {
     use super::*;
     use passgo_protocol::folio::parity;
+
+    #[test]
+    fn repair_reuses_storage_and_filters_before_delivery_in_wire_order() {
+        let mut seen = ReplayWindow::default();
+        assert!(seen.accept(2));
+        let data = [3, 2, 1, 3, 4]
+            .map(|n| (n, Bytes::from(vec![n as u8])))
+            .to_vec();
+        let storage = data.as_ptr();
+        let mut packets = Packets::repaired(data, &mut seen);
+        assert!(matches!(&packets, Packets::Repaired(it) if it.as_slice().as_ptr() == storage));
+        assert!(!packets.is_empty());
+        assert!(!seen.accept(4));
+        assert!(packets.by_ref().map(|b| b[0]).eq([3, 1, 4]));
+        assert!(packets.is_empty());
+        assert!(Packets::repaired(vec![(3, Bytes::new())], &mut seen).is_empty());
+    }
+
+    #[tokio::test]
+    async fn plain_packets_are_inline_and_an_empty_payload_is_not_a_drop() {
+        let peer = super::super::test_support::harness(
+            Protocol::Anchor,
+            super::super::Options::udp(false),
+        )
+        .await;
+        let link = &peer.link;
+        let mut state = UdpState::new(link);
+        let event = |data| Event {
+            frame: link.bound("PACKET", vec![V::U(7), V::B(data)]),
+            native: false,
+        };
+        let oversized = Bytes::from(vec![0; link.n.max_packet + 1]);
+        assert!(matches!(
+            state.receive(event(oversized), link).await,
+            Err(crate::Error::Protocol(Error::TooLarge))
+        ));
+        let mut first = state
+            .receive(event(Bytes::new()), link)
+            .await
+            .expect("first");
+        assert!(matches!(first, Packets::Single(Some(_))));
+        assert!(!first.is_empty());
+        assert_eq!(first.next(), Some(Bytes::new()));
+        assert!(first.is_empty());
+        assert_eq!(first.next(), None);
+        assert!(
+            state
+                .receive(event(Bytes::new()), link)
+                .await
+                .expect("duplicate")
+                .is_empty()
+        );
+    }
 
     #[test]
     fn ordinary_udp_does_not_embed_repair_state() {

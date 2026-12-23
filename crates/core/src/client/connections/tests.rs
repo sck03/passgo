@@ -34,7 +34,7 @@ async fn only_a_single_non_trial_h3_peer_gets_overlapped_credentials() {
 }
 
 #[tokio::test]
-async fn invalid_h3_capabilities_never_enter_the_pool_or_open_a_target() {
+async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention() {
     use std::sync::atomic::AtomicUsize;
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let tls = passgo_transport::tls::server(
@@ -106,9 +106,44 @@ async fn invalid_h3_capabilities_never_enter_the_pool_or_open_a_target() {
         assert_eq!(gets.load(Ordering::Relaxed), attempt);
     }
     let (first, _) = acquire().await.unwrap();
+    let weak = Arc::downgrade(&first);
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_millis(1500)).await;
     let (second, _) = acquire().await.unwrap();
     assert!(Arc::ptr_eq(&first, &second));
+    drop((first, second));
+    // The first deadline must not evict a connection used by a second burst.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    assert!(
+        weak.upgrade().is_some(),
+        "recently reused H3 connection was evicted"
+    );
+    tokio::time::sleep(Duration::from_millis(1350)).await;
+    assert!(
+        weak.upgrade().is_none(),
+        "idle connection outlived its last lease"
+    );
+    tokio::time::resume();
     assert_eq!(gets.load(Ordering::Relaxed), 6);
+    assert!(requests.try_recv().is_err());
+    // Clear the pool while a real authenticated refresh is waiting on I/O.
+    // Neither the weak index nor the short strong lease may be restored.
+    let (held, _) = acquire().await.unwrap();
+    let mut refresh = Box::pin(client.connection(
+        "key",
+        &node,
+        &token,
+        Carrier::H3,
+        Family::Ipv4Only,
+        ConnectionMode::FreshCapabilities,
+    ));
+    assert!(futures_util::poll!(&mut refresh).is_pending());
+    client.clear_connections().await;
+    let (late, _) = refresh.await.unwrap();
+    assert!(Arc::ptr_eq(&held, &late));
+    assert_eq!(gets.load(Ordering::Relaxed), 8);
+    assert!(client.pool.lock().await.is_empty());
+    assert!(client.warm.lock().await.is_empty());
     assert!(requests.try_recv().is_err());
     stop.cancel();
     serving.await.unwrap().unwrap();
@@ -333,7 +368,7 @@ async fn native_response_before_open_ok_is_quarantined_until_control_validation(
             .unwrap();
         assert!(event.native);
         let data = UdpState::new(&link).receive(event, &link).await.unwrap();
-        assert_eq!(data, vec![payload]);
+        assert!(data.eq([payload]));
     }
     stop.cancel();
 }

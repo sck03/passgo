@@ -135,9 +135,8 @@ async fn a_rule_download_with_progress_can_outlast_twenty_seconds() {
 #[tokio::test]
 async fn custom_https_download_can_skip_external_pin_but_still_checks_format_and_selected_pins() {
     let (sites, ip) = pair();
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../.local/tests")
-        .join(format!("custom-rules-{:016x}", rand::random::<u64>()));
+    let dir = crate::scratch::Scratch::new();
+    let root = dir.path().join("custom-rules");
     let original = super::super::catalogs::prepare(&root, &sites, &ip)
         .unwrap()
         .commit()
@@ -194,7 +193,6 @@ async fn custom_https_download_can_skip_external_pin_but_still_checks_format_and
             .id,
         original_id
     );
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[tokio::test]

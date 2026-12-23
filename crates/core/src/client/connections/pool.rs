@@ -63,16 +63,19 @@ impl Client {
             // not extend the per-key creation lease past the dial deadline.
             && !setup.wait("reuse", conn.is_closed()).await?
         {
-            if mode != ConnectionMode::FreshCapabilities && at.elapsed() < Duration::from_secs(5) {
-                return Ok((conn, caps));
-            }
-            let caps = setup
-                .capabilities(self.read_capabilities(&conn, node, token))
-                .await??;
-            self.pool.lock().await.insert(
-                key.into(),
-                (Arc::downgrade(&conn), caps.clone(), Instant::now(), created),
-            );
+            let caps = if mode != ConnectionMode::FreshCapabilities
+                && at.elapsed() < Duration::from_secs(5)
+            {
+                caps
+            } else {
+                let fresh = setup
+                    .capabilities(self.read_capabilities(&conn, node, token))
+                    .await??;
+                self.remember_connection(key, &conn, &fresh, created, epoch)
+                    .await;
+                fresh
+            };
+            self.retain_connection(key, &conn, epoch).await;
             return Ok((conn, caps));
         }
         let tls = setup
@@ -153,17 +156,27 @@ impl Client {
             }
         };
         self.address_selector.lock().await.path_reachable(&path);
-        self.pool.lock().await.insert(
-            key.into(),
-            (
-                Arc::downgrade(&conn),
-                caps.clone(),
-                Instant::now(),
-                Instant::now(),
-            ),
-        );
+        self.remember_connection(key, &conn, &caps, Instant::now(), epoch)
+            .await;
         self.retain_connection(key, &conn, epoch).await;
         Ok((conn, caps))
+    }
+    async fn remember_connection(
+        &self,
+        key: &str,
+        conn: &Arc<ClientConnection>,
+        caps: &Capabilities,
+        created: Instant,
+        epoch: u64,
+    ) {
+        let mut pool = self.pool.lock().await;
+        // An in-flight dial or refresh must not restore an invalidated entry.
+        if self.pool_epoch.load(Ordering::Acquire) == epoch {
+            pool.insert(
+                key.into(),
+                (Arc::downgrade(conn), caps.clone(), Instant::now(), created),
+            );
+        }
     }
     async fn read_capabilities(
         &self,
