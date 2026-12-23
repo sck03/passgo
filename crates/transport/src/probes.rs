@@ -60,8 +60,7 @@ async fn probe(
                 );
             }
             let mut stream = sender
-                .lock()
-                .await
+                .clone()
                 .send_request(request)
                 .await
                 .expect("loopback probe");
@@ -159,6 +158,41 @@ async fn unauthenticated_probes_are_uniform_and_never_reach_core() {
     stop.cancel();
     h2.await.expect("loopback probe").expect("loopback probe");
     h3.await.expect("loopback probe").expect("loopback probe");
+}
+
+#[tokio::test(start_paused = true)]
+async fn connect_readiness_tracks_driver_progress_and_has_one_deadline() {
+    use std::{cell::Cell, task::Poll};
+    let polls = Cell::new(0);
+    let enabled = Cell::new(false);
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let pending = wait_for_connect(
+        |cx| {
+            polls.set(polls.get() + 1);
+            if std::pin::Pin::new(&mut rx).poll(cx).is_ready() {
+                enabled.set(true);
+            }
+            Poll::<()>::Pending
+        },
+        || enabled.get(),
+    );
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(polls.get(), 1);
+    tx.send(()).expect("signal settings");
+    pending.await.expect("driver observed enabled settings");
+    assert_eq!(polls.get(), 2);
+    assert!(matches!(
+        wait_for_connect(|_| Poll::Ready(()), || true).await,
+        Err(Error::Closed)
+    ));
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        wait_for_connect(|_| Poll::<()>::Pending, || false).await,
+        Err(Error::Capability)
+    ));
+    assert_eq!(start.elapsed(), Duration::from_secs(3));
 }
 
 #[tokio::test]

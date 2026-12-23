@@ -2,6 +2,72 @@
 use super::*;
 
 #[tokio::test]
+async fn stalled_open_does_not_lock_settings_or_poison_the_next_request() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let pem = cert.cert.pem();
+    let tls = crate::tls::server(
+        pem.as_bytes(),
+        cert.signing_key.serialize_pem().as_bytes(),
+        b"h3",
+    )
+    .unwrap();
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(
+        quinn::crypto::rustls::QuicServerConfig::try_from((*tls).clone()).unwrap(),
+    ));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_concurrent_bidi_streams(1u32.into());
+    config.transport_config(Arc::new(transport));
+    let endpoint = quinn::Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = endpoint.local_addr().unwrap();
+    let stop = CancellationToken::new();
+    let (incoming, mut requests) = mpsc::channel(1);
+    let token = "a".repeat(64);
+    let expected = token.clone();
+    let gateway = Gateway {
+        download: None,
+        path: "/passgo".into(),
+        authenticate: Arc::new(move |value| {
+            (value == expected).then(|| Identity {
+                id: "test".into(),
+                cancel: CancellationToken::new(),
+            })
+        }),
+        capabilities: Arc::new(|_| Bytes::from_static(b"fresh")),
+        incoming,
+    };
+    let serving = tokio::spawn(super::serve(endpoint, gateway, stop.clone()));
+    let client = ClientConnection::connect(address, "localhost", Some(pem.as_bytes()), Carrier::H3)
+        .await
+        .unwrap();
+    let stream = client
+        .open("localhost", "/passgo", &token, Protocol::Anchor)
+        .await
+        .unwrap();
+    let peer = tokio::time::timeout(Duration::from_secs(2), requests.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    // Hold the only request slot, then cancel two independent credit waiters.
+    {
+        let open = client.open("localhost", "/passgo", &token, Protocol::Quota);
+        let caps = client.capabilities("localhost", &token);
+        let limit = client.native_limit();
+        tokio::pin!(open, caps, limit);
+        assert!(futures_util::poll!(&mut open).is_pending());
+        assert!(futures_util::poll!(&mut caps).is_pending());
+        assert!(matches!(futures_util::poll!(&mut limit), std::task::Poll::Ready(n) if n > 0));
+    }
+    drop((stream, peer));
+    assert_eq!(
+        client.capabilities("localhost", &token).await.unwrap(),
+        b"fresh"[..]
+    );
+    assert!(requests.try_recv().is_err());
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
     let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
     let server_tls = crate::tls::server(

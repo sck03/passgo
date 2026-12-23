@@ -83,15 +83,20 @@ pub(crate) async fn connect(
         .build(h3_quinn::Connection::new(conn.clone()))
         .await
         .map_err(|_| Error::Connect)?;
+    wait_for_connect(
+        |cx| driver.poll_close(cx),
+        || sender.settings().enable_extended_connect(),
+    )
+    .await?;
     let routes = channel::routes();
     let datagrams = channel::datagram_router(conn.clone(), routes.clone());
     let task = tokio::spawn(async move {
         let _ = poll_fn(|cx| driver.poll_close(cx)).await;
     })
     .abort_handle();
-    let c = Arc::new(ClientConnection {
+    Ok(Arc::new(ClientConnection {
         inner: ClientInner::H3 {
-            sender: Mutex::new(sender),
+            sender,
             conn,
             routes,
         },
@@ -99,16 +104,7 @@ pub(crate) async fn connect(
         _endpoint: Some(endpoint),
         peer: addr,
         carrier: Carrier::H3,
-    });
-    for _ in 0..300 {
-        if let ClientInner::H3 { sender, .. } = &c.inner
-            && sender.lock().await.settings().enable_extended_connect()
-        {
-            return Ok(c);
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    Err(Error::Capability)
+    }))
 }
 fn handshake_error(error: quinn::ConnectionError) -> Error {
     let code = match error {
@@ -229,14 +225,11 @@ pub(crate) async fn open(
             .parse::<h3::ext::Protocol>()
             .map_err(|_| Error::Capability)?,
     );
-    let (mut stream, native) = {
-        let mut sender = sender.lock().await;
-        let native = sender.settings().enable_datagram();
-        (
-            sender.send_request(req).await.map_err(|_| Error::Closed)?,
-            native,
-        )
-    };
+    // Opening a stream or writing its headers can wait for QUIC credit. Keep
+    // that wait local to this request, not under the connection's sender lock.
+    let mut sender = sender.clone();
+    let native = sender.settings().enable_datagram();
+    let mut stream = sender.send_request(req).await.map_err(|_| Error::Closed)?;
     let response = stream.recv_response().await.map_err(|_| Error::Closed)?;
     status(response.status())?;
     let mut stream = bridge!(stream, conn.clone(), routes.clone(), native, c.peer);
@@ -251,9 +244,8 @@ pub(crate) async fn capabilities(
     let ClientInner::H3 { sender, .. } = &c.inner else {
         return Err(Error::Capability);
     };
+    let mut sender = sender.clone();
     let mut stream = sender
-        .lock()
-        .await
         .send_request(request(authority, "/capabilities", token, None)?)
         .await
         .map_err(|_| Error::Closed)?;

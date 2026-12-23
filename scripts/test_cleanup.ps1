@@ -49,6 +49,30 @@ Put '.local/state/fakeip.journal' 'persistent'
 Put '.local/private/client.toml' 'private'
 Put 'vendor/netstack-smoltcp-0.2.5/src/lib.rs' 'retained source'
 Put 'vendor/netstack-smoltcp-0.2.5/target/debug/deps/cache' 'compilation cache'
+Put '.local/target/debug/deps/cache' 'local debug cache'
+Put '.local/target/debug/.cargo-lock' ''
+Put '.local/target/release/passgo.exe' 'local release'
+Put '.local/tests/keep' 'independent test files'
+Put '.local/tools/keep' 'independent compiler'
+$localCache = Join-Path $fixture '.local/target/debug/deps/cache'
+$lockPath = Join-Path $fixture '.local/target/debug/.cargo-lock'
+& $cleaner -BuildOnly | Out-Null
+Require (Test-Path -LiteralPath $localCache) 'Build preview deleted local cache.'
+$lease = [IO.File]::Open($lockPath, 'Open', 'ReadWrite', 'None')
+try {
+    $rejected = $false
+    try { & $cleaner -Apply -BuildOnly | Out-Null }
+    catch { $rejected = $_.Exception.Message -like 'Workspace build lock is in use:*' }
+    Require $rejected 'Cleanup ignored a live local Cargo profile.'
+    Require (Test-Path -LiteralPath $localCache) 'Cleanup touched a locked cache.'
+} finally { $lease.Dispose() }
+& $cleaner -Apply -BuildOnly | Out-Null
+Require (!(Test-Path -LiteralPath $localCache)) 'Build-only left an unlocked local cache.'
+foreach ($kept in @('.local/target/debug/.cargo-lock', '.local/target/release/passgo.exe', '.local/tests/keep', '.local/tools/keep', '.local/private/client.toml')) {
+    Require (Test-Path -LiteralPath (Join-Path $fixture $kept)) 'Build-only removed a protected file.'
+}
+# Restore this fixture for the subsequent full-cleanup assertions.
+Put 'target/x86_64-unknown-linux-musl/debug/deps/fixture-cache' 'rebuildable cross test cache'
 Archive $archive 'passgo.exe' 'current'
 & $cleaner -KeepTools -PruneOldArtifacts -PruneDownloadedArchives | Out-Null
 Require (Test-Path -LiteralPath $archive) 'Preview removed an archive.'

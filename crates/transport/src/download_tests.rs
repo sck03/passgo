@@ -65,7 +65,7 @@ async fn downloads_are_bounded_private_and_work_on_both_existing_carriers() {
                     }
                     ClientInner::H3 { sender, .. } => {
                         use bytes::Buf;
-                        let mut stream = sender.lock().await.send_request(request).await.unwrap();
+                        let mut stream = sender.clone().send_request(request).await.unwrap();
                         stream.finish().await.unwrap();
                         let response = stream.recv_response().await.unwrap();
                         let mut body = Vec::new();

@@ -16,19 +16,35 @@ pub async fn tcp_udp_pair() -> (tokio::net::TcpListener, tokio::net::UdpSocket) 
     (tcp, tokio::net::UdpSocket::from_std(udp).unwrap())
 }
 
+// Separate ownership lets tests consume `server` without removing the CA
+// while another connection in the same fixture still needs it.
+struct TestCertificates(PathBuf);
+
+impl Drop for TestCertificates {
+    fn drop(&mut self) {
+        for name in ["server-key.pem", "server.pem"] {
+            let _ = std::fs::remove_file(self.0.join(name));
+        }
+        // Never recursively delete files a test may have placed alongside ours.
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
 pub struct Fixture {
     pub server: RunningServer,
     pub server_config: ServerConfig,
     pub ca: PathBuf,
     pub token: String,
+    _certificates: TestCertificates,
 }
 impl Fixture {
     pub async fn new(ipv6: bool) -> Self {
         // Fixtures, certificates and logs are project-local even under parallel cargo test runs.
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../.local/tests")
-            .join(format!("{:032x}", rand::random::<u128>()));
-        std::fs::create_dir_all(&root).unwrap();
+        let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests");
+        std::fs::create_dir_all(&parent).unwrap();
+        let root = parent.join(format!("{:032x}", rand::random::<u128>()));
+        std::fs::create_dir(&root).unwrap();
+        let certificates = TestCertificates(root.clone());
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let ca = root.join("server.pem");
         let key = root.join("server-key.pem");
@@ -59,6 +75,7 @@ allow_private = ["127.0.0.0/8", "::1/128"]
             server: Server::start(config).await.unwrap(),
             ca,
             token,
+            _certificates: certificates,
         }
     }
     pub fn config(&self, protocol: Protocol, carrier: Carrier) -> ClientConfig {

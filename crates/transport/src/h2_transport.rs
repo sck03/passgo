@@ -22,33 +22,29 @@ pub(crate) async fn connect(
     if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(Error::Capability);
     }
-    let (sender, conn) = h2::client::Builder::new()
+    let (sender, mut conn) = h2::client::Builder::new()
         .initial_window_size(65536)
         .initial_connection_window_size(2 * 1024 * 1024)
         .max_header_list_size(8192)
         .handshake(tls)
         .await
         .map_err(|_| Error::Connect)?;
+    wait_for_connect(
+        |cx| std::pin::Pin::new(&mut conn).poll(cx),
+        || sender.is_extended_connect_protocol_enabled(),
+    )
+    .await?;
     let task = tokio::spawn(async move {
         let _ = conn.await;
     })
     .abort_handle();
-    let result = Arc::new(ClientConnection {
+    Ok(Arc::new(ClientConnection {
         inner: ClientInner::H2(Mutex::new(sender)),
         _tasks: Tasks(vec![task]),
         _endpoint: None,
         peer: addr,
         carrier: Carrier::H2,
-    });
-    for _ in 0..300 {
-        if let ClientInner::H2(sender) = &result.inner
-            && sender.lock().await.is_extended_connect_protocol_enabled()
-        {
-            return Ok(result);
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    Err(Error::Capability)
+    }))
 }
 async fn send_request(
     c: &ClientConnection,
@@ -58,6 +54,9 @@ async fn send_request(
     let ClientInner::H2(sender) = &c.inner else {
         return Err(Error::Capability);
     };
+    // h2 stores the previous pending OPEN on this particular handle. Cloning
+    // it here would bypass poll_ready's backpressure when peer credit is low.
+    // Serialize only submission, never the response or subsequent stream I/O.
     let mut sender = sender.lock().await;
     poll_fn(|cx| sender.poll_ready(cx))
         .await

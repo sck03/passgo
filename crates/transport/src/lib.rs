@@ -55,6 +55,29 @@ pub enum Carrier {
     H2,
     H3,
 }
+
+/// Drive the actual control stream until the peer enables extended CONNECT.
+/// Before handoff there is a single driver owner; cancellation leaves no
+/// detached task. The first poll of the long-lived driver installs its waker.
+async fn wait_for_connect<T>(
+    mut drive: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<T>,
+    enabled: impl Fn() -> bool,
+) -> Result<()> {
+    use std::task::Poll;
+    let ready = std::future::poll_fn(|cx| {
+        if drive(cx).is_ready() {
+            Poll::Ready(Err(Error::Closed))
+        } else if enabled() {
+            Poll::Ready(Ok(()))
+        } else {
+            Poll::Pending
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(3), ready)
+        .await
+        .map_err(|_| Error::Capability)?
+}
+
 #[derive(Clone)]
 pub struct Identity {
     pub id: String,
@@ -115,7 +138,7 @@ pub struct ClientConnection {
 pub(crate) enum ClientInner {
     H2(Mutex<h2::client::SendRequest<Bytes>>),
     H3 {
-        sender: Mutex<h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>>,
+        sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
         conn: quinn::Connection,
         routes: channel::Routes,
     },
@@ -182,9 +205,7 @@ impl ClientConnection {
     pub async fn native_limit(&self) -> usize {
         use h3::ConnectionState;
         match &self.inner {
-            ClientInner::H3 { sender, conn, .. }
-                if sender.lock().await.settings().enable_datagram() =>
-            {
+            ClientInner::H3 { sender, conn, .. } if sender.settings().enable_datagram() => {
                 channel::native_limit(conn)
             }
             _ => 0,

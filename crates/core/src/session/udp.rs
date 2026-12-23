@@ -15,6 +15,12 @@ const MAX_PARITY: usize = 8;
 // One maximum-sized page already waiting on the shared QUIC connection.
 const BACKLOG: usize = 8 * super::NATIVE_PACKET;
 
+// Use the same monotonic clock as the timers driving the session. Only
+// plain instants cross the boundary into the protocol state machine.
+fn repair_now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
 fn useful_done(sample: Option<PathSample>) -> bool {
     // Unknown and short paths keep cancellation. A transient queueing spike
     // alone is not evidence that the round trip cannot fit the send window.
@@ -33,8 +39,8 @@ impl Pending {
         now < until && queued.is_some_and(|bytes| bytes < BACKLOG)
     }
     async fn send(self, link: &Link) -> bool {
-        let until = (self.due + MAX_LATE).min(Instant::now() + PARITY_WAIT);
-        let eligible = || Self::eligible(link.stream.native_queued_bytes(), Instant::now(), until);
+        let until = (self.due + MAX_LATE).min(repair_now() + PARITY_WAIT);
+        let eligible = || Self::eligible(link.stream.native_queued_bytes(), repair_now(), until);
         if !eligible() {
             return false;
         }
@@ -107,7 +113,7 @@ struct UdpRepair {
 }
 impl UdpRepair {
     fn new(link: &Link) -> Self {
-        let now = Instant::now();
+        let now = repair_now();
         let sample = link.stream.path_sample();
         let mut repairs = Repairs::new(Kind::Udp, link.n.max_packet);
         repairs.set_udp_done(useful_done(sample));
@@ -167,7 +173,7 @@ impl UdpState {
             .min()
         });
         deadline
-            .unwrap_or_else(|| Instant::now() + Duration::from_secs(120))
+            .unwrap_or_else(|| repair_now() + Duration::from_secs(120))
             .into()
     }
     pub async fn send(&mut self, data: Bytes, link: &Link) -> Result<()> {
@@ -190,7 +196,7 @@ impl UdpState {
 impl UdpRepair {
     async fn send(&mut self, seq: u64, data: Bytes, link: &Link) -> Result<()> {
         if self.count == 0 {
-            let now = Instant::now();
+            let now = repair_now();
             if self.adaptive.needs_sample(now)
                 && let Some(sample) = link.stream.path_sample()
             {
@@ -199,7 +205,7 @@ impl UdpRepair {
                 self.sampled_done = now;
             }
             self.base = seq;
-            self.opened = Some(Instant::now())
+            self.opened = Some(now)
         }
         let i = self.count;
         let length = u16::try_from(data.len()).map_err(|_| Error::TooLarge)?;
@@ -246,7 +252,7 @@ impl UdpRepair {
         .await?;
         let xor = std::mem::take(&mut self.xor);
         if count > 1 && self.adaptive.parity_allowed() {
-            let now = Instant::now();
+            let now = repair_now();
             self.expire(link, now);
             if !self.pending_parity.schedule(self.page, xor, now) {
                 link.budget.optional_unconfirmed();
@@ -258,10 +264,13 @@ impl UdpRepair {
         Ok(())
     }
     async fn tick(&mut self, link: &Link) -> Result<()> {
-        if self.opened.is_some_and(|t| t.elapsed() >= SEAL_AFTER) {
+        if self
+            .opened
+            .is_some_and(|t| repair_now().duration_since(t) >= SEAL_AFTER)
+        {
             self.seal(link).await?;
         }
-        let now = Instant::now();
+        let now = repair_now();
         self.expire(link, now);
         if let Some(p) = self.pending_parity.ready(now)
             && (!self.adaptive.parity_allowed() || !p.send(link).await)
@@ -276,7 +285,7 @@ impl UdpState {
         let Some(repair) = &mut self.repair else {
             return Ok(Vec::new());
         };
-        let effects = repair.repairs.tick(Instant::now())?;
+        let effects = repair.repairs.tick(repair_now())?;
         for f in effects.control {
             link.send(&f).await?;
         }
@@ -295,7 +304,7 @@ impl UdpState {
         if let Some(r) = &mut self.repair
             && ["SYMBOL", "SEAL", "PARITY"].contains(&f.op.as_str())
         {
-            let now = Instant::now();
+            let now = repair_now();
             // A one-way stream may never start another local page. Refresh
             // cancellation on incoming seals without changing a live send page.
             if f.op == "SEAL" && now.duration_since(r.sampled_done) >= Duration::from_millis(500) {

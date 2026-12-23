@@ -1,4 +1,4 @@
-param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives)
+param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 $rootPrefix = $project.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
@@ -30,6 +30,7 @@ function SafeTarget([string]$relative) {
 $relativeTargets = @(
     'target/debug', 'target/tooling', 'target/tmp', 'target/vendor',
     'target/x86_64-unknown-linux-musl/debug', 'target/aarch64-unknown-linux-musl/debug',
+    'target/x86_64-unknown-linux-gnu/debug',
     'vendor/netstack-smoltcp-0.2.5/target',
     'target/release/deps', 'target/release/build', 'target/release/incremental',
     'target/release/.fingerprint', 'target/release/examples',
@@ -49,6 +50,12 @@ $relativeTargets = @(
     'apps/android/app/build', 'apps/android/build', 'apps/android/.gradle',
     'apps/android/app/src/main/jniLibs', 'apps/apple/build'
 )
+# Restrict cleanup to reproducible build outputs (plus explicitly requested
+# verified package pruning). Never consume a caller-supplied target path.
+if ($BuildOnly) {
+    $relativeTargets = @($relativeTargets | Where-Object { $_ -like 'target/*' })
+}
+$relativeTargets += @($relativeTargets | Where-Object { $_ -like 'target/*' } | ForEach-Object { ".local/$_" })
 function PackageGroup([string]$name) {
     if ($name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|vps-(x86_64|aarch64)|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))(?:-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8})?$') {
         return $Matches[1]
@@ -129,10 +136,11 @@ if ($PruneDownloadedArchives) {
         } finally { $zip.Dispose() }
     }
 }
-if (!$KeepTools) { $relativeTargets += '.local/tools' }
-foreach ($directory in @('target/release','target/x86_64-unknown-linux-gnu/release')) {
-    $absolute = Join-Path $project $directory
-    if (Test-Path -LiteralPath $absolute) {
+if (!$KeepTools -and !$BuildOnly) { $relativeTargets += '.local/tools' }
+foreach ($directory in @('target/release','target/x86_64-unknown-linux-gnu/release',
+                         '.local/target/release','.local/target/x86_64-unknown-linux-gnu/release')) {
+    $absolute = SafeTarget $directory
+    if ($absolute) {
         $relativeTargets += Get-ChildItem -LiteralPath $absolute -File -Force |
             Where-Object Extension -in @('.d','.rlib','.rmeta','.pdb','.exp','.lib','.a') |
             ForEach-Object { [IO.Path]::GetRelativePath($project,$_.FullName) }
@@ -140,7 +148,7 @@ foreach ($directory in @('target/release','target/x86_64-unknown-linux-gnu/relea
 }
 $guardFiles = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 $guardParents = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-foreach ($buildRoot in @('target', '.local/pgr-public/target', 'vendor/netstack-smoltcp-0.2.5/target')) {
+foreach ($buildRoot in @('target', '.local/target', '.local/pgr-public/target', 'vendor/netstack-smoltcp-0.2.5/target')) {
     $dir = SafeTarget $buildRoot
     if (!$dir) { continue }
     foreach ($file in (Get-ChildItem -LiteralPath $dir -Recurse -Force -File -Filter '.cargo*lock' |
