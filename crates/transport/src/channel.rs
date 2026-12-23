@@ -140,6 +140,14 @@ impl Stream {
             .as_ref()
             .map_or(0, |(conn, _)| native_limit(conn))
     }
+    /// Snapshot of queued native payload across this QUIC connection, not
+    /// bytes in flight or a reservation. Sending still uses send_datagram_wait.
+    pub fn native_queued_bytes(&self) -> Option<usize> {
+        self.datagram.as_ref().map(|(conn, _)| {
+            crate::h3_transport::DATAGRAM_SEND_BUFFER
+                .saturating_sub(conn.datagram_send_buffer_space())
+        })
+    }
     pub async fn send(&self, frame: &Frame) -> Result<()> {
         self.send_encoded(frame.record()?).await
     }

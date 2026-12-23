@@ -10,6 +10,8 @@ use tokio::sync::Semaphore;
 #[cfg(test)]
 mod tests;
 
+pub(crate) const DATAGRAM_SEND_BUFFER: usize = 256 * 1024;
+
 fn transport_config() -> Arc<quinn::TransportConfig> {
     static CONFIG: std::sync::OnceLock<Arc<quinn::TransportConfig>> = std::sync::OnceLock::new();
     CONFIG
@@ -21,7 +23,7 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
                 .receive_window((2 * 1024 * 1024u32).into())
                 .send_window(2 * 1024 * 1024)
                 .datagram_receive_buffer_size(Some(256 * 1024))
-                .datagram_send_buffer_size(256 * 1024)
+                .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
                 // Request ownership bounds live sessions. A silent but live TCP stream
                 // must not be cut off by QUIC's default idle timer or require keepalives.
                 .max_idle_timeout(None)

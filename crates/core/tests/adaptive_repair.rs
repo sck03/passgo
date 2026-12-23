@@ -130,7 +130,13 @@ async fn folio_udp_repairs_one_real_downstream_erasure_without_replaying_plain_u
     fixture.server.shutdown().await;
 }
 
-async fn relay_loss(relay: UdpSocket, server: SocketAddr, stats: Arc<RelayStats>) {
+async fn relay_path(
+    relay: UdpSocket,
+    server: SocketAddr,
+    stats: Arc<RelayStats>,
+    delay: Duration,
+    inject_loss: bool,
+) {
     const PACKETS: usize = 128;
     const BYTES: usize = 128 * 1024;
     let mut client = None;
@@ -153,7 +159,7 @@ async fn relay_loss(relay: UdpSocket, server: SocketAddr, stats: Arc<RelayStats>
                 let count = stats.received[direction].fetch_add(1, Ordering::Relaxed) + 1;
                 let destination = if source == server { client.unwrap() } else { client = Some(source); server };
                 // Preserve the handshake and the same encrypted-packet loss schedule.
-                if count > 40 && count.is_multiple_of(17) {
+                if inject_loss && count > 40 && count.is_multiple_of(17) {
                     stats.dropped[direction].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
@@ -163,13 +169,80 @@ async fn relay_loss(relay: UdpSocket, server: SocketAddr, stats: Arc<RelayStats>
                 }
                 // Delay each packet independently. A serial sleep would turn
                 // latency into a packet-rate cap amplified by OS timer granularity.
-                delayed.push_back(Delayed { due: tokio::time::Instant::now() + Duration::from_millis(2), received: std::time::Instant::now(), destination, bytes: buffer[..size].to_vec() });
+                delayed.push_back(Delayed { due: tokio::time::Instant::now() + delay, received: std::time::Instant::now(), destination, bytes: buffer[..size].to_vec() });
                 queued_bytes += size;
                 stats.peak_packets.fetch_max(delayed.len(), Ordering::Relaxed);
                 stats.peak_bytes.fetch_max(queued_bytes, Ordering::Relaxed);
             }
         }
     }
+}
+
+#[tokio::test]
+async fn udp_long_path_does_not_pay_for_late_cancellation_records() {
+    let fixture = support::Fixture::new(false).await;
+    let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = relay.local_addr().unwrap();
+    let stats = Arc::new(RelayStats::default());
+    let relaying = tokio::spawn(relay_path(
+        relay,
+        fixture.server.addresses[0],
+        stats.clone(),
+        Duration::from_millis(30),
+        false,
+    ));
+    let mut config = fixture.config(Protocol::Folio, Carrier::H3);
+    config.nodes[0].host = address.ip().to_string();
+    config.nodes[0].port = address.port();
+    let token = fixture.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = peer.local_addr().unwrap();
+    let mut options = FlowOptions::udp(true);
+    options.require_repair = true;
+    options.repair = true;
+    let mut flow = client
+        .open_udp(
+            Target::new(addr.ip().to_string(), addr.port()).unwrap(),
+            options,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        flow.send(bytes::Bytes::from_static(b"seed")).await.unwrap();
+        let (_, remote) = peer.recv_from(&mut [0; 8]).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let before = client.snapshot().upload_bytes;
+        for burst in 0..4u8 {
+            for i in 0..4 {
+                peer.send_to(&[burst * 4 + i; 128], remote).await.unwrap();
+            }
+            let mut seen = [false; 4];
+            for _ in 0..4 {
+                let data = flow.recv().await.unwrap();
+                assert_eq!(data.len(), 128);
+                assert_eq!(data[0] / 4, burst);
+                assert!(data.iter().all(|b| *b == data[0]));
+                assert!(!std::mem::replace(&mut seen[(data[0] % 4) as usize], true));
+            }
+        }
+        assert!(
+            tokio::time::timeout(Duration::from_millis(150), flow.recv())
+                .await
+                .is_err()
+        );
+        assert_eq!(stats.overflow.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            client.snapshot().upload_bytes - before,
+            0,
+            "late UDP DONE bytes"
+        );
+    })
+    .await
+    .unwrap();
+    flow.close().await;
+    relaying.abort();
+    fixture.server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -179,7 +252,13 @@ async fn folio_tcp_survives_real_packet_loss_and_live_path_reads_send_no_applica
     let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = relay.local_addr().unwrap();
     let stats = Arc::new(RelayStats::default());
-    let relaying = tokio::spawn(relay_loss(relay, server, stats.clone()));
+    let relaying = tokio::spawn(relay_path(
+        relay,
+        server,
+        stats.clone(),
+        Duration::from_millis(2),
+        true,
+    ));
     let mut config: ClientConfig = fixture.config(Protocol::Folio, Carrier::H3);
     config.nodes[0].host = address.ip().to_string();
     config.nodes[0].port = address.port();

@@ -235,6 +235,10 @@ impl Link {
         Ok(result?)
     }
     pub async fn native(&self, f: &Frame) -> Result<()> {
+        let bytes = self.charge_native(f).await?;
+        self.submit_native(f, bytes).await
+    }
+    async fn charge_native(&self, f: &Frame) -> Result<bytes::Bytes> {
         let bytes = f.encode()?;
         let budget_started = tokio::time::Instant::now();
         self.budget
@@ -245,6 +249,9 @@ impl Link {
             )
             .await;
         self.waited(budget_started);
+        Ok(bytes)
+    }
+    async fn submit_native(&self, f: &Frame, bytes: bytes::Bytes) -> Result<()> {
         self.budget.submitted(&f.op, bytes.len() + 8);
         Ok(self.stream.send_datagram(bytes).await?)
     }

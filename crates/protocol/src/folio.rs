@@ -5,6 +5,27 @@ mod repair;
 pub use adaptive::{AdaptiveRepair, PathSample};
 pub use repair::{Effects, MAX_PAGES as MAX_REPAIR_PAGES, Repairs};
 
+/// Fold one already-sent UDP symbol into a running, zero-extended XOR.
+/// Reuse the longer buffer if uniquely owned. Never mutate a caller's shared bytes.
+pub fn fold_parity(mut accumulated: Bytes, mut symbol: Bytes) -> Result<Bytes> {
+    if accumulated.len() < symbol.len() {
+        std::mem::swap(&mut accumulated, &mut symbol);
+    }
+    if accumulated.len() > crate::MAX_RECORD {
+        return Err(Error::TooLarge);
+    }
+    if symbol.is_empty() {
+        return Ok(accumulated);
+    }
+    let mut out = accumulated
+        .try_into_mut()
+        .unwrap_or_else(|shared| bytes::BytesMut::from(shared.as_ref()));
+    for (dst, src) in out.iter_mut().zip(&symbol) {
+        *dst ^= *src;
+    }
+    Ok(out.freeze())
+}
+
 /// Single-erasure XOR with exact original lengths; zero-length UDP is valid.
 pub fn parity(symbols: &[Bytes]) -> Result<Bytes> {
     if !(2..=8).contains(&symbols.len()) {
@@ -109,6 +130,57 @@ impl Page {
             Err(Error::Protocol)
         } else {
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn running_xor_matches_all_page_sizes_and_preserves_shared_data() {
+        for sizes in [
+            [0; 8],
+            [7, 0, 12, 12, 1, 1000, 0, 3],
+            [1000, 999, 436, 7, 2, 0, 1, 0],
+        ] {
+            let mut symbols = Vec::new();
+            let mut xor = Bytes::new();
+            for (i, len) in sizes.into_iter().enumerate() {
+                let original = vec![i as u8 + 1; len];
+                let shared = Bytes::from(original.clone());
+                symbols.push(shared.clone());
+                let before = xor.clone();
+                xor = fold_parity(xor, shared).expect("bounded symbol");
+                assert_eq!(symbols[i], original);
+                if i >= 2 {
+                    assert_eq!(before, parity(&symbols[..i]).expect("original parity"));
+                }
+                if i >= 1 {
+                    assert_eq!(xor, parity(&symbols).expect("batch parity"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn running_xor_reuses_owned_storage_and_rejects_either_oversized_input() {
+        for reverse in [false, true] {
+            let fold = |a, b| {
+                if reverse {
+                    fold_parity(b, a)
+                } else {
+                    fold_parity(a, b)
+                }
+            };
+            let owned = Bytes::from(vec![1, 2, 3, 4]);
+            let ptr = owned.as_ptr();
+            let out = fold(owned, Bytes::from_static(&[7, 5])).expect("xor");
+            assert_eq!(out.as_ptr(), ptr);
+            assert_eq!(out.as_ref(), &[6, 7, 3, 4]);
+            let oversized = Bytes::from(vec![0; crate::MAX_RECORD + 1]);
+            assert_eq!(fold(oversized, Bytes::new()), Err(Error::TooLarge));
         }
     }
 }

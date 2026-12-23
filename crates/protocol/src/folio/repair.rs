@@ -31,6 +31,7 @@ pub struct Repairs {
     floor: u64,
     // Bit i marks an expired, not-yet-sealed UDP page at next_seal + i.
     expired_early: u32,
+    udp_done: bool,
     next_base: u64,
     early: BTreeMap<u64, Early>,
     pages: BTreeMap<u64, Sealed>,
@@ -84,6 +85,7 @@ impl Repairs {
             next_seal: 0,
             floor: 0,
             expired_early: 0,
+            udp_done: true,
             next_base: 0,
             early: BTreeMap::new(),
             pages: BTreeMap::new(),
@@ -94,6 +96,11 @@ impl Repairs {
     /// Only newly sealed TCP pages take this wait; existing absolute deadlines stay fixed.
     pub fn set_tcp_wait(&mut self, wait: Duration) {
         self.tcp_wait = wait.clamp(Duration::from_millis(15), Duration::from_millis(100));
+    }
+    /// UDP DONE is only a hint to cancel unsent parity, not an acknowledgement.
+    /// Page retirement and TCP feedback never depend on this hint.
+    pub fn set_udp_done(&mut self, enabled: bool) {
+        self.udp_done = enabled;
     }
     fn charge(&mut self, old: usize, new: usize) -> Result<()> {
         let next = self
@@ -398,9 +405,11 @@ impl Repairs {
             self.drain_tcp(&mut effects)?;
         } else if self.pages.get(&id).is_some_and(|p| p.page.missing() == 0) {
             self.retire_udp(id);
-            effects
-                .control
-                .push(Frame::new(crate::Protocol::Folio, "DONE", vec![V::U(id)]));
+            if self.udp_done {
+                effects
+                    .control
+                    .push(Frame::new(crate::Protocol::Folio, "DONE", vec![V::U(id)]));
+            }
         }
         Ok(effects)
     }
@@ -473,6 +482,35 @@ mod tests {
                 V::B(bytes),
             ],
         )
+    }
+    #[test]
+    fn disabling_udp_cancellation_still_retires_repairs_and_preserves_tcp_done() {
+        let now = Instant::now();
+        for kind in [Kind::Udp, Kind::Tcp] {
+            let mut r = Repairs::new(kind, 1000);
+            r.set_udp_done(false);
+            r.input(&seal(kind), false, now).unwrap();
+            r.input(&udp_symbol(0, 0), true, now).unwrap();
+            let xor = parity(&[Bytes::from_static(b"abc"), Bytes::from_static(b"de")]).unwrap();
+            let effects = r
+                .input(&frame("PARITY", vec![V::U(0), V::B(xor)]), true, now)
+                .unwrap();
+            if kind == Kind::Udp {
+                assert!(effects.control.is_empty());
+                assert_eq!(effects.data, [(1, Bytes::from_static(b"de"))]);
+                assert!(
+                    r.input(&udp_symbol(0, 1), true, now)
+                        .unwrap()
+                        .data
+                        .is_empty()
+                );
+            } else {
+                assert_eq!(effects.control[0].op, "DONE");
+                assert_eq!(effects.data, [(0, Bytes::from_static(b"abcde"))]);
+            }
+            assert!(!r.pending());
+            assert_eq!(r.cache_bytes, 0);
+        }
     }
     #[test]
     fn udp_hole_does_not_pin_other_pages_or_drop_the_next_burst() {

@@ -1,36 +1,76 @@
 use super::Link;
 use crate::Result;
 use bytes::Bytes;
-use passgo_protocol::folio::{AdaptiveRepair, Repairs};
-use passgo_protocol::{anchor::ReplayWindow, folio::parity, wire::Value as V, *};
+use passgo_protocol::folio::{AdaptiveRepair, PathSample, Repairs, fold_parity};
+use passgo_protocol::{anchor::ReplayWindow, wire::Value as V, *};
 use passgo_transport::Event;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 const SEAL_AFTER: Duration = Duration::from_millis(5);
 const PARITY_GAP: Duration = Duration::from_millis(2);
+const MAX_LATE: Duration = Duration::from_millis(30);
+const PARITY_WAIT: Duration = Duration::from_millis(2);
 const MAX_PARITY: usize = 8;
+// One maximum-sized page already waiting on the shared QUIC connection.
+const BACKLOG: usize = 8 * super::NATIVE_PACKET;
+
+fn useful_done(sample: Option<PathSample>) -> bool {
+    // Unknown and short paths keep cancellation. A transient queueing spike
+    // alone is not evidence that the round trip cannot fit the send window.
+    sample.is_none_or(|s| {
+        s.sent_packets == 0 || s.min_rtt < PARITY_GAP + MAX_LATE || s.rtt < s.min_rtt
+    })
+}
 
 struct Pending {
     page: u64,
     due: Instant,
     bytes: Bytes,
 }
+impl Pending {
+    fn eligible(queued: Option<usize>, now: Instant, until: Instant) -> bool {
+        now < until && queued.is_some_and(|bytes| bytes < BACKLOG)
+    }
+    async fn send(self, link: &Link) -> bool {
+        let until = (self.due + MAX_LATE).min(Instant::now() + PARITY_WAIT);
+        let eligible = || Self::eligible(link.stream.native_queued_bytes(), Instant::now(), until);
+        if !eligible() {
+            return false;
+        }
+        let frame = link.frame("PARITY", vec![V::U(self.page), V::B(self.bytes)]);
+        // Bound budget and transport together. A ready budget can win a poll
+        // at its timeout; recheck before counting any transport submission.
+        tokio::time::timeout_at(until.into(), async {
+            let Ok(bytes) = link.charge_native(&frame).await else {
+                return false;
+            };
+            eligible() && link.submit_native(&frame, bytes).await.is_ok()
+        })
+        .await
+        .unwrap_or(false)
+    }
+}
 
 /// At most eight native payloads. No per-page tasks, no timer on idle flows.
 #[derive(Default)]
 struct ParityQueue(VecDeque<Pending>);
 impl ParityQueue {
-    fn schedule(&mut self, page: u64, sources: &[Bytes], now: Instant) -> Result<bool> {
+    fn expire(&mut self, now: Instant) -> usize {
+        let before = self.0.len();
+        while self.0.pop_front_if(|p| now >= p.due + MAX_LATE).is_some() {}
+        before - self.0.len()
+    }
+    fn schedule(&mut self, page: u64, bytes: Bytes, now: Instant) -> bool {
         if self.0.len() == MAX_PARITY {
-            return Ok(false);
+            return false;
         }
         self.0.push_back(Pending {
             page,
             due: now + PARITY_GAP,
-            bytes: parity(sources)?,
+            bytes,
         });
-        Ok(true)
+        true
     }
     fn deadline(&self) -> Option<Instant> {
         self.0.front().map(|p| p.due)
@@ -48,27 +88,58 @@ impl ParityQueue {
 pub(crate) struct UdpState {
     seq: u64,
     seen: ReplayWindow,
+    repair: Option<Box<UdpRepair>>,
+    pub closed: bool,
+}
+
+// Only negotiated Folio native UDP flows need the page maps and timers.
+struct UdpRepair {
     page: u64,
     base: u64,
-    symbols: Vec<Bytes>,
+    lengths: [u16; 8],
+    count: usize,
+    xor: Bytes,
     opened: Option<Instant>,
     pending_parity: ParityQueue,
     repairs: Repairs,
     adaptive: AdaptiveRepair,
-    pub closed: bool,
+    sampled_done: Instant,
+}
+impl UdpRepair {
+    fn new(link: &Link) -> Self {
+        let now = Instant::now();
+        let sample = link.stream.path_sample();
+        let mut repairs = Repairs::new(Kind::Udp, link.n.max_packet);
+        repairs.set_udp_done(useful_done(sample));
+        let mut adaptive = AdaptiveRepair::udp();
+        if let Some(sample) = sample {
+            adaptive.observe(sample, now);
+        }
+        Self {
+            page: 0,
+            base: 0,
+            lengths: [0; 8],
+            count: 0,
+            xor: Bytes::new(),
+            opened: None,
+            pending_parity: ParityQueue::default(),
+            repairs,
+            adaptive,
+            sampled_done: now,
+        }
+    }
+    fn expire(&mut self, link: &Link, now: Instant) {
+        for _ in 0..self.pending_parity.expire(now) {
+            link.budget.optional_unconfirmed();
+        }
+    }
 }
 impl UdpState {
     pub fn new(link: &Link) -> Self {
         Self {
             seq: 0,
             seen: ReplayWindow::default(),
-            page: 0,
-            base: 0,
-            symbols: Vec::new(),
-            opened: None,
-            pending_parity: ParityQueue::default(),
-            repairs: Repairs::new(Kind::Udp, link.n.max_packet),
-            adaptive: AdaptiveRepair::udp(),
+            repair: link.n.repair.then(|| Box::new(UdpRepair::new(link))),
             closed: false,
         }
     }
@@ -80,21 +151,24 @@ impl UdpState {
         self.seen = ReplayWindow::default();
     }
     pub fn pending(&self) -> bool {
-        !self.symbols.is_empty()
-            || self.pending_parity.deadline().is_some()
-            || self.repairs.pending()
+        self.repair.as_ref().is_some_and(|r| {
+            r.opened.is_some() || r.pending_parity.deadline().is_some() || r.repairs.pending()
+        })
     }
     pub fn deadline(&self) -> tokio::time::Instant {
-        let now = Instant::now();
-        let seal = self.opened.map(|at| at + SEAL_AFTER);
-        let parity = self.pending_parity.deadline();
-        tokio::time::Instant::from_std(
-            [seal, parity, self.repairs.deadline()]
-                .into_iter()
-                .flatten()
-                .min()
-                .unwrap_or(now + Duration::from_secs(120)),
-        )
+        let deadline = self.repair.as_ref().and_then(|r| {
+            [
+                r.opened.map(|at| at + SEAL_AFTER),
+                r.pending_parity.deadline(),
+                r.repairs.deadline(),
+            ]
+            .into_iter()
+            .flatten()
+            .min()
+        });
+        deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(120))
+            .into()
     }
     pub async fn send(&mut self, data: Bytes, link: &Link) -> Result<()> {
         self.send_at(data, link, Instant::now()).await
@@ -105,36 +179,48 @@ impl UdpState {
         }
         let seq = self.seq;
         self.seq = checked_add(self.seq, 1)?;
-        if !link.n.repair {
+        let Some(repair) = &mut self.repair else {
             return link
                 .packet(&link.bound("PACKET", vec![V::U(seq), V::B(data)]), at)
                 .await;
-        }
-        if self.symbols.is_empty() {
+        };
+        repair.send(seq, data, link).await
+    }
+}
+impl UdpRepair {
+    async fn send(&mut self, seq: u64, data: Bytes, link: &Link) -> Result<()> {
+        if self.count == 0 {
             let now = Instant::now();
             if self.adaptive.needs_sample(now)
                 && let Some(sample) = link.stream.path_sample()
             {
                 self.adaptive.observe(sample, now);
+                self.repairs.set_udp_done(useful_done(Some(sample)));
+                self.sampled_done = now;
             }
             self.base = seq;
             self.opened = Some(Instant::now())
         }
-        let i = self.symbols.len();
+        let i = self.count;
+        let length = u16::try_from(data.len()).map_err(|_| Error::TooLarge)?;
+        *self.lengths.get_mut(i).ok_or(Error::Protocol)? = length;
         link.native(&link.frame(
             "SYMBOL",
             vec![
                 V::U(self.page),
                 V::U(i as u64),
                 V::U(seq),
-                V::U(data.len() as u64),
+                V::U(u64::from(length)),
                 V::B(data.clone()),
             ],
         ))
         .await?;
         let small = data.len() <= super::NATIVE_PACKET / 2;
-        self.symbols.push(data);
-        if self.symbols.len() == self.adaptive.sources() {
+        self.count += 1;
+        if self.adaptive.parity_allowed() {
+            self.xor = fold_parity(std::mem::take(&mut self.xor), data)?;
+        }
+        if self.count == self.adaptive.sources() {
             self.seal(link).await?;
         } else if small && self.adaptive.parity_allowed() {
             // Let the QUIC driver drain small original symbols between sends.
@@ -144,7 +230,8 @@ impl UdpState {
         Ok(())
     }
     async fn seal(&mut self, link: &Link) -> Result<()> {
-        if self.symbols.is_empty() {
+        let count = self.count;
+        if count == 0 {
             return Ok(());
         }
         link.send(&link.frame(
@@ -152,43 +239,48 @@ impl UdpState {
             vec![
                 V::U(self.page),
                 V::U(self.base),
-                V::A(self.symbols.iter().map(|b| V::U(b.len() as u64)).collect()),
+                V::A(self.lengths[..count].iter().map(|&n| V::U(u64::from(n))).collect()),
                 V::from("udp"),
             ],
         ))
         .await?;
-        if self.symbols.len() > 1
-            && self.adaptive.parity_allowed()
-            && !self
-                .pending_parity
-                .schedule(self.page, &self.symbols, Instant::now())?
-        {
-            link.budget.optional_unconfirmed();
+        let xor = std::mem::take(&mut self.xor);
+        if count > 1 && self.adaptive.parity_allowed() {
+            let now = Instant::now();
+            self.expire(link, now);
+            if !self.pending_parity.schedule(self.page, xor, now) {
+                link.budget.optional_unconfirmed();
+            }
         }
-        self.symbols.clear();
+        self.count = 0;
         self.opened = None;
         self.page = checked_add(self.page, 1)?;
         Ok(())
     }
-    pub async fn tick(&mut self, link: &Link) -> Result<Vec<Bytes>> {
+    async fn tick(&mut self, link: &Link) -> Result<()> {
         if self.opened.is_some_and(|t| t.elapsed() >= SEAL_AFTER) {
             self.seal(link).await?;
         }
-        let effects = self.repairs.tick(Instant::now())?;
+        let now = Instant::now();
+        self.expire(link, now);
+        if let Some(p) = self.pending_parity.ready(now)
+            && (!self.adaptive.parity_allowed() || !p.send(link).await)
+        {
+            link.budget.optional_unconfirmed();
+        }
+        Ok(())
+    }
+}
+impl UdpState {
+    pub async fn tick(&mut self, link: &Link) -> Result<Vec<Bytes>> {
+        let Some(repair) = &mut self.repair else {
+            return Ok(Vec::new());
+        };
+        let effects = repair.repairs.tick(Instant::now())?;
         for f in effects.control {
             link.send(&f).await?;
         }
-        let now = Instant::now();
-        if let Some(p) = self.pending_parity.ready(now) {
-            if self.adaptive.parity_allowed()
-                && now.duration_since(p.due) < Duration::from_millis(30)
-            {
-                link.parity(&link.frame("PARITY", vec![V::U(p.page), V::B(p.bytes)]))
-                    .await;
-            } else {
-                link.budget.optional_unconfirmed();
-            }
-        }
+        repair.tick(link).await?;
         Ok(effects
             .data
             .into_iter()
@@ -200,8 +292,18 @@ impl UdpState {
         if f.protocol != link.n.p {
             return Err(Error::Protocol.into());
         }
-        if link.n.repair && ["SYMBOL", "SEAL", "PARITY"].contains(&f.op.as_str()) {
-            let effects = self.repairs.input(&f, event.native, Instant::now())?;
+        if let Some(r) = &mut self.repair
+            && ["SYMBOL", "SEAL", "PARITY"].contains(&f.op.as_str())
+        {
+            let now = Instant::now();
+            // A one-way stream may never start another local page. Refresh
+            // cancellation on incoming seals without changing a live send page.
+            if f.op == "SEAL" && now.duration_since(r.sampled_done) >= Duration::from_millis(500) {
+                r.repairs
+                    .set_udp_done(useful_done(link.stream.path_sample()));
+                r.sampled_done = now;
+            }
+            let effects = r.repairs.input(&f, event.native, now)?;
             for f in effects.control {
                 link.send(&f).await?;
             }
@@ -228,8 +330,9 @@ impl UdpState {
                     vec![]
                 })
             }
-            "DONE" if link.n.repair && !event.native => {
-                self.pending_parity.done(fields[0].u()?);
+            "DONE" if !event.native => {
+                let r = self.repair.as_mut().ok_or(Error::Protocol)?;
+                r.pending_parity.done(fields[0].u()?);
                 Ok(vec![])
             }
             "CLOSE" if !event.native => {
@@ -248,6 +351,60 @@ impl UdpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use passgo_protocol::folio::parity;
+
+    #[test]
+    fn ordinary_udp_does_not_embed_repair_state() {
+        eprintln!(
+            "UDP state: {} B, negotiated repair extra: {} B",
+            size_of::<UdpState>(),
+            size_of::<UdpRepair>()
+        );
+        assert!(size_of::<UdpState>() <= 64);
+    }
+
+    #[test]
+    fn cancellation_is_only_suppressed_for_a_known_long_path() {
+        let sample = |min, rtt| PathSample {
+            sent_packets: 4,
+            lost_packets: 0,
+            rtt: Duration::from_millis(rtt),
+            min_rtt: Duration::from_millis(min),
+            datagram_mtu: 1200,
+        };
+        assert!(useful_done(None));
+        assert!(useful_done(Some(sample(0, 100))));
+        assert!(useful_done(Some(sample(100, 0))));
+        assert!(useful_done(Some(PathSample {
+            sent_packets: 0,
+            ..sample(100, 100)
+        })));
+        assert!(useful_done(Some(sample(1, 1))));
+        assert!(useful_done(Some(sample(31, 100))));
+        assert!(!useful_done(Some(sample(32, 32))));
+        assert!(!useful_done(Some(sample(100, 150))));
+    }
+
+    #[test]
+    fn stale_batch_releases_slots_and_backlog_only_sheds_optional_data_until_drained() {
+        let mut q = ParityQueue::default();
+        let now = Instant::now();
+        let end = now + PARITY_GAP + MAX_LATE;
+        for id in 0..7 {
+            assert!(q.schedule(id, Bytes::new(), now));
+        }
+        assert!(q.schedule(7, Bytes::new(), now + PARITY_GAP));
+        assert_eq!(q.expire(end - Duration::from_nanos(1)), 0);
+        assert_eq!(q.expire(end), 7);
+        assert!(q.schedule(8, Bytes::new(), end));
+        assert_eq!(q.ready(end).expect("fresh parity").page, 7);
+        assert!(q.ready(end).is_none());
+        assert!(Pending::eligible(Some(BACKLOG - 1), now, end));
+        assert!(!Pending::eligible(Some(BACKLOG), now, end));
+        assert!(!Pending::eligible(None, now, end));
+        assert!(Pending::eligible(Some(0), now, end));
+        assert!(!Pending::eligible(Some(0), end, end));
+    }
 
     #[test]
     fn delayed_parity_is_bounded_and_done_cancels_only_its_own_page() {
@@ -255,9 +412,9 @@ mod tests {
         let mut queue = ParityQueue::default();
         let sources = [Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
         for id in 0..MAX_PARITY as u64 {
-            assert!(queue.schedule(id, &sources, now).expect("schedule"));
+            assert!(queue.schedule(id, parity(&sources).expect("parity"), now));
         }
-        assert!(!queue.schedule(100, &sources, now).expect("skip"));
+        assert!(!queue.schedule(100, parity(&sources).expect("parity"), now));
         queue.done(1);
         queue.done(1);
         queue.done(100);
