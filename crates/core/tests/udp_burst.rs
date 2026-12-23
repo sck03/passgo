@@ -7,6 +7,48 @@ use passgo_transport::Carrier;
 use std::{collections::HashSet, time::Duration};
 use tokio::net::UdpSocket;
 
+#[tokio::test]
+async fn negotiated_native_receive_buffer_drops_oversize_without_truncation_or_teardown() {
+    let fixture = support::Fixture::new(false).await;
+    for (protocol, repair) in [
+        (Protocol::Quota, false),
+        (Protocol::Folio, false),
+        (Protocol::Folio, true),
+    ] {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = peer.local_addr().unwrap();
+        let client = fixture.client(protocol, Carrier::H3);
+        let mut options = FlowOptions::udp(true);
+        options.require_repair = repair;
+        let mut flow = client
+            .open_udp(
+                Target::new(address.ip().to_string(), address.port()).unwrap(),
+                options,
+            )
+            .await
+            .unwrap();
+        let limit = flow.packet_limit();
+        assert!(limit <= 1000);
+        let id = flow.flow_id();
+        flow.send(Bytes::from_static(b"seed")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            let (_, remote) = peer.recv_from(&mut [0; 8]).await.unwrap();
+            for size in [limit + 1, 16_000, 65_000] {
+                peer.send_to(&vec![42; size], remote).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let valid = vec![7; limit];
+                peer.send_to(&valid, remote).await.unwrap();
+                assert_eq!(flow.recv().await.unwrap(), valid);
+                assert_eq!(flow.flow_id(), id);
+            }
+        })
+        .await
+        .unwrap();
+        flow.close().await;
+    }
+    fixture.server.shutdown().await;
+}
+
 async fn reply_burst() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = socket.local_addr().unwrap();

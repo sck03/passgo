@@ -278,6 +278,8 @@ impl Link {
         if let Some(deadline) = deadline {
             if tokio::time::Instant::now() >= deadline
                 || tokio::time::timeout_at(deadline, charge).await.is_err()
+                // A ready budget future may win the same poll as its timeout.
+                || tokio::time::Instant::now() >= deadline
             {
                 self.budget.expired_udp();
                 return Ok(());
@@ -288,7 +290,10 @@ impl Link {
                     .await
                 {
                     Ok(result) => Ok(result?),
-                    Err(_) => Ok(()),
+                    Err(_) => {
+                        self.budget.optional_unconfirmed();
+                        Ok(())
+                    }
                 };
             }
         } else {

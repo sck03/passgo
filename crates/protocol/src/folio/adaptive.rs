@@ -12,6 +12,7 @@ pub struct PathSample {
 pub struct AdaptiveRepair {
     baseline: Option<PathSample>,
     sampled_at: Option<Instant>,
+    first_udp_window: bool,
     sources: usize,
     parity: bool,
     clean: u8,
@@ -23,6 +24,7 @@ impl Default for AdaptiveRepair {
         Self {
             baseline: None,
             sampled_at: None,
+            first_udp_window: false,
             sources: 4,
             parity: true,
             clean: 0,
@@ -32,9 +34,25 @@ impl Default for AdaptiveRepair {
     }
 }
 impl AdaptiveRepair {
+    /// Observe the first sufficiently populated window early, then use normal cadence.
+    /// Do not lower the evidence threshold or infer loss in the other direction.
+    pub fn udp() -> Self {
+        Self {
+            first_udp_window: true,
+            ..Self::default()
+        }
+    }
     pub fn needs_sample(&self, now: Instant) -> bool {
+        let normal = Duration::from_millis(500);
+        let interval = if self.first_udp_window
+            && let Some(snapshot) = self.baseline
+        {
+            snapshot.rtt.clamp(Duration::from_millis(200), normal)
+        } else {
+            normal
+        };
         self.sampled_at
-            .is_none_or(|at| now.saturating_duration_since(at) >= Duration::from_millis(500))
+            .is_none_or(|at| now.saturating_duration_since(at) >= interval)
     }
     pub fn observe(&mut self, sample: PathSample, now: Instant) {
         if !self.needs_sample(now) {
@@ -58,6 +76,7 @@ impl AdaptiveRepair {
         if sent < 64 {
             return;
         }
+        self.first_udp_window = false;
         self.baseline = Some(sample);
         let queued = sample.min_rtt != Duration::ZERO
             && sample.rtt > sample.min_rtt.saturating_add(sample.min_rtt / 2)
@@ -127,6 +146,40 @@ mod tests {
             min_rtt: Duration::from_millis(40),
             datagram_mtu: 1452,
         }
+    }
+    #[test]
+    fn short_udp_bursts_get_one_early_sample_but_sparse_or_high_rtt_paths_do_not_overreact() {
+        let now = Instant::now();
+        for (sent, rtt, sources) in [(64, 40, 2), (63, 40, 4), (64, 350, 4)] {
+            let mut policy = AdaptiveRepair::udp();
+            policy.observe(sample(0, 0, rtt), now);
+            let burst = now + Duration::from_millis(200);
+            assert!(!policy.needs_sample(burst - Duration::from_millis(1)));
+            policy.observe(sample(sent, 8, rtt), burst);
+            assert_eq!(policy.sources(), sources);
+            if rtt == 40 && sent >= 64 {
+                assert!(!policy.needs_sample(burst + Duration::from_millis(499)));
+                assert!(policy.needs_sample(burst + Duration::from_millis(500)));
+            } else if rtt > 200 {
+                assert!(policy.needs_sample(now + Duration::from_millis(rtt)));
+            } else {
+                assert!(policy.needs_sample(burst + Duration::from_millis(200)));
+            }
+        }
+    }
+    #[test]
+    fn udp_warmup_does_not_consume_the_first_useful_window() {
+        let now = Instant::now();
+        let mut policy = AdaptiveRepair::udp();
+        policy.observe(sample(20, 1, 40), now);
+        let burst = now + Duration::from_secs(1);
+        policy.observe(sample(22, 1, 40), burst);
+        assert_eq!(policy.sources(), 4);
+        assert!(!policy.needs_sample(burst + Duration::from_millis(199)));
+        policy.observe(sample(90, 8, 40), burst + Duration::from_millis(200));
+        assert_eq!(policy.sources(), 2);
+        assert!(!policy.needs_sample(burst + Duration::from_millis(699)));
+        assert!(policy.needs_sample(burst + Duration::from_millis(700)));
     }
     #[test]
     fn loss_tightens_pages_and_clean_windows_reduce_overhead_with_hysteresis() {

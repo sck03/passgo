@@ -10,6 +10,8 @@ use std::{
 };
 pub const MAX_PAGES: usize = 32;
 const MAX_CACHE_BYTES: usize = 128 * 1024;
+const UDP_TTL: Duration = Duration::from_millis(100);
+const _: () = assert!(MAX_PAGES <= u32::BITS as usize);
 struct Early {
     symbols: BTreeMap<usize, (u64, Bytes)>,
     parity: Option<Bytes>,
@@ -27,6 +29,8 @@ pub struct Repairs {
     max: usize,
     next_seal: u64,
     floor: u64,
+    // Bit i marks an expired, not-yet-sealed UDP page at next_seal + i.
+    expired_early: u32,
     next_base: u64,
     early: BTreeMap<u64, Early>,
     pages: BTreeMap<u64, Sealed>,
@@ -47,7 +51,7 @@ impl Effects {
 }
 impl Repairs {
     pub fn pending(&self) -> bool {
-        !self.pages.is_empty()
+        !self.pages.is_empty() || !self.early.is_empty()
     }
     pub fn deadline(&self) -> Option<Instant> {
         let pages = self
@@ -58,18 +62,16 @@ impl Repairs {
                 if self.kind == Kind::Tcp {
                     page.request_at
                 } else {
-                    page.at + Duration::from_millis(100)
+                    page.at + UDP_TTL
                 }
             })
             .min();
-        let early = (self.kind == Kind::Tcp)
-            .then(|| {
-                self.early
-                    .values()
-                    .map(|page| page.at + Duration::from_secs(30))
-                    .min()
-            })
-            .flatten();
+        let ttl = if self.kind == Kind::Tcp {
+            Duration::from_secs(30)
+        } else {
+            UDP_TTL
+        };
+        let early = self.early.values().map(|page| page.at + ttl).min();
         pages.into_iter().chain(early).min()
     }
     pub fn expected_end(&self) -> u64 {
@@ -81,6 +83,7 @@ impl Repairs {
             max,
             next_seal: 0,
             floor: 0,
+            expired_early: 0,
             next_base: 0,
             early: BTreeMap::new(),
             pages: BTreeMap::new(),
@@ -103,6 +106,15 @@ impl Repairs {
         }
         self.cache_bytes = next;
         Ok(())
+    }
+    // Refuse a best-effort datagram on pressure, not the whole association.
+    // TCP cannot skip a symbol: its existing hard limit remains terminal.
+    fn admit_native(&mut self, old: usize, new: usize) -> Result<bool> {
+        if self.kind == Kind::Udp && new.saturating_sub(old) > MAX_CACHE_BYTES - self.cache_bytes {
+            return Ok(false);
+        }
+        self.charge(old, new)?;
+        Ok(true)
     }
     fn sealed_bytes(page: &Sealed) -> usize {
         page.page
@@ -127,6 +139,40 @@ impl Repairs {
         self.next_base = end;
         Ok(())
     }
+    // A hole is local to its UDP page. It must not pin later completed pages
+    // or move the native admission window behind the reliable SEAL stream.
+    fn accepts_udp(&self, id: u64) -> bool {
+        if id < self.next_seal {
+            return self.pages.contains_key(&id);
+        }
+        let ahead = id - self.next_seal;
+        ahead < MAX_PAGES as u64
+            && self.expired_early & (1 << ahead) == 0
+            && (self.early.len() + self.pages.len() < MAX_PAGES || self.early.contains_key(&id))
+    }
+    fn retire_udp(&mut self, id: u64) {
+        if let Some(page) = self.pages.remove(&id) {
+            self.cache_bytes -= Self::sealed_bytes(&page);
+        }
+    }
+    fn expire_udp(&mut self, now: Instant) {
+        // First evidence can arrive out of order, even though SEAL is ordered.
+        self.pages.retain(|_, page| {
+            if now.saturating_duration_since(page.at) < UDP_TTL {
+                return true;
+            }
+            self.cache_bytes -= Self::sealed_bytes(page);
+            false
+        });
+        self.early.retain(|&id, page| {
+            if now.saturating_duration_since(page.at) < UDP_TTL {
+                return true;
+            }
+            self.expired_early |= 1 << (id - self.next_seal);
+            self.cache_bytes -= Self::early_bytes(page);
+            false
+        });
+    }
     pub fn input(&mut self, f: &Frame, native: bool, now: Instant) -> Result<Effects> {
         let mut effects = Effects::new();
         let id = f.uint(0)?;
@@ -138,35 +184,22 @@ impl Repairs {
         if id < self.floor {
             return Ok(effects);
         }
-        if id >= self.floor + MAX_PAGES as u64 {
-            if self.kind == Kind::Tcp {
-                return Err(Error::Limit);
+        if self.kind == Kind::Tcp && id >= self.floor + MAX_PAGES as u64 {
+            return Err(Error::Limit);
+        }
+        if self.kind == Kind::Udp {
+            // Input can win the timer race. Never complete an expired page.
+            let at = if id < self.next_seal {
+                self.pages.get(&id).map(|p| p.at)
+            } else {
+                self.early.get(&id).map(|p| p.at)
+            };
+            if at.is_some_and(|t| now.saturating_duration_since(t) >= UDP_TTL) {
+                self.expire_udp(now);
             }
-            if native {
+            if native && !self.accepts_udp(id) {
                 return Ok(effects);
             }
-            if f.op != "SEAL" {
-                return Err(Error::Protocol);
-            }
-            self.floor = id - MAX_PAGES as u64 + 1;
-            let mut removed = 0;
-            self.pages.retain(|id, page| {
-                if *id < self.floor {
-                    removed += Self::sealed_bytes(page);
-                    false
-                } else {
-                    true
-                }
-            });
-            self.early.retain(|id, page| {
-                if *id < self.floor {
-                    removed += Self::early_bytes(page);
-                    false
-                } else {
-                    true
-                }
-            });
-            self.cache_bytes -= removed;
         }
         match f.op.as_str() {
             "SYMBOL" => {
@@ -187,8 +220,8 @@ impl Repairs {
                         .early
                         .get(&id)
                         .is_some_and(|page| page.symbols.contains_key(&i));
-                if !exists {
-                    self.charge(0, b.len())?;
+                if !exists && !self.admit_native(0, b.len())? {
+                    return Ok(effects);
                 }
                 if let Some(sealed) = self.pages.get_mut(&id) {
                     let expected = if self.kind == Kind::Tcp {
@@ -219,7 +252,7 @@ impl Repairs {
                         e.symbols.insert(i, (offset, b.clone()));
                     }
                 }
-                if self.kind == Kind::Udp {
+                if self.kind == Kind::Udp && !exists {
                     effects.data.push((offset, b));
                 }
             }
@@ -237,7 +270,9 @@ impl Repairs {
                     .and_then(|page| page.parity.as_ref())
                     .or_else(|| self.early.get(&id).and_then(|page| page.parity.as_ref()))
                     .map_or(0, Bytes::len);
-                self.charge(previous, b.len())?;
+                if !self.admit_native(previous, b.len())? {
+                    return Ok(effects);
+                }
                 if let Some(sealed) = self.pages.get_mut(&id) {
                     sealed.parity = Some(b);
                 } else {
@@ -275,8 +310,28 @@ impl Repairs {
                     },
                 )?;
                 self.next_seal = checked_add(self.next_seal, 1)?;
+                if self.kind == Kind::Udp {
+                    // Only an ordered, validated SEAL can displace a live page.
+                    let expired = self.expired_early & 1 != 0;
+                    self.expired_early >>= 1;
+                    if let Some((&oldest, _)) = self.pages.first_key_value()
+                        && (id - oldest >= MAX_PAGES as u64
+                            || !expired
+                                && !self.early.contains_key(&id)
+                                && self.pages.len() + self.early.len() == MAX_PAGES)
+                    {
+                        self.retire_udp(oldest);
+                    }
+                    if expired {
+                        return Ok(effects);
+                    }
+                }
                 let mut parity = None;
+                let mut at = now;
                 if let Some(early) = self.early.remove(&id) {
+                    if self.kind == Kind::Udp {
+                        at = early.at;
+                    }
                     for (i, (offset, b)) in early.symbols {
                         if i >= page.lengths.len() {
                             return Err(Error::Protocol);
@@ -301,7 +356,7 @@ impl Repairs {
                     Sealed {
                         page,
                         parity,
-                        at: now,
+                        at,
                         requested: false,
                         request_at: now + self.tcp_wait,
                     },
@@ -339,10 +394,17 @@ impl Repairs {
                 effects.data.push((sealed.page.base + i as u64, b));
             }
         }
-        self.drain(&mut effects)?;
+        if self.kind == Kind::Tcp {
+            self.drain_tcp(&mut effects)?;
+        } else if self.pages.get(&id).is_some_and(|p| p.page.missing() == 0) {
+            self.retire_udp(id);
+            effects
+                .control
+                .push(Frame::new(crate::Protocol::Folio, "DONE", vec![V::U(id)]));
+        }
         Ok(effects)
     }
-    fn drain(&mut self, effects: &mut Effects) -> Result<()> {
+    fn drain_tcp(&mut self, effects: &mut Effects) -> Result<()> {
         while let Some(sealed) = self.pages.get(&self.floor) {
             if sealed.page.missing() != 0 {
                 break;
@@ -350,9 +412,7 @@ impl Repairs {
             let id = self.floor;
             let sealed = self.pages.remove(&id).ok_or(Error::Protocol)?;
             self.cache_bytes -= Self::sealed_bytes(&sealed);
-            if self.kind == Kind::Tcp {
-                effects.data.push((sealed.page.base, sealed.page.joined()?))
-            }
+            effects.data.push((sealed.page.base, sealed.page.joined()?));
             effects
                 .control
                 .push(Frame::new(crate::Protocol::Folio, "DONE", vec![V::U(id)]));
@@ -381,20 +441,7 @@ impl Repairs {
                 }
             }
         } else {
-            while self
-                .pages
-                .get(&self.floor)
-                .is_some_and(|p| now.duration_since(p.at) >= Duration::from_millis(100))
-            {
-                if let Some(page) = self.pages.remove(&self.floor) {
-                    self.cache_bytes -= Self::sealed_bytes(&page);
-                }
-                if let Some(page) = self.early.remove(&self.floor) {
-                    self.cache_bytes -= Self::early_bytes(&page);
-                }
-                self.floor += 1;
-            }
-            self.drain(&mut effects)?;
+            self.expire_udp(now);
         }
         Ok(effects)
     }
@@ -407,6 +454,202 @@ mod tests {
     use crate::{Protocol, folio::parity};
     fn frame(op: &str, fields: Vec<V>) -> Frame {
         Frame::new(Protocol::Folio, op, fields)
+    }
+    fn udp_seal(id: u64) -> Frame {
+        let mut f = seal(Kind::Udp);
+        f.fields[0] = V::U(id);
+        f.fields[1] = V::U(2 * id);
+        f
+    }
+    fn udp_symbol(id: u64, i: u64) -> Frame {
+        let bytes = Bytes::from_static(if i == 0 { b"abc" } else { b"de" });
+        frame(
+            "SYMBOL",
+            vec![
+                V::U(id),
+                V::U(i),
+                V::U(2 * id + i),
+                V::U(bytes.len() as u64),
+                V::B(bytes),
+            ],
+        )
+    }
+    #[test]
+    fn udp_hole_does_not_pin_other_pages_or_drop_the_next_burst() {
+        let now = Instant::now();
+        let mut r = Repairs::new(Kind::Udp, 1000);
+        r.input(&udp_seal(0), false, now).unwrap();
+        for id in 1..=64 {
+            for i in [1, 0] {
+                let effects = r.input(&udp_symbol(id, i), true, now).unwrap();
+                assert_eq!(effects.data.len(), 1);
+                assert_eq!(effects.data[0].0, 2 * id + i);
+            }
+            let effects = r.input(&udp_seal(id), false, now).unwrap();
+            assert_eq!(
+                effects.control.len(),
+                1,
+                "page {id} should complete independently"
+            );
+            assert_eq!(effects.control[0].op, "DONE");
+            assert_eq!(effects.control[0].uint(0).unwrap(), id);
+            assert_eq!(r.cache_bytes, 0);
+            assert!(
+                r.input(&udp_symbol(id, 0), true, now)
+                    .unwrap()
+                    .data
+                    .is_empty()
+            );
+        }
+        assert!(
+            r.tick(now + Duration::from_millis(100))
+                .unwrap()
+                .control
+                .is_empty()
+        );
+        assert!(!r.pending());
+    }
+    #[test]
+    fn unsealed_udp_cache_expires_without_reopening_or_skipping_reliable_metadata() {
+        let now = Instant::now();
+        let end = now + Duration::from_millis(100);
+        let mut r = Repairs::new(Kind::Udp, 1000);
+        let source = udp_symbol(1, 0);
+        r.input(&source, true, now).unwrap();
+        r.input(
+            &frame("PARITY", vec![V::U(1), V::B(Bytes::from_static(b"abc"))]),
+            true,
+            now,
+        )
+        .unwrap();
+        r.input(&source, true, end - Duration::from_millis(1))
+            .unwrap();
+        assert!(r.pending());
+        assert_eq!(r.cache_bytes, 6);
+        assert_eq!(r.deadline(), Some(end));
+        assert!(r.tick(end).unwrap().control.is_empty());
+        assert_eq!(r.cache_bytes, 0);
+        assert!(!r.pending());
+        assert!(r.input(&source, true, end).unwrap().data.is_empty());
+        assert!(r.input(&udp_seal(1), false, end).is_err());
+        r.input(&udp_seal(0), false, end).unwrap();
+        let mut bad = udp_seal(1);
+        bad.fields[1] = V::U(1);
+        assert!(matches!(r.input(&bad, false, end), Err(Error::Offset)));
+        r.input(&udp_seal(1), false, end).unwrap();
+        assert_eq!(r.expected_end(), 4);
+        assert!(r.input(&source, true, end).unwrap().data.is_empty());
+        assert_eq!(r.cache_bytes, 0);
+        assert_eq!(r.pages.len(), 1);
+        assert_eq!(r.input(&udp_symbol(2, 1), true, end).unwrap().data.len(), 1);
+    }
+    #[test]
+    fn udp_first_arrival_fixes_expiry_even_if_seals_are_late_or_ordered_differently() {
+        let now = Instant::now();
+        let late = now + Duration::from_millis(90);
+        let end = now + UDP_TTL;
+        for tick_first in [false, true] {
+            let mut r = Repairs::new(Kind::Udp, 1000);
+            for id in [1, 2] {
+                r.input(&udp_symbol(id, 0), true, now).unwrap();
+            }
+            r.input(&udp_seal(0), false, late).unwrap();
+            r.input(&udp_seal(1), false, late).unwrap();
+            assert_eq!(r.deadline(), Some(end));
+            if tick_first {
+                r.tick(end).unwrap();
+            }
+            assert!(
+                r.input(&udp_symbol(1, 1), true, end)
+                    .unwrap()
+                    .data
+                    .is_empty()
+            );
+            r.input(&udp_seal(2), false, end).unwrap();
+            assert!(
+                r.input(&udp_symbol(2, 1), true, end)
+                    .unwrap()
+                    .data
+                    .is_empty()
+            );
+            assert_eq!(r.deadline(), Some(late + UDP_TTL));
+            assert_eq!(r.cache_bytes, 0);
+            assert_eq!(r.expected_end(), 6);
+            assert_eq!(r.input(&udp_symbol(0, 1), true, end).unwrap().data.len(), 1);
+        }
+    }
+    #[test]
+    fn udp_byte_pressure_does_not_reset_or_poison_the_next_page() {
+        let now = Instant::now();
+        let mut r = Repairs::new(Kind::Udp, 1000);
+        let payload = Bytes::from(vec![7; 1000]);
+        for id in 0..16 {
+            for i in 0..8 {
+                let symbol = frame(
+                    "SYMBOL",
+                    vec![
+                        V::U(id),
+                        V::U(i),
+                        V::U(8 * id + i),
+                        V::U(1000),
+                        V::B(payload.clone()),
+                    ],
+                );
+                assert_eq!(r.input(&symbol, true, now).unwrap().data.len(), 1);
+            }
+        }
+        for id in 0..4 {
+            let parity = frame("PARITY", vec![V::U(id), V::B(payload.clone())]);
+            r.input(&parity, true, now).unwrap();
+        }
+        assert_eq!(r.cache_bytes, 131_000);
+        let next = frame(
+            "SYMBOL",
+            vec![V::U(16), V::U(0), V::U(128), V::U(1000), V::B(payload)],
+        );
+        assert!(r.input(&next, true, now).unwrap().data.is_empty());
+        assert_eq!(r.cache_bytes, 131_000);
+        let seal = frame(
+            "SEAL",
+            vec![V::U(0), V::U(0), V::A(vec![V::U(1000); 8]), V::from("udp")],
+        );
+        assert_eq!(r.input(&seal, false, now).unwrap().control.len(), 1);
+        assert_eq!(r.cache_bytes, 122_000);
+        assert_eq!(r.input(&next, true, now).unwrap().data.len(), 1);
+        r.tick(now + UDP_TTL).unwrap();
+        assert_eq!(r.cache_bytes, 0);
+        assert!(!r.pending());
+    }
+    #[test]
+    fn udp_native_input_cannot_evict_a_hole_or_allocate_beyond_the_window() {
+        let now = Instant::now();
+        let mut r = Repairs::new(Kind::Udp, 1000);
+        r.input(&udp_seal(0), false, now).unwrap();
+        for id in 2..=MAX_PAGES as u64 {
+            r.input(&udp_symbol(id, 0), true, now).unwrap();
+        }
+        assert_eq!(r.pages.len() + r.early.len(), MAX_PAGES);
+        for id in [1, 33, 1_000_000] {
+            assert!(
+                r.input(&udp_symbol(id, 1), true, now)
+                    .unwrap()
+                    .data
+                    .is_empty()
+            );
+            assert!(r.pages.contains_key(&0));
+        }
+        r.input(&udp_seal(1), false, now).unwrap();
+        assert_eq!(r.pages.len() + r.early.len(), MAX_PAGES);
+        assert!(!r.pages.contains_key(&0));
+        assert!(
+            r.input(&udp_symbol(0, 0), true, now)
+                .unwrap()
+                .data
+                .is_empty()
+        );
+        r.tick(now + Duration::from_millis(100)).unwrap();
+        assert_eq!(r.cache_bytes, 0);
+        assert!(!r.pending());
     }
     #[test]
     fn unsealed_tcp_data_has_a_fixed_deadline_and_duplicate_symbols_cannot_extend_it() {

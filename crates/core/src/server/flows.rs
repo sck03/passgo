@@ -338,9 +338,14 @@ async fn udp(
     let mut link = Some(first);
     let mut deadline = Instant::now() + Duration::from_secs(15);
     let mut changes = policy.subscribe();
-    // One extra byte preserves oversize detection without retaining a full UDP buffer.
-    // Keep the stream upper bound because an Anchor attachment can change its mode.
-    let mut buffer = vec![0u8; session::STREAM_PACKET + 1];
+    // Only Anchor can change carriers on attachment. Keep a sentinel byte
+    // so platforms that silently truncate cannot forward a partial datagram.
+    let capacity = if n.p == Protocol::Anchor {
+        session::STREAM_PACKET
+    } else {
+        n.max_packet
+    };
+    let mut buffer = vec![0u8; capacity + 1];
     let mut activity = Instant::now();
     loop {
         if let Some(active) = &mut link {

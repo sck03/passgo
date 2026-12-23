@@ -49,6 +49,87 @@ struct Delayed {
     destination: SocketAddr,
     bytes: Vec<u8>,
 }
+
+#[tokio::test]
+async fn folio_udp_repairs_one_real_downstream_erasure_without_replaying_plain_udp() {
+    let fixture = support::Fixture::new(false).await;
+    let server = fixture.server.addresses[0];
+    for repair in [false, true] {
+        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = relay.local_addr().unwrap();
+        let (arm, mut armed) = tokio::sync::oneshot::channel::<()>();
+        let (notify, dropped) = tokio::sync::oneshot::channel();
+        let relaying = tokio::spawn(async move {
+            let mut client = None;
+            let mut buffer = vec![0; 65536];
+            let mut notify = Some(notify);
+            loop {
+                let (size, source) = relay.recv_from(&mut buffer).await.unwrap();
+                let destination = if source == server {
+                    // Two 900-byte symbols cannot share this path's QUIC packet.
+                    // Exclude control-only packets and padded MTU probes.
+                    if (900..1200).contains(&size) && notify.is_some() && armed.try_recv().is_ok() {
+                        notify.take().unwrap().send(size).unwrap();
+                        continue;
+                    }
+                    client.unwrap()
+                } else {
+                    client = Some(source);
+                    server
+                };
+                relay.send_to(&buffer[..size], destination).await.unwrap();
+            }
+        });
+        let mut config = fixture.config(Protocol::Folio, Carrier::H3);
+        config.nodes[0].host = address.ip().to_string();
+        config.nodes[0].port = address.port();
+        let token = fixture.token.clone();
+        let client =
+            Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+        let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = target.local_addr().unwrap();
+        let mut options = FlowOptions::udp(true);
+        options.require_repair = repair;
+        options.repair = repair;
+        let mut flow = client
+            .open_udp(
+                Target::new(peer.ip().to_string(), peer.port()).unwrap(),
+                options,
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            flow.send(bytes::Bytes::from_static(b"seed")).await.unwrap();
+            let (_, remote) = target.recv_from(&mut [0; 8]).await.unwrap();
+            arm.send(()).unwrap();
+            for seq in 0..4u8 {
+                target.send_to(&[seq; 900], remote).await.unwrap();
+            }
+            let lost_size = dropped.await.unwrap();
+            let mut seen = [false; 4];
+            let expected = if repair { 4 } else { 3 };
+            for _ in 0..expected {
+                let bytes = flow.recv().await.unwrap();
+                assert_eq!(bytes.len(), 900);
+                assert!(bytes.iter().all(|b| *b == bytes[0]));
+                assert!(!std::mem::replace(&mut seen[bytes[0] as usize], true));
+            }
+            assert_eq!(seen.iter().filter(|v| **v).count(), expected);
+            assert!(
+                tokio::time::timeout(Duration::from_millis(150), flow.recv())
+                    .await
+                    .is_err()
+            );
+            eprintln!("downstream repair={repair} erased=1 size={lost_size} unique={expected}/4");
+        })
+        .await
+        .unwrap();
+        flow.close().await;
+        relaying.abort();
+    }
+    fixture.server.shutdown().await;
+}
+
 async fn relay_loss(relay: UdpSocket, server: SocketAddr, stats: Arc<RelayStats>) {
     const PACKETS: usize = 128;
     const BYTES: usize = 128 * 1024;
