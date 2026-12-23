@@ -151,6 +151,34 @@ impl UdpTunnel {
     }
 }
 
+#[derive(Default)]
+struct ReplyHandoff {
+    stalled: bool,
+}
+
+impl ReplyHandoff {
+    async fn offer(&mut self, incoming: &mpsc::Sender<Result<Bytes>>, packet: Bytes) -> bool {
+        // Reserve one extra slot for a terminal error. Give a runnable consumer
+        // a scheduling turn, but never pay a timer per packet while it is stuck.
+        let mut slots = match incoming.try_reserve_many(2) {
+            Ok(slots) => slots,
+            Err(_) if self.stalled => return false,
+            Err(_) => {
+                let grace = Duration::from_millis(12);
+                let Ok(Ok(slots)) = tokio::time::timeout(grace, incoming.reserve_many(2)).await
+                else {
+                    self.stalled = true;
+                    return false;
+                };
+                slots
+            }
+        };
+        slots.next().expect("two reserved slots").send(Ok(packet));
+        self.stalled = false;
+        true
+    }
+}
+
 async fn forward_udp(
     link: &mut Link,
     context: &Context,
@@ -162,6 +190,7 @@ async fn forward_udp(
     let mut state = UdpState::new(link);
     let mut idle = Idle::new();
     let mut sample_pending = true;
+    let mut handoff = ReplyHandoff::default();
     loop {
         let deadline = idle.deadline();
         let operation = async {
@@ -205,20 +234,7 @@ async fn forward_udp(
                         .await;
                 }
                 for packet in packets {
-                    // Ready transport work can starve an application consumer.
-                    // Bound the handoff wait to 1 ms and reserve two slots so
-                    // terminal errors retain their existing dedicated capacity.
-                    let slots = if incoming.capacity() > 1 {
-                        incoming.try_reserve_many(2).ok()
-                    } else {
-                        tokio::time::timeout(Duration::from_millis(1), incoming.reserve_many(2))
-                            .await
-                            .ok()
-                            .and_then(std::result::Result::ok)
-                    };
-                    if let Some(mut slots) = slots {
-                        slots.next().expect("two reserved slots").send(Ok(packet));
-                    } else {
+                    if !handoff.offer(incoming, packet).await {
                         guard.counters.udp_dropped.fetch_add(1, Ordering::Relaxed);
                     }
                 }
@@ -253,6 +269,56 @@ async fn forward_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_handoff_absorbs_a_short_consumer_pause_and_preserves_error_capacity() {
+        let (tx, mut rx) = mpsc::channel(8);
+        let mut handoff = ReplyHandoff::default();
+        for seq in 0..7 {
+            assert!(handoff.offer(&tx, Bytes::from(vec![seq])).await);
+        }
+        let (accepted, first) = tokio::join!(handoff.offer(&tx, Bytes::from_static(&[7])), async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            rx.recv().await.expect("first").expect("packet")
+        });
+        assert!(accepted);
+        assert_eq!(first.as_ref(), &[0]);
+        assert_eq!(tx.capacity(), 1);
+        tx.try_send(Err(Error::Cancelled)).expect("terminal slot");
+        for seq in 1..8 {
+            assert_eq!(
+                rx.recv().await.expect("queued").expect("data").as_ref(),
+                &[seq]
+            );
+        }
+        assert!(matches!(rx.recv().await, Some(Err(Error::Cancelled))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reply_handoff_waits_once_per_stall_and_rearms_only_after_progress() {
+        let (tx, mut rx) = mpsc::channel(2);
+        let mut handoff = ReplyHandoff::default();
+        for seq in 0..2 {
+            assert!(handoff.offer(&tx, Bytes::from(vec![seq])).await);
+            let start = tokio::time::Instant::now();
+            assert!(!handoff.offer(&tx, Bytes::new()).await);
+            let elapsed = start.elapsed();
+            assert!(!elapsed.is_zero() && elapsed <= Duration::from_millis(13));
+            for _ in 0..56 {
+                assert!(!handoff.offer(&tx, Bytes::new()).await);
+            }
+            assert_eq!(
+                start.elapsed(),
+                elapsed,
+                "same stall must not renew the timer"
+            );
+            assert_eq!(
+                rx.recv().await.expect("queued").expect("packet").as_ref(),
+                &[seq]
+            );
+            assert!(rx.is_empty());
+        }
+    }
     #[tokio::test]
     async fn udp_byte_backpressure_releases_on_drop_and_failed_send() {
         let (tx, mut queued) = mpsc::channel(8);
