@@ -9,6 +9,12 @@ pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> St
     )
 }
 use crate::selector::{Objective, Sample};
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum ConnectionMode {
+    Normal,
+    FreshCapabilities,
+    CarrierTrial,
+}
 struct Prepared {
     scope: String,
     reason: String,
@@ -299,12 +305,21 @@ impl Client {
                 None
             };
             let mut first_path_opening = None;
+            let mut first_is_trial = false;
             if new_flow && config.protocol_strategy == Strategy::Auto {
                 let mut selector = self.selector.lock().await;
-                reason = selector.rank(&node_key, &mut candidates, strategy, goal, Instant::now());
+                let now = Instant::now();
+                reason = selector.rank(&node_key, &mut candidates, strategy, goal, now);
+                if let Some(((key, (p, carrier)), rest)) = candidates.split_first() {
+                    first_is_trial = rest.iter().any(|(other, (q, alternative))| {
+                        p == q
+                            && carrier != alternative
+                            && selector.unproven_with_fallback(key, other, now)
+                    });
+                }
                 first_path_opening = candidates
                     .first()
-                    .map(|(key, _)| (key.clone(), selector.opening(key, Instant::now())));
+                    .map(|(key, _)| (key.clone(), selector.opening(key, now)));
             }
             let token = token(node, &self.credentials)?;
             let Some(node_probe) = self
@@ -317,7 +332,7 @@ impl Client {
             };
             let mut failed_carriers = Vec::new();
             let mut authenticated = false;
-            for (health, (p, carrier)) in candidates {
+            for (position, (health, (p, carrier))) in candidates.into_iter().enumerate() {
                 let path_opening = if new_flow && config.protocol_strategy == Strategy::Auto {
                     Some(match first_path_opening.take() {
                         Some((key, opening)) if key == health => opening,
@@ -333,15 +348,15 @@ impl Client {
                     continue;
                 };
                 let key = pool_key(state, node, carrier);
+                let mode = if probe.fresh() || node_probe.fresh() {
+                    ConnectionMode::FreshCapabilities
+                } else if position == 0 && first_is_trial {
+                    ConnectionMode::CarrierTrial
+                } else {
+                    ConnectionMode::Normal
+                };
                 let result = self
-                    .connection(
-                        &key,
-                        node,
-                        &token,
-                        carrier,
-                        config.family,
-                        probe.fresh() || node_probe.fresh(),
-                    )
+                    .connection(&key, node, &token, carrier, config.family, mode)
                     .await;
                 let (conn, caps) = match result {
                     Ok(ready) => ready,

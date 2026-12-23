@@ -177,11 +177,8 @@ async fn h3_datagrams_are_isolated_across_nonzero_request_ids() {
     f.server.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn blocked_udp_falls_back_to_h2_but_native_only_fails() {
-    let f = support::Fixture::new(false).await;
-    let (relay, _udp_blackhole) = support::tcp_udp_pair().await;
-    let addr = relay.local_addr().unwrap();
+async fn h2_only(f: &support::Fixture) -> (UdpSocket, tokio::task::JoinHandle<()>) {
+    let (relay, udp_blackhole) = support::tcp_udp_pair().await;
     let server_addr = f.server.addresses[0];
     let relay_task = tokio::spawn(async move {
         let mut sessions = tokio::task::JoinSet::new();
@@ -192,6 +189,96 @@ async fn blocked_udp_falls_back_to_h2_but_native_only_fails() {
             }
         }
     });
+    (udp_blackhole, relay_task)
+}
+
+fn auto_client(f: &support::Fixture, port: u16) -> std::sync::Arc<passgo_core::client::Client> {
+    let mut config = f.config(Protocol::Quota, Carrier::H2);
+    config.nodes[0].port = port;
+    config.protocol_strategy = passgo_core::config::Strategy::Auto;
+    config.carriers = vec![Carrier::H2, Carrier::H3];
+    config.default_udp_mode = Some(passgo_protocol::Mode::StreamDgram);
+    let token = f.token.clone();
+    passgo_core::client::Client::with_credentials(
+        config,
+        std::sync::Arc::new(move |_| Some(token.clone())),
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn auto_bootstrap_uses_responsive_h3_after_h2_success() {
+    let f = support::Fixture::new(false).await;
+    let client = auto_client(&f, f.server.addresses[0].port());
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    for expected in ["H2", "H3"] {
+        let flow = client
+            .open_udp(target.clone(), FlowOptions::udp(false))
+            .await
+            .unwrap();
+        assert!(
+            client
+                .snapshot()
+                .flows
+                .iter()
+                .any(|f| f.carrier == expected && f.mode == "stream-dgram")
+        );
+        flow.close().await;
+    }
+    f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn auto_bootstrap_does_not_spend_the_entire_reliable_udp_deadline_on_silent_h3() {
+    let f = support::Fixture::new(false).await;
+    let (blackhole, relay) = h2_only(&f).await;
+    let client = auto_client(&f, blackhole.local_addr().unwrap().port());
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    let mut buf = [0; 2048];
+    for i in 1..=2 {
+        let started = tokio::time::Instant::now();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut flow = client
+                .open_udp(target.clone(), FlowOptions::udp(false))
+                .await
+                .unwrap();
+            assert!(
+                client
+                    .snapshot()
+                    .flows
+                    .iter()
+                    .any(|f| f.carrier == "H2" && f.mode == "stream-dgram")
+            );
+            flow.send(vec![i; 128].into()).await.unwrap();
+            let (len, sender) = peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!(&buf[..len], &[i; 128]);
+            peer.send_to(&buf[..len], sender).await.unwrap();
+            assert_eq!(flow.recv().await.unwrap().as_ref(), &[i; 128]);
+            flow.close().await;
+        })
+        .await
+        .unwrap_or_else(|_| panic!("reliable UDP association {i} stalled during Auto bootstrap"));
+        eprintln!("reliable UDP association {i}: {:?}", started.elapsed());
+    }
+    assert!(
+        blackhole.try_recv_from(&mut buf).is_ok(),
+        "Auto must still sample H3"
+    );
+    assert_eq!(
+        peer.try_recv_from(&mut buf).unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    relay.abort();
+    f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocked_udp_falls_back_to_h2_but_native_only_fails() {
+    let f = support::Fixture::new(false).await;
+    let (blackhole, relay_task) = h2_only(&f).await;
+    let addr = blackhole.local_addr().unwrap();
     let echo = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = echo.local_addr().unwrap();
     let echo_task = tokio::spawn(async move {

@@ -1,5 +1,9 @@
 use super::*;
 
+// Leave time for an already proven carrier. Limit only speculative setup,
+// including the per-key lock, not authenticated HTTP or the sole target OPEN.
+const CARRIER_TRIAL: Duration = Duration::from_secs(2);
+
 impl Client {
     pub(super) async fn prepared_tls(
         &self,
@@ -33,9 +37,15 @@ impl Client {
         token: &str,
         carrier: Carrier,
         family: Family,
-        fresh: bool,
+        mode: ConnectionMode,
     ) -> Result<(Arc<ClientConnection>, Capabilities)> {
-        let deadline = tokio::time::Instant::now() + crate::dial::OPEN_TIMEOUT;
+        let started = tokio::time::Instant::now();
+        let deadline = started + crate::dial::OPEN_TIMEOUT;
+        let dial_deadline = if mode == ConnectionMode::CarrierTrial {
+            deadline.min(started + CARRIER_TRIAL)
+        } else {
+            deadline
+        };
         let epoch = self.pool_epoch.load(Ordering::Acquire);
         let creation = {
             let mut pending = self.connecting.lock().await;
@@ -48,7 +58,7 @@ impl Client {
                 lock
             }
         };
-        let _creating = tokio::time::timeout_at(deadline, creation.lock())
+        let _creating = tokio::time::timeout_at(dial_deadline, creation.lock())
             .await
             .map_err(|_| Reject::Timeout)?;
         let cached = {
@@ -62,7 +72,7 @@ impl Client {
             && (node.bootstrap_resolver.is_none() || created.elapsed() < Duration::from_secs(60))
             && !conn.is_closed().await
         {
-            if !fresh && at.elapsed() < Duration::from_secs(5) {
+            if mode != ConnectionMode::FreshCapabilities && at.elapsed() < Duration::from_secs(5) {
                 return Ok((conn, caps));
             }
             let caps =
@@ -75,10 +85,10 @@ impl Client {
             );
             return Ok((conn, caps));
         }
-        let tls = tokio::time::timeout_at(deadline, self.prepared_tls(key, node, carrier))
+        let tls = tokio::time::timeout_at(dial_deadline, self.prepared_tls(key, node, carrier))
             .await
             .map_err(|_| Reject::Timeout)??;
-        let addresses = tokio::time::timeout_at(deadline, async {
+        let addresses = tokio::time::timeout_at(dial_deadline, async {
             if let Ok(ip) = node.host.parse::<std::net::IpAddr>() {
                 Ok(vec![std::net::SocketAddr::new(ip, node.port)])
             } else if let Some(peer) = node.bootstrap_resolver {
@@ -117,7 +127,7 @@ impl Client {
                 .order(&keys, Strategy::Fallback, Instant::now());
         addresses.retain(|a| order.contains(&path_key(a)));
         addresses.sort_by_key(|a| order.iter().position(|k| *k == path_key(a)));
-        let (conn, path) = crate::dial::connect(addresses, deadline, 2, |addr| {
+        let (conn, path) = crate::dial::connect(addresses, dial_deadline, 2, |addr| {
             let name = node.server_name.clone();
             let tls = tls.clone();
             let key = path_key(&addr);

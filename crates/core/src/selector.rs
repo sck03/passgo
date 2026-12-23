@@ -132,6 +132,15 @@ impl Selector {
     pub(crate) fn current(&self, scope: &str) -> Option<&str> {
         self.choices.get(scope).map(|(key, _)| key.as_str())
     }
+    /// Only a real OPEN in this observation window can vouch for a fallback.
+    /// An in-flight reservation, cached capabilities or an old choice cannot.
+    pub(crate) fn unproven_with_fallback(&self, trial: &str, fallback: &str, now: Instant) -> bool {
+        self.health.get(trial).is_none_or(|h| h.open.len(now) == 0)
+            && self
+                .health
+                .get(fallback)
+                .is_some_and(|h| h.failures == 0 && h.until.is_none() && h.open.len(now) != 0)
+    }
     fn entry(&mut self, key: String, now: Instant) -> &mut Health {
         if self.health.len() >= LIMIT
             && !self.health.contains_key(&key)
@@ -335,6 +344,24 @@ impl Selector {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn carrier_trial_requires_fresh_success_without_subsequent_failure() {
+        let now = Instant::now();
+        let mut s = Selector::default();
+        let trial = |s: &Selector, at| s.unproven_with_fallback("b", "a", at);
+        let _pending = s.opening("a", now);
+        assert!(!trial(&s, now));
+        s.success("a".into(), Duration::ZERO, now);
+        assert!(trial(&s, now));
+        assert!(!trial(&s, now + SAMPLE_TTL));
+        s.failure("a".into(), now);
+        assert!(!trial(&s, now));
+        s.success("a".into(), Duration::ZERO, now);
+        s.success("b".into(), Duration::ZERO, now);
+        assert!(!trial(&s, now));
+        s.network_changed();
+        assert!(!trial(&s, now));
+    }
     #[test]
     fn concurrent_bootstrap_counts_inflight_opens_and_cancellation_releases_their_place() {
         let now = Instant::now();

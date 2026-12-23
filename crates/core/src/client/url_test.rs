@@ -357,7 +357,14 @@ impl Client {
             let token = token(node, &self.credentials).map_err(|_| Reject::Auth)?;
             let key = connections::pool_key(state, node, carrier);
             let (conn, caps) = self
-                .connection(&key, node, &token, carrier, state.config.family, false)
+                .connection(
+                    &key,
+                    node,
+                    &token,
+                    carrier,
+                    state.config.family,
+                    connections::ConnectionMode::Normal,
+                )
                 .await?;
             self.observe_capabilities(state, node, &conn, &caps).await;
             if !caps.supports(protocol, &options) {
