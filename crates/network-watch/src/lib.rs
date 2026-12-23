@@ -1,5 +1,7 @@
 //! Read-only host network notifications. Carries no routes, addresses or identifiers to core.
 use std::{io, time::Duration};
+#[cfg(any(target_os = "linux", test))]
+mod linux_address;
 #[cfg(target_os = "linux")]
 #[path = "linux.rs"]
 mod platform;
