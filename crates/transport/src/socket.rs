@@ -189,6 +189,34 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(windows)]
+    async fn winsock_excluded_tcp_port_changes_allocator_only_for_an_ephemeral_pair() {
+        let mut attempts = Vec::new();
+        let (tcp, udp, actual) = paired("127.0.0.1:0".parse().expect("loopback"), |addr| {
+            attempts.push(addr);
+            if attempts.len() == 1 {
+                return Err(io::Error::from_raw_os_error(10013));
+            }
+            tcp_listener(addr)
+        })
+        .expect("select a port outside the TCP exclusion");
+        assert_ne!(attempts[0].port(), 0);
+        assert_eq!(attempts[1].port(), 0, "let TCP allocate the next candidate");
+        assert_ne!(attempts[0], actual);
+        assert_eq!(tcp.local_addr().expect("TCP"), actual);
+        assert_eq!(udp.local_addr().expect("UDP"), actual);
+        drop(udp);
+        let mut calls = 0;
+        let error = paired::<()>(actual, |_| {
+            calls += 1;
+            Err(io::Error::from_raw_os_error(10013))
+        })
+        .expect_err("fixed port never changes");
+        assert_eq!(error.raw_os_error(), Some(10013));
+        assert_eq!(calls, 1);
+    }
+
+    #[tokio::test]
     async fn paired_retry_is_bounded_and_keeps_fixed_ports_and_errors() {
         let mut codes: Vec<io::Error> = vec![io::ErrorKind::AddrInUse.into()];
         #[cfg(windows)]

@@ -340,27 +340,11 @@ async fn tcp_dns_with_task(
     io.read_exact(&mut b).await?;
     Ok(b.into())
 }
-async fn bind_listeners(
-    listen: SocketAddr,
-    mut bind_tcp: impl AsyncFnMut(SocketAddr) -> std::io::Result<TcpListener>,
-) -> std::io::Result<(UdpSocket, TcpListener)> {
-    const MAX_ATTEMPTS: usize = 8;
-    // Keep rejected UDP ports reserved so the allocator cannot pick them again.
-    let mut rejected = Vec::new();
-    loop {
-        let udp = UdpSocket::bind(listen).await?;
-        match bind_tcp(udp.local_addr()?).await {
-            Ok(tcp) => return Ok((udp, tcp)),
-            Err(e)
-                if listen.port() == 0
-                    && rejected.len() + 1 < MAX_ATTEMPTS
-                    && e.kind() == std::io::ErrorKind::AddrInUse =>
-            {
-                rejected.push(udp);
-            }
-            Err(e) => return Err(e),
-        }
-    }
+fn bind_listeners(listen: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
+    // DNS and HTTP/2+3 need the same paired reservation, including platforms
+    // where UDP's ephemeral allocator can pick a TCP-excluded port.
+    let (tcp, udp, _) = passgo_transport::tcp_udp_listeners(listen)?;
+    Ok((UdpSocket::from_std(udp)?, tcp))
 }
 
 pub async fn serve(
@@ -369,7 +353,7 @@ pub async fn serve(
     cancel: CancellationToken,
 ) -> Result<()> {
     config.validate()?;
-    let (udp, tcp) = bind_listeners(config.listen, TcpListener::bind).await?;
+    let (udp, tcp) = bind_listeners(config.listen)?;
     serve_bound(client, udp, tcp, cancel).await
 }
 async fn serve_bound(
@@ -408,9 +392,7 @@ mod listener_tests {
 
     #[tokio::test]
     async fn oversized_datagram_keeps_dns_listener_and_existing_mappings_alive() {
-        let (udp, tcp) = bind_listeners(([127, 0, 0, 1], 0).into(), TcpListener::bind)
-            .await
-            .expect("listeners");
+        let (udp, tcp) = bind_listeners(([127, 0, 0, 1], 0).into()).expect("listeners");
         let address = udp.local_addr().expect("address");
         let config = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='fixture'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken='1111111111111111111111111111111111111111111111111111111111111111'\n[dns]\nlisten='127.0.0.1:1053'\ndirect_resolver='127.0.0.1:9'\nproxy_resolver='127.0.0.1:9'\nfake_ip=true\n").expect("config");
         let client = Client::with_credentials(config, Arc::new(|_| None)).expect("client");
@@ -444,39 +426,39 @@ mod listener_tests {
 
     #[tokio::test]
     async fn dns_requires_both_protocols_without_changing_fixed_ports() {
-        let (udp, tcp) = bind_listeners(([127, 0, 0, 1], 0).into(), TcpListener::bind)
-            .await
-            .expect("pair");
-        let port = tcp.local_addr().expect("TCP address");
-        assert_eq!(udp.local_addr().expect("UDP address"), port);
-        drop(udp);
-        assert!(bind_listeners(port, TcpListener::bind).await.is_err());
-        let _released = UdpSocket::bind(port)
-            .await
-            .expect("no stranded UDP binding");
+        for address in ["127.0.0.1:0", "[::1]:0"] {
+            let (udp, tcp) = bind_listeners(address.parse().expect("loopback")).expect("pair");
+            let port = tcp.local_addr().expect("TCP address");
+            assert_ne!(port.port(), 0);
+            assert_eq!(udp.local_addr().expect("UDP address"), port);
+            assert!(
+                bind_listeners(port).is_err(),
+                "occupied UDP must be terminal"
+            );
+            drop(udp);
+            assert!(
+                bind_listeners(port).is_err(),
+                "occupied TCP must be terminal"
+            );
+            let _released = UdpSocket::bind(port)
+                .await
+                .expect("no stranded UDP binding");
+            let _peer = tokio::net::TcpStream::connect(port)
+                .await
+                .expect("original listener live");
+            tcp.accept().await.expect("original listener accepts");
+        }
     }
 
     #[tokio::test]
-    async fn ephemeral_dns_reserves_distinct_candidates_only_until_binding_finishes() {
-        use std::io::ErrorKind;
-        let listen = ([127, 0, 0, 1], 0).into();
-        for (error, attempts) in [(ErrorKind::AddrInUse, 8), (ErrorKind::PermissionDenied, 1)] {
-            let mut tried = Vec::new();
-            let result = bind_listeners(listen, async |addr| {
-                for previous in &tried {
-                    assert!(UdpSocket::bind(*previous).await.is_err());
-                }
-                assert!(!tried.contains(&addr));
-                tried.push(addr);
-                assert!(tried.len() <= attempts);
-                Err(error.into())
-            })
-            .await;
-            assert_eq!(result.expect_err("injected error").kind(), error);
-            assert_eq!(tried.len(), attempts);
-            for addr in tried {
-                UdpSocket::bind(addr).await.expect("released on error");
-            }
+    async fn ephemeral_dns_keeps_distinct_live_pairs_during_churn() {
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            let (udp, tcp) = bind_listeners(([127, 0, 0, 1], 0).into()).expect("DNS pair");
+            let addr = udp.local_addr().expect("UDP address");
+            assert_eq!(tcp.local_addr().expect("TCP address"), addr);
+            assert!(!held.iter().any(|(previous, _, _)| *previous == addr));
+            held.push((addr, udp, tcp));
         }
     }
 }
