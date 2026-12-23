@@ -52,24 +52,40 @@ struct Delayed {
 
 #[tokio::test]
 async fn folio_udp_repairs_one_real_downstream_erasure_without_replaying_plain_udp() {
+    downstream_erasure(&[false, true], false).await;
+}
+
+#[tokio::test]
+async fn folio_udp_accepts_delayed_originals_after_the_repair_deadline() {
+    downstream_erasure(&[true], true).await;
+}
+
+async fn downstream_erasure(modes: &[bool], delay_pair: bool) {
     let fixture = support::Fixture::new(false).await;
     let server = fixture.server.addresses[0];
-    for repair in [false, true] {
-        let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    for &repair in modes {
+        let relay = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
         let address = relay.local_addr().unwrap();
-        let (arm, mut armed) = tokio::sync::oneshot::channel::<()>();
-        let (notify, dropped) = tokio::sync::oneshot::channel();
+        let (arm, mut armed) = tokio::sync::oneshot::channel::<usize>();
+        let (notify, mut held) = tokio::sync::mpsc::channel(2);
+        let forward = relay.clone();
         let relaying = tokio::spawn(async move {
             let mut client = None;
             let mut buffer = vec![0; 65536];
-            let mut notify = Some(notify);
+            let mut remaining = 0;
             loop {
-                let (size, source) = relay.recv_from(&mut buffer).await.unwrap();
+                let (size, source) = forward.recv_from(&mut buffer).await.unwrap();
                 let destination = if source == server {
                     // Two 900-byte symbols cannot share this path's QUIC packet.
                     // Exclude control-only packets and padded MTU probes.
-                    if (900..1200).contains(&size) && notify.is_some() && armed.try_recv().is_ok() {
-                        notify.take().unwrap().send(size).unwrap();
+                    if let Ok(n) = armed.try_recv() {
+                        remaining = n;
+                    }
+                    if (900..1200).contains(&size) && remaining != 0 {
+                        remaining -= 1;
+                        notify
+                            .try_send((buffer[..size].to_vec(), client.unwrap()))
+                            .unwrap();
                         continue;
                     }
                     client.unwrap()
@@ -77,7 +93,7 @@ async fn folio_udp_repairs_one_real_downstream_erasure_without_replaying_plain_u
                     client = Some(source);
                     server
                 };
-                relay.send_to(&buffer[..size], destination).await.unwrap();
+                forward.send_to(&buffer[..size], destination).await.unwrap();
             }
         });
         let mut config = fixture.config(Protocol::Folio, Carrier::H3);
@@ -101,14 +117,24 @@ async fn folio_udp_repairs_one_real_downstream_erasure_without_replaying_plain_u
         tokio::time::timeout(Duration::from_secs(4), async {
             flow.send(bytes::Bytes::from_static(b"seed")).await.unwrap();
             let (_, remote) = target.recv_from(&mut [0; 8]).await.unwrap();
-            arm.send(()).unwrap();
+            arm.send(if delay_pair { 2 } else { 1 }).unwrap();
             for seq in 0..4u8 {
                 target.send_to(&[seq; 900], remote).await.unwrap();
             }
-            let lost_size = dropped.await.unwrap();
+            let first = held.recv().await.unwrap();
             let mut seen = [false; 4];
             let expected = if repair { 4 } else { 3 };
-            for _ in 0..expected {
+            for received in 0..expected {
+                if delay_pair && received == 2 {
+                    // Two missing originals defeat one XOR. Leave the reliable
+                    // stream and remaining symbols flowing, then release the
+                    // original ciphertext once, after the 100 ms repair TTL.
+                    let second = held.recv().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    for (bytes, peer) in [&second, &first] {
+                        relay.send_to(bytes, *peer).await.unwrap();
+                    }
+                }
                 let bytes = flow.recv().await.unwrap();
                 assert_eq!(bytes.len(), 900);
                 assert!(bytes.iter().all(|b| *b == bytes[0]));
@@ -120,7 +146,7 @@ async fn folio_udp_repairs_one_real_downstream_erasure_without_replaying_plain_u
                     .await
                     .is_err()
             );
-            eprintln!("downstream repair={repair} erased=1 size={lost_size} unique={expected}/4");
+            eprintln!("downstream repair={repair} delay_pair={delay_pair} unique={expected}/4");
         })
         .await
         .unwrap();
