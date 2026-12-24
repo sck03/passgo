@@ -14,18 +14,24 @@ class StartupRollback(unittest.TestCase):
     def test_package_recovery_runs_when_procd_has_no_instance(self):
         script=(ROOT/'platforms/openwrt/pre-deinstall').read_text(encoding='utf-8')
         script=script.replace('/etc/init.d/passgo stop','mock_stop').replace('/usr/libexec/passgo-supervisor recover','mock_recover')
+        script=script.replace('/usr/libexec/passgo-log-cron remove','mock_log_cron remove')
+        script=script.replace('set -eu','set -eu\nmock_log_cron() { [ "$*" = remove ] || exit 98; echo LOG_CRON_REMOVED >&2; }')
         script=script.replace('set -eu','set -eu\nmock_stop() { return 1; }\nsleep() { :; }\nmock_recover() { echo RECOVERED; return "${RECOVERY_CODE:-0}"; }')
         for code in ['0','1']:
             result=subprocess.run([BASH,'--noprofile','--norc','-s'],input=script,text=True,capture_output=True,
                 env=dict(os.environ,RECOVERY_CODE=code),timeout=10)
             self.assertEqual(result.returncode,int(code),result.stderr)
+            self.assertIn('LOG_CRON_REMOVED',result.stderr)
             self.assertIn('RECOVERED',result.stdout)
 
     def test_package_recovery_waits_for_a_terminating_supervisor(self):
         script=(ROOT/'platforms/openwrt/pre-deinstall').read_text(encoding='utf-8').replace('/etc/init.d/passgo stop','mock_stop').replace('/usr/libexec/passgo-supervisor recover','mock_recover')
+        script=script.replace('/usr/libexec/passgo-log-cron remove','mock_log_cron remove')
+        script=script.replace('set -eu','set -eu\nmock_log_cron() { [ "$*" = remove ] || exit 98; echo LOG_CRON_REMOVED >&2; }')
         script=script.replace('set -eu','set -eu\nattempts=0\nmock_stop() { return 0; }\nsleep() { :; }\nmock_recover() { attempts=$((attempts+1)); [ "$attempts" -ge 3 ] && echo RECOVERED; }')
         result=subprocess.run([BASH,'--noprofile','--norc','-s'],input=script,text=True,capture_output=True,timeout=10)
         self.assertEqual(result.returncode,0,result.stderr)
+        self.assertIn('LOG_CRON_REMOVED',result.stderr)
         self.assertEqual(result.stdout.strip(),'RECOVERED')
 
     def run_failure(self, confirmed):
