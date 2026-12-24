@@ -40,6 +40,15 @@ pub(super) fn edit(
     merged.extend(values);
     let values = merged;
     let mut json = document(config)?;
+    for name in ["flows", "pending", "queue_ms", "streams"] {
+        let key = format!("resources.{name}");
+        let text = values[&key].trim();
+        validate_field(&key, text)?;
+        json["resources"][name] = serde_json::json!(
+            text.parse::<u64>()
+                .map_err(|_| field_error(&key, "应为非负整数"))?
+        );
+    }
     json["default_udp_mode"] = match values["transport.udp_mode"].trim() {
         "auto" => serde_json::Value::Null,
         "stream-dgram" | "native-dgram" => serde_json::json!(values["transport.udp_mode"].trim()),
@@ -253,6 +262,11 @@ fn validate_field(key: &str, value: &str) -> Result<()> {
         }
     }
     let range = match key {
+        "resources.flows" => Some((0, 1024)),
+        "resources.buffer_bytes" => Some((4 * 1024 * 1024, 128 * 1024 * 1024)),
+        "resources.streams" => Some((0, 128)),
+        "resources.pending" => Some((0, 16)),
+        "resources.queue_ms" => Some((0, 2000)),
         "tun.mtu" => Some((1280, 9000)),
         "dns.cache_capacity" => Some((0, 512)),
         "url_test.interval_secs" => Some((10, 86400)),

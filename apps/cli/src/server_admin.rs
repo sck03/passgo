@@ -3,6 +3,7 @@ mod acme;
 mod acme_dns;
 mod connection;
 mod files;
+mod logs;
 mod manager;
 mod menu;
 mod service;

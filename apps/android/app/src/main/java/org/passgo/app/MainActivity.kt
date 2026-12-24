@@ -66,8 +66,9 @@ class MainActivity : ComponentActivity() {
             if (type == "upload_limit" && limitBase != limitRevision()) { error = "核心版本已变化，请核对上限草稿"; return }
             val submittedLimit = uploadLimit
             val probe = type == "test_node"
-            if (if (probe) measuring || pending else pending) return
-            if (probe) measuring = true else {
+            val read = type == "flow_page"
+            if (if (read) reading else if (probe) measuring || pending else pending) return
+            if (read) reading = true else if (probe) measuring = true else {
                 pending = true
                 revision.advance()
             }
@@ -104,7 +105,7 @@ class MainActivity : ComponentActivity() {
                             // Keep the original failure and require a fresh snapshot.
                         }
                     }
-                } finally { if (probe) measuring = false else pending = false }
+                } finally { if (read) reading = false else if (probe) measuring = false else pending = false }
             }
         }
         suspend fun refresh(full: Boolean, manual: Boolean = false) {
@@ -254,7 +255,7 @@ class MainActivity : ComponentActivity() {
                 }
                 ClientPage.CONNECTIONS -> connections(state, connectionFilter, {
                     if (it.length <= 128) connectionFilter = it
-                }, writable) { instance, id ->
+                }, writable, { after -> send("flow_page", mapOf("after" to (after ?: JSONObject.NULL))) }) { instance, id ->
                     if (instance == state?.optString("instance")) send("close_flow", mapOf("flow_id" to id))
                 }
             }

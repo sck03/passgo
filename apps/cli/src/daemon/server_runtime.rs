@@ -40,6 +40,15 @@ pub(super) async fn start_server(
 }
 pub async fn server(path: PathBuf, reload: bool) -> Result<()> {
     let mut server = start_server(ServerConfig::load(&path).map_err(server_startup_error)?).await?;
+    let events = server.server.subscribe_event_log();
+    let owner = server.server.clone();
+    let log_stop = tokio_util::sync::CancellationToken::new();
+    let mut logger = tokio::spawn(super::event_log::run_events(
+        events,
+        move || owner.take_event_log_dropped(),
+        crate::log_store::Role::Server,
+        log_stop.clone(),
+    ));
     for address in &server.addresses {
         println!("TLS H2/TCP + H3/UDP {address}");
     }
@@ -63,5 +72,12 @@ pub async fn server(path: PathBuf, reload: bool) -> Result<()> {
         }
     };
     server.shutdown().await;
+    log_stop.cancel();
+    if tokio::time::timeout(Duration::from_secs(3), &mut logger)
+        .await
+        .is_err()
+    {
+        logger.abort();
+    }
     result
 }

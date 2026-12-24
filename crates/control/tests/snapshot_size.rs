@@ -17,6 +17,35 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         selection_policy: selection_policy(Strategy::Auto, Strategy::Auto),
         selection_reasons: selection_reasons(),
         resources: ResourceView {
+            flows_used: 1024,
+            flows_limit: 1024,
+            flow_buffer_used: 128 * 1024 * 1024,
+            flow_buffer_limit: 128 * 1024 * 1024,
+            pending_used: 16,
+            pending_limit: 16,
+            connections_used: 108,
+            streams_per_connection: Some(128),
+            remote: Some(RemoteResourceView {
+                node: node.clone(),
+                carrier: "H3".into(),
+                age_ms: u64::MAX,
+                capacity: FlowCapacity {
+                    global_limit: 256,
+                    global_used: 256,
+                    buffer_used: 128 * 1024 * 1024,
+                    buffer_limit: 128 * 1024 * 1024,
+                    pending_limit: 64,
+                    pending_used: 64,
+                    device_limit: Some(256),
+                    device_used: 256,
+                    device_pending_limit: 64,
+                    device_pending_used: 64,
+                    opening: 64,
+                    tcp: 64,
+                    udp: 64,
+                    detached: 64,
+                },
+            }),
             memory: MemoryView {
                 cached_bytes: Some(8 * 16384),
                 in_use_bytes: 64 * 16384,
@@ -51,7 +80,37 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
             ..Default::default()
         },
         nodes: vec![node.clone(); 16],
-        flows: (0..32)
+        flows_total: 1024,
+        flows_after: Some(u64::MAX - 100),
+        flows_next: Some(u64::MAX - 50),
+        generation: u64::MAX,
+        sequence: u64::MAX,
+        network_generation: u64::MAX,
+        application_upload_bytes: u64::MAX,
+        application_download_bytes: u64::MAX,
+        application_upload_rate: Some(u64::MAX),
+        application_download_rate: Some(u64::MAX),
+        fake_ip: Some(FakeIpView {
+            capacity: 32768,
+            used: Some(32768),
+            state: "S".repeat(32),
+        }),
+        budget: BudgetView {
+            encoded_data_bytes: u64::MAX,
+            control_bytes: u64::MAX,
+            repair_bytes: u64::MAX,
+            redundancy_bytes: u64::MAX,
+            recovery_control_bytes: u64::MAX,
+            udp_expired_before_send: u64::MAX,
+            optional_send_unconfirmed: u64::MAX,
+            pending_jobs: 256,
+            wan_bytes: None,
+        },
+        reason: "R".repeat(128),
+        rule_update_status: "R".repeat(128),
+        subscription_update_status: "S".repeat(128),
+        protocol_order: vec!["anchor".into(), "quota".into(), "folio".into()],
+        flows: (0..FLOW_PAGE_SIZE)
             .map(|_| FlowView {
                 selection_reason: "A".repeat(64),
                 datagrams: Some(DatagramView {
@@ -104,7 +163,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
             .map(|_| EventView {
                 id: u64::MAX,
                 flow_id: Some(u64::MAX),
-                reason: "A".repeat(64),
+                reason: "A".repeat(80),
             })
             .collect(),
         cooldowns: (0..3)
@@ -134,12 +193,14 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         }),
         ..Default::default()
     };
+    let remote = snapshot.resources.remote.take();
     let bytes = serde_json::to_vec(&Response::ok(snapshot.clone())).expect("valid telemetry");
     assert!(
         bytes.len() < 63 * 1024,
         "{} bytes must leave room below 64 KiB",
         bytes.len()
     );
+    snapshot.resources.remote = remote;
     snapshot.backpressure = Some(BackpressureView {
         budget_wait_micros: u64::MAX,
         transport_send_wait_micros: u64::MAX,

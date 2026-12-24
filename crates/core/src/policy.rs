@@ -226,17 +226,16 @@ impl Policy {
             // Configure before connect: Windows can reject a post-connect
             // TCP_NODELAY update with WSAEINVAL during rapid socket churn.
             socket.set_nodelay(true)?;
-            if let Ok(Ok(stream)) =
-                tokio::time::timeout(Duration::from_secs(3), socket.connect(addr)).await
-            {
-                self.check(addr.ip())?;
-                return Ok(EgressTcp {
-                    socket: stream,
-                    policy: self.clone(),
-                    peer: addr,
-                });
-            }
-            Err(Reject::Dial.into())
+            let stream = tokio::time::timeout(Duration::from_secs(3), socket.connect(addr))
+                .await
+                .map_err(|_| Reject::Timeout)?
+                .map_err(Error::Dial)?;
+            self.check(addr.ip())?;
+            Ok(EgressTcp {
+                socket: stream,
+                policy: self.clone(),
+                peer: addr,
+            })
         })
         .await
     }

@@ -138,13 +138,13 @@ private struct DashboardView: View {
             Section {
                 traffic
                 Button(action: openConnections) {
-                    LabeledContent("活动连接", value: (model.snapshot["flows"] as? [[String: Any]]).map { String($0.count) } ?? "未知")
+                    LabeledContent("活动连接", value: (model.snapshot["flows_total"] as? NSNumber)?.stringValue ?? "未知")
                 }
             }
             Section("配置状态") {
                 let saved = (try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath: $0.path) }
                 LabeledContent("本机文件", value: saved.map { $0 ? "已保存" : "未保存" } ?? "未知")
-                LabeledContent("配置代数", value: model.confirmed ? (model.snapshot["generation"] as? NSNumber)?.stringValue ?? "未确认" : "未确认")
+                LabeledContent("配置版本", value: model.confirmed ? (model.snapshot["generation"] as? NSNumber)?.stringValue ?? "未确认" : "未确认")
                 LabeledContent("系统接管", value: model.connected ? "已确认" : "未确认")
                 if let fake = model.snapshot["fake_ip"] as? [String: Any] {
                     LabeledContent("FakeIP", value: "\(fake["used"] ?? "未知") / \(fake["capacity"] ?? "未知") · \(fake["state"] ?? "未知")")
@@ -321,6 +321,12 @@ private struct ConnectionsView: View {
         NavigationStack {
             List {
                 let visible = flows
+                Text("本页 \(visible.count) 条，共 \(model.snapshot["flows_total"] ?? "未知") 条；筛选作用于本页")
+                HStack {
+                    Button("首页") { Task { await model.command("flow_page", values: ["after":NSNull()]) } }
+                    Button("下一页") { Task { await model.command("flow_page", values: ["after":model.snapshot["flows_next"] ?? NSNull()]) } }
+                        .disabled(!(model.snapshot["flows_next"] is NSNumber))
+                }.disabled(!model.confirmed)
                 if !model.confirmed { Text("核心状态待核对") }
                 else if visible.isEmpty { Text(flowFilter.isEmpty ? "暂无活动连接" : "无匹配连接") }
                 ForEach(visible) { item in
@@ -449,6 +455,12 @@ private extension ToolsView {
         }
         if let r = model.snapshot["resources"] as? [String: Any] {
             DisclosureGroup("资源占用") {
+                Text("等待连接 \(r["pending_used"] ?? "未知")/\(r["pending_limit"] ?? "未知")；底层承载 \(r["connections_used"] ?? "未知") 条（含建立中），单条复用 \((r["streams_per_connection"] as? Int).map { "\($0) 条业务" } ?? "协商额度")")
+                if let remote = r["remote"] as? [String:Any], let c = remote["capacity"] as? [String:Any] {
+                    let global = c["global_limit"] as? Int ?? 0
+                    Text("远端 \(remote["node"] ?? "未知") / \(remote["carrier"] ?? "未知")，业务 \(c["global_used"] ?? "未知") 条（配额 \(global > 0 ? String(global) : "未设置")），当前身份 \(c["device_used"] ?? "未知") 条（配额 \((c["device_limit"] as? Int).map(String.init) ?? "未设置")）")
+                    Text("缓冲预留 \(trafficText(c,"buffer_used")) / \(trafficText(c,"buffer_limit"))（\(remote["age_ms"] ?? "未知") ms 前采样）")
+                } else { Text("远端容量尚未采样") }
                 if let memory=r["memory"] as? [String:Any] {
                     Text("缓冲缓存 \(trafficText(memory,"cached_bytes")) / \(trafficText(memory,"cache_limit_bytes"))；使用中 \(trafficText(memory,"in_use_bytes"))（独立于 RSS）")
                     Text("缓存保留：\((memory["retention_suppressed"] as? Bool).map { $0 ? "暂缓" : "允许" } ?? "未知")")
@@ -459,9 +471,10 @@ private extension ToolsView {
                 }
                 if let d = r["udp_ingress"] as? [String: Any] {
                     Text("包入口拒绝分类：\(String(describing: d["packet_rejections"] ?? "无"))")
-                    Text("本机 UDP 入口丢弃 \(d["packets"] ?? 0) 包 / \(d["bytes"] ?? 0) B；队列满 \(d["queue_full"] ?? 0)，队列关闭 \(d["queue_closed"] ?? 0)，关联上限 \(d["flow_limit"] ?? 0)，DNS 名额 \(d["dns_limit"] ?? 0)")
+                    Text("本机 UDP 入口丢弃 \(d["packets"] ?? 0) 包 / \(d["bytes"] ?? 0) B；队列满 \(d["queue_full"] ?? 0)，队列关闭 \(d["queue_closed"] ?? 0)，关联缓冲不足 \(d["flow_limit"] ?? 0)，DNS 名额 \(d["dns_limit"] ?? 0)")
                 }
-                Text("资源占用：业务 \(r["flows_used"] ?? 0)/\(r["flows_limit"] ?? 0)（含建连），测速 \(r["measurements_used"] ?? 0)/\(r["measurements_limit"] ?? 0)，配置操作 \(r["commands_used"] ?? 0)/\(r["commands_limit"] ?? 0)")
+                let flowQuota = r["flows_limit"] as? Int ?? 0
+                Text("资源占用：业务 \(r["flows_used"] ?? 0) 条（含建连，可选配额 \(flowQuota > 0 ? String(flowQuota) : "未设置")），缓冲预留 \(trafficText(r,"flow_buffer_used")) / \(trafficText(r,"flow_buffer_limit"))（独立于 RSS），测速 \(r["measurements_used"] ?? 0)/\(r["measurements_limit"] ?? 0)，配置操作 \(r["commands_used"] ?? 0)/\(r["commands_limit"] ?? 0)")
             }
         }
         let paths = model.snapshot["paths"] as? [[String: Any]] ?? []

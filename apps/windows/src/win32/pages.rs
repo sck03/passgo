@@ -235,6 +235,8 @@ impl Layout {
                 l.card(table.x, table.y, table.w, table.h);
                 l.put(FLOWS, x + 1, 127, width - 2, table.h - 2);
                 l.put(EMPTY, left, table.y + table.h / 2 - 16, inner, 52);
+                l.put(FLOW_FIRST, x, h - 54, 80, 32);
+                l.put(FLOW_NEXT, x + 88, h - 54, 80, 32);
             }
             Page::Report => {
                 l.put(BACK, x, 76, 100, 34);

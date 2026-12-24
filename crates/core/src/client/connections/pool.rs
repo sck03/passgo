@@ -34,7 +34,7 @@ impl Client {
         token: &str,
         carrier: Carrier,
         family: Family,
-        mode: ConnectionMode,
+        mode: ConnectionMode<'_>,
     ) -> Result<(Arc<ClientConnection>, Capabilities)> {
         let setup = &Setup::new(self, carrier, mode);
         let epoch = self.pool_epoch.load(Ordering::Acquire);
@@ -52,25 +52,43 @@ impl Client {
         let _creating = setup.wait("pool-wait", creation.lock()).await?;
         let cached = {
             let mut pool = self.pool.lock().await;
-            pool.retain(|_, (c, _, _, _)| c.strong_count() > 0);
-            pool.get(key).and_then(|(c, caps, at, created)| {
-                c.upgrade().map(|c| (c, caps.clone(), *at, *created))
-            })
+            pool.retain(|_, entries| {
+                entries.retain(|(c, ..)| c.strong_count() > 0);
+                !entries.is_empty()
+            });
+            let mut candidates: Vec<_> = pool
+                .get(key)
+                .into_iter()
+                .flatten()
+                .filter_map(|(c, caps, at, created)| {
+                    c.upgrade().map(|c| (c, caps.clone(), *at, *created))
+                })
+                .collect();
+            candidates.sort_by_key(|(c, ..)| c.active_streams());
+            candidates
         };
-        if let Some((conn, caps, at, created)) = cached
-            && (node.bootstrap_resolver.is_none() || created.elapsed() < Duration::from_secs(60))
+        for (conn, caps, at, created) in cached {
+            if matches!(mode, ConnectionMode::Avoid(blocked) if blocked.iter().any(|old| Arc::ptr_eq(old, &conn)))
+                || !(node.bootstrap_resolver.is_none() || created.elapsed() < Duration::from_secs(60))
             // H2 readiness may be contending for the request handle. It must
             // not extend the per-key creation lease past the dial deadline.
-            && !setup.wait("reuse", conn.is_closed()).await?
-        {
-            let caps = if mode != ConnectionMode::FreshCapabilities
+                || setup.wait("reuse", conn.is_closed()).await?
+                || !setup.wait("reuse", conn.has_capacity(self.state().config.resources.streams)).await?
+            {
+                continue;
+            }
+            let caps = if !matches!(mode, ConnectionMode::FreshCapabilities)
                 && at.elapsed() < Duration::from_secs(5)
             {
                 caps
             } else {
-                let fresh = setup
-                    .capabilities(self.read_capabilities(&conn, node, token))
-                    .await??;
+                let fresh = match setup
+                    .capabilities(conn.try_capabilities(&authority(node), token))
+                    .await?
+                {
+                    Err(passgo_transport::Error::Busy) => continue,
+                    result => Capabilities::decode(&result?)?,
+                };
                 self.remember_connection(key, &conn, &fresh, created, epoch)
                     .await;
                 fresh
@@ -172,10 +190,15 @@ impl Client {
         let mut pool = self.pool.lock().await;
         // An in-flight dial or refresh must not restore an invalidated entry.
         if self.pool_epoch.load(Ordering::Acquire) == epoch {
-            pool.insert(
-                key.into(),
-                (Arc::downgrade(conn), caps.clone(), Instant::now(), created),
-            );
+            let entries = pool.entry(key.into()).or_default();
+            entries.retain(|(c, ..)| c.strong_count() > 0);
+            let weak = Arc::downgrade(conn);
+            let refreshed = (weak.clone(), caps.clone(), Instant::now(), created);
+            if let Some(entry) = entries.iter_mut().find(|(c, ..)| c.ptr_eq(&weak)) {
+                *entry = refreshed;
+            } else {
+                entries.push(refreshed);
+            }
         }
     }
     async fn read_capabilities(
@@ -202,6 +225,7 @@ impl Capabilities {
                 .any(|(i, p)| caps.protocols[..i].contains(p))
             || caps.anchor_attach && !caps.protocols.contains(&Protocol::Anchor)
             || caps.folio_repair && !caps.protocols.contains(&Protocol::Folio)
+            || caps.resources.as_ref().is_some_and(|r| !r.valid())
         {
             return Err(Reject::Capability.into());
         }

@@ -13,6 +13,7 @@ pub(crate) fn preserves_paths(command: &passgo_control::Command) -> bool {
 pub fn compare(old: Option<&ClientConfig>, next: &ClientConfig) -> Value {
     let restart = old.is_none_or(|old| {
         old.listen != next.listen
+            || old.resources != next.resources
             || old.tun != next.tun
             || old.control != next.control
             || old.dns.as_ref().map(|d| d.fake_ip_range)

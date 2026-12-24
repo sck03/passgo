@@ -1,8 +1,8 @@
 //! One decision and one flow slot before DNS, a direct socket, or a proxy OPEN.
 use super::{Client, ClientState, FlowOptions};
+use crate::resources::Permit;
 use crate::{Result, route::Action};
 use passgo_protocol::{Error as Reject, Kind, Mode, Protocol, Target};
-use tokio::sync::OwnedSemaphorePermit;
 
 pub(super) enum Path<'a> {
     Direct,
@@ -10,7 +10,7 @@ pub(super) enum Path<'a> {
 }
 
 impl Client {
-    pub(super) fn admit<'a>(
+    pub(super) async fn admit<'a>(
         &self,
         state: &'a ClientState,
         target: Target,
@@ -18,7 +18,7 @@ impl Client {
         kind: Kind,
         force_proxy: bool,
         log: &mut super::telemetry::LogContext,
-    ) -> Result<(Target, Path<'a>, OwnedSemaphorePermit)> {
+    ) -> Result<(Target, Path<'a>, Permit)> {
         if options.kind != kind {
             return Err(Reject::Protocol.into());
         }
@@ -91,11 +91,28 @@ impl Client {
             }
         };
         log.stage = "capacity";
+        let bytes = match path {
+            // Direct TCP uses two copy buffers. Direct UDP can carry full-size packets.
+            Path::Direct if kind == Kind::Tcp => 64 * 1024 + 2 * 16384,
+            Path::Direct => crate::resources::reservation(kind, None, false, false),
+            Path::Proxy(_, pin) => {
+                let protocol = pin.or_else(|| {
+                    (config.protocols.len() == 1
+                        || config.protocol_strategy == passgo_control::Strategy::Manual)
+                        .then(|| config.protocols[0])
+                });
+                crate::resources::reservation(
+                    kind,
+                    protocol,
+                    options.repair || options.require_repair,
+                    options.modes == [Mode::NativeDgram],
+                )
+            }
+        };
         let permit = self
             .slots
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| Reject::Limit)?;
+            .acquire_reserved_with(crate::budget::local_owner(), kind, bytes, || {})
+            .await?;
         Ok((target, path, permit))
     }
 }

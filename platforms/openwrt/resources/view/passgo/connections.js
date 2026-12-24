@@ -16,8 +16,17 @@ return view.extend({
         function refresh(){
             if(document.hidden || writing)return Promise.resolve();
             var ticket=++sequence;
-            return pg.status().then(function(v){if(ticket===sequence)draw(v);},function(){if(ticket===sequence)draw({});});
+            var request=current && current.flows_after!=null ? pg.call('flow_page',[String(current.flows_after),current.instance,String(current.generation)],['after','instance','generation']).then(core=>({core:core})) : pg.status();
+            return request.then(function(v){if(ticket===sequence)draw(v);},function(){if(ticket===sequence)draw({});});
         }
+        async function page(after){
+            if(!current || writing)return;
+            var observed=current, ticket=++sequence;
+            var next=await pg.call('flow_page',[after==null?'':String(after),observed.instance,String(observed.generation)],['after','instance','generation']);
+            if(ticket===sequence && next.instance===observed.instance)draw({core:next});
+        }
+        var first=pg.button('首页',()=>page(null),'pg-action',()=>!!current);
+        var next=pg.button('下一页',()=>page(current.flows_next),'pg-action',()=>!!current && current.flows_next!=null);
         async function change(name,id){
             if(writing || !current)return;
             writing=true;
@@ -35,6 +44,7 @@ return view.extend({
         function draw(value){
             current=value.core;
             update.disabled=!current;
+            first.disabled=!current;next.disabled=!current || current.flows_next==null;
             var c=current || {}, alive=new Set();
             status.textContent=current ? '已确认版本 '+c.generation : '核心状态未知；连接操作已停用。';
             if(instance!==c.instance){rows.forEach(function(r){r.remove();});rows.clear();instance=c.instance;}
@@ -44,7 +54,7 @@ return view.extend({
                     (!family.value || family.value===familyLabel(f.target_family));
             }).sort((a,b)=>sort.value==='id'?a.id-b.id:b[sort.value]-a[sort.value] || a.id-b.id);
             empty.textContent=!current?'核心状态未知':!c.flows?.length?'暂无活动连接':!visible.length?'无匹配连接':'';
-            count.textContent=current?'显示 '+visible.length+' / '+(c.flows || []).length+' 条':'';
+            count.textContent=current?'本页显示 '+visible.length+' 条，共 '+c.flows_total+' 条；筛选作用于本页':'';
             empty.hidden=!!visible.length;table.hidden=!visible.length;
             visible.forEach(function(f){
                 alive.add(f.id);var row=rows.get(f.id);
@@ -79,7 +89,7 @@ return view.extend({
         draw(data);poll.add(refresh,3);
         return pg.page('活动连接',null,[
             pg.section('活动连接',null,[E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort)]),
-                table,empty,E('div',{'class':'pg-actions'},[count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。')])]),
+                table,empty,E('div',{'class':'pg-actions'},[first,next,count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。')])]),
             pg.section('最近原因码',null,events)],E('div',{'class':'pg-approval'},[status,update]));
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

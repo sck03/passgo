@@ -148,6 +148,26 @@ where
         &mut self,
         req: http::Request<()>,
     ) -> Result<RequestStream<T::BidiStream, B>, StreamError> {
+        self.send_request_inner(req, true)
+            .await
+            .map(|stream| stream.expect("waiting for stream credit cannot return None"))
+    }
+
+    /// Submit a request only when bidirectional stream credit is available.
+    /// `None` means no stream or request headers were created. Once a stream
+    /// opens, header submission retains normal asynchronous backpressure.
+    pub async fn try_send_request(
+        &mut self,
+        req: http::Request<()>,
+    ) -> Result<Option<RequestStream<T::BidiStream, B>>, StreamError> {
+        self.send_request_inner(req, false).await
+    }
+
+    async fn send_request_inner(
+        &mut self,
+        req: http::Request<()>,
+        wait_for_credit: bool,
+    ) -> Result<Option<RequestStream<T::BidiStream, B>>, StreamError> {
         if let Some(error) = self.check_peer_connection_closing() {
             return Err(error);
         };
@@ -171,9 +191,16 @@ where
         //= type=implication
         //# A
         //# client MUST send only a single request on a given stream.
-        let mut stream = future::poll_fn(|cx| self.open.poll_open_bidi(cx))
-            .await
-            .map_err(|e| self.handle_quic_stream_error(e))?;
+        let opened = future::poll_fn(|cx| match self.open.poll_open_bidi(cx) {
+            Poll::Pending if !wait_for_credit => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(result) => Poll::Ready(Some(result)),
+        })
+        .await;
+        let Some(opened) = opened else {
+            return Ok(None);
+        };
+        let mut stream = opened.map_err(|e| self.handle_quic_stream_error(e))?;
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2
         //= type=TODO
@@ -224,7 +251,7 @@ where
         };
         // send the grease frame only once
         self.send_grease_frame = false;
-        Ok(request_stream)
+        Ok(Some(request_stream))
     }
 }
 

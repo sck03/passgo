@@ -10,11 +10,13 @@ pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> St
     )
 }
 use crate::selector::{Objective, Sample};
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub(super) enum ConnectionMode {
+#[derive(Clone, Copy)]
+pub(super) enum ConnectionMode<'a> {
     Normal,
     FreshCapabilities,
     CarrierTrial,
+    /// Skip a carrier that could not allocate a request before sending headers.
+    Avoid(&'a [Arc<ClientConnection>]),
 }
 struct Prepared {
     scope: String,
@@ -31,7 +33,16 @@ struct Prepared {
 fn terminal_identity(e: &Error) -> bool {
     matches!(
         e,
-        Error::Transport(passgo_transport::Error::Tls | passgo_transport::Error::Auth)
+        Error::Transport(
+            passgo_transport::Error::Tls
+                | passgo_transport::Error::Auth
+                | passgo_transport::Error::Wire(
+                    Reject::DeviceLimit
+                        | Reject::GlobalLimit
+                        | Reject::QueueLimit
+                        | Reject::QueueTimeout
+                )
+        )
     )
 }
 impl Capabilities {
@@ -104,6 +115,7 @@ impl Client {
             .iter()
             .position(|candidate| candidate.name == node.name);
         log.carrier = Some(conn.carrier);
+        log.trace = stream.trace;
         log.stage = "target-open";
         let started = Instant::now();
         let config = &state.config;
@@ -359,7 +371,7 @@ impl Client {
                 let result = self
                     .connection(&key, node, &token, carrier, config.family, mode)
                     .await;
-                let (conn, caps) = match result {
+                let (mut conn, mut caps) = match result {
                     Ok(ready) => ready,
                     Err(e) if terminal_identity(&e) => return Err(e),
                     Err(e) => {
@@ -390,7 +402,42 @@ impl Client {
                     continue;
                 }
                 // CONNECT contains no target. Only this phase may try another candidate.
-                match conn.open(&authority(node), &config.path, &token, p).await {
+                let mut reservations = 0;
+                let mut blocked = Vec::new();
+                let opened = loop {
+                    let opened = conn
+                        .open_limited(
+                            &authority(node),
+                            &config.path,
+                            &token,
+                            p,
+                            config.resources.streams,
+                        )
+                        .await;
+                    if !matches!(opened, Err(passgo_transport::Error::Busy)) {
+                        break opened;
+                    }
+                    reservations += 1;
+                    if reservations == 32 {
+                        break Err(passgo_transport::Error::Timeout);
+                    }
+                    blocked.push(conn.clone());
+                    (conn, caps) = self
+                        .connection(
+                            &key,
+                            node,
+                            &token,
+                            carrier,
+                            config.family,
+                            ConnectionMode::Avoid(&blocked),
+                        )
+                        .await?;
+                    if !caps.supports(p, options) {
+                        break Err(passgo_transport::Error::Capability);
+                    }
+                    self.observe_capabilities(state, node, &conn, &caps).await;
+                };
+                match opened {
                     Ok(stream) if !options.needs_datagrams() || stream.native_limit() > 256 => {
                         return Ok(Prepared {
                             reason: format!(
@@ -424,7 +471,16 @@ impl Client {
                         });
                     }
                     Ok(_) => continue,
-                    Err(e @ (passgo_transport::Error::Tls | passgo_transport::Error::Auth)) => {
+                    Err(
+                        e @ (passgo_transport::Error::Tls
+                        | passgo_transport::Error::Auth
+                        | passgo_transport::Error::Wire(
+                            Reject::DeviceLimit
+                            | Reject::GlobalLimit
+                            | Reject::QueueLimit
+                            | Reject::QueueTimeout,
+                        )),
+                    ) => {
                         return Err(e.into());
                     }
                     Err(e) => {

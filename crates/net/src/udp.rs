@@ -9,7 +9,7 @@ async fn association(
     source: SocketAddr,
     target: SocketAddr,
     options: FlowOptions,
-    mut packets: mpsc::Receiver<Bytes>,
+    mut packets: passgo_core::client::UdpInbox,
     replies: mpsc::Sender<Reply>,
     mtu: usize,
 ) {
@@ -43,7 +43,8 @@ pub async fn forward(
 ) -> io::Result<()> {
     let (mut input, mut output) = socket.split();
     let (replies, mut packets) = mpsc::channel::<Reply>(64);
-    let mut flows = passgo_core::client::UdpAssociations::<Flow, 32>::default();
+    // A validated, reassembled ingress datagram may exceed this interface's MTU.
+    let mut flows = client.udp_associations::<Flow>(fragments::MAX - 28);
     let mut tasks = tokio::task::JoinSet::new();
     let dns_slots = Arc::new(Semaphore::new(16));
     loop {
@@ -66,7 +67,7 @@ pub async fn forward(
                     continue;
                 }
                 let size = data.len();
-                if let Err(reason)=flows.dispatch((source,target), || data.into(), |_,rx| {
+                if let Err(reason)=flows.dispatch((source,target), size, || data.into(), |_,rx| {
                     let options = FlowOptions::udp(false).packet_size(size).metadata(passgo_core::route::FlowMetadata::ingress("tun", source));
                     tasks.spawn(association(client.clone(), source, target, options, rx, replies.clone(), mtu));
                 }) {

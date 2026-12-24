@@ -48,13 +48,28 @@ async fn stalled_open_does_not_lock_settings_or_poison_the_next_request() {
         .await
         .unwrap()
         .unwrap();
-    // Hold the only request slot, then cancel two independent credit waiters.
+    // A full carrier must report credit exhaustion before any request is sent.
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_millis(40),
+            client.open("localhost", "/passgo", &token, Protocol::Quota)
+        )
+        .await,
+        Ok(Err(Error::Busy))
+    ));
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_millis(40),
+            client.try_capabilities("localhost", &token)
+        )
+        .await,
+        Ok(Err(Error::Busy))
+    ));
+    // Explicit control reads retain their independent, cancellable credit wait.
     {
-        let open = client.open("localhost", "/passgo", &token, Protocol::Quota);
         let caps = client.capabilities("localhost", &token);
         let limit = client.native_limit();
-        tokio::pin!(open, caps, limit);
-        assert!(futures_util::poll!(&mut open).is_pending());
+        tokio::pin!(caps, limit);
         assert!(futures_util::poll!(&mut caps).is_pending());
         assert!(matches!(futures_util::poll!(&mut limit), std::task::Poll::Ready(n) if n > 0));
     }

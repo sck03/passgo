@@ -2,10 +2,28 @@ use super::*;
 
 impl Client {
     pub fn snapshot(&self) -> Snapshot {
+        self.snapshot_page(None)
+    }
+    pub(super) fn snapshot_page(&self, after: Option<u64>) -> Snapshot {
         // Keep the configuration read lock until its sequence is sampled. An old
         // configuration must never consume the sequence of a newer publication.
         let state = self.state.read().expect("state lock");
         let config = &state.config;
+        let capacity = self.slots.view(None);
+        let (flows, flows_total, flows_next) = {
+            let records = self.flows.read().expect("flows");
+            let mut page = records.range((
+                std::ops::Bound::Excluded(after.unwrap_or(0)),
+                std::ops::Bound::Unbounded,
+            ));
+            let flows: Vec<_> = page
+                .by_ref()
+                .take(passgo_control::FLOW_PAGE_SIZE)
+                .map(|(_, flow)| flow.snapshot())
+                .collect();
+            let next = page.next().and_then(|_| flows.last().map(|flow| flow.id));
+            (flows, records.len(), next)
+        };
         let upload = self.traffic.upload.load(Ordering::Relaxed);
         let download = self.traffic.download.load(Ordering::Relaxed);
         let rates = self.rates.lock().expect("rate meter").sample(
@@ -49,14 +67,21 @@ impl Client {
                 memory: self.budget.memory_view(),
                 capabilities: passgo_control::ingress_capabilities(),
                 limits: format!(
-                    "本版服务端每设备最多 {} 条业务；原生 UDP 单包至多 {} B，可靠载包至多 {} B；实际以协商值为准。原生上限不足以承载内层 QUIC 的 1200 B Initial。",
-                    crate::server::DEVICE_FLOWS,
+                    "身份配额默认为不另设上限，共享服务端全局资源；实际以认证节点采样为准。原生 UDP 单包至多 {} B，可靠载包至多 {} B。原生上限不足以承载内层 QUIC 的 1200 B Initial。",
                     crate::session::NATIVE_PACKET,
                     crate::session::STREAM_PACKET
                 ),
                 udp_ingress: self.ingress.snapshot(),
-                flows_used: FLOW_SLOTS.saturating_sub(self.slots.available_permits()),
-                flows_limit: FLOW_SLOTS,
+                flows_used: capacity.global_used,
+                flows_limit: capacity.global_limit,
+                flow_buffer_used: capacity.buffer_used,
+                flow_buffer_limit: capacity.buffer_limit,
+                pending_used: capacity.pending_used,
+                pending_limit: capacity.pending_limit,
+                connections_used: self.connection_count.load(Ordering::Relaxed),
+                streams_per_connection: (config.resources.streams != 0)
+                    .then_some(config.resources.streams),
+                remote: None,
                 measurements_used: PROBE_SLOTS.saturating_sub(self.probe_slots.available_permits()),
                 measurements_limit: PROBE_SLOTS,
                 commands_used: CONTROL_SLOTS.saturating_sub(self.control_slots.available_permits()),
@@ -124,11 +149,10 @@ impl Client {
                 .iter()
                 .cloned()
                 .collect(),
-            flows: self
-                .flows
-                .read()
-                .map(|f| f.values().map(telemetry::FlowRecord::snapshot).collect())
-                .unwrap_or_default(),
+            flows,
+            flows_total,
+            flows_next,
+            flows_after: after,
             reason: "节点/协议/地址族仅影响新连接；共享上限即时生效；到目标地址族未验证".into(),
             routing_profile: config.routing.profile.text().into(),
             outbound_mode: config.routing.mode.text().into(),

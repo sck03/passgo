@@ -29,6 +29,7 @@ socket2.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 hex.workspace = true
+rand.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true

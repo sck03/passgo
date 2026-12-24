@@ -12,7 +12,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::mpsc,
+    sync::OwnedSemaphorePermit,
 };
 use tokio_util::sync::CancellationToken;
 pub async fn serve(
@@ -22,7 +22,23 @@ pub async fn serve(
 ) -> Result<()> {
     let mut tasks = tokio::task::JoinSet::new();
     loop {
-        tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},accepted=listener.accept()=>{let(socket,peer)=accepted?;if !peer.ip().is_loopback(){continue}let Some(permit)=client.try_admit_ingress()else{continue};let client=client.clone();let cancel=cancel.clone();tasks.spawn(async move{let _permit=permit;tokio::select!{_ = cancel.cancelled()=>{},_ = handle(socket,client)=>{}}});}}
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            accepted = listener.accept() => {
+                let (socket, peer) = accepted?;
+                if !peer.ip().is_loopback() { continue }
+                let Some(permit) = client.try_admit_ingress() else { continue };
+                let client = client.clone();
+                let cancel = cancel.clone();
+                tasks.spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = handle(socket, client, permit) => {},
+                    }
+                });
+            }
+        }
     }
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}
@@ -87,7 +103,11 @@ async fn reply(socket: &mut TcpStream, code: u8, addr: SocketAddr) -> Result<()>
     socket.write_all(&b).await?;
     Ok(())
 }
-async fn handle(mut socket: TcpStream, client: Arc<Client>) -> Result<()> {
+async fn handle(
+    mut socket: TcpStream,
+    client: Arc<Client>,
+    permit: OwnedSemaphorePermit,
+) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut first = [0];
     if tokio::time::timeout(Duration::from_secs(5), socket.peek(&mut first))
@@ -98,6 +118,10 @@ async fn handle(mut socket: TcpStream, client: Arc<Client>) -> Result<()> {
         return Err(Reject::Protocol.into());
     }
     if first[0] != 5 {
+        // HTTP/1 may remain idle between requests. Account for its parser and
+        // task independently of the business tunnel held by each request.
+        let _memory = client.reserve_ingress(64 * 1024)?;
+        drop(permit);
         return crate::http_proxy::serve(socket, client).await;
     }
     let (command, target) = tokio::time::timeout(Duration::from_secs(5), handshake(&mut socket))
@@ -116,6 +140,7 @@ async fn handle(mut socket: TcpStream, client: Arc<Client>) -> Result<()> {
             .await
         {
             Ok(tunnel) => {
+                drop(permit);
                 reply(&mut socket, 0, bound).await?;
                 tunnel.forward(socket).await
             }
@@ -130,7 +155,11 @@ async fn handle(mut socket: TcpStream, client: Arc<Client>) -> Result<()> {
                 Err(e)
             }
         },
-        3 => associate(socket, target, client).await,
+        3 => {
+            let _memory = client.reserve_ingress(32 * 1024)?;
+            drop(permit);
+            associate(socket, target, client).await
+        }
         _ => {
             reply(&mut socket, 7, bound).await?;
             Err(Reject::Capability.into())
@@ -208,7 +237,7 @@ async fn associate(mut control: TcpStream, request: Target, client: Arc<Client>)
     let cancel = client.cancellation();
     let children = CancellationToken::new();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut flows = crate::client::UdpAssociations::<Target, 8>::default();
+    let mut flows = client.udp_associations::<Target>(crate::session::STREAM_PACKET);
     let mut source = None;
     // Largest supported payload plus the maximum SOCKS address and one sentinel byte.
     const MAX_PACKET: usize = crate::session::STREAM_PACKET + 260;
@@ -234,8 +263,7 @@ async fn associate(mut control: TcpStream, request: Target, client: Arc<Client>)
                 let Ok((target, used)) = decode_address(&data[3..n]) else { continue; };
                 source = Some(peer);
                 let payload = &data[3 + used..n];
-                if payload.len() > crate::session::STREAM_PACKET { client.record_ingress_drop(crate::client::IngressDrop::UdpPayload,payload.len());continue; }
-                if let Err(reason)=flows.dispatch(target, || Bytes::copy_from_slice(payload), |target,rx| {
+                if let Err(reason)=flows.dispatch(target, payload.len(), || Bytes::copy_from_slice(payload), |target,rx| {
                     tasks.spawn(relay_udp(client.clone(), target, payload.len(), rx, udp.clone(), peer, children.child_token()));
                 }) {
                     client.record_ingress_drop(reason,payload.len());
@@ -252,7 +280,7 @@ async fn relay_udp(
     client: Arc<Client>,
     target: Target,
     first_size: usize,
-    mut rx: mpsc::Receiver<Bytes>,
+    mut rx: crate::client::UdpInbox,
     socket: Arc<UdpSocket>,
     peer: SocketAddr,
     cancel: CancellationToken,

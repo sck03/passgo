@@ -19,7 +19,7 @@ async fn only_a_single_non_trial_h3_peer_gets_overlapped_credentials() {
         assert!(!setup.overlap_capabilities(2));
         assert_eq!(
             setup.overlap_capabilities(1),
-            mode != ConnectionMode::CarrierTrial
+            !matches!(mode, ConnectionMode::CarrierTrial)
         );
         assert!(!Setup::new(&client, Carrier::H2, mode).overlap_capabilities(1));
     }
@@ -67,6 +67,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         capabilities: Arc::new(move |_| {
             let index = count.fetch_add(1, Ordering::Relaxed);
             let mut caps = Capabilities {
+                resources: None,
                 instance: "ff".repeat(16),
                 generation: 1,
                 protocols: vec![Protocol::Anchor],
@@ -190,6 +191,7 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
     let token = "ab".repeat(32);
     let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
     let caps = Capabilities {
+        resources: None,
         instance: "ff".repeat(16),
         generation: 1,
         protocols: vec![Protocol::Anchor],
@@ -200,7 +202,7 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
     };
     client.pool.lock().await.insert(
         "key".into(),
-        (Arc::downgrade(&conn), caps, Instant::now(), Instant::now()),
+        vec![(Arc::downgrade(&conn), caps, Instant::now(), Instant::now())],
     );
     let acquire =
         |mode| client.connection("key", &node, &token, Carrier::H2, Family::Ipv4Only, mode);

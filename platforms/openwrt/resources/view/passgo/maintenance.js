@@ -37,7 +37,7 @@ return view.extend({
             coreInfo.replaceChildren(pg.table([
                 ['已安装核心 / 插件版本',lastGateway.version || '未取得'],
                 ['当前核心状态',current?.running===true?'运行中':current?.running===false?'已停止':'未取得核心确认'],
-                ['配置代数',Number.isSafeInteger(current?.generation)?current.generation:'未知'],
+                ['配置版本',Number.isSafeInteger(current?.generation)?current.generation:'未知'],
                 ['缓冲缓存',pg.bytes(current?.resources?.memory?.cached_bytes)+' / '+pg.bytes(current?.resources?.memory?.cache_limit_bytes)+'（独立于 RSS）'],
                 ['缓冲使用中',pg.bytes(current?.resources?.memory?.in_use_bytes)],
                 ['编码数据 / 控制',pg.bytes(current?.budget?.encoded_data_bytes)+' / '+pg.bytes(current?.budget?.control_bytes)],

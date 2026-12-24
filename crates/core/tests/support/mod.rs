@@ -39,6 +39,9 @@ pub struct Fixture {
 }
 impl Fixture {
     pub async fn new(ipv6: bool) -> Self {
+        Self::configured(ipv6, |_| {}).await
+    }
+    pub async fn configured(ipv6: bool, configure: impl FnOnce(&mut ServerConfig)) -> Self {
         // Fixtures, certificates and logs are project-local even under parallel cargo test runs.
         let parent = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests");
         std::fs::create_dir_all(&parent).unwrap();
@@ -70,6 +73,7 @@ allow_private = ["127.0.0.0/8", "::1/128"]
         .unwrap();
         config.certificate = ca.clone();
         config.private_key = key;
+        configure(&mut config);
         Self {
             server_config: config.clone(),
             server: Server::start(config).await.unwrap(),

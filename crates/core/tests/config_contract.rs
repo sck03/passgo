@@ -39,6 +39,8 @@ fn endpoint_paths_and_tls_names_are_checked_before_use() {
 #[test]
 fn device_verifiers_are_unique_as_bytes_across_case_and_reload_inputs() {
     let mut config = ServerConfig {
+        resources: Default::default(),
+        udp_idle_secs: 120,
         listen: vec!["127.0.0.1:0".parse().expect("listener")],
         certificate: "unused.pem".into(),
         private_key: "unused-key.pem".into(),

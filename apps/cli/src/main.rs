@@ -3,6 +3,7 @@ mod daemon;
 mod explain;
 #[cfg(feature = "client")]
 mod health;
+mod log_store;
 mod offline;
 #[cfg(feature = "client")]
 mod openwrt;
@@ -50,6 +51,15 @@ enum Role {
 }
 #[derive(Subcommand)]
 enum Command {
+    /// Read or expire bounded, product-owned runtime logs without creating a runtime.
+    Logs {
+        #[arg(long, value_enum, default_value = "client")]
+        role: log_store::Role,
+        #[arg(long)]
+        directory: Option<PathBuf>,
+        #[arg(value_enum, default_value = "read")]
+        action: log_store::Action,
+    },
     /// Manage the owned Linux VPS service; no action opens the numeric menu.
     #[cfg(target_os = "linux")]
     ServerAdmin {
@@ -220,6 +230,10 @@ enum Command {
 #[cfg(feature = "client")]
 #[derive(Subcommand)]
 enum Control {
+    /// Read a bounded page of live flows, starting after an optional flow ID.
+    Flows {
+        after: Option<u64>,
+    },
     /// Fail if the daemon is stopped or unreachable, without creating a full snapshot.
     Health,
     /// Keep one local monitor process; exit on failed health or a changed daemon instance.
@@ -293,6 +307,20 @@ enum Control {
 }
 fn main() -> ExitCode {
     let args = Args::parse();
+    if let Command::Logs {
+        role,
+        directory,
+        action,
+    } = args.command
+    {
+        return match log_store::run(role, directory, action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("log operation failed: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let command = match passgo_socket::configure_from_env()
         .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         .and_then(|_| offline::run(args.command))
@@ -587,6 +615,11 @@ async fn control(
         Control::Diagnostics => ControlCommand::Diagnostics {
             expected_instance,
             expected_generation,
+        },
+        Control::Flows { after } => ControlCommand::FlowPage {
+            expected_instance,
+            expected_generation,
+            after,
         },
         Control::UpdateSubscription => ControlCommand::UpdateSubscription {
             expected_instance,

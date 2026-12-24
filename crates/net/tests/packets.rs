@@ -186,6 +186,59 @@ async fn udp_ipv4_ipv6_dns_and_bad_checksum() {
     }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn virtual_tcp_sockets_charge_bytes_and_release_on_cancellation() {
+    let client = client();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (mut port, runner) = packet_port();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(runner.run(client.clone(), 1500, false, cancel.clone()));
+    let mut peers = Vec::new();
+    for source in 42000..42065 {
+        let mut syn = Vec::new();
+        PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+            .tcp(source, addr.port(), 100, 65535)
+            .syn()
+            .write(&mut syn, &[])
+            .unwrap();
+        port.input.send(syn).await.unwrap();
+        let remote = loop {
+            let p = receive(&mut port).await;
+            if u16::from_be_bytes([p[22], p[23]]) == source && p[33] & 0x12 == 0x12 {
+                break u32::from_be_bytes(p[24..28].try_into().unwrap()).wrapping_add(1);
+            }
+        };
+        let mut ack = Vec::new();
+        PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+            .tcp(source, addr.port(), 101, 65535)
+            .ack(remote)
+            .write(&mut ack, &[])
+            .unwrap();
+        port.input.send(ack).await.unwrap();
+        peers.push(
+            tokio::time::timeout(Duration::from_secs(3), listener.accept())
+                .await
+                .unwrap()
+                .unwrap()
+                .0,
+        );
+    }
+    let resources = client.snapshot().resources;
+    assert_eq!(resources.flows_used, 65);
+    // Two 64 KiB windows, two 16 KiB handoff buffers, and direct TCP storage.
+    assert_eq!(resources.flow_buffer_used, 65 * (160 + 96) * 1024);
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.snapshot().resources.flow_buffer_used != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tcp_packets_forward_without_duplicate_syn_dials() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

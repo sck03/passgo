@@ -1,4 +1,4 @@
-pub(crate) const DEVICE_FLOWS: usize = 8;
+mod diagnostics;
 mod flows;
 mod lifecycle;
 mod opening;
@@ -26,6 +26,8 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Capabilities {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resources: Option<passgo_control::FlowCapacity>,
     pub instance: String,
     pub generation: u64,
     pub protocols: Vec<Protocol>,
@@ -37,7 +39,6 @@ pub struct Capabilities {
 struct DeviceState {
     hash: [u8; 32],
     identity: Identity,
-    slots: Arc<Semaphore>,
 }
 pub(super) enum LeaseCommand {
     Attach { stream: Stream, frame: Frame },
@@ -55,9 +56,12 @@ pub struct Server {
     pub policy: Arc<Policy>,
     budget: Arc<Budget>,
     leases: Mutex<HashMap<[u8; 32], Lease>>,
-    slots: Arc<Semaphore>,
+    slots: Arc<crate::resources::Pool>,
     instance: String,
     generation: std::sync::atomic::AtomicU64,
+    logger: Mutex<Option<mpsc::Sender<passgo_control::EventView>>>,
+    log_sequence: std::sync::atomic::AtomicU64,
+    log_dropped: std::sync::atomic::AtomicU64,
 }
 pub struct RunningServer {
     pub server: Arc<Server>,
@@ -90,7 +94,6 @@ fn device(d: &config::Device) -> Result<Arc<DeviceState>> {
             id: d.id.clone(),
             cancel: CancellationToken::new(),
         },
-        slots: Arc::new(Semaphore::new(DEVICE_FLOWS)),
     }))
 }
 impl Server {
@@ -119,9 +122,12 @@ impl Server {
             devices: RwLock::new(devices),
             policy,
             leases: Mutex::new(HashMap::new()),
-            slots: Arc::new(Semaphore::new(64)),
+            slots: crate::resources::Pool::server(&config.resources),
             instance: hex::encode(rand::random::<[u8; 16]>()),
             generation: std::sync::atomic::AtomicU64::new(1),
+            logger: Mutex::new(None),
+            log_sequence: std::sync::atomic::AtomicU64::new(0),
+            log_dropped: std::sync::atomic::AtomicU64::new(0),
         });
         let (incoming, mut rx) = mpsc::channel(32);
         let auth = server.clone();
@@ -129,8 +135,8 @@ impl Server {
         let downloads = server.clone();
         let gateway = Gateway {
             authenticate: Arc::new(move |token| auth.authenticate(token)),
-            capabilities: Arc::new(move |_| {
-                serde_json::to_vec(&caps.capabilities())
+            capabilities: Arc::new(move |identity| {
+                serde_json::to_vec(&caps.capabilities_for(identity))
                     .map(Bytes::from)
                     .unwrap_or_default()
             }),
@@ -229,6 +235,7 @@ impl Server {
             .map(|c| c.protocols.clone())
             .unwrap_or_default();
         Capabilities {
+            resources: None,
             instance: self.instance.clone(),
             generation: self.generation.load(std::sync::atomic::Ordering::Acquire),
             anchor_attach: protocols.contains(&Protocol::Anchor),
@@ -238,11 +245,17 @@ impl Server {
             udp: true,
         }
     }
+    fn capabilities_for(&self, identity: &Identity) -> Capabilities {
+        let mut capabilities = self.capabilities();
+        capabilities.resources = Some(self.slots.view(Some(&identity.id)));
+        capabilities
+    }
     pub fn reload(&self, config: ServerConfig) -> Result<()> {
         config.validate()?;
         let old = self.config.read().map_err(|_| Error::Cancelled)?;
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         if config.listen != old.listen
+            || config.resources != old.resources
             || config.certificate != old.certificate
             || config.private_key != old.private_key
             || config.path != old.path
@@ -364,26 +377,42 @@ impl Server {
                 return;
             }
         };
-        let device = self
+        let authorized = self
             .devices
             .read()
-            .ok()
-            .and_then(|m| m.get(&request.identity.id).cloned());
-        let Some(device) = device else { return };
-        n.budget_owner = Arc::from(request.identity.id.as_str());
-        let permits = self
-            .slots
-            .clone()
-            .try_acquire_owned()
-            .ok()
-            .zip(device.slots.clone().try_acquire_owned().ok());
-        let Some(_permits) = permits else {
-            self.reject(&request, passgo_protocol::Error::Limit).await;
+            .is_ok_and(|devices| devices.contains_key(&request.identity.id));
+        if !authorized {
             return;
+        }
+        n.budget_owner = Arc::from(request.identity.id.as_str());
+        let log =
+            diagnostics::RequestLog::new(&request, n.kind, target.port, n.budget_owner.clone());
+        let deadline = tokio::time::Instant::now() + crate::dial::OPEN_TIMEOUT;
+        let mut handshake = Some(permit);
+        let permits = opening::run_before(
+            &mut request.stream,
+            deadline,
+            self.slots.acquire_reserved_with(
+                n.budget_owner.clone(),
+                n.kind,
+                crate::resources::negotiated_reservation(&n),
+                || {
+                    drop(handshake.take());
+                },
+            ),
+        )
+        .await;
+        let permit = match permits {
+            Ok(permit) => permit,
+            Err(Error::Cancelled) => return,
+            Err(error) => {
+                self.record_failure(&log, "admission", &error);
+                self.reject(&request, session::reason(&error)).await;
+                return;
+            }
         };
-        // Business slots take over before DNS/dial. Keep the independent opening
-        // pool available to STATUS/ATTACH even when all 64 business slots are full.
-        drop(permit);
+        // The reservation covers DNS/dial. Keep handshake capacity for STATUS/ATTACH.
+        drop(handshake);
         let opening = async {
             match n.kind {
                 Kind::Tcp => self.policy.tcp(&target).await.map(flows::Socket::Tcp),
@@ -393,11 +422,18 @@ impl Server {
         // A reset/EOF during DNS or dial owns cancellation, not an eventual
         // failed OK write. Reliable business records before OK are invalid;
         // early native datagrams remain isolated in the transport queue.
-        let socket = opening::run(&mut request.stream, opening).await;
+        let socket = opening::run_before(&mut request.stream, deadline, opening).await;
         let socket = match socket {
             Ok(s) => s,
             Err(Error::Cancelled) => return,
             Err(e) => {
+                let stage = match &e {
+                    Error::Protocol(passgo_protocol::Error::Dns) => "target-resolve",
+                    Error::Protocol(passgo_protocol::Error::Denied) => "target-authorize",
+                    Error::Dial(_) => "target-dial",
+                    _ => "target-connect",
+                };
+                self.record_failure(&log, stage, &e);
                 self.reject(&request, session::reason(&e)).await;
                 return;
             }
@@ -432,10 +468,15 @@ impl Server {
         // Authorization and target allocation are complete. Arm the inbox
         // before publishing readiness, so an immediate native reply cannot race it.
         link.stream.activate_datagrams();
-        if link.send(&session::ok_frame(&link.n)).await.is_err() {
+        if let Err(error) = link.send(&session::ok_frame(&link.n)).await {
+            self.record_failure(&log, "open-reply", &error);
             return;
         }
-        let _ = flows::run(socket, link, rx, self.policy.clone()).await;
+        permit.active();
+        let idle = Duration::from_secs(self.config.read().expect("server config").udp_idle_secs);
+        if let Err(error) = flows::run(socket, link, rx, self.policy.clone(), permit, idle).await {
+            self.record_failure(&log, "forward", &error);
+        }
     }
 }
 struct LeaseGuard {

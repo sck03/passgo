@@ -41,6 +41,8 @@ pub(crate) async fn connect(
     })
     .abort_handle();
     Ok(Arc::new(ClientConnection {
+        capacity: Default::default(),
+        streams: Default::default(),
         inner: ClientInner::H2(Mutex::new(sender)),
         _tasks: Tasks(vec![task]),
         _endpoint: None,
@@ -73,12 +75,14 @@ pub(crate) async fn open(
     p: Protocol,
 ) -> Result<Stream> {
     let mut req = request(authority, path, token, Some(p))?;
+    let trace = crate::trace::read(req.headers())?;
     req.extensions_mut()
         .insert(h2::ext::Protocol::from(p.http()));
     let (response, send) = send_request(c, req, false).await?;
     let response = response.await.map_err(|_| Error::Closed)?;
     status(response.status())?;
     let mut stream = bridge(send, response.into_body(), c.peer);
+    stream.trace = trace;
     stream._connection = Some(c.clone());
     Ok(stream)
 }
@@ -203,6 +207,8 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
     })
     .abort_handle();
     Stream {
+        _request: None,
+        trace: Default::default(),
         failed: Default::default(),
         carrier: crate::Carrier::H2,
         tx,
@@ -337,11 +343,26 @@ async fn handle(
             );
             continue;
         };
+        let trace = match crate::trace::read(request.headers()) {
+            Ok(trace) => trace,
+            Err(_) => {
+                let _ = response.send_response(
+                    http::Response::builder()
+                        .status(400)
+                        .body(())
+                        .expect("constant response"),
+                    true,
+                );
+                continue;
+            }
+        };
         if let Ok(send) = response.send_response(http::Response::new(()), false) {
+            let mut stream = bridge(send, request.into_body(), peer);
+            stream.trace = trace;
             slot.send(Incoming {
                 identity,
                 protocol,
-                stream: bridge(send, request.into_body(), peer),
+                stream,
             });
         }
     }

@@ -20,7 +20,11 @@ async fn receive(stream: &mut Stream) -> Frame {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn full_business_capacity_preserves_control_admission_and_revocation_reclaims_slots() {
-    let f = support::Fixture::new(false).await;
+    let f = support::Fixture::configured(false, |config| {
+        config.resources.flows = 64;
+        config.resources.queue_ms = 0;
+    })
+    .await;
     let ca = std::fs::read(&f.ca).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -145,7 +149,11 @@ async fn full_business_capacity_preserves_control_admission_and_revocation_recla
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn device_limit_is_terminal_and_never_marks_the_node_unhealthy() {
     use passgo_core::{Error, client::FlowOptions};
-    let f = support::Fixture::new(false).await;
+    let f = support::Fixture::configured(false, |config| {
+        config.resources.device_flows = Some(8);
+        config.resources.queue_ms = 0;
+    })
+    .await;
     let client = f.client(Protocol::Quota, Carrier::H2);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target = Target::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
@@ -163,14 +171,19 @@ async fn device_limit_is_terminal_and_never_marks_the_node_unhealthy() {
     for _ in 0..3 {
         assert!(matches!(
             client.open_tcp(target.clone(), FlowOptions::tcp()).await,
-            Err(Error::Protocol(passgo_protocol::Error::Limit))
+            Err(Error::Protocol(passgo_protocol::Error::DeviceLimit))
         ));
     }
     let snapshot = client.snapshot();
-    assert_eq!(snapshot.resources.flows_limit, 32);
+    assert_eq!(snapshot.resources.flows_limit, 0);
     assert_eq!(snapshot.resources.flows_used, 8);
     assert_eq!(snapshot.flows.len(), 8);
-    assert!(snapshot.events.iter().any(|e| e.reason == "OPEN_LIMIT"));
+    assert!(
+        snapshot
+            .events
+            .iter()
+            .any(|e| e.reason.starts_with("OPEN_DEVICE_LIMIT "))
+    );
     assert!(
         snapshot
             .cooldowns

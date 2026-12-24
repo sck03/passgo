@@ -1,46 +1,106 @@
 //! Instance-scoped, allocation-free ingress loss counters. They never replay packets.
 use super::*;
+use crate::resources::{IngressReservation, Pool};
 use tokio::sync::mpsc;
 
-/// Per-ingress associations. Never retry a send after a receiver races closure.
-pub struct UdpAssociations<K, const LIMIT: usize>(
-    std::collections::HashMap<K, mpsc::Sender<bytes::Bytes>>,
-);
-impl<K, const LIMIT: usize> Default for UdpAssociations<K, LIMIT> {
-    fn default() -> Self {
-        Self(std::collections::HashMap::new())
+const QUEUE_PACKETS: usize = 8;
+const TASK_BYTES: usize = 16 * 1024;
+
+/// The receiver owns its queue reservation, even while waiting for OPEN.
+pub struct UdpInbox {
+    rx: mpsc::Receiver<bytes::Bytes>,
+    _memory: IngressReservation,
+}
+impl UdpInbox {
+    pub async fn recv(&mut self) -> Option<bytes::Bytes> {
+        self.rx.recv().await
     }
 }
-impl<K: Clone + std::hash::Hash + Eq, const LIMIT: usize> UdpAssociations<K, LIMIT> {
+
+/// No per-listener or per-destination quota. Each new queue draws on the same
+/// byte pool before allocating a channel, copying a packet or spawning a task.
+pub struct UdpAssociations<K> {
+    entries: HashMap<K, mpsc::Sender<bytes::Bytes>>,
+    pool: Arc<Pool>,
+    packet_limit: usize,
+    sweep_at: usize,
+}
+impl Client {
+    /// Called once per distinct virtual TCP socket, including half-open sockets.
+    pub fn reserve_tun_tcp(&self, bytes: usize) -> Option<Box<dyn Send + Sync>> {
+        if bytes == 0 {
+            return None;
+        }
+        self.slots
+            .try_ingress(bytes)
+            .map(|guard| Box::new(guard) as _)
+    }
+    pub fn udp_associations<K>(&self, packet_limit: usize) -> UdpAssociations<K> {
+        UdpAssociations::new(self.slots.clone(), packet_limit)
+    }
+    pub(crate) fn reserve_ingress(&self, bytes: usize) -> Result<IngressReservation> {
+        self.slots
+            .try_ingress(bytes)
+            .ok_or_else(|| Reject::GlobalLimit.into())
+    }
+}
+impl<K> UdpAssociations<K> {
+    fn new(pool: Arc<Pool>, packet_limit: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            pool,
+            packet_limit: packet_limit.min(crate::session::STREAM_PACKET),
+            sweep_at: 16,
+        }
+    }
+}
+impl<K: Clone + std::hash::Hash + Eq> UdpAssociations<K> {
     pub fn dispatch(
         &mut self,
         key: K,
+        size: usize,
         packet: impl FnOnce() -> bytes::Bytes,
-        start: impl FnOnce(K, mpsc::Receiver<bytes::Bytes>),
+        start: impl FnOnce(K, UdpInbox),
     ) -> std::result::Result<(), IngressDrop> {
+        if size > self.packet_limit {
+            return Err(IngressDrop::UdpPayload);
+        }
         let send = |tx: &mpsc::Sender<bytes::Bytes>| {
             let slot = tx.try_reserve().map_err(|err| match err {
                 mpsc::error::TrySendError::Full(_) => IngressDrop::QueueFull,
                 mpsc::error::TrySendError::Closed(_) => IngressDrop::QueueClosed,
             })?;
-            slot.send(packet());
+            let packet = packet();
+            if packet.len() != size {
+                return Err(IngressDrop::UdpPayload);
+            }
+            slot.send(packet);
             Ok(())
         };
-        if let Some(tx) = self.0.get(&key)
+        if let Some(tx) = self.entries.get(&key)
             && !tx.is_closed()
         {
             return send(tx);
         }
-        if self.0.len() >= LIMIT {
-            self.0.retain(|_, tx| !tx.is_closed());
-            if self.0.len() >= LIMIT {
-                return Err(IngressDrop::FlowLimit);
-            }
+        let memory = self
+            .pool
+            .try_ingress(TASK_BYTES + QUEUE_PACKETS * self.packet_limit)
+            .ok_or(IngressDrop::FlowLimit)?;
+        // Reap stale keys geometrically. Hits never scan or lock the budget.
+        if self.entries.len() >= self.sweep_at {
+            self.entries.retain(|_, tx| !tx.is_closed());
+            self.sweep_at = (self.entries.len() * 2).max(16);
         }
-        let (tx, rx) = mpsc::channel(8);
+        let (tx, rx) = mpsc::channel(QUEUE_PACKETS);
         send(&tx)?;
-        self.0.insert(key.clone(), tx);
-        start(key, rx);
+        self.entries.insert(key.clone(), tx);
+        start(
+            key,
+            UdpInbox {
+                rx,
+                _memory: memory,
+            },
+        );
         Ok(())
     }
 }
@@ -138,52 +198,68 @@ impl Client {
 mod tests {
     use super::*;
     #[test]
-    fn associations_reclaim_only_closed_entries_without_replay() {
-        fn check<const LIMIT: usize>() {
-            let mut flows = UdpAssociations::<usize, LIMIT>::default();
-            let mut listeners = Vec::new();
-            for key in 0..LIMIT {
-                assert!(
-                    flows
-                        .dispatch(key, bytes::Bytes::new, |_, rx| listeners.push(rx))
-                        .is_ok()
-                );
-            }
-            assert!(matches!(
-                flows.dispatch(LIMIT, || panic!("unexpected allocation"), |_, _| panic!()),
-                Err(IngressDrop::FlowLimit)
-            ));
-            for _ in 1..8 {
-                assert!(
-                    flows
-                        .dispatch(0, bytes::Bytes::new, |_, _| panic!())
-                        .is_ok()
-                );
-            }
-            assert!(matches!(
-                flows.dispatch(0, || panic!(), |_, _| panic!()),
-                Err(IngressDrop::QueueFull)
-            ));
-            for _ in 0..100 {
-                drop(listeners.remove(0));
-                assert!(
-                    flows
-                        .dispatch(0, bytes::Bytes::new, |_, rx| listeners.insert(0, rx))
-                        .is_ok()
-                );
-                assert_eq!(listeners[0].len(), 1);
-            }
-            drop(listeners.remove(0));
+    fn udp_queues_share_bytes_across_ingresses_and_only_reclaim_closed_receivers() {
+        let bytes = 4 * 1024 * 1024;
+        let pool = Pool::client(&crate::config::ClientResources {
+            buffer_bytes: bytes,
+            ..Default::default()
+        });
+        let mut tun = UdpAssociations::new(pool.clone(), 1472);
+        let mut socks = UdpAssociations::new(pool.clone(), 16000);
+        let mut listeners = Vec::new();
+        for key in 0..40 {
             assert!(
-                flows
-                    .dispatch(LIMIT, bytes::Bytes::new, |_, rx| listeners.push(rx))
+                tun.dispatch(key, 0, bytes::Bytes::new, |_, rx| listeners.push(rx))
                     .is_ok()
             );
-            assert_eq!(flows.0.len(), LIMIT);
         }
-        check::<1>();
-        check::<8>();
-        check::<32>();
+        let tun_bytes = pool.view(None).buffer_used;
+        assert_eq!(tun_bytes, 40 * (TASK_BYTES + QUEUE_PACKETS * 1472));
+        assert!(matches!(
+            tun.dispatch(50, 1473, || panic!("oversize allocation"), |_, _| panic!()),
+            Err(IngressDrop::UdpPayload)
+        ));
+        let remaining = (bytes / 2 - tun_bytes) / (TASK_BYTES + QUEUE_PACKETS * 16000);
+        for key in 0..remaining {
+            assert!(
+                socks
+                    .dispatch(key, 0, bytes::Bytes::new, |_, rx| listeners.push(rx))
+                    .is_ok()
+            );
+        }
+        assert!(matches!(
+            socks.dispatch(remaining, 0, || panic!("over budget"), |_, _| panic!()),
+            Err(IngressDrop::FlowLimit)
+        ));
+        for _ in 1..QUEUE_PACKETS {
+            assert!(
+                tun.dispatch(0, 0, bytes::Bytes::new, |_, _| panic!())
+                    .is_ok()
+            );
+        }
+        assert!(matches!(
+            tun.dispatch(0, 0, || panic!(), |_, _| panic!()),
+            Err(IngressDrop::QueueFull)
+        ));
+        drop(listeners.pop());
+        assert!(
+            socks
+                .dispatch(remaining, 0, bytes::Bytes::new, |_, rx| listeners.push(rx))
+                .is_ok()
+        );
+        drop(listeners);
+        assert_eq!(pool.view(None).buffer_used, 0);
+        for key in 0..500 {
+            assert!(
+                tun.dispatch(key, 0, bytes::Bytes::new, |_, rx| assert_eq!(
+                    rx.rx.len(),
+                    1
+                ))
+                .is_ok()
+            );
+        }
+        assert!(tun.entries.len() <= 16);
+        assert_eq!(pool.view(None).buffer_used, 0);
     }
     #[test]
     fn full_and_closed_queues_are_counted_without_replay() {

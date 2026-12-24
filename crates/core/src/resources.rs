@@ -1,0 +1,464 @@
+//! One bounded admission owner, with optional identity quotas and cancellable FIFO waits.
+use crate::session::{NATIVE_PACKET, Negotiated, STREAM_PACKET};
+use crate::{
+    Result,
+    config::{ClientResources, ServerResources},
+};
+use passgo_protocol::{Error as Reject, Kind, Mode, Protocol, WINDOW};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
+
+#[derive(Default, Clone, Copy)]
+struct Counts {
+    used: usize,
+    bytes: usize,
+    opening: usize,
+    tcp: usize,
+    udp: usize,
+    detached: usize,
+}
+impl Counts {
+    fn phase(&mut self, kind: Kind, phase: u8, add: bool) {
+        let n = match phase {
+            0 => &mut self.opening,
+            2 => &mut self.detached,
+            _ if kind == Kind::Tcp => &mut self.tcp,
+            _ => &mut self.udp,
+        };
+        if add {
+            *n += 1;
+        } else {
+            *n -= 1;
+        }
+    }
+}
+struct Waiting {
+    id: u64,
+    key: Arc<str>,
+    bytes: usize,
+}
+#[derive(Default)]
+struct State {
+    total: Counts,
+    ingress_bytes: usize,
+    groups: HashMap<Arc<str>, Counts>,
+    waiting: VecDeque<Waiting>,
+    next: u64,
+}
+pub(crate) struct Pool {
+    limit: usize,
+    buffer_limit: usize,
+    group_limit: Option<usize>,
+    overrides: BTreeMap<String, usize>,
+    pending_limit: usize,
+    group_pending: usize,
+    timeout: Duration,
+    state: Mutex<State>,
+    changed: Notify,
+}
+pub(crate) struct Permit {
+    pool: Arc<Pool>,
+    key: Arc<str>,
+    kind: Kind,
+    bytes: usize,
+    phase: AtomicU8,
+}
+/// Ingress queues and control sockets may exist before a target is known.
+/// They share the client byte budget, but cannot consume the half kept for forwarding.
+pub(crate) struct IngressReservation {
+    pool: Arc<Pool>,
+    bytes: usize,
+}
+impl Drop for IngressReservation {
+    fn drop(&mut self) {
+        let mut s = self.pool.state.lock().expect("resource state");
+        s.total.bytes -= self.bytes;
+        s.ingress_bytes -= self.bytes;
+        drop(s);
+        self.pool.changed.notify_waiters();
+    }
+}
+struct Ticket {
+    pool: Arc<Pool>,
+    id: u64,
+    armed: bool,
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if self.armed {
+            self.pool
+                .state
+                .lock()
+                .expect("resource state")
+                .waiting
+                .retain(|w| w.id != self.id);
+            self.pool.changed.notify_waiters();
+        }
+    }
+}
+impl Pool {
+    pub(crate) fn client(c: &ClientResources) -> Arc<Self> {
+        Self::new(
+            c.flows,
+            None,
+            BTreeMap::new(),
+            c.pending,
+            c.pending,
+            c.queue_ms,
+            c.buffer_bytes,
+        )
+    }
+    pub(crate) fn server(c: &ServerResources) -> Arc<Self> {
+        Self::new(
+            c.flows,
+            c.device_flows,
+            c.device_overrides.clone(),
+            c.pending,
+            if c.device_pending == 0 {
+                c.pending
+            } else {
+                c.device_pending
+            },
+            c.queue_ms,
+            c.buffer_bytes,
+        )
+    }
+    fn new(
+        limit: usize,
+        group_limit: Option<usize>,
+        overrides: BTreeMap<String, usize>,
+        pending_limit: usize,
+        group_pending: usize,
+        ms: u64,
+        buffer_limit: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            limit,
+            buffer_limit,
+            group_limit,
+            overrides,
+            pending_limit,
+            group_pending,
+            timeout: Duration::from_millis(ms),
+            state: Mutex::new(State::default()),
+            changed: Notify::new(),
+        })
+    }
+    fn quota(&self, key: &str) -> Option<usize> {
+        self.overrides.get(key).copied().or(self.group_limit)
+    }
+    pub(crate) fn try_ingress(self: &Arc<Self>, bytes: usize) -> Option<IngressReservation> {
+        let mut s = self.state.lock().expect("resource state");
+        if bytes > self.buffer_limit / 2 - s.ingress_bytes
+            || bytes > self.buffer_limit - s.total.bytes
+            || self.first_ready(&s).is_some()
+        {
+            return None;
+        }
+        s.total.bytes += bytes;
+        s.ingress_bytes += bytes;
+        Some(IngressReservation {
+            pool: self.clone(),
+            bytes,
+        })
+    }
+    fn available(&self, s: &State, key: &str, bytes: usize) -> bool {
+        (self.limit == 0 || s.total.used < self.limit)
+            && bytes <= self.buffer_limit.saturating_sub(s.total.bytes)
+            && self
+                .quota(key)
+                .is_none_or(|limit| s.groups.get(key).map_or(0, |g| g.used) < limit)
+    }
+    fn first_ready(&self, s: &State) -> Option<u64> {
+        s.waiting
+            .iter()
+            .find(|w| self.available(s, &w.key, w.bytes))
+            .map(|w| w.id)
+    }
+    fn grant(self: &Arc<Self>, s: &mut State, key: Arc<str>, kind: Kind, bytes: usize) -> Permit {
+        s.total.used += 1;
+        s.total.bytes += bytes;
+        s.total.phase(kind, 0, true);
+        let group = s.groups.entry(key.clone()).or_default();
+        group.used += 1;
+        group.bytes += bytes;
+        group.phase(kind, 0, true);
+        Permit {
+            pool: self.clone(),
+            key,
+            kind,
+            bytes,
+            phase: AtomicU8::new(0),
+        }
+    }
+    #[cfg(test)]
+    pub(crate) async fn acquire(self: &Arc<Self>, key: Arc<str>, kind: Kind) -> Result<Permit> {
+        self.acquire_reserved_with(key, kind, reservation(kind, None, false, false), || {})
+            .await
+    }
+    pub(crate) async fn acquire_reserved_with(
+        self: &Arc<Self>,
+        key: Arc<str>,
+        kind: Kind,
+        bytes: usize,
+        on_queue: impl FnOnce(),
+    ) -> Result<Permit> {
+        let mut ticket = {
+            let mut s = self.state.lock().expect("resource state");
+            if self.available(&s, &key, bytes) && self.first_ready(&s).is_none() {
+                return Ok(self.grant(&mut s, key, kind, bytes));
+            }
+            if self.timeout.is_zero() || self.pending_limit == 0 {
+                return Err(if self.limit != 0 && s.total.used >= self.limit
+                    || bytes > self.buffer_limit.saturating_sub(s.total.bytes)
+                {
+                    Reject::GlobalLimit
+                } else {
+                    Reject::DeviceLimit
+                }
+                .into());
+            }
+            if s.waiting.len() >= self.pending_limit
+                || (self.group_pending < self.pending_limit
+                    && s.waiting.iter().filter(|w| w.key == key).count() >= self.group_pending)
+            {
+                return Err(Reject::QueueLimit.into());
+            }
+            s.next = s.next.checked_add(1).ok_or(Reject::QueueLimit)?;
+            let id = s.next;
+            s.waiting.push_back(Waiting {
+                id,
+                key: key.clone(),
+                bytes,
+            });
+            Ticket {
+                pool: self.clone(),
+                id,
+                armed: true,
+            }
+        };
+        on_queue();
+        let waiting = async {
+            loop {
+                let changed = self.changed.notified();
+                let permit = {
+                    let mut s = self.state.lock().expect("resource state");
+                    if self.first_ready(&s) == Some(ticket.id) {
+                        s.waiting.retain(|w| w.id != ticket.id);
+                        ticket.armed = false;
+                        Some(self.grant(&mut s, key.clone(), kind, bytes))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(permit) = permit {
+                    self.changed.notify_waiters();
+                    return permit;
+                }
+                changed.await;
+            }
+        };
+        tokio::time::timeout(self.timeout, waiting)
+            .await
+            .map_err(|_| Reject::QueueTimeout.into())
+    }
+    pub(crate) fn view(&self, key: Option<&str>) -> passgo_control::FlowCapacity {
+        let s = self.state.lock().expect("resource state");
+        let g = key.map_or(s.total, |key| {
+            s.groups.get(key).copied().unwrap_or_default()
+        });
+        passgo_control::FlowCapacity {
+            global_limit: self.limit,
+            global_used: s.total.used,
+            buffer_limit: self.buffer_limit,
+            buffer_used: s.total.bytes,
+            pending_limit: self.pending_limit,
+            pending_used: s.waiting.len(),
+            device_limit: key.and_then(|k| self.quota(k)),
+            device_used: g.used,
+            device_pending_limit: self.group_pending,
+            device_pending_used: key.map_or(s.waiting.len(), |k| {
+                s.waiting.iter().filter(|w| w.key.as_ref() == k).count()
+            }),
+            opening: g.opening,
+            tcp: g.tcp,
+            udp: g.udp,
+            detached: g.detached,
+        }
+    }
+}
+impl Permit {
+    /// Before OPEN we covered all offered paths. Only return excess after OK.
+    pub(crate) fn negotiated(&mut self, n: &Negotiated) {
+        let bytes = negotiated_reservation(n);
+        debug_assert!(bytes <= self.bytes);
+        if bytes >= self.bytes {
+            return;
+        }
+        let released = self.bytes - bytes;
+        let mut s = self.pool.state.lock().expect("resource state");
+        s.total.bytes -= released;
+        s.groups.get_mut(&self.key).expect("resource owner").bytes -= released;
+        self.bytes = bytes;
+        drop(s);
+        self.pool.changed.notify_waiters();
+    }
+    pub(crate) fn active(&self) {
+        self.set_phase(1);
+    }
+    pub(crate) fn detached(&self) {
+        self.set_phase(2);
+    }
+    fn set_phase(&self, phase: u8) {
+        let mut s = self.pool.state.lock().expect("resource state");
+        let old = self.phase.load(Ordering::Relaxed);
+        if old != phase {
+            s.total.phase(self.kind, old, false);
+            s.total.phase(self.kind, phase, true);
+            let g = s.groups.get_mut(&self.key).expect("resource owner");
+            g.phase(self.kind, old, false);
+            g.phase(self.kind, phase, true);
+            self.phase.store(phase, Ordering::Relaxed);
+        }
+    }
+}
+impl Drop for Permit {
+    fn drop(&mut self) {
+        let mut s = self.pool.state.lock().expect("resource state");
+        let phase = self.phase.load(Ordering::Relaxed);
+        s.total.used -= 1;
+        s.total.bytes -= self.bytes;
+        s.total.phase(self.kind, phase, false);
+        let g = s.groups.get_mut(&self.key).expect("resource owner");
+        g.used -= 1;
+        g.bytes -= self.bytes;
+        g.phase(self.kind, phase, false);
+        if g.used == 0 {
+            s.groups.remove(&self.key);
+        }
+        drop(s);
+        self.pool.changed.notify_waiters();
+    }
+}
+
+/// Reserve controlled per-flow buffer capacity before DNS or socket allocation.
+/// This accounts for bounded queues/windows and repair storage, not process RSS
+/// or shared TLS/QUIC/kernel buffers. A minimum reservation also bounds tasks.
+pub(crate) fn reservation(
+    kind: Kind,
+    protocol: Option<Protocol>,
+    repair: bool,
+    native: bool,
+) -> usize {
+    const METADATA: usize = 64 * 1024;
+    let buffers = match kind {
+        // Quota counts credit without retaining a copy for replay.
+        Kind::Tcp if protocol == Some(Protocol::Quota) => 3 * WINDOW + 2 * 16384,
+        Kind::Tcp => 4 * WINDOW + 2 * 16384,
+        Kind::Udp => {
+            16 * if native { NATIVE_PACKET } else { STREAM_PACKET } + 2 * WINDOW + STREAM_PACKET + 1
+        }
+    };
+    let repair = repair && matches!(protocol, None | Some(Protocol::Folio));
+    buffers + METADATA + if repair { 2 * 128 * 1024 + WINDOW } else { 0 }
+}
+pub(crate) fn negotiated_reservation(n: &Negotiated) -> usize {
+    // An Anchor lease can change carrier. Keep space for every permitted mode.
+    let native = n.mode == Mode::NativeDgram
+        && (n.p != Protocol::Anchor || !n.allowed.contains(&Mode::StreamDgram));
+    reservation(n.kind, Some(n.p), n.repair, native)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn buffer_reservations_bound_memory_without_an_identity_or_flow_ceiling() {
+        let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 4);
+        let a = pool
+            .acquire_reserved_with("same".into(), Kind::Tcp, 3, || {})
+            .await
+            .expect("reserve");
+        assert!(matches!(
+            pool.acquire_reserved_with("same".into(), Kind::Udp, 2, || {})
+                .await,
+            Err(crate::Error::Protocol(Reject::GlobalLimit))
+        ));
+        let b = pool
+            .acquire_reserved_with("same".into(), Kind::Udp, 1, || {})
+            .await
+            .expect("smaller flow fits");
+        assert_eq!(pool.view(None).buffer_used, 4);
+        drop(a);
+        assert_eq!(pool.view(None).buffer_used, 1);
+        drop(b);
+        assert_eq!(pool.view(None).buffer_used, 0);
+        assert!(
+            reservation(Kind::Udp, None, false, true) < reservation(Kind::Udp, None, false, false)
+        );
+        let tcp = |p, repair| reservation(Kind::Tcp, Some(p), repair, false);
+        assert_eq!(
+            tcp(Protocol::Quota, false) + WINDOW,
+            tcp(Protocol::Anchor, false)
+        );
+        assert_eq!(tcp(Protocol::Anchor, false), tcp(Protocol::Anchor, true));
+        assert!(tcp(Protocol::Folio, false) < tcp(Protocol::Folio, true));
+    }
+    #[tokio::test(start_paused = true)]
+    async fn quotas_cancel_and_skip_a_full_identity_without_losing_global_fairness() {
+        let pool = Pool::new(2, Some(1), BTreeMap::new(), 2, 1, 2000, usize::MAX);
+        let a = pool.acquire("a".into(), Kind::Tcp).await.expect("a");
+        let wait = pool.acquire("a".into(), Kind::Udp);
+        tokio::pin!(wait);
+        assert!(futures_util::poll!(&mut wait).is_pending());
+        let b = pool
+            .acquire("b".into(), Kind::Udp)
+            .await
+            .expect("other identity progresses");
+        assert_eq!(pool.view(Some("a")).device_pending_used, 1);
+        drop(a);
+        let next = wait.await.expect("released quota");
+        next.active();
+        assert_eq!(pool.view(Some("a")).udp, 1);
+        next.detached();
+        assert_eq!(pool.view(Some("a")).detached, 1);
+        drop(next);
+        drop(b);
+        assert_eq!(pool.view(None).global_used, 0);
+        let held = pool.acquire("a".into(), Kind::Tcp).await.expect("hold");
+        let waiting = pool.acquire("a".into(), Kind::Tcp);
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(matches!(
+            waiting.await,
+            Err(crate::Error::Protocol(Reject::QueueTimeout))
+        ));
+        assert_eq!(pool.view(None).pending_used, 0);
+        drop(held);
+    }
+    #[tokio::test]
+    async fn default_identity_shares_the_global_pool_and_cancelled_waits_release_tickets() {
+        let pool = Pool::new(2, None, BTreeMap::new(), 1, 1, 2000, usize::MAX);
+        let a = pool.acquire("same".into(), Kind::Tcp).await.expect("first");
+        let b = pool
+            .acquire("same".into(), Kind::Udp)
+            .await
+            .expect("same identity can use both");
+        {
+            let wait = pool.acquire("same".into(), Kind::Tcp);
+            tokio::pin!(wait);
+            assert!(futures_util::poll!(&mut wait).is_pending());
+        }
+        assert_eq!(pool.view(None).pending_used, 0);
+        drop(a);
+        drop(b);
+        assert_eq!(pool.view(None).global_used, 0);
+    }
+}

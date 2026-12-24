@@ -7,6 +7,7 @@ pub(super) struct Observation {
     at: Instant,
     view: PathView,
     connection: std::sync::Weak<ClientConnection>,
+    resources: Option<passgo_control::FlowCapacity>,
 }
 impl Client {
     pub(super) fn cooldown_snapshot(&self) -> Vec<passgo_control::CooldownView> {
@@ -34,6 +35,16 @@ impl Client {
         conn: &Arc<ClientConnection>,
         caps: &Capabilities,
     ) {
+        // A reused capability response keeps its original authentication sample time.
+        let weak = Arc::downgrade(conn);
+        let sampled = self
+            .pool
+            .lock()
+            .await
+            .values()
+            .flatten()
+            .find(|(c, ..)| c.ptr_eq(&weak))
+            .map(|(_, _, at, _)| *at);
         let payload = crate::session::native_payload(conn.native_limit().await);
         let common = caps
             .protocols
@@ -92,9 +103,10 @@ impl Client {
                 Observation {
                     generation: state.path_generation,
                     network: state.network_generation,
-                    at: Instant::now(),
+                    at: sampled.unwrap_or_else(Instant::now),
                     view,
                     connection: Arc::downgrade(conn),
+                    resources: sampled.and_then(|_| caps.resources.clone()),
                 },
             );
         }
@@ -137,6 +149,27 @@ impl Client {
             })
             .collect()
     }
+    pub(super) fn remote_resources(
+        &self,
+        state: &ClientState,
+    ) -> Option<passgo_control::RemoteResourceView> {
+        let observations = self.capabilities.read().expect("capabilities");
+        let o = observations
+            .values()
+            .filter(|o| {
+                o.generation == state.path_generation
+                    && o.network == state.network_generation
+                    && o.at.elapsed() < Duration::from_secs(5)
+                    && o.resources.is_some()
+            })
+            .max_by_key(|o| o.at)?;
+        Some(passgo_control::RemoteResourceView {
+            node: o.view.node.clone(),
+            carrier: o.view.carrier.clone(),
+            age_ms: o.at.elapsed().as_millis() as u64,
+            capacity: o.resources.clone()?,
+        })
+    }
 }
 
 impl Observation {
@@ -174,6 +207,7 @@ mod tests {
     fn stale_capabilities_never_advertise_current_support() {
         let at = Instant::now();
         let observation = Observation {
+            resources: None,
             generation: 1,
             network: 1,
             at,

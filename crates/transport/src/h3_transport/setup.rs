@@ -75,6 +75,8 @@ impl Pending {
         })
         .abort_handle();
         Ok(Arc::new(ClientConnection {
+            capacity: Default::default(),
+            streams: Default::default(),
             inner: ClientInner::H3 {
                 sender,
                 conn,
@@ -117,7 +119,7 @@ impl ClientConnection {
         }
         tokio::time::timeout(Duration::from_secs(8), async {
             let pending = Pending::start(addr, name, tls.config, on_secure).await?;
-            let get = fetch_capabilities(pending.sender.clone(), authority, token);
+            let get = fetch_capabilities(pending.sender.clone(), authority, token, true);
             // Keep both futures owned by this call. Prefer an already available
             // 401/403 to a concurrent close, even if SETTINGS never arrives.
             let (body, connection) = tokio::try_join!(biased; get, async {

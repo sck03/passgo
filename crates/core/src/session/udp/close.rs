@@ -1,25 +1,31 @@
-//! Bounded terminal UDP close; HTTP EOF confirms the peer consumed CLOSE.
+//! A terminal UDP close is independent of transport recovery and discards late payloads.
 use crate::{Result, session::Link};
 use passgo_protocol::wire::Value;
 use std::time::Duration;
 
-pub(super) async fn finish(link: &mut Link) -> Result<()> {
+pub(crate) async fn finish(link: &mut Link) -> Result<()> {
     tokio::time::timeout(Duration::from_secs(3), async {
         link.send(&link.bound("CLOSE", vec![Value::from("NORMAL")]))
             .await?;
-        link.stream.finish().await?;
-        // Discard late packets: no delivery, repair feedback, reattach or replay
-        // is allowed after the application's terminal close. Queues stay bounded.
-        loop {
-            match link.stream.recv().await {
-                Ok(_) => {}
-                Err(passgo_transport::Error::Eof) => return Ok(()),
-                Err(error) => return Err(error.into()),
-            }
-        }
+        respond_inner(link).await
     })
     .await
     .map_err(|_| passgo_transport::Error::Timeout)?
+}
+pub(crate) async fn respond(link: &mut Link) -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(3), respond_inner(link))
+        .await
+        .map_err(|_| passgo_transport::Error::Timeout)?
+}
+async fn respond_inner(link: &mut Link) -> Result<()> {
+    link.stream.finish().await?;
+    loop {
+        match link.stream.recv().await {
+            Ok(_) => {}
+            Err(passgo_transport::Error::Eof) => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -28,7 +34,6 @@ mod tests {
     use super::*;
     use crate::session::{Options, test_support::harness};
     use passgo_protocol::Protocol;
-
     #[tokio::test]
     async fn closing_waits_for_peer_eof_and_bounds_an_unresponsive_peer() {
         for protocol in Protocol::ALL {

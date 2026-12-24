@@ -182,7 +182,10 @@ impl App {
             self.set(
                 COUNT,
                 &if self.snapshot.is_some() {
-                    format!("{count} 条")
+                    format!(
+                        "{count}/{} 条",
+                        self.snapshot.as_ref().map_or(0, |s| s.flows_total)
+                    )
                 } else {
                     "未知".into()
                 },

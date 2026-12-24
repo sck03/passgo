@@ -77,6 +77,7 @@ pub fn start(
             let mut revision = 0u64;
             let mut refresh = true;
             let mut pending_read=None;
+            let mut flow_page=None;
             let mut idle_stamp: Option<(String, u64, u64, u64, bool)> = None;
             let mut last_full = std::time::Instant::now();
             let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -86,7 +87,7 @@ pub fn start(
                     refresh = false;
                     busy[Kind::Read as usize] = true;
                     let endpoint = endpoint.clone();
-                    let command = pending_read.take().unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
+                    let command = pending_read.take().or_else(|| flow_page.clone()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
                     jobs.spawn(async move { (Kind::Read, revision, request(&endpoint, command).await) });
                 }
                 let work = tokio::select! {
@@ -114,10 +115,11 @@ pub fn start(
                                         continue;
                                     }
                                     if let Some(snapshot) = &response.snapshot {
+                                        flow_page = snapshot.flows_after.map(|after| Command::FlowPage { expected_instance: snapshot.instance.clone(), expected_generation: snapshot.generation, after: Some(after) });
                                         last_full = std::time::Instant::now();
-                                        idle_stamp = (snapshot.resources.flows_limit > 0 && snapshot.resources.flows_used == 0).then(|| (snapshot.instance.clone(), snapshot.generation, snapshot.network_generation, snapshot.sequence, snapshot.running));
+                                        idle_stamp = (snapshot.resources.flows_used == 0).then(|| (snapshot.instance.clone(), snapshot.generation, snapshot.network_generation, snapshot.sequence, snapshot.running));
                                     } else { idle_stamp = None; }
-                                } else { idle_stamp = None; }
+                                } else { idle_stamp = None; flow_page = None; }
                                 publish(window, &tx, result, kind);
                             } else { refresh = true; }
                         } else {
@@ -150,12 +152,12 @@ pub fn start(
                         continue;
                     }
                     Work::Control(command) => {
-                        let kind = match command { Command::Snapshot | Command::Watch { .. } | Command::Diagnostics { .. } => Kind::Read, Command::TestNode { .. } => Kind::Measurement, _ => Kind::Operation };
+                        let kind = match command { Command::Snapshot | Command::Watch { .. } | Command::Diagnostics { .. } | Command::FlowPage {..} => Kind::Read, Command::TestNode { .. } => Kind::Measurement, _ => Kind::Operation };
                         (command, kind)
                     }
                 };
                 if busy[kind as usize] {
-                    if kind == Kind::Read { if matches!(command,Command::Diagnostics {..}) {pending_read=Some(command);} refresh = true; }
+                    if kind == Kind::Read { if matches!(command,Command::Diagnostics {..}|Command::FlowPage {..}) {pending_read=Some(command);} refresh = true; }
                     else { publish(window, &tx, Err("控制任务繁忙".into()), kind); }
                     continue;
                 }

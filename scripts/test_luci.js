@@ -58,14 +58,26 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(logRows[2].children[1].children[0].attrs['data-level'],'info');
   assert.equal(logRows[3].children[1].children[0].attrs['data-level'],'error','event severity survives procd stream priority');
   assert.equal(logRows[4].children[1].children[0].attrs['data-level'],'warning');
-  assert.match(logRows[4].children[3].textContent,/开流额度不足/);
-  for(const detail of ['[TCP]','代理','规则 #1','协议：Anchor','承载：H3','阶段：分配连接名额','同类次数：3'])
+  assert.match(logRows[4].children[3].textContent,/可用连接资源不足/);
+  assert.doesNotMatch(logRows[4].children[3].textContent,/最近事件|配置代数|配置版本/);
+  for(const detail of ['[TCP]','代理','规则 #1','协议：Anchor','承载：H3','阶段：本机资源检查','发生次数：3'])
     assert.ok(logRows[4].children[3].textContent.includes(detail),detail);
   const logLevel=walk(logPage,n=>n.tagName==='SELECT');
   logLevel.value='warning';logLevel.onchange();
   assert.equal(walk(logPage,n=>n.tagName==='TBODY').children.length,1);
   logLevel.value='error';logLevel.onchange();
   assert.equal(walk(logPage,n=>n.tagName==='TBODY').children.length,3);
+  const faultPage=logs.render({text:[
+    'OPEN_GLOBAL_LIMIT cause=GLOBAL_LIMIT stage=capacity',
+    'OPEN_DIAL cause=DIAL stage=target-open target_port=443 trace='+'a'.repeat(32),
+    'OPEN_QUEUE_TIMEOUT cause=QUEUE_TIMEOUT stage=target-open'
+  ].map(v=>'Sun Dec 21 02:01:40 2026 daemon.info passgo[123]: PASSGO_EVENT warning '+v).join('\n')});
+  const faults=walk(faultPage,n=>n.tagName==='TBODY').children.map(row=>row.children[3].textContent).join(' ');
+  assert.match(faults,/本机缓冲预算不足/);
+  assert.match(faults,/服务端连接目标失败/);
+  assert.match(faults,/目标端口：443/);
+  assert.match(faults,/等待连接资源超时/);
+  assert.doesNotMatch(faults,/OPEN_DIAL|原因：DIAL|业务连接总数已达到上限/);
   const gateway=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,pg,E);
   const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});
   assert.equal(gatewayPage.attrs.class,'pg-page');
@@ -144,6 +156,17 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const overview2=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,diagPg,E);
   const statusPage=overview2.render(live),diag=walk(statusPage,n=>n.tagName==='BUTTON' && n.textContent==='依赖与恢复诊断');
   assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
+  const resources={flows_used:43,flows_limit:0,flow_buffer_used:1048576,flow_buffer_limit:33554432,
+    remote:{carrier:'H3',node:'fixture',age_ms:20,capacity:{global_used:45,global_limit:0,device_used:43,device_limit:null,buffer_used:2097152,buffer_limit:67108864}}};
+  const capacityCore={...live.core,flows_total:43,resources};
+  const capacityPg={...pg,status:async()=>({core:capacityCore}),mutate:async()=>capacityCore};
+  const capacityView=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,{add:()=>{}},capacityPg,E);
+  const capacityPage=capacityView.render({...live,core:capacityCore});
+  await click(capacityPage,'读取资源详情');
+  assert.equal(cell(capacityPage,'活动连接'),'43');
+  assert.match(cell(capacityPage,'业务 / 测量 / 控制名额'),/43 条（配额 未设置）/);
+  assert.match(cell(capacityPage,'本机缓冲预留'),/32.*MiB/);
+  assert.match(cell(capacityPage,'远端容量采样'),/45 条（配额 未设置）.*64.*MiB/);
   async function checkDiag(change){const wait=diag.attrs.click({currentTarget:diag});await Promise.resolve();if(change)await change();releaseProof();await wait;}
   await checkDiag();assert.match(cell(statusPage,'核心实际配置'),/与保存文件一致/);assert.match(cell(statusPage,'系统接管核验'),/本次核验通过/);
   const hits=()=>cell(statusPage,'内核直连例外命中');

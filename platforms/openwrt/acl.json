@@ -12,7 +12,8 @@
           "logs",
           "gateway",
           "diagnostics",
-          "core_diagnostics"
+          "core_diagnostics",
+          "flow_page"
         ]
       },
       "uci": [

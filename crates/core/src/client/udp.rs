@@ -1,5 +1,6 @@
 use super::flows::lost;
 use super::{Context, FlowGuard};
+use crate::session::udp::close;
 use crate::{
     Error, Result,
     session::{
@@ -17,7 +18,6 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::mpsc;
-mod close;
 mod direct;
 mod idle;
 use idle::Idle;
@@ -220,7 +220,7 @@ async fn forward_udp(
             // Terminal close never enters Anchor recovery, even if its final
             // records or peer EOF are lost. The application association is gone.
             Ok(Ok(None)) => return close::finish(link).await,
-            Err(_) => return Ok(()),
+            Err(_) => return close::finish(link).await,
         };
         match result {
             Ok(packets) => {
@@ -242,7 +242,7 @@ async fn forward_udp(
                     }
                 }
                 if state.closed {
-                    return Ok(());
+                    return close::respond(link).await;
                 }
             }
             Err(

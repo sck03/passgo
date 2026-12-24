@@ -122,6 +122,8 @@ const RESET_DRAFT: usize = 131;
 const REPORT: usize = 132;
 const BACK: usize = 133;
 const FLOW_DETAIL: usize = 134;
+const FLOW_FIRST: usize = 1001;
+const FLOW_NEXT: usize = 1002;
 const UPDATE_SUBSCRIPTION: usize = 127;
 const SUBSCRIPTION_STATUS: usize = 419;
 const PREFERENCES_LABEL: usize = 420;
@@ -708,6 +710,8 @@ impl App {
             self.label(h, COUNT, "0 条", 1, false, true);
             self.button(h, CLOSE_FLOW, "关闭所选连接");
             self.button(h, FLOW_DETAIL, "详情");
+            self.button(h, FLOW_FIRST, "首页");
+            self.button(h, FLOW_NEXT, "下一页");
             self.button(h, BACK, "返回");
             self.add(
                 h,
@@ -909,6 +913,15 @@ impl App {
                 EnableWindow(self.h(id), (ready && (id == CONNECT || connected)) as i32);
             }
             EnableWindow(self.h(UPDATE_RULES), (ready && rules) as i32);
+            EnableWindow(self.h(FLOW_FIRST), connected as i32);
+            EnableWindow(
+                self.h(FLOW_NEXT),
+                (connected
+                    && self
+                        .snapshot
+                        .as_ref()
+                        .is_some_and(|s| s.flows_next.is_some())) as i32,
+            );
             EnableWindow(self.h(UPDATE_SUBSCRIPTION), (ready && subscription) as i32);
             for id in [MODE_RULE, MODE_GLOBAL, MODE_DIRECT] {
                 EnableWindow(self.h(id), (ready && modes) as i32);

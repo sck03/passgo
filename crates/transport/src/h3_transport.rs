@@ -119,6 +119,8 @@ macro_rules! bridge {
         })
         .abort_handle();
         Stream {
+            _request: None,
+            trace: Default::default(),
             failed: Default::default(),
             carrier: crate::Carrier::H3,
             tx,
@@ -153,6 +155,7 @@ pub(crate) async fn open(
         return Err(Error::Capability);
     };
     let mut req = request(authority, path, token, Some(p))?;
+    let trace = crate::trace::read(req.headers())?;
     req.extensions_mut().insert(
         p.http()
             .parse::<h3::ext::Protocol>()
@@ -162,10 +165,15 @@ pub(crate) async fn open(
     // that wait local to this request, not under the connection's sender lock.
     let mut sender = sender.clone();
     let native = sender.settings().enable_datagram();
-    let mut stream = sender.send_request(req).await.map_err(|_| Error::Closed)?;
+    let mut stream = sender
+        .try_send_request(req)
+        .await
+        .map_err(|_| Error::Closed)?
+        .ok_or(Error::Busy)?;
     let response = stream.recv_response().await.map_err(|_| Error::Closed)?;
     status(response.status())?;
     let mut stream = bridge!(stream, conn.clone(), routes.clone(), native, c.peer);
+    stream.trace = trace;
     stream._connection = Some(c.clone());
     Ok(stream)
 }
@@ -173,22 +181,30 @@ pub(crate) async fn capabilities(
     c: &Arc<ClientConnection>,
     authority: &str,
     token: &str,
+    wait_for_stream: bool,
 ) -> Result<Bytes> {
     let ClientInner::H3 { sender, .. } = &c.inner else {
         return Err(Error::Capability);
     };
-    fetch_capabilities(sender.clone(), authority, token).await
+    fetch_capabilities(sender.clone(), authority, token, wait_for_stream).await
 }
 
 async fn fetch_capabilities(
     mut sender: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     authority: &str,
     token: &str,
+    wait_for_stream: bool,
 ) -> Result<Bytes> {
-    let mut stream = sender
-        .send_request(request(authority, "/capabilities", token, None)?)
-        .await
-        .map_err(|_| Error::Closed)?;
+    let req = request(authority, "/capabilities", token, None)?;
+    let mut stream = if wait_for_stream {
+        sender.send_request(req).await.map_err(|_| Error::Closed)?
+    } else {
+        sender
+            .try_send_request(req)
+            .await
+            .map_err(|_| Error::Closed)?
+            .ok_or(Error::Busy)?
+    };
     let finished = stream.finish().await;
     status(
         stream
@@ -367,6 +383,23 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
             respond(&admission, &mut stream, response, None, true).await?;
             continue;
         };
+        let trace = match crate::trace::read(request.headers()) {
+            Ok(trace) => trace,
+            Err(_) => {
+                respond(
+                    &admission,
+                    &mut stream,
+                    http::Response::builder()
+                        .status(400)
+                        .body(())
+                        .expect("constant response"),
+                    None,
+                    true,
+                )
+                .await?;
+                continue;
+            }
+        };
         if !respond(
             &admission,
             &mut stream,
@@ -379,7 +412,8 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
             continue;
         }
         let native = driver.settings().enable_datagram();
-        let stream = bridge!(stream, conn.clone(), routes.clone(), native, peer);
+        let mut stream = bridge!(stream, conn.clone(), routes.clone(), native, peer);
+        stream.trace = trace;
         slot.send(Incoming {
             identity,
             protocol,

@@ -25,6 +25,8 @@ use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
 pub use url_test::ProbeUrl;
+mod trace;
+pub use trace::TraceId;
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
     #[error("reliable stream ended at a record boundary")]
@@ -41,6 +43,8 @@ pub enum Error {
     Capability,
     #[error("transport timeout")]
     Timeout,
+    #[error("connection stream credit is busy")]
+    Busy,
     #[error("invalid HTTP response")]
     Http,
     #[error("{0}")]
@@ -129,6 +133,8 @@ impl Gateway {
     }
 }
 pub struct ClientConnection {
+    capacity: std::sync::OnceLock<Box<dyn Send + Sync>>,
+    streams: std::sync::atomic::AtomicUsize,
     pub(crate) inner: ClientInner,
     pub(crate) _tasks: channel::Tasks,
     pub(crate) _endpoint: Option<quinn::Endpoint>,
@@ -164,6 +170,29 @@ impl ClientTls {
     }
 }
 impl ClientConnection {
+    /// Keep a core-supplied lifetime owner until all requests release the connection.
+    pub fn hold_capacity(&self, owner: impl Send + Sync + 'static) -> Result<()> {
+        self.capacity
+            .set(Box::new(owner))
+            .map_err(|_| Error::Connect)
+    }
+    pub fn active_streams(&self) -> usize {
+        self.streams.load(std::sync::atomic::Ordering::Relaxed)
+    }
+    async fn stream_limit(&self, configured: usize) -> usize {
+        let peer = match &self.inner {
+            ClientInner::H2(sender) => sender.lock().await.current_max_send_streams(),
+            ClientInner::H3 { .. } => usize::MAX,
+        };
+        if configured == 0 {
+            peer
+        } else {
+            peer.min(configured)
+        }
+    }
+    pub async fn has_capacity(&self, configured: usize) -> bool {
+        self.active_streams() < self.stream_limit(configured).await
+    }
     pub fn path_sample(&self) -> Option<passgo_protocol::folio::PathSample> {
         match &self.inner {
             ClientInner::H3 { conn, .. } if conn.close_reason().is_none() => {
@@ -250,20 +279,49 @@ impl ClientConnection {
         token: &str,
         p: Protocol,
     ) -> Result<Stream> {
-        tokio::time::timeout(Duration::from_secs(8), async {
+        self.open_limited(authority, path, token, p, 0).await
+    }
+    pub async fn open_limited(
+        self: &Arc<Self>,
+        authority: &str,
+        path: &str,
+        token: &str,
+        p: Protocol,
+        configured: usize,
+    ) -> Result<Stream> {
+        let limit = self.stream_limit(configured).await;
+        let request = channel::Request::acquire(self.clone(), limit)?;
+        let mut stream = tokio::time::timeout(Duration::from_secs(8), async {
             match self.inner {
                 ClientInner::H2(_) => h2_transport::open(self, authority, path, token, p).await,
                 ClientInner::H3 { .. } => h3_transport::open(self, authority, path, token, p).await,
             }
         })
         .await
-        .map_err(|_| Error::Timeout)?
+        .map_err(|_| Error::Timeout)??;
+        stream._request = Some(request);
+        Ok(stream)
     }
     pub async fn capabilities(self: &Arc<Self>, authority: &str, token: &str) -> Result<Bytes> {
+        self.read_capabilities(authority, token, true).await
+    }
+    /// A pool refresh must not queue behind active streams on a full QUIC carrier.
+    /// Once a request stream exists, normal byte backpressure still applies.
+    pub async fn try_capabilities(self: &Arc<Self>, authority: &str, token: &str) -> Result<Bytes> {
+        self.read_capabilities(authority, token, false).await
+    }
+    async fn read_capabilities(
+        self: &Arc<Self>,
+        authority: &str,
+        token: &str,
+        wait_for_stream: bool,
+    ) -> Result<Bytes> {
         tokio::time::timeout(Duration::from_secs(8), async {
             match self.inner {
                 ClientInner::H2(_) => h2_transport::capabilities(self, authority, token).await,
-                ClientInner::H3 { .. } => h3_transport::capabilities(self, authority, token).await,
+                ClientInner::H3 { .. } => {
+                    h3_transport::capabilities(self, authority, token, wait_for_stream).await
+                }
             }
         })
         .await
@@ -290,18 +348,24 @@ pub(crate) fn request(
     let mut auth =
         http::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| Error::Auth)?;
     auth.set_sensitive(true);
-    http::Request::builder()
+    let mut request = http::Request::builder()
         .method(if p.is_some() { "CONNECT" } else { "GET" })
         .uri(uri)
         .header(http::header::AUTHORIZATION, auth)
         .body(())
-        .map_err(|_| Error::Http)
+        .map_err(|_| Error::Http)?;
+    if p.is_some() {
+        trace::insert(request.headers_mut(), TraceId::new());
+    }
+    Ok(request)
 }
 pub(crate) fn status(status: http::StatusCode) -> Result<()> {
     if status.is_success() {
         Ok(())
     } else if status == http::StatusCode::UNAUTHORIZED || status == http::StatusCode::FORBIDDEN {
         Err(Error::Auth)
+    } else if status == http::StatusCode::TOO_MANY_REQUESTS {
+        Err(Error::Wire(passgo_protocol::Error::QueueLimit))
     } else {
         Err(Error::Capability)
     }

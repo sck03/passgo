@@ -1,0 +1,461 @@
+//! Real peers verify shared admission, per-pool connection ownership and UDP termination.
+#![allow(clippy::unwrap_used)]
+mod support;
+use passgo_control::{Command, Strategy};
+use passgo_core::{
+    Error,
+    client::{Client, FlowOptions},
+    config::NodeGroup,
+};
+use passgo_protocol::{Protocol, Target};
+use passgo_transport::Carrier;
+use std::{sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream, UdpSocket},
+};
+use tokio_util::sync::CancellationToken;
+
+async fn socks_request(proxy: std::net::SocketAddr, command: u8, port: u16) -> (TcpStream, u16) {
+    let mut socket = TcpStream::connect(proxy).await.unwrap();
+    socket.write_all(&[5, 1, 0]).await.unwrap();
+    assert_eq!(socket.read_u16().await.unwrap(), 0x0500);
+    let mut req = vec![5, command, 0, 1, 127, 0, 0, 1];
+    req.extend_from_slice(&port.to_be_bytes());
+    socket.write_all(&req).await.unwrap();
+    let mut response = [0; 10];
+    socket.read_exact(&mut response).await.unwrap();
+    assert_eq!(&response[..4], &[5, 0, 0, 1]);
+    (socket, u16::from_be_bytes([response[8], response[9]]))
+}
+
+#[tokio::test]
+async fn established_socks_flows_return_setup_permits_and_expand_full_h3_after_refresh() {
+    let f = support::Fixture::new(false).await;
+    let client = f.client(Protocol::Quota, Carrier::H3);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(passgo_core::socks::serve(
+        listener,
+        client.clone(),
+        cancel.clone(),
+    ));
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = target.local_addr().unwrap().port();
+    let mut live = Vec::new();
+    for index in 0..65 {
+        if index == 32 {
+            // The first H3 carrier is full and its capability sample expires.
+            tokio::time::sleep(Duration::from_millis(5100)).await;
+        }
+        let (mut socket, _) =
+            tokio::time::timeout(Duration::from_secs(4), socks_request(proxy, 1, port))
+                .await
+                .unwrap();
+        let mut peer = target.accept().await.unwrap().0;
+        socket.write_u8(index).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), peer.read_u8())
+                .await
+                .unwrap()
+                .unwrap(),
+            index
+        );
+        live.push((socket, peer));
+    }
+    let snapshot = client.snapshot();
+    assert_eq!(snapshot.flows_total, 65);
+    assert!(snapshot.resources.connections_used >= 3);
+    assert!(client.try_admit_ingress().is_some());
+    live[0].1.write_u8(123).await.unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), live[0].0.read_u8())
+            .await
+            .unwrap()
+            .unwrap(),
+        123
+    );
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    drop(live);
+    assert_eq!(client.snapshot().resources.flow_buffer_used, 0);
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn one_socks_udp_association_reaches_many_destinations_and_releases_queues() {
+    let f = support::Fixture::new(false).await;
+    let client = f.client(Protocol::Quota, Carrier::H2);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(passgo_core::socks::serve(
+        listener,
+        client.clone(),
+        cancel.clone(),
+    ));
+    let (control, port) = socks_request(proxy, 3, 0).await;
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut peers = Vec::new();
+    for index in 0..40 {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut packet = vec![0, 0, 0, 1, 127, 0, 0, 1];
+        packet.extend_from_slice(&peer.local_addr().unwrap().port().to_be_bytes());
+        packet.push(index);
+        sender.send_to(&packet, ("127.0.0.1", port)).await.unwrap();
+        let mut data = [0; 32];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(2), peer.recv_from(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data[..n], &[index]);
+        peer.send_to(&data[..n], from).await.unwrap();
+        let n = tokio::time::timeout(Duration::from_secs(2), sender.recv(&mut data))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&data[..n], packet);
+        peers.push(peer);
+    }
+    assert_eq!(client.snapshot().flows_total, 40);
+    assert_eq!(client.snapshot().resources.udp_ingress.packets, 0);
+    drop(control);
+    tokio::time::timeout(Duration::from_secs(4), async {
+        while client.snapshot().resources.flow_buffer_used > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn negotiated_buffers_follow_replay_delivery_and_repair_requirements() {
+    let f = support::Fixture::new(false).await;
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    let used = |protocol, native_only, repair| {
+        let client = f.client(protocol, Carrier::H3);
+        let target = target.clone();
+        async move {
+            let mut options = FlowOptions::udp(native_only);
+            options.require_repair = repair;
+            let flow = client.open_udp(target, options).await.unwrap();
+            let view = client.snapshot();
+            assert_eq!(view.flows[0].mode, "native-dgram");
+            flow.close().await;
+            assert_eq!(client.snapshot().resources.flow_buffer_used, 0);
+            view.resources.flow_buffer_used
+        }
+    };
+    let quota = used(Protocol::Quota, false, false).await;
+    let plain = used(Protocol::Folio, false, false).await;
+    let repair = used(Protocol::Folio, false, true).await;
+    assert_eq!(quota, plain);
+    assert!(repair > plain);
+    assert_eq!(used(Protocol::Anchor, true, false).await, quota);
+    assert!(used(Protocol::Anchor, false, false).await > quota);
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn default_identity_expands_beyond_peer_credit_and_pages_all_flows() {
+    let f = support::Fixture::new(false).await;
+    let client = f.client(Protocol::Quota, Carrier::H2);
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    let mut flows = Vec::new();
+    let mut sockets = Vec::new();
+    for _ in 0..40 {
+        flows.push(
+            client
+                .open_tcp(target.clone(), FlowOptions::tcp())
+                .await
+                .unwrap(),
+        );
+        sockets.push(peer.accept().await.unwrap().0);
+    }
+    let snapshot = client.snapshot();
+    assert_eq!(snapshot.resources.flows_used, 40);
+    assert_eq!(snapshot.flows.len(), passgo_control::FLOW_PAGE_SIZE);
+    assert_eq!(snapshot.flows_total, 40);
+    let first_ids: std::collections::BTreeSet<_> = snapshot.flows.iter().map(|f| f.id).collect();
+    let page = client
+        .command(Command::FlowPage {
+            expected_instance: snapshot.instance.clone(),
+            expected_generation: snapshot.generation,
+            after: snapshot.flows_next,
+        })
+        .await
+        .snapshot
+        .unwrap();
+    assert_eq!(page.flows.len(), 40 - passgo_control::FLOW_PAGE_SIZE);
+    assert_eq!(page.flows_total, 40);
+    assert!(page.flows_next.is_none());
+    assert!(page.flows.iter().all(|f| !first_ids.contains(&f.id)));
+    assert_eq!(
+        snapshot.resources.connections_used, 2,
+        "forty businesses expand past negotiated H2 stream credit"
+    );
+    assert!(snapshot.resources.remote.is_none());
+    let sampled = client
+        .command(Command::Diagnostics {
+            expected_instance: snapshot.instance,
+            expected_generation: snapshot.generation,
+        })
+        .await;
+    assert_eq!(
+        sampled
+            .snapshot
+            .unwrap()
+            .resources
+            .remote
+            .unwrap()
+            .capacity
+            .device_limit,
+        None
+    );
+    drop((flows, sockets));
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_full_connection_expands_the_pool_and_active_requests_keep_their_owners() {
+    let f = support::Fixture::new(false).await;
+    let mut config = f.config(Protocol::Quota, Carrier::H2);
+    config.resources.streams = 1;
+    config.nodes[0].name = "first".into();
+    let mut second = config.nodes[0].clone();
+    second.name = "second".into();
+    config.nodes.push(second);
+    config.proxy_groups = vec![NodeGroup {
+        name: "fixed".into(),
+        strategy: Strategy::Manual,
+        proxies: vec!["first".into(), "second".into()],
+        selected: Some("first".into()),
+    }];
+    config.rules = vec![toml::from_str("name='fixed'\naction='proxy'\nnode='fixed'").unwrap()];
+    let token = f.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    let first = client
+        .open_tcp(target.clone(), FlowOptions::tcp())
+        .await
+        .unwrap();
+    let socket1 = peer.accept().await.unwrap().0;
+    let state = client.snapshot();
+    let selected = client
+        .command(Command::SelectGroup {
+            expected_instance: state.instance,
+            expected_generation: state.generation,
+            group: "fixed".into(),
+            member: "second".into(),
+        })
+        .await;
+    assert!(selected.error.is_none());
+    let second = client
+        .open_tcp(target.clone(), FlowOptions::tcp())
+        .await
+        .unwrap();
+    let socket2 = peer.accept().await.unwrap().0;
+    let third = client.open_tcp(target, FlowOptions::tcp()).await.unwrap();
+    let socket3 = peer.accept().await.unwrap().0;
+    let released = client
+        .command(Command::ReleaseMemory {
+            expected_instance: client.snapshot().instance,
+            expected_generation: client.snapshot().generation,
+        })
+        .await;
+    assert!(released.error.is_none());
+    assert_eq!(
+        client.snapshot().resources.connections_used,
+        3,
+        "the full second node connection expands without a global connection ceiling"
+    );
+    drop((first, second, third, socket1, socket2, socket3));
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while client.snapshot().resources.connections_used != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_carriers_expand_past_eight_physical_connections() {
+    let f = support::Fixture::new(false).await;
+    let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let mut config = f.config(Protocol::Quota, carrier);
+        config.resources.streams = 1;
+        let token = f.token.clone();
+        let client =
+            Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+        let mut flows = Vec::new();
+        let mut sockets = Vec::new();
+        for _ in 0..10 {
+            flows.push(
+                client
+                    .open_tcp(target.clone(), FlowOptions::tcp())
+                    .await
+                    .unwrap(),
+            );
+            sockets.push(peer.accept().await.unwrap().0);
+        }
+        assert_eq!(client.snapshot().resources.connections_used, 10);
+        assert_eq!(client.snapshot().resources.flows_used, 10);
+        drop((flows, sockets));
+    }
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_server_waiter_releases_its_ticket_without_a_target_dial() {
+    use passgo_protocol::wire::{self, Frame, Value};
+    use passgo_transport::ClientConnection;
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let f = support::Fixture::configured(false, |c| {
+            c.resources.flows = 1;
+            c.resources.pending = 1;
+            c.resources.device_pending = 1;
+        })
+        .await;
+        let client = f.client(Protocol::Quota, carrier);
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+        let held = client
+            .open_tcp(target.clone(), FlowOptions::tcp())
+            .await
+            .unwrap();
+        let socket = peer.accept().await.unwrap().0;
+        let ca = std::fs::read(&f.ca).unwrap();
+        let connection =
+            ClientConnection::connect(f.server.addresses[0], "localhost", Some(&ca), carrier)
+                .await
+                .unwrap();
+        let stream = connection
+            .open("localhost", "/passgo", &f.token, Protocol::Anchor)
+            .await
+            .unwrap();
+        stream
+            .send(&Frame::new(
+                Protocol::Anchor,
+                "OPEN",
+                vec![
+                    Value::U(1),
+                    wire::encode_target(&target),
+                    Value::from("tcp"),
+                    wire::list(&["stream"]),
+                    wire::limits(0, 65536),
+                ],
+            ))
+            .await
+            .unwrap();
+        async fn pending(connection: &Arc<ClientConnection>, token: &str, want: usize) {
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let body = connection.capabilities("localhost", token).await.unwrap();
+                    let caps: passgo_core::server::Capabilities =
+                        serde_json::from_slice(&body).unwrap();
+                    if caps.resources.unwrap().pending_used == want {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        pending(&connection, &f.token, 1).await;
+        drop(stream);
+        pending(&connection, &f.token, 0).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), peer.accept())
+                .await
+                .is_err()
+        );
+        assert_eq!(client.snapshot().resources.flows_used, 1);
+        drop((held, socket));
+        f.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn server_idle_udp_close_is_normal_on_all_protocols_and_carriers() {
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let f = support::Fixture::configured(false, |c| c.udp_idle_secs = 1).await;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+        for protocol in Protocol::ALL {
+            let client = f.client(protocol, carrier);
+            let mut flow = client
+                .open_udp(target.clone(), FlowOptions::udp(false))
+                .await
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_secs(4), flow.recv())
+                    .await
+                    .unwrap()
+                    .is_err()
+            );
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while client.snapshot().resources.flows_used != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let events = client.snapshot().events;
+            assert!(events.iter().any(|e| e.reason == "COMPLETED"));
+            assert!(!events.iter().any(|e| e.reason.contains("RECOVERY")
+                || e.reason.starts_with("TRANSPORT_CLOSED")
+                || e.reason.starts_with("EXPIRED")));
+        }
+        f.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn rejected_tcp_dials_keep_original_server_error_and_matching_request_ids() {
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let f = support::Fixture::new(false).await;
+        let mut events = f.server.server.subscribe_event_log();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::new("127.0.0.1", listener.local_addr().unwrap().port()).unwrap();
+        drop(listener);
+        for protocol in Protocol::ALL {
+            let client = f.client(protocol, carrier);
+            let mut local_events = client.subscribe_event_log();
+            assert!(matches!(
+                client.open_tcp(target.clone(), FlowOptions::tcp()).await,
+                Err(Error::Protocol(passgo_protocol::Error::Dial))
+            ));
+            let remote = tokio::time::timeout(Duration::from_secs(2), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(remote.reason.contains("stage=target-dial"));
+            assert!(remote.reason.contains("cause=connection-refused"));
+            let trace = remote
+                .reason
+                .split_whitespace()
+                .find(|s| s.starts_with("trace="))
+                .unwrap();
+            let local = local_events.recv().await.unwrap();
+            assert!(
+                local.reason.starts_with("OPEN_DIAL ")
+                    && local.reason.split_whitespace().any(|part| part == trace)
+            );
+            assert_eq!(client.snapshot().resources.flows_used, 0);
+        }
+        f.server.shutdown().await;
+    }
+}

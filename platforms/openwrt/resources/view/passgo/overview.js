@@ -3,6 +3,10 @@
 'require poll';
 'require passgo as pg';
 function flag(v, yes, no) {return v===true?yes:v===false?no:'状态未知';}
+function quota(used,limit) {
+    if(used==null || limit==null)return '未知';
+    return used+' 条（配额 '+(limit===0?'未设置':limit+' 条')+'）';
+}
 function confirmation(g) {
     if(g.confirmation==='pending' && g.pending>0)return g.pending+' 秒，超时恢复上次确认配置';
     return ({confirmed:'已确认',none:'无待确认变更',expired:'确认已到期，等待恢复',pending_unknown:'待确认，剩余时间未知'})[g.confirmation] || '状态未知';
@@ -61,7 +65,7 @@ return view.extend({
             if(fresh)approval.update(g);
             last=value;version.textContent=g.version || '版本未知';
             put('核心状态',flag(c.running,'运行中','已停止'));cells['核心状态'].setAttribute('data-state',flag(c.running,'running','stopped'));
-            put('活动连接',c.active_flows ?? c.flows?.length);
+            put('活动连接',c.active_flows ?? c.flows_total ?? c.flows?.length);
             put('累计上传',pg.bytes(c.application_upload_bytes));put('累计下载',pg.bytes(c.application_download_bytes));
             if(fresh){
                 var duration=previous?(now-previous.time)/1000:0;
@@ -88,14 +92,21 @@ return view.extend({
         async function resources(){
             var started=epoch,c=(await pg.status()).core;
             if(started!==epoch || !identity || stamp(c)!==stamp(last.core))throw new Error('状态已变化，请重新读取。');
+            c=await pg.mutate('core_diagnostics',[],[],c);
+            if(started!==epoch || !c || stamp(c)!==stamp(last.core))throw new Error('状态已变化，请重新读取。');
             modeSnapshot=c;syncModes();
+            var r=c.resources,remote=r?.remote,cap=remote?.capacity,udp=r?.udp_ingress;
             extra.replaceChildren(pg.table([
                 ['核心内存（RSS）',pg.bytes(last.process?.rss_bytes)],
                 ['按占用分摊内存（PSS）',pg.bytes(last.process?.pss_bytes)],
                 ['匿名内存',pg.bytes(last.process?.anonymous_bytes)],
                 ['出站模式',c.outbound_mode],['节点策略',c.node_strategy],['协议策略',c.protocol_strategy],
                 ['共享上行限额',pg.bytes(c.upload_bytes_per_second)+'/s'],
-                ['业务 / 测量 / 控制名额',c.resources?['flows','measurements','commands'].map(k=>c.resources[k+'_used']+' / '+c.resources[k+'_limit']).join('；'):'未知'],
+                ['业务 / 测量 / 控制名额',r?[quota(r.flows_used,r.flows_limit),r.measurements_used+' / '+r.measurements_limit,r.commands_used+' / '+r.commands_limit].join('；'):'未知'],
+                ['本机缓冲预留',r?pg.bytes(r.flow_buffer_used)+' / '+pg.bytes(r.flow_buffer_limit):'未知'],
+                ['UDP 入口丢弃',udp?'关联缓冲不足 '+udp.flow_limit+' 包，队列满 '+udp.queue_full+' 包，队列关闭 '+udp.queue_closed+' 包，DNS 忙 '+udp.dns_limit+' 包':'未知'],
+                ['等待连接 / 底层承载',c.resources?[c.resources.pending_used+' / '+c.resources.pending_limit,c.resources.connections_used+' 条（含建立中）；单条复用 '+(c.resources.streams_per_connection ?? '协商额度')].join('；'):'未知'],
+                ['远端容量采样',cap?remote.node+' / '+remote.carrier+'，业务 '+quota(cap.global_used,cap.global_limit)+'，当前身份 '+quota(cap.device_used,cap.device_limit ?? 0)+'，缓冲预留 '+pg.bytes(cap.buffer_used)+' / '+pg.bytes(cap.buffer_limit)+'（'+remote.age_ms+' ms 前采样）':'尚未采样'],
                 ['实现范围',c.resources?.capabilities?Object.values(c.resources.capabilities).join('\n'):'未知']
             ]));
         }

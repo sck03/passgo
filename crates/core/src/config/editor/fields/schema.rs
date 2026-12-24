@@ -1,6 +1,36 @@
 //! Shared field definitions; frontends consume emitted metadata.
 pub(super) const FIELDS: &[(&str, &str, &str, bool)] = &[
     (
+        "resources.flows",
+        "可选业务配额（0 不设置，1–1024）",
+        "资源预算",
+        false,
+    ),
+    (
+        "resources.buffer_bytes",
+        "业务缓冲预留预算（4–128 MiB，以字节填写）",
+        "资源预算",
+        false,
+    ),
+    (
+        "resources.pending",
+        "等待队列上限（0–16）",
+        "资源限制",
+        false,
+    ),
+    (
+        "resources.queue_ms",
+        "最长排队时间（0–2000 毫秒）",
+        "资源限制",
+        false,
+    ),
+    (
+        "resources.streams",
+        "单条承载复用业务数（0 使用协商额度，1–128）",
+        "资源限制",
+        false,
+    ),
+    (
         "transport.udp_mode",
         "默认 UDP 传递（auto / stream-dgram / native-dgram）",
         "UDP 传递",

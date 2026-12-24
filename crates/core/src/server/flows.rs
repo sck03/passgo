@@ -26,10 +26,12 @@ pub(super) async fn run(
     link: Link,
     commands: mpsc::Receiver<LeaseCommand>,
     policy: Arc<Policy>,
+    permit: crate::resources::Permit,
+    idle: Duration,
 ) -> Result<()> {
     match socket {
-        Socket::Tcp(socket) => tcp(socket, link, commands, policy).await,
-        Socket::Udp(socket) => udp(socket, link, commands, policy).await,
+        Socket::Tcp(socket) => tcp(socket, link, commands, policy, permit).await,
+        Socket::Udp(socket) => udp(socket, link, commands, policy, permit, idle).await,
     }
 }
 fn lost(e: &Error) -> bool {
@@ -179,6 +181,7 @@ async fn tcp(
     first: Link,
     mut commands: mpsc::Receiver<LeaseCommand>,
     policy: Arc<Policy>,
+    permit: crate::resources::Permit,
 ) -> Result<()> {
     let peer = socket.peer_addr()?.ip();
     let mut state = TcpState::new(Box::new(socket), &first)?;
@@ -202,6 +205,7 @@ async fn tcp(
                     Err(e) => return Err(e),
                 }
                 owner.detach();
+                permit.detached();
                 link = None;
                 deadline = Instant::now() + Duration::from_secs(15);
                 continue;
@@ -240,11 +244,13 @@ async fn tcp(
                     {
                         Ok((new, cursor, fin)) => {
                             link = Some(new);
+                            permit.active();
                             if let Some(new) = &link
                                 && let Err(e) = state.resume(cursor, fin, new).await
                             {
                                 if lost(&e) {
                                     owner.detach();
+                                    permit.detached();
                                     link = None;
                                     deadline = Instant::now() + Duration::from_secs(15)
                                 } else {
@@ -255,6 +261,7 @@ async fn tcp(
                         Err(e) => {
                             if lost(&e) {
                                 owner.detach();
+                                permit.detached();
                                 link = None;
                                 deadline = Instant::now() + Duration::from_secs(15)
                             }
@@ -271,6 +278,7 @@ async fn tcp(
                     if let Err(e) = result {
                         if n.p == Protocol::Anchor && lost(&e) {
                             owner.detach();
+                            permit.detached();
                             link = None;
                             deadline = Instant::now() + Duration::from_secs(15)
                         } else {
@@ -318,8 +326,14 @@ async fn tcp(
                     .map_err(|_| Reject::Expired)?
                     {
                         match state.resume(cursor, fin, &new).await {
-                            Ok(()) => link = Some(new),
-                            Err(e) if lost(&e) => owner.detach(),
+                            Ok(()) => {
+                                link = Some(new);
+                                permit.active();
+                            }
+                            Err(e) if lost(&e) => {
+                                owner.detach();
+                                permit.detached();
+                            }
                             Err(e) => return Err(e),
                         }
                     }
@@ -333,6 +347,8 @@ async fn udp(
     first: Link,
     mut commands: mpsc::Receiver<LeaseCommand>,
     policy: Arc<Policy>,
+    permit: crate::resources::Permit,
+    idle: Duration,
 ) -> Result<()> {
     let peer = socket.peer_addr()?.ip();
     let mut state = UdpState::new(&first);
@@ -360,7 +376,7 @@ async fn udp(
                 Tick,
                 Policy,
             }
-            let next = tokio::select! {biased;_ = changes.changed()=>Next::Policy,command=commands.recv(),if n.p==Protocol::Anchor=>Next::Command(command),_ = tokio::time::sleep_until(state.deadline()),if state.pending()=>Next::Tick,event=active.stream.recv()=>Next::Wire(event),n=socket.recv(&mut buffer)=>Next::Packet(n),_=tokio::time::sleep_until(activity+Duration::from_secs(120))=>return Ok(())};
+            let next = tokio::select! {biased;_ = tokio::time::sleep_until(activity+idle)=>return crate::session::udp::close::finish(active).await,_ = changes.changed()=>Next::Policy,command=commands.recv(),if n.p==Protocol::Anchor=>Next::Command(command),_ = tokio::time::sleep_until(state.deadline()),if state.pending()=>Next::Tick,event=active.stream.recv()=>Next::Wire(event),n=socket.recv(&mut buffer)=>Next::Packet(n)};
             let result: Result<Packets> = match next {
                 Next::Policy => {
                     policy.check(peer)?;
@@ -386,10 +402,12 @@ async fn udp(
                     {
                         Ok((new, _, _)) => {
                             link = Some(new);
+                            permit.active();
                             state.reset_epoch();
                         }
                         Err(e) if lost(&e) => {
                             owner.detach();
+                            permit.detached();
                             link = None;
                             deadline = Instant::now() + Duration::from_secs(15);
                         }
@@ -433,13 +451,13 @@ async fn udp(
                         }
                     }
                     if state.closed {
-                        active.stream.finish().await?;
-                        return Ok(());
+                        return crate::session::udp::close::respond(active).await;
                     }
                 }
                 Err(e) => {
                     if n.p == Protocol::Anchor && lost(&e) {
                         owner.detach();
+                        permit.detached();
                         link = None;
                         deadline = Instant::now() + Duration::from_secs(15)
                     } else {
@@ -468,7 +486,7 @@ async fn udp(
                             attach(stream, frame, &mut n, budget.clone(), &mut owner, None, 0, None))
                             .await.map_err(|_| Reject::Expired)?
                         {
-                            link = Some(new);
+                            link = Some(new); permit.active();
                             state.reset_epoch();
                             activity = Instant::now();
                         }

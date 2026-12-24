@@ -8,6 +8,12 @@ use std::{
 use tokio::time::{Instant, timeout_at};
 
 const CARRIER_TRIAL: Duration = Duration::from_secs(2);
+struct ConnectionCount(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for ConnectionCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 pub(super) struct Setup<'a> {
     client: &'a Client,
@@ -19,12 +25,12 @@ pub(super) struct Setup<'a> {
 }
 
 impl<'a> Setup<'a> {
-    pub fn new(client: &'a Client, carrier: Carrier, mode: ConnectionMode) -> Self {
+    pub fn new(client: &'a Client, carrier: Carrier, mode: ConnectionMode<'_>) -> Self {
         let started = Instant::now();
         let finish_by = started + crate::dial::OPEN_TIMEOUT;
         // Leave time for a proven carrier, without shortening the authenticated
         // capabilities request or the sole target OPEN.
-        let dial_by = if mode == ConnectionMode::CarrierTrial {
+        let dial_by = if matches!(mode, ConnectionMode::CarrierTrial) {
             finish_by.min(started + CARRIER_TRIAL)
         } else {
             finish_by
@@ -82,6 +88,9 @@ impl<'a> Setup<'a> {
         tls: ClientTls,
         capability_token: Option<&str>,
     ) -> passgo_transport::Result<(Arc<ClientConnection>, Option<bytes::Bytes>)> {
+        let count = self.client.connection_count.clone();
+        count.fetch_add(1, Ordering::Relaxed);
+        let permit = ConnectionCount(count);
         let name = &node.server_name;
         let verified = || self.verified();
         if let Some(token) = capability_token {
@@ -95,9 +104,11 @@ impl<'a> Setup<'a> {
                 || self.settings_received(),
             )
             .await?;
+            conn.hold_capacity(permit)?;
             Ok((conn, Some(body)))
         } else {
             let conn = ClientConnection::connect_observed(addr, name, tls, verified).await?;
+            conn.hold_capacity(permit)?;
             Ok((conn, None))
         }
     }

@@ -43,6 +43,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 #[derive(Clone, Copy)]
 pub(super) struct LogContext {
+    pub trace: passgo_transport::TraceId,
+    pub target_port: u16,
+    pub source_tag: Option<[u8; 8]>,
+    pub started: Instant,
     pub kind: Kind,
     pub route: &'static str,
     pub rule: Option<usize>,
@@ -56,6 +60,10 @@ pub(super) struct LogContext {
 impl LogContext {
     pub fn new(kind: Kind, generation: u64) -> Self {
         Self {
+            trace: passgo_transport::TraceId::new(),
+            target_port: 0,
+            source_tag: None,
+            started: Instant::now(),
             kind,
             route: "UNKNOWN",
             rule: None,
@@ -69,7 +77,12 @@ impl LogContext {
     }
     fn summary(&self) -> String {
         format!(
-            "kind={} route={} rule={} protocol={} carrier={} stage={} node={} config_generation={}",
+            "side=client trace={} target_port={} source_tag={} elapsed_ms={} kind={} route={} rule={} protocol={} carrier={} stage={} node={} config_generation={}",
+            self.trace.text(),
+            self.target_port,
+            self.source_tag
+                .map_or_else(|| "unknown".into(), hex::encode),
+            self.started.elapsed().as_millis(),
             if self.kind == Kind::Tcp { "TCP" } else { "UDP" },
             self.route,
             self.rule.map_or_else(
@@ -236,7 +249,11 @@ impl Client {
     }
     pub(super) fn opening_result<T>(&self, result: Result<T>, context: LogContext) -> Result<T> {
         if let Err(error) = &result {
-            self.event_context(None, &format!("OPEN_{}", code(error)), Some(context));
+            self.event_context(
+                None,
+                &format!("OPEN_{} {}", code(error), crate::diagnostics::facts(error)),
+                Some(context),
+            );
         }
         result
     }
@@ -255,6 +272,7 @@ pub(super) fn code(error: &Error) -> String {
 }
 impl FlowGuard {
     pub(super) fn recovering(&self, link: &Link, error: &Error) {
+        self._permit.detached();
         let mut context = self.log_context;
         context.protocol = Some(link.n.p);
         context.carrier = Some(link.stream.carrier);
@@ -295,6 +313,7 @@ impl FlowGuard {
         })
     }
     pub fn reattached(&self, link: &Link) {
+        self._permit.active();
         self.datagrams(link);
         let generation = self.client.state().network_generation;
         if let Some(record) = self

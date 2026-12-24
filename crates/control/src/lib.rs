@@ -13,6 +13,8 @@ pub use strategy::{
 pub const VERSION: u16 = 2;
 /// Snapshot summary only. The measurement cache and individual results are independent.
 pub const URL_TEST_VIEW_LIMIT: usize = 6;
+/// Leave space for recent events, escaped node names and diagnostics in a 64 KiB response.
+pub const FLOW_PAGE_SIZE: usize = 28;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FakeIpView {
     pub capacity: usize,
@@ -108,6 +110,14 @@ impl EventView {
             | "OPEN_DENIED"
             | "LIMIT"
             | "OPEN_LIMIT"
+            | "DEVICE_LIMIT"
+            | "GLOBAL_LIMIT"
+            | "QUEUE_LIMIT"
+            | "QUEUE_TIMEOUT"
+            | "OPEN_DEVICE_LIMIT"
+            | "OPEN_GLOBAL_LIMIT"
+            | "OPEN_QUEUE_LIMIT"
+            | "OPEN_QUEUE_TIMEOUT"
             | "UDP_QUEUE_DROP"
             | "UDP_APP_DROP"
             | "UDP_TOO_LARGE" => Some("warning"),
@@ -195,6 +205,12 @@ pub struct IngressView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct ResourceView {
+    #[serde(default)]
+    pub pending_used: usize,
+    #[serde(default)]
+    pub pending_limit: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote: Option<RemoteResourceView>,
     pub memory: MemoryView,
     #[serde(default)]
     pub capabilities: SharedLabels,
@@ -204,10 +220,66 @@ pub struct ResourceView {
     pub udp_ingress: IngressView,
     pub flows_used: usize,
     pub flows_limit: usize,
+    pub flow_buffer_used: usize,
+    pub flow_buffer_limit: usize,
+    #[serde(default)]
+    pub connections_used: usize,
+    #[serde(default)]
+    pub streams_per_connection: Option<usize>,
     pub measurements_used: usize,
     pub measurements_limit: usize,
     pub commands_used: usize,
     pub commands_limit: usize,
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct FlowCapacity {
+    pub global_limit: usize,
+    pub global_used: usize,
+    pub buffer_used: usize,
+    pub buffer_limit: usize,
+    pub pending_limit: usize,
+    pub pending_used: usize,
+    /// None means no extra quota for this authenticated identity.
+    pub device_limit: Option<usize>,
+    pub device_used: usize,
+    pub device_pending_limit: usize,
+    pub device_pending_used: usize,
+    pub opening: usize,
+    pub tcp: usize,
+    pub udp: usize,
+    pub detached: usize,
+}
+impl FlowCapacity {
+    pub fn valid(&self) -> bool {
+        self.global_limit <= 1024
+            && self.global_used <= 1024
+            && (self.global_limit == 0 || self.global_used <= self.global_limit)
+            && self.buffer_limit <= 128 * 1024 * 1024
+            && self.buffer_used <= self.buffer_limit
+            && self.pending_limit <= 64
+            && self.pending_used <= self.pending_limit
+            && self.device_limit.is_none_or(|n| {
+                n > 0
+                    && n <= 1024
+                    && (self.global_limit == 0 || n <= self.global_limit)
+                    && self.device_used <= n
+            })
+            && self.device_used <= self.global_used
+            && self.device_pending_limit <= self.pending_limit
+            && self.device_pending_used <= self.device_pending_limit
+            && self.device_pending_used <= self.pending_used
+            && [self.opening, self.tcp, self.udp, self.detached]
+                .into_iter()
+                .try_fold(0usize, usize::checked_add)
+                == Some(self.device_used)
+    }
+}
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub struct RemoteResourceView {
+    pub node: String,
+    pub carrier: String,
+    pub age_ms: u64,
+    pub capacity: FlowCapacity,
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct MemoryView {
@@ -289,6 +361,9 @@ pub struct Snapshot {
     #[serde(default)]
     pub events: Vec<EventView>,
     pub flows: Vec<FlowView>,
+    pub flows_total: usize,
+    pub flows_next: Option<u64>,
+    pub flows_after: Option<u64>,
     pub reason: String,
     #[serde(default)]
     pub routing_profile: String,
@@ -331,6 +406,11 @@ pub enum Command {
         enabled: bool,
     },
     Snapshot,
+    FlowPage {
+        expected_instance: String,
+        expected_generation: u64,
+        after: Option<u64>,
+    },
     Watch {
         after_instance: String,
         after_sequence: u64,
@@ -438,6 +518,9 @@ impl Command {
                 expected_instance, ..
             }
             | Self::Diagnostics {
+                expected_instance, ..
+            }
+            | Self::FlowPage {
                 expected_instance, ..
             }
             | Self::SystemProxy {

@@ -29,7 +29,12 @@ function entry(raw){
         message=(resources[fields.resource] || '配置或规则')+'：'+(stages[code.slice(9)] || '下载状态')+'，第 '+fields.attempt+'/'+fields.attempts+' 次，已下载 '+pg.bytes(Number(fields.received))+
             (fields.total==='unknown'?'（总大小未知）':' / '+pg.bytes(Number(fields.total)))+(fields.cause && fields.cause!=='NONE'?'；'+(causes[fields.cause] || fields.cause):'');
     }
-    var faults={OPEN_LIMIT:'开流额度不足，请检查并发连接与服务端设备限额。',OPEN_DENIED:'目标被出口规则拒绝。',
+    var faults={OPEN_LIMIT:'可用连接资源不足。',OPEN_DENIED:'目标被出口规则拒绝。',
+        OPEN_DEVICE_LIMIT:'服务端为此身份配置的业务配额已满。',
+        OPEN_GLOBAL_LIMIT:(message.includes('stage=capacity')?'本机':'服务端')+'缓冲预算不足或已达到配置的业务配额。',
+        OPEN_QUEUE_LIMIT:'等待连接的请求较多，队列已满。',OPEN_QUEUE_TIMEOUT:'等待连接资源超时。',
+        OPEN_DIAL:message.includes('stage=target-open')?'服务端连接目标失败，可用请求编号核对服务端日志。':'连接建立失败，请核对失败阶段。',
+        OPEN_DNS:'域名解析失败。',OPEN_TRANSPORT_CLOSED:'开流期间承载连接中断。',TRANSPORT_CLOSED:'传输连接已结束。',
         OPEN_TIMEOUT:'开流超时，请检查节点链路。',OPEN_TLS:'节点证书验证失败。',OPEN_AUTH:'节点认证失败。',
         DIAL:'目标连接失败。',TIMEOUT:'连接无进展，已超时。',EXPIRED:'恢复期限已到，连接已结束。',
         ANCHOR_REATTACHED:'原连接已恢复。',LOG_CAPACITY:'日志事件较多，已合并或丢弃超额事件。',
@@ -40,8 +45,11 @@ function entry(raw){
         message='正在恢复原连接，原因：'+(({QUIC_TIMEOUT:'QUIC 连接超时',PEER_CLOSED:'对端关闭了承载',PEER_TRANSPORT_CLOSED:'对端关闭了 QUIC 连接',
             QUIC_PROTOCOL_ERROR:'QUIC 协议错误',LOCAL_CLOSED:'本端关闭了承载',PEER_RESET:'对端重置了承载',TRANSPORT_CLOSED:'可靠承载已结束',TIMEOUT:'承载操作超时'})[cause] || cause)+message.slice(code.length);
     }
-    var stages={'admission':'准入','restore-target':'还原目标','routing':'匹配规则','capacity':'分配连接名额',
-        'direct-connect':'直连解析与建连','node-connect':'节点解析与建连','target-open':'远端目标开流','forward':'收发数据','recovery':'恢复连接'};
+    var stages={'admission':'服务端资源检查','restore-target':'还原目标','routing':'匹配规则','capacity':'本机资源检查',
+        'direct-connect':'直连解析与建连','node-connect':'节点解析与建连','target-open':'远端目标开流','forward':'收发数据','recovery':'恢复连接',
+        'target-resolve':'目标解析','target-authorize':'出口授权','target-dial':'目标连接','target-connect':'目标连接','open-reply':'开流回复',
+        'pool-wait':'等待连接池','reuse':'复用连接','tls-config':'准备证书','resolve':'节点解析','handshake':'安全握手',
+        'http-setup':'建立 HTTP 承载','capabilities':'认证与能力确认'};
     message=message.replace(/kind=(TCP|UDP)/g,'[$1]').replace(/route=(DIRECT|PROXY|REJECT|UNKNOWN)/g,(_,v)=>({DIRECT:'直连',PROXY:'代理',REJECT:'规则拒绝',UNKNOWN:'路径未选定'})[v])
         .replace(/rule=(\d+|default-direct|default|unknown|builtin-cn|builtin-lan|builtin-invalid-target)/g,(_,v)=>
             ({unknown:'规则尚未匹配',default:'默认代理规则','default-direct':'默认直连规则','builtin-cn':'内置 CN 规则','builtin-lan':'内置局域网规则','builtin-invalid-target':'内置无效目标规则'})[v] || '规则 #'+v)
@@ -49,17 +57,32 @@ function entry(raw){
         .replace(/carrier=(H2|H3|local|unknown)/g,(_,v)=>'承载：'+(({local:'本机套接字',unknown:'尚未选定'})[v] || v))
         .replace(/stage=([a-z-]+)/g,(_,v)=>'阶段：'+(stages[v] || v))
         .replace(/node=(\d+|unknown|local)/g,(_,v)=>v==='unknown'?'节点尚未选定':v==='local'?'本机直连':'节点 #'+v)
-        .replace(/config_generation=(\d+)/g,'配置代数：$1')
-        .replace(/occurrences=(\d+)/g,'同类次数：$1').replace(/last_event=(\d+)/g,'最近事件：$1').replace(/last_flow=(\d+|none)/g,(_,v)=>v==='none'?'':'最近连接：'+v);
+        .replace(/config_generation=\d+\s*/g,'').replace(/last_event=\d+\s*/g,'')
+        .replace(/occurrences=(\d+)/g,(_,v)=>Number(v)>1?'发生次数：'+v:'')
+        .replace(/last_flow=(\d+|none)/g,(_,v)=>v==='none'?'':'连接编号：'+v)
+        .replace(/side=(client|server)/g,(_,v)=>v==='client'?'客户端':'服务端')
+        .replace(/source_tag=([a-f0-9]{16}|unknown)/g,(_,v)=>v==='unknown'?'':'来源标识：'+v)
+        .replace(/cause=([A-Z_]+)\b/g,(raw,v)=>code===v || code==='OPEN_'+v?'':raw)
+        .replace(/cause=([A-Za-z_-]+)/g,(_,v)=>'原因：'+(({'connection-refused':'目标拒绝连接','connection-reset':'连接被重置','network-unreachable':'网络不可达',
+            'host-unreachable':'目标不可达',timeout:'超时','permission-denied':'权限不足','broken-pipe':'连接已关闭',truncated:'响应不完整'})[v] || v))
+        .replace(/trace=([a-f0-9]{32})/g,'请求编号：$1').replace(/target_port=(\d+)/g,'目标端口：$1')
+        .replace(/elapsed_ms=(\d+)/g,'耗时：$1 ms').replace(/os_error=([\w-]+)/g,'系统错误码：$1').trim();
     return {time:time,level:level,source:tag==='passgo-supervisor' || explanations[parts[4]]?'管理':tag==='passgo-core'?'核心':'程序',message:message};
 }
 return view.extend({
-    load:function(){return pg.call('logs').catch(function(){return {text:''};});},
+    load:function(){return pg.call('logs').catch(function(){return {ok:false};});},
     render:function(data){
         var output=E('div',{'class':'pg-log-view','aria-label':'PassGo 运行日志',role:'log','aria-live':'off'});
         var status=E('p',{'class':'pg-log-status',role:'status'}),pending=false,paused=false,lastText='';
         var level=pg.select([['','全部级别'],['info','信息'],['warning','警告'],['error','错误'],['debug','调试']],'');
         level.setAttribute('aria-label','日志级别');
+        function details(value){
+            if(value.ok===false)throw new Error('日志存储读取失败');
+            status.textContent='更新时间：'+new Date().toLocaleTimeString()+
+                '；最多保留 '+(value.retention_hours || 24)+' 小时；占用 '+pg.bytes(value.used_bytes)+' / '+pg.bytes(value.capacity_bytes)+
+                '；最近清理：'+(value.last_cleanup?new Date(value.last_cleanup*1000).toLocaleString('zh-CN',{hour12:false}):'尚无记录')+
+                (value.dropped?'；丢弃 '+value.dropped+' 条':'')+(value.write_failed?'；存储失败 '+value.write_failed+' 次':'');
+        }
         function draw(text){
             lastText=text || '';
             var lines=lastText.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).filter(Boolean).reverse();
@@ -75,11 +98,11 @@ return view.extend({
         async function refresh(force){
             if(pending || document.hidden || paused && force!==true)return;
             pending=true;
-            try{var value=await pg.call('logs');draw(value.text);status.textContent='更新时间：'+new Date().toLocaleTimeString();}
+            try{var value=await pg.call('logs');details(value);draw(value.text);}
             catch(error){status.textContent='日志读取失败：'+error.message;}
             finally{pending=false;}
         }
-        draw(data.text);poll.add(()=>refresh(false),5);
+        try{details(data);draw(data.text);}catch(error){status.textContent=error.message;output.textContent='日志状态未知，请重试读取。';}poll.add(()=>refresh(false),5);
         var pause=pg.button('暂停刷新',function(){paused=!paused;pause.textContent=paused?'继续刷新':'暂停刷新';},'pg-action');
         return pg.page('运行日志',null,[pg.section('运行日志',null,[
             E('div',{'class':'pg-actions'},[level,pg.button('刷新日志',()=>refresh(true),'pg-action pg-refresh'),pause,

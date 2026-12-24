@@ -158,12 +158,12 @@ internal fun Dashboard(state: JSONObject?, service: String, active: Boolean, fre
             }
         }
         OutlinedButton(onClick = openConnections, modifier = Modifier.fillMaxWidth()) {
-            Text("活动连接 · ${state?.optJSONArray("flows")?.length() ?: "未知"}")
+            Text("活动连接 · ${state?.opt("flows_total") ?: "未知"}")
         }
         HorizontalDivider()
         SectionTitle("配置状态")
         Text("本机文件 · ${if (saved) "已保存" else "尚未导入"}")
-        Text("配置代数 · ${if (fresh) state?.opt("generation") ?: "未确认" else "未确认"}")
+        Text("配置版本 · ${if (fresh) state?.opt("generation") ?: "未确认" else "未确认"}")
         state?.optJSONObject("fake_ip")?.let {
             Text("FakeIP · ${it.opt("used")} / ${it.optInt("capacity")} · ${it.optString("state")}")
         }
@@ -215,12 +215,19 @@ internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map
 }
 
 internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit: (String) -> Unit,
-    enabled: Boolean, close: (String, Long) -> Unit) {
+    enabled: Boolean, page: (Long?) -> Unit, close: (String, Long) -> Unit) {
     item { OutlinedTextField(filter, edit, label = { Text("筛选路径、节点、协议或地址族") },
         modifier = Modifier.fillMaxWidth(), singleLine = true) }
     val flows = state?.optJSONArray("flows")
     val instance = state?.optString("instance").orEmpty()
     val visible = List(flows?.length() ?: 0) { flows!!.getJSONObject(it) }.filter { Diagnostics.matches(it, filter) }
+    item {
+        Text("本页 ${flows?.length() ?: 0} 条，共 ${state?.opt("flows_total") ?: "未知"} 条；筛选作用于本页")
+        Row {
+            TextButton(onClick = { page(null) }, enabled = enabled) { Text("首页") }
+            TextButton(onClick = { page(state!!.getLong("flows_next")) }, enabled = enabled && state != null && !state.isNull("flows_next")) { Text("下一页") }
+        }
+    }
     if (visible.isEmpty()) item { Text(when {
         flows == null -> "连接状态未知"
         flows.length() == 0 -> "暂无活动连接"

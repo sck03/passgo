@@ -38,6 +38,7 @@ mkdir -p "$data/usr/bin" "$data/usr/libexec/rpcd" "$data/etc/init.d" "$data/etc/
 install -m755 "target/$target/release/passgo" "$data/usr/bin/passgo"
 install -m755 platforms/openwrt/passgo.init "$data/etc/init.d/passgo"
 install -m755 platforms/openwrt/passgo-supervisor "$data/usr/libexec/passgo-supervisor"
+install -m755 platforms/openwrt/passgo-log-cron "$data/usr/libexec/passgo-log-cron"
 install -m755 "target/$target/release/passgo-observe" "$data/usr/libexec/passgo-observe"
 install -m755 "target/$target/release/passgo-network" "$data/usr/libexec/passgo-network"
 install -m644 "target/$target/release/passgo-nft-trace.so" "$data/usr/libexec/passgo-nft-trace.so"

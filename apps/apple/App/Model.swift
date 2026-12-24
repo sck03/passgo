@@ -78,13 +78,17 @@ import NetworkExtension
     private var lastSnapshot = Date.distantPast
     func poll() async {
         let used = (snapshot["resources"] as? [String: Any])?["flows_used"] as? Int ?? 0
-        await command(!confirmed || snapshot.isEmpty || used > 0 || Date().timeIntervalSince(lastSnapshot) >= 5 ? "snapshot" : "health")
+        if confirmed, let after = snapshot["flows_after"] as? NSNumber {
+            await command("flow_page", values: ["after":after])
+        } else {
+            await command(!confirmed || snapshot.isEmpty || used > 0 || Date().timeIntervalSince(lastSnapshot) >= 5 ? "snapshot" : "health")
+        }
     }
     func command(_ type: String, values: [String: Any] = [:]) async {
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
         let measurement = type == "test_node"
         let submittedLimit = limitDraft
-        let read = ["snapshot", "watch", "health", "diagnostics"].contains(type)
+        let read = ["snapshot", "watch", "health", "diagnostics", "flow_page"].contains(type)
         let mutation = !measurement && !read
         let reconcile = type == "snapshot" && !confirmed
         guard !busy || reconcile, !(measurement && measuring), !(read && readingRevision == writeRevision) else { return }
@@ -102,7 +106,7 @@ import NetworkExtension
         let observedSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
         do {
             var command = values; command["type"] = type
-            if !read || type == "diagnostics" { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
+            if !read || type == "diagnostics" || type == "flow_page" { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
             let data = try JSONSerialization.data(withJSONObject: ["version": 2, "command": command])
             let response = try await CoreControl.request(session, data: data)
             guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
@@ -125,7 +129,7 @@ import NetworkExtension
                   let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value else {
                 throw ProfileStore.failure("控制回执不完整，请只读核对")
             }
-            if !read || type == "diagnostics" {
+            if !read || type == "diagnostics" || type == "flow_page" {
                 guard instance == command["expected_instance"] as? String,
                       let expected = command["expected_generation"] as? NSNumber,
                       generation.uint64Value >= expected.uint64Value else { throw ProfileStore.failure("实例或版本已变化，请只读核对") }

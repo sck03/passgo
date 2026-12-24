@@ -206,6 +206,7 @@ impl Manager {
         let installed = self.installed()?;
         let state = self.platform.info()?;
         service::ownership(&self.unit, installed, &state)?;
+        super::logs::validate(self)?;
         if !installed
             && [&self.base, &self.config, &self.data]
                 .iter()
@@ -274,6 +275,7 @@ impl Manager {
         self.platform
             .checked(Command::new("systemctl").arg("daemon-reload"), 30)?;
         files::atomic(&self.base.join("current"), revision.as_bytes(), 0o644)?;
+        super::logs::install(self)?;
         if state.get("ActiveState").is_some_and(|s| s == "active")
             && let Err(error) = self.start(false)
         {
@@ -562,6 +564,7 @@ impl Manager {
             return Err("pg 已被修改，拒绝删除".into());
         }
         super::remove_certificate_timer(self)?;
+        super::logs::remove(self)?;
         self.stop()?;
         fs::remove_file(&self.shortcut)?;
         fs::remove_file(&self.unit)?;

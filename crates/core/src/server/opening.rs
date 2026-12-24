@@ -3,13 +3,26 @@ use crate::{Error, Result};
 use passgo_transport::Stream;
 use std::future::Future;
 
+#[cfg(test)]
 pub(super) async fn run<T>(
     stream: &mut Stream,
     opening: impl Future<Output = Result<T>>,
 ) -> Result<T> {
+    run_before(
+        stream,
+        tokio::time::Instant::now() + crate::dial::OPEN_TIMEOUT,
+        opening,
+    )
+    .await
+}
+pub(super) async fn run_before<T>(
+    stream: &mut Stream,
+    deadline: tokio::time::Instant,
+    opening: impl Future<Output = Result<T>>,
+) -> Result<T> {
     tokio::select! { biased;
         _ = stream.recv_control() => Err(Error::Cancelled),
-        result = tokio::time::timeout(crate::dial::OPEN_TIMEOUT, opening) =>
+        result = tokio::time::timeout_at(deadline, opening) =>
             result.unwrap_or_else(|_| Err(passgo_protocol::Error::Timeout.into())),
     }
 }

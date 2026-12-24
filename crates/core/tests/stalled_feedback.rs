@@ -14,7 +14,11 @@ use tokio::{
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn silent_h3_application_feedback_releases_device_slots_and_target_sockets() {
-    let fixture = support::Fixture::new(false).await;
+    let fixture = support::Fixture::configured(false, |c| {
+        c.resources.device_flows = Some(8);
+        c.resources.queue_ms = 0;
+    })
+    .await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let connection = ClientConnection::connect(
@@ -79,7 +83,7 @@ async fn silent_h3_application_feedback_releases_device_slots_and_target_sockets
                 FlowOptions::tcp()
             )
             .await,
-        Err(Error::Protocol(passgo_protocol::Error::Limit))
+        Err(Error::Protocol(passgo_protocol::Error::DeviceLimit))
     ));
     tokio::time::timeout(Duration::from_secs(36), async {
         for stream in &mut streams {

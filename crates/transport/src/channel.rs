@@ -117,7 +117,35 @@ impl<T, F: FnMut(&mut T)> Drop for ResetOnDrop<T, F> {
         }
     }
 }
+pub(crate) struct Request(Arc<crate::ClientConnection>);
+impl Request {
+    pub(crate) fn acquire(connection: Arc<crate::ClientConnection>, limit: usize) -> Result<Self> {
+        let mut used = connection.streams.load(Ordering::Relaxed);
+        loop {
+            if used >= limit {
+                return Err(Error::Busy);
+            }
+            match connection.streams.compare_exchange_weak(
+                used,
+                used + 1,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => used = current,
+            }
+        }
+        Ok(Self(connection))
+    }
+}
+impl Drop for Request {
+    fn drop(&mut self) {
+        self.0.streams.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 pub struct Stream {
+    pub(crate) _request: Option<Request>,
+    pub trace: crate::TraceId,
     pub carrier: crate::Carrier,
     pub(crate) tx: mpsc::Sender<Outgoing>,
     pub(crate) rx: mpsc::Receiver<Result<Event>>,

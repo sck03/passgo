@@ -155,7 +155,7 @@ impl App {
                             strategy(&s.protocol_strategy)
                         ),
                     );
-                    self.set(DASH_FLOWS, &format!("活动连接 · {}", s.flows.len()));
+                    self.set(DASH_FLOWS, &format!("活动连接 · {}", s.flows_total));
                     let setting = |configured| if configured { "已配置" } else { "未配置" };
                     self.set(
                         NETWORK_LABEL,

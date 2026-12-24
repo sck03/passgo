@@ -34,7 +34,15 @@ impl Client {
                 return Response::error("CONFLICT");
             }
             snapshot.backpressure = Some(self.budget.backpressure());
+            let state = self.state();
+            if state.generation != snapshot.generation {
+                return Response::error("CONFLICT");
+            }
+            snapshot.resources.remote = self.remote_resources(&state);
             return Response::ok(snapshot);
+        }
+        if let Command::FlowPage { after, .. } = command {
+            return Response::ok(self.snapshot_page(after));
         }
         if let Command::UpdateSubscription {
             expected_generation,
@@ -361,6 +369,7 @@ impl Client {
                 };
                 let old = &next.config;
                 if config.listen != old.listen
+                    || config.resources != old.resources
                     || config.dns.as_ref().map(|d| d.fake_ip_range)
                         != old.dns.as_ref().map(|d| d.fake_ip_range)
                     || config.tun != old.tun

@@ -12,6 +12,36 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class GatewayReceipt(unittest.TestCase):
+    def test_owned_log_cron_is_idempotent_and_preserves_foreign_jobs(self):
+        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
+        source = (ROOT / 'platforms/openwrt/passgo-log-cron').read_text(encoding='utf-8')
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='log-cron-', dir=base) as directory:
+            local = Path(directory).as_posix()
+            if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
+            source = source.replace('/etc/crontabs', local+'/crontabs').replace('/var/lock', local+'/locks')
+            if os.name == 'nt': source = source.replace('flock -x 9', ': # flock is exercised on Linux')
+            root = Path(directory)/'crontabs/root'
+            root.parent.mkdir()
+            foreign = '5 * * * * /usr/bin/other-service\n'
+            root.write_text(foreign, encoding='utf-8')
+            def run(action):
+                return subprocess.run([bash,'--noprofile','--norc','-s','--',action],input=source,
+                    text=True,encoding='utf-8',capture_output=True,timeout=5)
+            for _ in range(2):
+                result = run('install')
+                self.assertEqual(result.returncode,0,result.stderr)
+            text = root.read_text(encoding='utf-8')
+            self.assertEqual(text.count('# PassGo logs v1'),1)
+            self.assertTrue(text.startswith(foreign))
+            self.assertEqual(run('remove').returncode,0)
+            self.assertEqual(root.read_text(encoding='utf-8'),foreign)
+            conflict = foreign+'* * * * * /usr/bin/other-command # PassGo logs v1\n'
+            root.write_text(conflict,encoding='utf-8')
+            self.assertNotEqual(run('install').returncode,0)
+            self.assertEqual(root.read_text(encoding='utf-8'),conflict)
+
     def test_profile_download_returns_a_job_and_polling_never_stops_the_core(self):
         bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8').replace('. /usr/share/libubox/jshn.sh', ':')
@@ -31,71 +61,74 @@ json_dump() { printf '{"ok":true,"running":true,"job":"%s"}' "$job"; }
 reply() { printf '%s' "$2"; }
 flock() { return 0; }
 control() { echo forbidden >&2; exit 97; }
-core() { source=$(cat); [ "$source" = https://source.invalid/profile ] || return 1; sleep 1; printf '{"version":1}'; }
+core() {
+    source=$(cat); [ "$source" = https://source.invalid/profile ] || return 1
+    : > "$TEST_STARTED"
+    while [ ! -f "$TEST_RELEASE" ]; do sleep .01; done
+    printf '{"version":1}'
+}
 CORE=core
 '''
             script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
+            release = Path(tmp) / 'release'
+            started = Path(tmp) / 'started'
+            result_file = Path(tmp) / 'passgo-profile-download/result.json'
             def request(method, job=''):
                 return subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', method], input=script,
-                    text=True, encoding='utf-8', capture_output=True, timeout=5, env=dict(os.environ, REQUEST_JOB=job))
-            started = time.monotonic()
-            response = request('fetch_profile')
-            self.assertEqual(response.returncode, 0, response.stderr)
-            self.assertLess(time.monotonic() - started, .8, 'RPC must return before the slow download finishes')
-            job = __import__('json').loads(response.stdout)['job']
-            self.assertEqual(request('fetch_profile_status', 'invalid').stdout, 'PROFILE_DOWNLOAD_INVALID')
-            self.assertEqual(request('fetch_profile_status', '0' * 32).stdout, 'PROFILE_DOWNLOAD_CHANGED')
-            result = request('fetch_profile_status', job)
-            for _ in range(20):
-                if result.stdout == '{"version":1}': break
-                time.sleep(.1)
+                    text=True, encoding='utf-8', capture_output=True, timeout=5,
+                    env=dict(os.environ, REQUEST_JOB=job, TEST_STARTED=local+'/started', TEST_RELEASE=local+'/release'))
+            try:
+                response = request('fetch_profile')
+                self.assertEqual(response.returncode, 0, response.stderr)
+                job = __import__('json').loads(response.stdout)['job']
+                deadline = time.monotonic() + 5
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
+                self.assertTrue(started.exists(), 'the background download must start')
+                self.assertFalse(result_file.exists(), 'RPC must return while download is blocked')
+                self.assertEqual(request('fetch_profile_status', 'invalid').stdout, 'PROFILE_DOWNLOAD_INVALID')
+                self.assertEqual(request('fetch_profile_status', '0' * 32).stdout, 'PROFILE_DOWNLOAD_CHANGED')
                 result = request('fetch_profile_status', job)
-            self.assertEqual(result.stdout, '{"version":1}', result.stderr)
+                self.assertTrue(__import__('json').loads(result.stdout)['running'])
+                self.assertFalse(result_file.exists(), 'status must return without finishing download')
+                release.touch()
+                for _ in range(20):
+                    result = request('fetch_profile_status', job)
+                    if result.stdout == '{"version":1}': break
+                    time.sleep(.1)
+                self.assertEqual(result.stdout, '{"version":1}', result.stderr)
+            finally:
+                # Release the owned worker even if an assertion fails, before deleting its files.
+                release.touch()
+                deadline = time.monotonic() + 5
+                while (Path(tmp)/'passgo-profile-download/job').exists() and not result_file.exists() and time.monotonic() < deadline:
+                    time.sleep(.01)
 
-    def test_logs_exclude_other_services_that_mention_passgo(self):
+    def test_logs_read_only_the_owned_store_without_system_log_fallback(self):
         bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
         script = script.replace('. /usr/share/libubox/jshn.sh', ':')
         mocks = r'''
-json_init() { :; }; json_add_boolean() { :; }; json_dump() { :; }
-json_add_string() { printf '%s\n' "$2"; }
-logread() {
-    while [ "$#" -gt 0 ]; do
-        case "$1" in -e) pattern=$2; shift 2;; -l) shift 2;; *) return 1;; esac
-    done
-    while IFS= read -r line; do
-        message=${line#*2026 }; message=${message#* }
-        if printf '%s\n' "$message" | grep -q -- "$pattern"; then printf '%s\n' "$line"; fi
-    done < "$LOG_FIXTURE"
-}
+reply() { printf '%s' "$2"; }
+logread() { echo forbidden >&2; return 97; }
+core() { [ "$*" = 'logs --role client read' ] || return 98; cat "$LOG_FIXTURE"; }
+CORE=core
 '''
         script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
         base = ROOT / '.local/tests'
         base.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='rpc-logs-', dir=base) as directory:
             fixture = Path(directory) / 'syslog.txt'
-            fixture.write_text('\n'.join([
-                'Sun Dec 21 02:01:42 2026 user.notice passgo-supervisor: ready',
-                'Sun Dec 21 02:01:43 2026 daemon.err passgo[123]: ' + 'a' * 64,
-                'Sun Dec 21 02:01:44 2026 daemon.warn passgo-core[456]: DNS_UNAVAILABLE',
-                'Sun Dec 21 02:01:45 2026 daemon.err tailscaled[789]: passgo0 LinkChange',
-                'Sun Dec 21 02:01:46 2026 user.notice luci: /services/passgo',
-                'Sun Dec 21 02:01:47 2026 user.info avahi-daemon[789]: new interface passgo0',
-                'Sun Dec 21 02:01:48 2026 user.info passgo-helper: unrelated',
-                'Sun Dec 21 02:01:49 2026 user.info luci: passgo: embedded tag',
-            ]) + '\n', encoding='utf-8')
+            fixture.write_text(__import__('json').dumps({'ok':True, 'text':'passgo-core: OPEN_DIAL', 'retention_hours':24, 'capacity_bytes':4194304}), encoding='utf-8')
             local = fixture.as_posix()
             if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
             result = subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', 'logs'],
                 input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
                 env=dict(os.environ, LOG_FIXTURE=local))
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(len(result.stdout.splitlines()), 3)
-            self.assertIn('passgo-supervisor: ready', result.stdout)
-            self.assertIn('passgo-core[456]: DNS_UNAVAILABLE', result.stdout)
-            self.assertIn('[已隐藏]', result.stdout)
-            for other in ['tailscaled', 'luci:', 'avahi-daemon', 'passgo-helper', 'a' * 64]:
-                self.assertNotIn(other, result.stdout)
+            self.assertEqual(__import__('json').loads(result.stdout)['text'], 'passgo-core: OPEN_DIAL')
+            self.assertEqual(__import__('json').loads(result.stdout)['retention_hours'], 24)
+            self.assertNotIn('forbidden', result.stderr)
 
     def test_display_reads_do_not_contend_with_mutations(self):
         bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')

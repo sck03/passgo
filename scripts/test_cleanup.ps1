@@ -136,5 +136,10 @@ Require ((Split-Path -Leaf $resolved) -cmatch '^cleanup-[0-9a-f]{32}$') 'Unexpec
 Require ($resolved -eq $fixture) 'Unexpected fixture path.'
 Require (!((Get-Item -LiteralPath $resolved -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) 'Linked fixture.'
 Require (!(Get-ChildItem -LiteralPath $resolved -Force -Recurse -Attributes ReparsePoint)) 'Linked fixture contents.'
-Remove-Item -LiteralPath $resolved -Recurse -Force
+for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
+    if (!(Test-Path -LiteralPath $resolved)) { break }
+    Start-Sleep -Milliseconds 250
+}
+Require (!(Test-Path -LiteralPath $resolved)) 'Verified fixture could not be removed.'
 Write-Output 'Cleanup: preview, preservation, duplicate comparison, missing files, traversal and checksum failure passed.'

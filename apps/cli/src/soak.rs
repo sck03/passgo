@@ -38,7 +38,8 @@ fn failure_code(error: &(dyn std::error::Error + 'static)) -> String {
         return match error {
             passgo_core::Error::Protocol(reason) => format!("PROTOCOL_{reason}"),
             passgo_core::Error::Transport(passgo_transport::Error::Io(io))
-            | passgo_core::Error::Io(io) => format!("IO_{:?}", io.kind()),
+            | passgo_core::Error::Io(io)
+            | passgo_core::Error::Dial(io) => format!("IO_{:?}", io.kind()),
             passgo_core::Error::Transport(reason) => format!("TRANSPORT_{reason}"),
             passgo_core::Error::Config(_) | passgo_core::Error::ConfigField { .. } => {
                 "CONFIGURATION".into()

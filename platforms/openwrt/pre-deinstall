@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
+/usr/libexec/passgo-log-cron remove
 # procd may have no registered instance. Recovery still owns the daemon and
 # network journal, and must complete before the package replaces its executable.
 /etc/init.d/passgo stop >/dev/null 2>&1 || true

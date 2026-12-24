@@ -43,12 +43,13 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
     ['入站监听','inbound.listen','混合监听','127.0.0.1:1080'],['DNS','dns.listen','DNS 监听','127.0.0.1:5353'],
     ['DNS','dns.cache_capacity','缓存容量','512'],['DNS','dns.fake_ip','启用 Fake-IP','true'],
     ['DNS','dns.fake_ip_store','保存 Fake-IP 缓存',''],['DNS','dns.fake_ip_range','Fake-IP IPv4 范围','198.18.0.0/15'],
-    ['TUN','tun','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
+    ['TUN','tun.enabled','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
+    ['资源限制','resources.flows','业务连接上限','32'],['资源限制','resources.streams','单条承载复用业务数','0'],
     ['在线配置来源','profile_source.url','完整配置 HTTPS 地址','https://example.invalid/profile'],['规则数据集','updates.interval_hours','自动更新间隔','24'],
     ['规则数据集','updates.sites_url','自定义域名数据集 HTTPS 地址',''],
     ['规则数据集','updates.ip_url','自定义 IP 数据集 HTTPS 地址',''],
     ['规则数据集','updates.verify_sha256','外部摘要核验','false']]
-    .map(([group,key,label,value])=>({group,key,label,value,boolean:['tun','updates.verify_sha256','dns.fake_ip'].includes(key)}));
+    .map(([group,key,label,value])=>({group,key,label,value,section:key.split('.')[0],sensitive:false,removable:key.endsWith('.enabled'),boolean:['tun.enabled','updates.verify_sha256','dns.fake_ip'].includes(key)}));
   const rpc = {declare: ({method}) => async (arg) => {
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
@@ -76,6 +77,8 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
       if (a.type==='explain')return {version:1,explanation:{rule:'办公域名',host:a.host,action:'proxy',trace:[{path:'/rules/1',result:'yes'}]}};
     }
     if (method==='status')return {core,gateway};
+    if (method==='flow_page')return {...core,flows_total:core.flows.length,flows_after:args.after?Number(args.after):null,flows_next:null};
+    if (method==='core_diagnostics')return {...core,backpressure:{},resources:{...core.resources,remote:{node:nodes[0],carrier:'h3',age_ms:50,capacity:{global_used:3,global_limit:64,device_used:3,device_limit:null}}}};
     if (method==='dashboard')return {core,gateway,process:{identity:'123:1',rss_bytes:22*1024*1024,cpu_ticks:10,system_ticks:100,cpu_count:4}};
     if (method==='summary')return {core:{...core,resources:undefined,subscription_configured:undefined},gateway};
     throw Error('unexpected RPC: '+method);
@@ -161,12 +164,12 @@ def exercise(page, name, index):
         page.get_by_role('button', name='编辑', exact=True).click()
         page.get_by_label('节点名称').fill('草稿')
         assert not page.get_by_text('节点 2', exact=True).count()
-    if name == 'profiles' and index == 2:
+    if name == 'profiles' and index == 3:
         page.get_by_label('DNS 监听').fill('127.0.0.1:5355')
         assert page.get_by_role('combobox',name='DNS 缓存',exact=True).is_visible()
         assert page.get_by_role('checkbox',name='保存 Fake-IP 缓存',exact=True).is_visible()
         assert page.get_by_role('combobox',name='Fake-IP 范围选择',exact=True).is_visible()
-    if name == 'profiles' and index == 4:
+    if name == 'profiles' and index == 6:
         assert page.get_by_label('配置文件内容').input_value()
     if name == 'maintenance' and index == 1:
         source = page.get_by_label('数据集更新来源', exact=True)
@@ -222,7 +225,7 @@ def main():
     os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
     menu = json.loads((ASSETS.parent / 'menu.json').read_text(encoding='utf-8'))
     views = {m['action']['path'].split('/')[-1]:m['title'] for m in menu.values() if m['action']['type'] == 'view'}
-    counts = dict(overview=1, gateway=2, proxies=3, profiles=5, rules=2, connections=2, logs=1, maintenance=3)
+    counts = dict(overview=1, gateway=2, proxies=3, profiles=7, rules=2, connections=2, logs=1, maintenance=3)
     assert views.keys() == counts.keys()
     parser = argparse.ArgumentParser()
     parser.add_argument('--screenshots', action='store_true')

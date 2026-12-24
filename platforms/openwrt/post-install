@@ -4,6 +4,7 @@ set -eu
 mkdir -p /etc/passgo
 chmod 700 /etc/passgo
 chmod 600 /etc/config/passgo
+/usr/libexec/passgo-log-cron install
 /etc/init.d/rpcd reload
 rm -f /tmp/luci-indexcache
 # The pre-upgrade hook has recovered the old process before replacing it.

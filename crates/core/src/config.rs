@@ -11,8 +11,10 @@ use std::{
 mod dependencies;
 pub mod document;
 pub mod groups;
+mod resources;
 mod validation;
 pub use groups::NodeGroup;
+pub use resources::{ClientResources, ServerResources};
 pub mod editor;
 pub mod explain;
 pub mod history;
@@ -42,6 +44,10 @@ pub struct EgressConfig {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
+    #[serde(default)]
+    pub resources: ServerResources,
+    #[serde(default = "udp_idle_secs")]
+    pub udp_idle_secs: u64,
     pub listen: Vec<SocketAddr>,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
@@ -90,6 +96,8 @@ pub struct Node {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ClientConfig {
+    #[serde(default)]
+    pub resources: ClientResources,
     pub listen: Vec<SocketAddr>,
     pub nodes: Vec<Node>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -193,6 +201,9 @@ fn path() -> String {
 fn rate() -> u64 {
     2_500_000
 }
+fn udp_idle_secs() -> u64 {
+    120
+}
 fn check_common(path: &str, rate: u64, protocols: &[Protocol]) -> Result<()> {
     validation::path(path)?;
     if !(1024..=1_000_000_000).contains(&rate) || protocols.is_empty() || protocols.len() > 3 {
@@ -207,6 +218,10 @@ fn check_common(path: &str, rate: u64, protocols: &[Protocol]) -> Result<()> {
 }
 impl ServerConfig {
     pub fn validate(&self) -> Result<()> {
+        self.resources.validate(&self.devices)?;
+        if !(1..=3600).contains(&self.udp_idle_secs) {
+            return Err(Error::Config("UDP idle timeout must be 1..3600 seconds"));
+        }
         if let Some(subscription) = &self.subscription {
             subscription.validate()?;
             if !self.devices.iter().any(|d| d.id == subscription.device_id) {
@@ -279,6 +294,7 @@ impl ClientConfig {
     }
     pub fn validate(&self) -> Result<()> {
         check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
+        self.resources.validate()?;
         if self.default_udp_mode == Some(passgo_protocol::Mode::Stream) {
             return Err(Error::Config(
                 "default UDP mode must be native-dgram or stream-dgram",

@@ -4,12 +4,14 @@ mod cache;
 pub mod client;
 pub mod config;
 mod datagram;
+mod diagnostics;
 mod dial;
 pub mod dns;
 pub mod download;
 mod http_proxy;
 mod memory;
 pub mod policy;
+mod resources;
 pub mod route;
 #[cfg(test)]
 #[path = "../../../tests/support/scratch.rs"]
@@ -29,6 +31,8 @@ pub enum Error {
     Rules(#[from] passgo_rules::Error),
     #[error("I/O failure: {0}")]
     Io(#[from] std::io::Error),
+    #[error("target connection failed")]
+    Dial(#[source] std::io::Error),
     #[error("configuration: {0}")]
     Config(&'static str),
     #[error("字段 {key}：{reason}")]

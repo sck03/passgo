@@ -1,0 +1,25 @@
+#!/bin/sh
+# Change only this exact product-owned cron entry; never restart the system cron service.
+set -eu
+umask 077
+root=/etc/crontabs/root
+line='* * * * * /usr/bin/passgo logs --role client prune >/dev/null 2>&1 # PassGo logs v1'
+case "${1:-}" in install|remove) action=$1;; *) exit 1;; esac
+[ ! -L /etc/crontabs ] && [ ! -L "$root" ] || exit 1
+mkdir -p /etc/crontabs /var/lock
+[ ! -L /var/lock/passgo-log-cron.lock ] || exit 1
+exec 9>/var/lock/passgo-log-cron.lock
+flock -x 9
+[ ! -e "$root" ] || [ -f "$root" ] || exit 1
+[ ! -e "$root" ] || [ "$(wc -c < "$root")" -le 65536 ] || exit 1
+temp="$root.passgo-$$"
+trap 'rm -f "$temp"' EXIT HUP INT TERM
+[ ! -e "$temp" ] && [ ! -L "$temp" ] || exit 1
+if [ -f "$root" ]; then
+    awk -v owned="$line" '/# PassGo logs v1/ && $0 != owned { exit 1 } $0 != owned { print }' "$root" > "$temp"
+else
+    : > "$temp"
+fi
+[ "$action" != install ] || printf '%s\n' "$line" >> "$temp"
+chmod 600 "$temp"
+mv "$temp" "$root"

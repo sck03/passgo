@@ -1,11 +1,24 @@
 use passgo_control::Snapshot;
+fn quota(n: usize) -> String {
+    if n == 0 {
+        "未设置".into()
+    } else {
+        n.to_string()
+    }
+}
 pub(super) fn describe(s: &Snapshot) -> String {
     let backpressure=s.backpressure.as_ref().map_or_else(||"背压累计尚未主动读取；打开诊断可读取当前计数。".into(),|p|format!("本次主动读取的背压累计：预算等待 {} μs；承载提交 {} μs；TCP 窗口 {} μs；本地待写 {} μs；实际写入 {} B；待写高水位 {} B。累计等待可能重叠，不能相加。",p.budget_wait_micros,p.transport_send_wait_micros,p.tcp_window_blocked_micros,p.tcp_write_pending_micros,p.tcp_socket_written_bytes,p.tcp_pending_peak_bytes));
     let r = &s.resources;
+    let remote = r.remote.as_ref().map_or_else(|| "远端容量尚未采样".into(), |v| {
+        let c = &v.capacity;
+        format!("远端 {} / {}，业务 {} 条（配额 {}），当前身份 {} 条（配额 {}），缓冲预留 {} / {} B，开流中 {}，TCP {}，UDP {}，脱离 {}（{} ms 前采样）",
+            v.node, v.carrier, c.global_used, quota(c.global_limit), c.device_used, quota(c.device_limit.unwrap_or_default()),
+            c.buffer_used, c.buffer_limit, c.opening, c.tcp, c.udp, c.detached, v.age_ms)
+    });
     let resources = format!(
-        "资源占用：业务 {}/{}（含建连），测速 {}/{}，配置操作 {}/{}；上行排队 {} 项\n{}\n本机 UDP 入口丢弃 {} 包 / {} B（队列满 {}，队列关闭 {}，关联上限 {}，DNS 名额 {}）",
+        "资源占用：业务 {} 条（含建连，可选配额 {}），测速 {}/{}，配置操作 {}/{}；上行排队 {} 项\n{}\n本机 UDP 入口丢弃 {} 包 / {} B（队列满 {}，队列关闭 {}，关联缓冲不足 {}，DNS 名额 {}）",
         r.flows_used,
-        r.flows_limit,
+        quota(r.flows_limit),
         r.measurements_used,
         r.measurements_limit,
         r.commands_used,
@@ -20,7 +33,14 @@ pub(super) fn describe(s: &Snapshot) -> String {
         r.udp_ingress.dns_limit
     );
     let resources = format!(
-        "{resources}\n缓冲缓存 {} / {} B；使用中 {} B；缓存保留 {}（独立于 RSS）\n包入口拒绝分类：{:?}\n{}",
+        "{resources}\n业务缓冲预留 {} / {} B（独立于 RSS）\n等待连接 {}/{}；底层承载 {} 条（含建立中），单条复用 {}\n{remote}\n缓冲缓存 {} / {} B；使用中 {} B；缓存保留 {}（独立于 RSS）\n包入口拒绝分类：{:?}\n{}",
+        r.flow_buffer_used,
+        r.flow_buffer_limit,
+        r.pending_used,
+        r.pending_limit,
+        r.connections_used,
+        r.streams_per_connection
+            .map_or_else(|| "协商额度".into(), |n| format!("{n} 条业务")),
         r.memory
             .cached_bytes
             .map_or_else(|| "未知".into(), |bytes| format!("{bytes} B")),
@@ -171,11 +191,11 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "核心：{} · 配置 {} · 网络 {}\n活动连接 {} / 32；待预算任务 {} / 256\n应用上传 {} B · 应用下载 {} B\n预算计费 {} B；共享上限 {} B/s\n提交给承载：数据 {} B · 控制 {} B · 补洞 {} B · 校验 {} B · 恢复控制 {} B\n预算前过期 UDP {}；可选发送未确认 {}\nWAN：未测量；重传及封装字节不能由以上数字推断。\n接管：{}\n\n{}\n\n最近事件：\n{}",
+        "核心：{} · 配置 {} · 网络 {}\n活动连接 {} 条；待预算任务 {} / 256\n应用上传 {} B · 应用下载 {} B\n预算计费 {} B；共享上限 {} B/s\n提交给承载：数据 {} B · 控制 {} B · 补洞 {} B · 校验 {} B · 恢复控制 {} B\n预算前过期 UDP {}；可选发送未确认 {}\nWAN：未测量；重传及封装字节不能由以上数字推断。\n接管：{}\n\n{}\n\n最近事件：\n{}",
         s.status,
         s.generation,
         s.network_generation,
-        s.flows.len(),
+        s.flows_total,
         s.budget.pending_jobs,
         s.application_upload_bytes,
         s.application_download_bytes,

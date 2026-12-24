@@ -109,6 +109,14 @@ pub enum Error {
     TooLarge,
     #[error("LIMIT")]
     Limit,
+    #[error("DEVICE_LIMIT")]
+    DeviceLimit,
+    #[error("GLOBAL_LIMIT")]
+    GlobalLimit,
+    #[error("QUEUE_LIMIT")]
+    QueueLimit,
+    #[error("QUEUE_TIMEOUT")]
+    QueueTimeout,
     #[error("EXPIRED")]
     Expired,
     #[error("STALE_EPOCH")]
@@ -133,6 +141,10 @@ impl Error {
             "MODE_UNAVAILABLE" => Self::ModeUnavailable,
             "TOO_LARGE" => Self::TooLarge,
             "LIMIT" => Self::Limit,
+            "DEVICE_LIMIT" => Self::DeviceLimit,
+            "GLOBAL_LIMIT" => Self::GlobalLimit,
+            "QUEUE_LIMIT" => Self::QueueLimit,
+            "QUEUE_TIMEOUT" => Self::QueueTimeout,
             "EXPIRED" => Self::Expired,
             "STALE_EPOCH" => Self::StaleEpoch,
             "OFFSET" => Self::Offset,

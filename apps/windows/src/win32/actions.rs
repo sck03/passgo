@@ -232,6 +232,19 @@ impl App {
                     SendMessageW(self.h(REPORT), EM_SETSEL, 0, 0);
                     return;
                 }
+                FLOW_FIRST | FLOW_NEXT => {
+                    if let Some(s) = &self.snapshot {
+                        let after = if id == FLOW_NEXT { s.flows_next } else { None };
+                        if id == FLOW_FIRST || after.is_some() {
+                            let _ = self.tx.try_send(Work::Control(Command::FlowPage {
+                                expected_instance: s.instance.clone(),
+                                expected_generation: s.generation,
+                                after,
+                            }));
+                        }
+                    }
+                    return;
+                }
                 _ => {}
             }
             if self.pending || (id == TEST_NODE && self.measuring) {

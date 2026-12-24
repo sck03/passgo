@@ -4,7 +4,7 @@ mod connections;
 mod control;
 mod flows;
 mod ingress;
-pub use ingress::{IngressDrop, UdpAssociations};
+pub use ingress::{IngressDrop, UdpAssociations, UdpInbox};
 mod quality;
 mod rules;
 mod snapshot;
@@ -42,8 +42,8 @@ use std::{
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 pub use udp::UdpTunnel;
-type Pool = HashMap<String, (Weak<ClientConnection>, Capabilities, Instant, Instant)>;
-const FLOW_SLOTS: usize = 32;
+type PoolEntry = (Weak<ClientConnection>, Capabilities, Instant, Instant);
+type Pool = HashMap<String, Vec<PoolEntry>>;
 const PROBE_SLOTS: usize = 4;
 const CONTROL_SLOTS: usize = 16;
 const INGRESS_SLOTS: usize = 64;
@@ -72,6 +72,7 @@ pub struct Client {
     warm: Arc<Mutex<BTreeMap<String, connections::retention::Warm>>>,
     pool_epoch: AtomicU64,
     connecting: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    connection_count: Arc<std::sync::atomic::AtomicUsize>,
     selector: Mutex<Selector>,
     node_selector: Mutex<Selector>,
     address_selector: Arc<Mutex<Selector>>,
@@ -88,7 +89,7 @@ pub struct Client {
     diagnostics: RwLock<telemetry::Diagnostics>,
     capabilities: RwLock<BTreeMap<(String, String), capabilities::Observation>>,
     pub(crate) dns_cache: std::sync::Mutex<crate::dns::cache::Cache>,
-    slots: Arc<Semaphore>,
+    slots: Arc<crate::resources::Pool>,
     ingress_slots: Arc<Semaphore>,
     probe_slots: Semaphore,
     tls_configs: crate::cache::Cache<String, passgo_transport::ClientTls>,
@@ -118,7 +119,7 @@ struct Ready {
 pub(super) struct FlowGuard {
     client: Arc<Client>,
     id: u64,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    _permit: crate::resources::Permit,
     counters: Arc<telemetry::Counters>,
     cancel: CancellationToken,
     reason: Option<String>,
@@ -241,6 +242,7 @@ impl Client {
         let budget = Budget::new(config.upload_bytes_per_second);
         budget.set_adaptive(config.adaptive_upload);
         let process_identity = config_needs_process(&config);
+        let slots = crate::resources::Pool::client(&config.resources);
         Ok(Arc::new(Self {
             credentials,
             budget,
@@ -260,6 +262,7 @@ impl Client {
             warm: Arc::new(Mutex::new(BTreeMap::new())),
             pool_epoch: AtomicU64::new(0),
             connecting: Mutex::new(HashMap::new()),
+            connection_count: Default::default(),
             selector: Mutex::new(Selector::default()),
             node_selector: Mutex::new(Selector::default()),
             address_selector: Arc::new(Mutex::new(Selector::default())),
@@ -276,7 +279,7 @@ impl Client {
             diagnostics: RwLock::new(telemetry::Diagnostics::default()),
             capabilities: RwLock::new(BTreeMap::new()),
             dns_cache: std::sync::Mutex::new(crate::dns::cache::Cache::default()),
-            slots: Arc::new(Semaphore::new(FLOW_SLOTS)),
+            slots,
             ingress_slots: Arc::new(Semaphore::new(INGRESS_SLOTS)),
             probe_slots: Semaphore::new(PROBE_SLOTS),
             tls_configs: crate::cache::Cache::new(32, usize::MAX, Duration::from_secs(5)),
@@ -304,7 +307,7 @@ impl Client {
     pub fn cancellation(&self) -> CancellationToken {
         self.state.read().expect("state lock").cancel.clone()
     }
-    /// All local listeners and TUN TCP share one admission budget.
+    /// Bound concurrent ingress setup. Established tunnels use byte reservations.
     pub fn try_admit_ingress(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.ingress_slots.clone().try_acquire_owned().ok()
     }
@@ -361,8 +364,10 @@ impl Client {
         state: ClientState,
         log: &mut telemetry::LogContext,
     ) -> Result<TcpTunnel> {
-        let (target, path, permit) =
-            self.admit(&state, target, &mut options, Kind::Tcp, force_proxy, log)?;
+        let (target, path, permit) = self
+            .log_admit(&target, &options, log)
+            .admit(&state, target, &mut options, Kind::Tcp, force_proxy, log)
+            .await?;
         match path {
             admission::Path::Direct => {
                 log.stage = "direct-connect";
@@ -433,8 +438,10 @@ impl Client {
         state: ClientState,
         log: &mut telemetry::LogContext,
     ) -> Result<UdpTunnel> {
-        let (target, path, permit) =
-            self.admit(&state, target, &mut options, Kind::Udp, force_proxy, log)?;
+        let (target, path, permit) = self
+            .log_admit(&target, &options, log)
+            .admit(&state, target, &mut options, Kind::Udp, force_proxy, log)
+            .await?;
         match path {
             admission::Path::Direct => {
                 log.stage = "direct-connect";
@@ -454,6 +461,25 @@ impl Client {
             }
         }
     }
+    fn log_admit(
+        &self,
+        target: &Target,
+        options: &FlowOptions,
+        log: &mut telemetry::LogContext,
+    ) -> &Self {
+        use sha2::{Digest, Sha256};
+        log.target_port = target.port;
+        if let Some(source) = options.metadata.source {
+            let mut hash = Sha256::new();
+            hash.update(self.instance.as_bytes());
+            hash.update(source.ip().to_string().as_bytes());
+            let digest = hash.finalize();
+            let mut tag = [0; 8];
+            tag.copy_from_slice(&digest[..8]);
+            log.source_tag = Some(tag);
+        }
+        self
+    }
     fn restore(&self, target: Target) -> Result<Target> {
         if let Some(ip) = target.socket().map(|a| a.ip())
             && crate::dns::FakeIp::synthetic(ip)
@@ -465,7 +491,7 @@ impl Client {
     }
     fn track_direct(
         self: &Arc<Self>,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        permit: crate::resources::Permit,
         kind: &str,
         peer: std::net::SocketAddr,
         state: &ClientState,
@@ -490,9 +516,10 @@ impl Client {
     fn track(
         self: &Arc<Self>,
         ready: &Ready,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        mut permit: crate::resources::Permit,
         log_context: telemetry::LogContext,
     ) -> FlowGuard {
+        permit.negotiated(&ready.link.n);
         let flow = FlowView {
             node: ready.node_name.clone(),
             protocol: format!("{:?}", ready.link.n.p),
@@ -515,11 +542,12 @@ impl Client {
     fn register(
         self: &Arc<Self>,
         mut view: FlowView,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        permit: crate::resources::Permit,
         state: &ClientState,
         log_context: telemetry::LogContext,
     ) -> FlowGuard {
         let id = self.next_flow.fetch_add(1, Ordering::Relaxed);
+        permit.active();
         view.id = id;
         view.configuration_generation = state.generation;
         view.network_generation = state.network_generation;

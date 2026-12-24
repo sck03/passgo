@@ -13,7 +13,6 @@ mod control;
 mod fragments;
 mod packet;
 mod udp;
-use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use passgo_core::{
     client::{Client, FlowOptions},
@@ -56,10 +55,12 @@ impl PacketRunner {
         hijack_dns: bool,
         cancel: CancellationToken,
     ) -> io::Result<()> {
-        if !(1280..=9000).contains(&mtu) {
+        if !(1280..=fragments::MAX).contains(&mtu) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        let sockets = client.clone();
         let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
+            .reserve_tcp_buffers(move |bytes| sockets.reserve_tun_tcp(bytes))
             .enable_tcp(true)
             .enable_udp(true)
             .enable_icmp(false)
@@ -96,7 +97,7 @@ impl PacketRunner {
                     Ok(None) => continue,
                     Err(reason) => { ingress.record_ingress_drop(reason, bytes); continue; }
                 };
-                match packet::prepare(&mut p, if reassembled { 9000 } else { mtu }) {
+                match packet::prepare(&mut p, if reassembled { fragments::MAX } else { mtu }) {
                     Ok(()) => stack_tx.send(p).await?,
                     Err(reason) => {
                         ingress.record_ingress_drop(reason, p.len());
@@ -132,7 +133,6 @@ impl PacketRunner {
                         let Some(permit) = c.try_admit_ingress() else { continue };
                         let client = c.clone();
                         flows.spawn(async move {
-                            let _permit = permit;
                             let mut metadata = passgo_core::route::FlowMetadata::ingress("tun", source);
                             if (!hijack_dns || target.port() != 53) && client.needs_process_identity() {
                                 metadata.process = passgo_socket::identity::tcp(source, target).await;
@@ -141,6 +141,7 @@ impl PacketRunner {
                                 let _ = tokio::time::timeout(Duration::from_secs(30), dns_stream(stream, client)).await;
                             } else if let Ok(target) = Target::new(target.ip().to_string(), target.port())
                                 && let Ok(flow) = client.open_tcp(target, FlowOptions::tcp().metadata(metadata)).await {
+                                drop(permit);
                                 let _ = flow.forward_io(Box::new(stream)).await;
                             }
                         });

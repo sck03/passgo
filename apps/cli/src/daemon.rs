@@ -324,6 +324,8 @@ mod tests {
                 })
                 .expect("one listener owner");
             let config = ServerConfig {
+                resources: Default::default(),
+                udp_idle_secs: 120,
                 listen: vec![address],
                 certificate: directory.path().join("server.pem"),
                 private_key: directory.path().join("server-key.pem"),

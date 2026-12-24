@@ -7,7 +7,7 @@ const SLOTS: usize = 16;
 const SOURCE_SLOTS: usize = 4;
 const PARTS: usize = 32;
 const TTL: Duration = Duration::from_secs(15);
-const MAX: usize = 9000;
+pub(crate) const MAX: usize = 9000;
 
 struct Entry {
     key: Vec<u8>,

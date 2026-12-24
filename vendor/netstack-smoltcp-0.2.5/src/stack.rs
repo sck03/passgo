@@ -14,7 +14,7 @@ use crate::{
     filter::{IpFilter, IpFilters},
     packet::{AnyIpPktFrame, IpPacket},
     runner::Runner,
-    tcp::TcpListener,
+    tcp::{ReserveBuffers, TcpListener},
     udp::UdpSocket,
 };
 
@@ -30,6 +30,7 @@ pub struct StackBuilder {
     // high-BDP hosts can raise it without recompiling.
     tcp_recv_buffer_size: u32,
     tcp_send_buffer_size: u32,
+    reserve_tcp: Option<ReserveBuffers>,
     mtu: usize,
     ip_filters: IpFilters<'static>,
 }
@@ -51,6 +52,7 @@ impl Default for StackBuilder {
             // `tcp_{recv,send}_buffer_size` for a high-BDP path.
             tcp_recv_buffer_size: 0x3FFF * 20,
             tcp_send_buffer_size: 0x3FFF * 20,
+            reserve_tcp: None,
             mtu: 1504, // 1500 for Ethernet + 4 for VLAN
             ip_filters: IpFilters::with_non_broadcast(),
         }
@@ -86,6 +88,16 @@ impl StackBuilder {
 
     pub fn tcp_buffer_size(mut self, size: usize) -> Self {
         self.tcp_buffer_size = size;
+        self
+    }
+
+    /// Reserve both TCP windows and both handoff buffers before allocating a
+    /// socket. The returned guard lives as long as the socket or its stream.
+    pub fn reserve_tcp_buffers(
+        mut self,
+        reserve: impl Fn(usize) -> Option<Box<dyn Send + Sync>> + Send + 'static,
+    ) -> Self {
+        self.reserve_tcp = Some(Box::new(reserve));
         self
     }
 
@@ -175,6 +187,7 @@ impl StackBuilder {
                 self.mtu,
                 self.tcp_recv_buffer_size,
                 self.tcp_send_buffer_size,
+                self.reserve_tcp,
             )?;
             (Some(tcp_runner), Some(tcp_listener))
         } else {
