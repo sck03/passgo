@@ -3,6 +3,7 @@ import os
 import hashlib
 from pathlib import Path
 import shutil
+import shlex
 import subprocess
 import tempfile
 import unittest
@@ -11,21 +12,48 @@ ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
 
 class StartupRollback(unittest.TestCase):
+    def test_upgrade_recovers_without_a_legacy_helper_and_rejects_a_failed_helper(self):
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='legacy-upgrade-', dir=base) as directory:
+            helper = Path(directory) / 'log-cron.sh'
+            local = helper.as_posix()
+            if os.name == 'nt':
+                local = '/' + local[0].lower() + local[2:]
+            script = (ROOT / 'platforms/openwrt/pre-deinstall').read_text(encoding='utf-8')
+            script = script.replace('/usr/libexec/passgo-log-cron', shlex.quote(local))
+            script = script.replace('/etc/init.d/passgo stop', 'mock_stop').replace('/usr/libexec/passgo-supervisor recover', 'mock_recover')
+            script = script.replace('set -eu', 'set -eu\nmock_stop() { :; }; mock_recover() { echo RECOVERED; }; sleep() { :; }')
+            for state in ('absent', 'present', 'failed'):
+                if state != 'absent':
+                    helper.write_text('#!/bin/sh\n[ "$*" = remove ] || exit 98\n' + ('echo LOG_CLEANED\n' if state == 'present' else 'exit 97\n'), encoding='utf-8')
+                    helper.chmod(0o700)
+                result = subprocess.run([BASH,'--noprofile','--norc','-s'],input=script,text=True,capture_output=True,timeout=10)
+                self.assertEqual(result.returncode, 97 if state == 'failed' else 0, result.stderr)
+                self.assertEqual('RECOVERED' in result.stdout, state != 'failed')
+                self.assertEqual('LOG_CLEANED' in result.stdout, state == 'present')
+
     def test_package_recovery_runs_when_procd_has_no_instance(self):
         script=(ROOT/'platforms/openwrt/pre-deinstall').read_text(encoding='utf-8')
+        script=script.replace('[ -e /usr/libexec/passgo-log-cron ] || [ -L /usr/libexec/passgo-log-cron ]','[ "${LEGACY_INSTALL:-0}" != 1 ]')
         script=script.replace('/etc/init.d/passgo stop','mock_stop').replace('/usr/libexec/passgo-supervisor recover','mock_recover')
         script=script.replace('/usr/libexec/passgo-log-cron remove','mock_log_cron remove')
         script=script.replace('set -eu','set -eu\nmock_log_cron() { [ "$*" = remove ] || exit 98; echo LOG_CRON_REMOVED >&2; }')
         script=script.replace('set -eu','set -eu\nmock_stop() { return 1; }\nsleep() { :; }\nmock_recover() { echo RECOVERED; return "${RECOVERY_CODE:-0}"; }')
-        for code in ['0','1']:
-            result=subprocess.run([BASH,'--noprofile','--norc','-s'],input=script,text=True,capture_output=True,
-                env=dict(os.environ,RECOVERY_CODE=code),timeout=10)
-            self.assertEqual(result.returncode,int(code),result.stderr)
-            self.assertIn('LOG_CRON_REMOVED',result.stderr)
-            self.assertIn('RECOVERED',result.stdout)
+        for legacy in ['0','1']:
+            for code in ['0','1']:
+                result=subprocess.run([BASH,'--noprofile','--norc','-s'],input=script,text=True,capture_output=True,
+                    env=dict(os.environ,RECOVERY_CODE=code,LEGACY_INSTALL=legacy),timeout=10)
+                self.assertEqual(result.returncode,int(code),result.stderr)
+                if legacy == '0':
+                    self.assertIn('LOG_CRON_REMOVED',result.stderr)
+                else:
+                    self.assertNotIn('LOG_CRON_REMOVED',result.stderr)
+                self.assertIn('RECOVERED',result.stdout)
 
     def test_package_recovery_waits_for_a_terminating_supervisor(self):
         script=(ROOT/'platforms/openwrt/pre-deinstall').read_text(encoding='utf-8').replace('/etc/init.d/passgo stop','mock_stop').replace('/usr/libexec/passgo-supervisor recover','mock_recover')
+        script=script.replace('[ -e /usr/libexec/passgo-log-cron ] || [ -L /usr/libexec/passgo-log-cron ]','true')
         script=script.replace('/usr/libexec/passgo-log-cron remove','mock_log_cron remove')
         script=script.replace('set -eu','set -eu\nmock_log_cron() { [ "$*" = remove ] || exit 98; echo LOG_CRON_REMOVED >&2; }')
         script=script.replace('set -eu','set -eu\nattempts=0\nmock_stop() { return 0; }\nsleep() { :; }\nmock_recover() { attempts=$((attempts+1)); [ "$attempts" -ge 3 ] && echo RECOVERED; }')

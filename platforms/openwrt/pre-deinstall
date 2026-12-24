@@ -1,7 +1,11 @@
 #!/bin/sh
 set -eu
 [ -z "${IPKG_INSTROOT:-}" ] || exit 0
-/usr/libexec/passgo-log-cron remove
+# APK runs the incoming pre-upgrade hook before installing the new files.
+# Older releases have no log maintenance helper; existing helpers must succeed.
+if [ -e /usr/libexec/passgo-log-cron ] || [ -L /usr/libexec/passgo-log-cron ]; then
+    /usr/libexec/passgo-log-cron remove
+fi
 # procd may have no registered instance. Recovery still owns the daemon and
 # network journal, and must complete before the package replaces its executable.
 /etc/init.d/passgo stop >/dev/null 2>&1 || true
