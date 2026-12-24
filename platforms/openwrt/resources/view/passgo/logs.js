@@ -36,7 +36,7 @@ function entry(raw){
         OPEN_DIAL:message.includes('stage=target-open')?'服务端连接目标失败，可用请求编号核对服务端日志。':'连接建立失败，请核对失败阶段。',
         OPEN_DNS:'域名解析失败。',OPEN_TRANSPORT_CLOSED:'开流期间承载连接中断。',TRANSPORT_CLOSED:'传输连接已结束。',
         OPEN_TIMEOUT:'开流超时，请检查节点链路。',OPEN_TLS:'节点证书验证失败。',OPEN_AUTH:'节点认证失败。',
-        DIAL:'目标连接失败。',TIMEOUT:'连接无进展，已超时。',EXPIRED:'恢复期限已到，连接已结束。',
+        DIAL:message.includes('stage=forward')?'连接收发失败，请核对具体原因。':'目标连接失败。',TIMEOUT:'连接无进展，已超时。',EXPIRED:'恢复期限已到，连接已结束。',
         ANCHOR_REATTACHED:'原连接已恢复。',LOG_CAPACITY:'日志事件较多，已合并或丢弃超额事件。',
         RULE_UPDATE_FAILED:'规则更新失败，继续使用当前规则。',RULES_UPDATED:'规则更新完成，新连接使用新规则。'};
     if(known[code] || faults[code])message=(known[code] || faults[code])+message.slice(code.length);

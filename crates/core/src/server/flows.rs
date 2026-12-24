@@ -378,16 +378,16 @@ async fn udp(
             }
             let next = tokio::select! {biased;_ = tokio::time::sleep_until(activity+idle)=>return crate::session::udp::close::finish(active).await,_ = changes.changed()=>Next::Policy,command=commands.recv(),if n.p==Protocol::Anchor=>Next::Command(command),_ = tokio::time::sleep_until(state.deadline()),if state.pending()=>Next::Tick,event=active.stream.recv()=>Next::Wire(event),n=socket.recv(&mut buffer)=>Next::Packet(n)};
             let result: Result<Packets> = match next {
-                Next::Policy => {
-                    policy.check(peer)?;
-                    Ok(Packets::EMPTY)
-                }
+                Next::Policy => policy.check(peer).map(|_| Packets::EMPTY),
                 Next::Command(Some(LeaseCommand::Status { stream })) => {
                     status(stream, &owner, &budget, &n).await;
                     continue;
                 }
                 Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
-                    policy.check(peer)?;
+                    if let Err(error) = policy.check(peer) {
+                        let _ = session::udp::close::reject(active, session::reason(&error)).await;
+                        return Err(error);
+                    }
                     match attach(
                         stream,
                         frame,
@@ -423,14 +423,10 @@ async fn udp(
                         Err(e) => Err(e.into()),
                     }
                 }
-                Next::Packet(size) => {
+                Next::Packet(Err(error)) if crate::datagram::message_too_large(&error) => continue,
+                Next::Packet(Err(error)) => Err(error.into()),
+                Next::Packet(Ok(size)) => {
                     activity = Instant::now();
-                    let size = match size {
-                        Ok(size) => size,
-                        // Winsock discards an oversized datagram and reports WSAEMSGSIZE.
-                        Err(error) if crate::datagram::message_too_large(&error) => continue,
-                        Err(error) => return Err(error.into()),
-                    };
                     if size > active.n.max_packet {
                         continue;
                     }
@@ -444,10 +440,18 @@ async fn udp(
             match result {
                 Ok(packets) => {
                     for b in packets {
-                        policy.check(peer)?;
-                        let sent = socket.send(&b).await?;
-                        if sent != b.len() {
-                            return Err(Reject::TooLarge.into());
+                        let sent: Result<()> = async {
+                            policy.check(peer)?;
+                            if socket.send(&b).await? != b.len() {
+                                return Err(Reject::TooLarge.into());
+                            }
+                            Ok(())
+                        }
+                        .await;
+                        if let Err(error) = sent {
+                            let _ =
+                                session::udp::close::reject(active, session::reason(&error)).await;
+                            return Err(error);
                         }
                     }
                     if state.closed {
@@ -461,11 +465,7 @@ async fn udp(
                         link = None;
                         deadline = Instant::now() + Duration::from_secs(15)
                     } else {
-                        let _ = active
-                            .send(
-                                &active.bound("RESET", vec![V::T(session::reason(&e).to_string())]),
-                            )
-                            .await;
+                        let _ = session::udp::close::reject(active, session::reason(&e)).await;
                         return Err(e);
                     }
                 }

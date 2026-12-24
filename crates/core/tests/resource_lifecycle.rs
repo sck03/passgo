@@ -459,3 +459,112 @@ async fn rejected_tcp_dials_keep_original_server_error_and_matching_request_ids(
         f.server.shutdown().await;
     }
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn refused_udp_targets_end_with_the_original_error_without_anchor_recovery() {
+    // Linux reports the real peer's ICMP refusal through the connected UDP socket.
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let f = support::Fixture::new(false).await;
+        let mut events = f.server.server.subscribe_event_log();
+        for protocol in Protocol::ALL {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = Target::new("127.0.0.1", socket.local_addr().unwrap().port()).unwrap();
+            drop(socket);
+            let client = f.client(protocol, carrier);
+            let mut flow = client
+                .open_udp(target, FlowOptions::udp(false))
+                .await
+                .unwrap();
+            flow.send(bytes::Bytes::from_static(b"one attempt"))
+                .await
+                .unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(4), flow.recv())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Protocol(passgo_protocol::Error::Dial)),
+                "{protocol:?}/{carrier:?}: {error}"
+            );
+            drop(flow);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while client.snapshot().resources.flows_used != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                !client
+                    .snapshot()
+                    .events
+                    .iter()
+                    .any(|event| event.reason.contains("RECOVERY")
+                        || event.reason.starts_with("EXPIRED"))
+            );
+            let event = tokio::time::timeout(Duration::from_secs(4), events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                event.reason.contains("cause=connection-refused")
+                    && event.reason.contains("stage=forward")
+            );
+        }
+        f.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn udp_policy_denial_is_terminal_on_all_protocols_and_carriers() {
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let f = support::Fixture::new(false).await;
+        for protocol in Protocol::ALL {
+            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = Target::new("127.0.0.1", socket.local_addr().unwrap().port()).unwrap();
+            let client = f.client(protocol, carrier);
+            let mut flow = client
+                .open_udp(target, FlowOptions::udp(false))
+                .await
+                .unwrap();
+            flow.send(bytes::Bytes::from_static(b"before denial"))
+                .await
+                .unwrap();
+            let mut data = [0; 32];
+            tokio::time::timeout(Duration::from_secs(2), socket.recv(&mut data))
+                .await
+                .unwrap()
+                .unwrap();
+            let mut denied = f.server_config.clone();
+            denied.egress.deny = vec!["127.0.0.1/32".parse().unwrap()];
+            f.server.server.reload(denied).unwrap();
+            let error = tokio::time::timeout(Duration::from_secs(4), flow.recv())
+                .await
+                .unwrap()
+                .unwrap_err();
+            assert!(
+                matches!(error, Error::Protocol(passgo_protocol::Error::Denied)),
+                "{protocol:?}/{carrier:?}: {error}"
+            );
+            drop(flow);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while client.snapshot().resources.flows_used != 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                !client
+                    .snapshot()
+                    .events
+                    .iter()
+                    .any(|event| event.reason.contains("RECOVERY")
+                        || event.reason.starts_with("EXPIRED"))
+            );
+            f.server.server.reload(f.server_config.clone()).unwrap();
+        }
+        f.server.shutdown().await;
+    }
+}

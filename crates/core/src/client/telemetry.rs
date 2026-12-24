@@ -303,7 +303,17 @@ impl FlowGuard {
         }
     }
     pub fn finish(&mut self, result: &Result<()>) {
-        self.reason = Some(result.as_ref().map_or_else(code, |_| "COMPLETED".into()));
+        self.reason = Some(result.as_ref().map_or_else(
+            |error| match error {
+                Error::Io(_)
+                | Error::Dial(_)
+                | Error::Transport(passgo_transport::Error::Io(_)) => {
+                    format!("{} {}", code(error), crate::diagnostics::facts(error))
+                }
+                _ => code(error),
+            },
+            |_| "COMPLETED".into(),
+        ));
     }
     pub fn meter(&self, io: BoxIo) -> BoxIo {
         Box::new(Metered {
