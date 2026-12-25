@@ -33,7 +33,11 @@ pub(crate) async fn connect(
         .map_err(|_| Error::Connect)?;
     wait_for_connect(
         |cx| std::pin::Pin::new(&mut conn).poll(cx),
-        || sender.is_extended_connect_protocol_enabled(),
+        || {
+            sender
+                .is_extended_connect_protocol_enabled()
+                .then_some(true)
+        },
     )
     .await?;
     let task = tokio::spawn(async move {

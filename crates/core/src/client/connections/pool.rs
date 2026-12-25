@@ -36,7 +36,24 @@ impl Client {
         family: Family,
         mode: ConnectionMode<'_>,
     ) -> Result<(Arc<ClientConnection>, Capabilities)> {
-        let setup = &Setup::new(self, carrier, mode);
+        self.connection_logged(key, node, token, carrier, family, mode, None)
+            .await
+    }
+
+    // The optional context belongs to this caller, including a bounded pool
+    // wait. It never enters the shared pool or changes connection ownership.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::client) async fn connection_logged(
+        &self,
+        key: &str,
+        node: &Node,
+        token: &str,
+        carrier: Carrier,
+        family: Family,
+        mode: ConnectionMode<'_>,
+        log: Option<super::super::telemetry::LogContext>,
+    ) -> Result<(Arc<ClientConnection>, Capabilities)> {
+        let setup = &Setup::new(self, carrier, mode).context(log);
         let epoch = self.pool_epoch.load(Ordering::Acquire);
         let creation = {
             let mut pending = self.connecting.lock().await;

@@ -90,7 +90,7 @@ async fn h3_blackhole_reports_only_the_handshake_and_cancellation_is_not_a_timeo
 }
 
 #[tokio::test]
-async fn verified_tls_without_connect_settings_is_unavailable_not_a_handshake_timeout() {
+async fn silent_verified_tls_times_out_during_http_setup_with_the_callers_context() {
     use tokio::io::AsyncReadExt;
     let fixture = support::Fixture::new(false).await;
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -98,6 +98,7 @@ async fn verified_tls_without_connect_settings_is_unavailable_not_a_handshake_ti
     config.nodes[0].port = peer.local_addr().unwrap().port();
     let token = fixture.token.clone();
     let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let mut logs = client.subscribe_event_log();
     let accept = tokio_rustls::TlsAcceptor::from(
         passgo_transport::tls::server(
             &std::fs::read(&fixture.ca).unwrap(),
@@ -108,8 +109,14 @@ async fn verified_tls_without_connect_settings_is_unavailable_not_a_handshake_ti
     );
     let c = client.clone();
     let attempt = tokio::spawn(async move {
-        c.open_tcp(Target::new("127.0.0.1", 42).unwrap(), FlowOptions::tcp())
-            .await
+        c.open_tcp(
+            Target::new("127.0.0.1", 42).unwrap(),
+            FlowOptions::tcp().metadata(passgo_core::route::FlowMetadata::ingress(
+                "tun",
+                "192.0.2.10:12345".parse().unwrap(),
+            )),
+        )
+        .await
     });
     let mut tls = timeout(Duration::from_secs(3), async {
         let mut tls = accept.accept(peer.accept().await.unwrap().0).await.unwrap();
@@ -124,7 +131,7 @@ async fn verified_tls_without_connect_settings_is_unavailable_not_a_handshake_ti
     tokio::time::advance(Duration::from_secs(3)).await;
     assert!(matches!(
         attempt.await.unwrap(),
-        Err(Error::Transport(passgo_transport::Error::Capability))
+        Err(Error::Transport(passgo_transport::Error::Timeout))
     ));
     tokio::time::resume();
     let status = client.snapshot();
@@ -134,7 +141,23 @@ async fn verified_tls_without_connect_settings_is_unavailable_not_a_handshake_ti
         .map(|e| e.reason.as_str())
         .filter(|s| s.starts_with("SETUP_"))
         .collect();
-    assert_eq!(stages, ["SETUP_UNAVAILABLE carrier=H2 stage=http-setup"]);
+    assert_eq!(stages, ["SETUP_TIMEOUT carrier=H2 stage=http-setup"]);
+    let setup = logs.try_recv().unwrap();
+    let failed = logs.try_recv().unwrap();
+    assert!(setup.reason.contains("stage=http-setup"));
+    assert!(setup.reason.contains("kind=TCP route=PROXY"));
+    assert!(setup.reason.contains("protocol=Quota carrier=H2"));
+    assert!(setup.reason.contains("target_port=42"));
+    assert!(!setup.reason.contains("source_tag=unknown"));
+    let trace = |text: &str| {
+        text.split_whitespace()
+            .find(|part| part.starts_with("trace="))
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(trace(&setup.reason), trace(&failed.reason));
+    assert!(!setup.reason.contains("127.0.0.1"));
+    assert!(!setup.reason.contains("192.0.2.10"));
     // Dropping the unfinished setup must release the TLS socket, not detach a driver.
     let mut buf = [0; 512];
     timeout(Duration::from_secs(2), async {

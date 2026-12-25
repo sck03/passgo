@@ -52,6 +52,7 @@ impl Client {
                 Some(&context.node.name),
                 Some(Protocol::Anchor),
                 false,
+                None,
             )
             .await?;
         if caps.instance != context.instance {

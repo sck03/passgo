@@ -44,6 +44,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 #[derive(Clone, Copy)]
 pub(super) struct LogContext {
     pub trace: passgo_transport::TraceId,
+    pub setup_trace: Option<passgo_transport::TraceId>,
     pub target_port: u16,
     pub source_tag: Option<[u8; 8]>,
     pub started: Instant,
@@ -61,6 +62,7 @@ impl LogContext {
     pub fn new(kind: Kind, generation: u64) -> Self {
         Self {
             trace: passgo_transport::TraceId::new(),
+            setup_trace: None,
             target_port: 0,
             source_tag: None,
             started: Instant::now(),
@@ -76,7 +78,7 @@ impl LogContext {
         }
     }
     fn summary(&self) -> String {
-        format!(
+        let mut summary = format!(
             "side=client trace={} target_port={} source_tag={} elapsed_ms={} kind={} route={} rule={} protocol={} carrier={} stage={} node={} config_generation={}",
             self.trace.text(),
             self.target_port,
@@ -123,7 +125,11 @@ impl LogContext {
                 |index| (index + 1).to_string()
             ),
             self.generation
-        )
+        );
+        if let Some(trace) = self.setup_trace {
+            summary.push_str(&format!(" setup_trace={}", trace.text()));
+        }
+        summary
     }
 }
 

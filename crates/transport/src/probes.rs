@@ -185,7 +185,7 @@ async fn connect_readiness_tracks_driver_progress_and_has_one_deadline() {
             }
             Poll::<()>::Pending
         },
-        || enabled.get(),
+        || enabled.get().then_some(true),
     );
     tokio::pin!(pending);
     assert!(futures_util::poll!(&mut pending).is_pending());
@@ -195,15 +195,21 @@ async fn connect_readiness_tracks_driver_progress_and_has_one_deadline() {
     pending.await.expect("driver observed enabled settings");
     assert_eq!(polls.get(), 2);
     assert!(matches!(
-        wait_for_connect(|_| Poll::Ready(()), || true).await,
+        wait_for_connect(|_| Poll::Ready(()), || Some(true)).await,
         Err(Error::Closed)
     ));
     let start = tokio::time::Instant::now();
     assert!(matches!(
-        wait_for_connect(|_| Poll::<()>::Pending, || false).await,
-        Err(Error::Capability)
+        wait_for_connect(|_| Poll::<()>::Pending, || None).await,
+        Err(Error::Timeout)
     ));
     assert_eq!(start.elapsed(), Duration::from_secs(3));
+    let start = tokio::time::Instant::now();
+    assert!(matches!(
+        wait_for_connect(|_| Poll::<()>::Pending, || Some(false)).await,
+        Err(Error::Capability)
+    ));
+    assert!(start.elapsed().is_zero());
 }
 
 #[tokio::test]

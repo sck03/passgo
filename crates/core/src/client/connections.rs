@@ -107,7 +107,10 @@ impl Client {
             node_opening,
             path_opening,
             ..
-        } = self.prepare(state, &options, node, p, true).await?;
+        } = self
+            .prepare(state, &options, node, p, true, Some(*log))
+            .await?;
+        log.setup_trace = Some(log.trace);
         log.protocol = Some(p);
         log.node = state
             .config
@@ -186,6 +189,7 @@ impl Client {
             budget_wait_micros: Default::default(),
         })
     }
+    #[allow(clippy::too_many_arguments)]
     async fn prepare(
         self: &Arc<Self>,
         state: &ClientState,
@@ -193,6 +197,7 @@ impl Client {
         node_filter: Option<&str>,
         protocol_filter: Option<Protocol>,
         new_flow: bool,
+        log: Option<super::telemetry::LogContext>,
     ) -> Result<Prepared> {
         let config = &state.config;
         let group =
@@ -369,6 +374,14 @@ impl Client {
                     continue;
                 };
                 let key = pool_key(state, node, carrier);
+                let log = log.map(|mut log| {
+                    log.protocol = Some(p);
+                    log.node = config
+                        .nodes
+                        .iter()
+                        .position(|candidate| candidate.name == node.name);
+                    log
+                });
                 let mode = if probe.fresh() || node_probe.fresh() {
                     ConnectionMode::FreshCapabilities
                 } else if position == 0 && first_is_trial {
@@ -377,7 +390,7 @@ impl Client {
                     ConnectionMode::Normal
                 };
                 let result = self
-                    .connection(&key, node, &token, carrier, config.family, mode)
+                    .connection_logged(&key, node, &token, carrier, config.family, mode, log)
                     .await;
                 let (mut conn, mut caps) = match result {
                     Ok(ready) => ready,
@@ -431,13 +444,14 @@ impl Client {
                     }
                     blocked.push(conn.clone());
                     (conn, caps) = self
-                        .connection(
+                        .connection_logged(
                             &key,
                             node,
                             &token,
                             carrier,
                             config.family,
                             ConnectionMode::Avoid(&blocked),
+                            log,
                         )
                         .await?;
                     if !caps.supports(p, options) {

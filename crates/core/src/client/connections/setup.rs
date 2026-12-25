@@ -22,6 +22,7 @@ pub(super) struct Setup<'a> {
     finish_by: Instant,
     secure: AtomicBool,
     http_ready: AtomicBool,
+    log: Option<super::super::telemetry::LogContext>,
 }
 
 impl<'a> Setup<'a> {
@@ -42,13 +43,27 @@ impl<'a> Setup<'a> {
             finish_by,
             secure: AtomicBool::new(false),
             http_ready: AtomicBool::new(false),
+            log: None,
         }
+    }
+
+    pub fn context(mut self, log: Option<super::super::telemetry::LogContext>) -> Self {
+        self.log = log;
+        self
     }
 
     fn report(&self, reason: &'static str, stage: &'static str) {
         let carrier = self.carrier;
-        self.client
-            .event(None, &format!("{reason} carrier={carrier:?} stage={stage}"));
+        let log = self.log.map(|mut log| {
+            log.carrier = Some(carrier);
+            log.stage = stage;
+            log
+        });
+        self.client.event_context(
+            None,
+            &format!("{reason} carrier={carrier:?} stage={stage}"),
+            log,
+        );
     }
 
     pub async fn wait<F: Future>(&self, stage: &'static str, work: F) -> Result<F::Output, Reject> {

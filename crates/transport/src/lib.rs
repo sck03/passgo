@@ -65,21 +65,25 @@ pub enum Carrier {
 /// detached task. The first poll of the long-lived driver installs its waker.
 async fn wait_for_connect<T>(
     mut drive: impl FnMut(&mut std::task::Context<'_>) -> std::task::Poll<T>,
-    enabled: impl Fn() -> bool,
+    enabled: impl Fn() -> Option<bool>,
 ) -> Result<()> {
     use std::task::Poll;
     let ready = std::future::poll_fn(|cx| {
         if drive(cx).is_ready() {
             Poll::Ready(Err(Error::Closed))
-        } else if enabled() {
-            Poll::Ready(Ok(()))
         } else {
-            Poll::Pending
+            match enabled() {
+                Some(true) => Poll::Ready(Ok(())),
+                Some(false) => Poll::Ready(Err(Error::Capability)),
+                None => Poll::Pending,
+            }
         }
     });
     tokio::time::timeout(Duration::from_secs(3), ready)
         .await
-        .map_err(|_| Error::Capability)?
+        // Silence does not establish that the peer lacks an extension. Keep
+        // the readiness deadline distinct from an explicit capability error.
+        .map_err(|_| Error::Timeout)?
 }
 
 #[derive(Clone)]

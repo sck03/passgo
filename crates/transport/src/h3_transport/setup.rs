@@ -65,7 +65,12 @@ impl Pending {
         } = self;
         wait_for_connect(
             |cx| driver.poll_close(cx),
-            || sender.settings().enable_extended_connect(),
+            || match sender.settings() {
+                std::borrow::Cow::Borrowed(settings) => Some(settings.enable_extended_connect()),
+                // The owned default precedes the peer's SETTINGS and cannot
+                // establish whether the extension is supported.
+                std::borrow::Cow::Owned(_) => None,
+            },
         )
         .await?;
         let routes = channel::routes();
