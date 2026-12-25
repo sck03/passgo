@@ -13,7 +13,7 @@ impl Selector {
         let floor = (passgo_control::AUTO_TRIAL_KIB_PER_SEC * 1024) as f64;
         let mut active = paths.len();
         for i in (0..paths.len()).rev() {
-            let (key, (protocol, carrier)) = &paths[i];
+            let (key, (_, carrier)) = &paths[i];
             if *carrier == first
                 || self
                     .health
@@ -24,9 +24,11 @@ impl Selector {
             }
             // At most three protocols and two carriers. Never consult a path
             // filtered out by a rule, feature requirement or cooldown.
-            let defer = paths.iter().any(|(primary, (p, c))| {
-                p == protocol
-                    && *c == first
+            // One slow protocol does not make the whole first carrier slow.
+            // Its other eligible protocols must be considered before a fresh
+            // alternate; the tail remains available for pre-OPEN fallback.
+            let defer = paths.iter().any(|(primary, (_, c))| {
+                *c == first
                     && self.health.get(primary).is_none_or(|h| {
                         h.failures == 0
                             && h.until.is_none()
@@ -144,21 +146,74 @@ mod tests {
         }
         assert_eq!(rank(&s, now)[0], "a");
         s.observe("a", Sample::Goodput(floor - 1.));
+        assert_eq!(rank(&s, now)[0], "a");
+        for key in ["q", "f"] {
+            s.observe(key, Sample::Goodput(floor - 1.));
+        }
         assert_eq!(rank(&s, now)[0], "a2");
         for _ in 0..MIN_SAMPLES {
             s.observe("a", Sample::Goodput(floor));
         }
         assert_eq!(rank(&s, now)[0], "a");
         s.failure("q".into(), now);
-        assert_eq!(rank(&s, now)[0], "q2");
+        assert_eq!(rank(&s, now)[0], "a");
         s.failure("q".into(), now);
         let after_failure = rank(&s, now);
-        assert_eq!(after_failure[0], "q2");
+        assert_eq!(after_failure[0], "a");
         assert!(!after_failure.iter().any(|k| k == "q"));
+        for key in ["a", "f"] {
+            s.failure(key.into(), now);
+            s.failure(key.into(), now);
+        }
+        assert_eq!(rank(&s, now)[0], "a2");
         s.network_changed();
         s.success("f2".into(), Duration::ZERO, now);
         let mut candidates = paths(first, Carrier::H3);
         assert_eq!(s.bootstrap_tcp(&mut candidates, first, now), 4);
         assert_eq!(s.bootstrap_tcp(&mut candidates, first, now + SAMPLE_TTL), 3);
+    }
+
+    #[test]
+    fn one_slow_protocol_does_not_force_an_unmeasured_carrier_ahead_of_usable_protocols() {
+        for (first, other) in [(Carrier::H2, Carrier::H3), (Carrier::H3, Carrier::H2)] {
+            let now = Instant::now();
+            let mut s = Selector::default();
+            let floor = (passgo_control::AUTO_TRIAL_KIB_PER_SEC * 1024) as f64;
+            for key in ["a", "q", "f"] {
+                for _ in 0..MIN_SAMPLES {
+                    s.success(key.into(), Duration::ZERO, now);
+                    s.observe(
+                        key,
+                        Sample::Goodput(if key == "q" { floor / 2. } else { floor * 4. }),
+                    );
+                }
+            }
+            let mut candidates = paths(first, other);
+            assert_eq!(
+                s.rank_paths(
+                    "n",
+                    &mut candidates,
+                    Strategy::Auto,
+                    Objective::Goodput,
+                    first,
+                    now
+                ),
+                "SLOW_TRANSFER"
+            );
+            assert_eq!(candidates[0].1.1, first);
+            assert_ne!(candidates[0].0, "q");
+            assert_eq!(candidates.len(), 6);
+            s.failure("q".into(), now);
+            let mut candidates = paths(first, other);
+            s.rank_paths(
+                "n",
+                &mut candidates,
+                Strategy::Auto,
+                Objective::Goodput,
+                first,
+                now,
+            );
+            assert_eq!(candidates[0].1.1, first);
+        }
     }
 }
