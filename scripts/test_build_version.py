@@ -9,10 +9,37 @@ import json
 import zipfile
 from unittest.mock import patch
 import build_version
+import package_luci
 
 ROOT = Path(__file__).resolve().parents[1]
 
 class BuildVersionTest(unittest.TestCase):
+    def test_luci_upgrade_changes_view_module_and_style_urls(self):
+        parent = ROOT / '.local/tests'
+        parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=parent) as directory:
+            old = None
+            for letter in 'ab':
+                root = Path(directory) / letter
+                package_luci.stage(root, letter * 40)
+                menu = json.loads((root / 'usr/share/luci/menu.d/luci-app-passgo.json').read_text(encoding='utf-8'))
+                namespace = 'passgo_' + letter * 12
+                assets = root / 'www/luci-static/resources'
+                for url, page in menu.items():
+                    action = page['action']
+                    if action['type'] == 'view':
+                        self.assertEqual(action['path'], namespace + '/' + url.split('/')[-1])
+                        view = assets / 'view' / (action['path'] + '.js')
+                        self.assertIn(f'require {namespace}.passgo as pg', view.read_text(encoding='utf-8'))
+                self.assertNotEqual(old, menu)
+                old = menu
+                common = (assets / namespace / 'passgo.js').read_text(encoding='utf-8')
+                self.assertIn(f"resource('{namespace}/passgo.css')", common)
+                self.assertTrue((assets / namespace / 'passgo.css').is_file())
+                for name in ['passgo_editor', 'passgo_checks']:
+                    source = (assets / namespace / (name + '.js')).read_text(encoding='utf-8')
+                    self.assertIn(f'require {namespace}.passgo as pg', source)
+
     def test_draft_tags_sort_in_revision_order_across_digit_boundaries(self):
         tags = []
         for build in (9, 10, 99, 100, 103):

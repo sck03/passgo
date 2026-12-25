@@ -2,6 +2,7 @@
 'require view';
 'require poll';
 'require passgo as pg';
+'require passgo_checks as checks';
 function flag(v, yes, no) {return v===true?yes:v===false?no:'状态未知';}
 function quota(used,limit) {
     if(used==null || limit==null)return '未知';
@@ -36,6 +37,7 @@ return view.extend({
         function facts(labels){return E('table',{'class':'pg-data pg-facts'},labels.map(function(label){
             cells[label]=E('td');return E('tr',{},[E('th',{scope:'row'},label),cells[label]]);
         }));}
+        var connectivity=checks.create();
         var cards=metrics(['核心状态','上传速度','下载速度','累计上传','累计下载','活动连接','核心内存','核心 CPU']);
         var technical=facts(['核心实际配置','设备配置文件','节点凭据文件','待确认时间','系统接管核验','内核直连例外命中']);
         var version=E('span',{'class':'pg-count'});
@@ -59,7 +61,7 @@ return view.extend({
         function draw(value,fresh=true){
             var c=value.core || {},g=value.gateway || {},now=performance.now();
             var key=stamp(c) && [stamp(c),g.phase,g.activation,g.configured].join(':');
-            if(key!==identity){identity=key;epoch++;receipt=null;previous=null;diagnostics.replaceChildren();extra.replaceChildren();
+            if(key!==identity){identity=key;epoch++;receipt=null;previous=null;connectivity.invalidate();diagnostics.replaceChildren();extra.replaceChildren();
                 ['上传速度','下载速度','核心内存','核心 CPU'].forEach(label=>put(label,'状态未知'));}
             if(modeSnapshot && (c.instance!==modeSnapshot.instance || c.generation!==modeSnapshot.generation))modeSnapshot=null;
             if(fresh)approval.update(g);
@@ -131,6 +133,7 @@ return view.extend({
                 E('a',{'class':'pg-action',href:L.url('admin','services','passgo','connections')},'查看活动连接'),
                 E('a',{'class':'pg-action',href:L.url('admin','services','passgo','profiles')},'管理配置与订阅')])]),
             E('p',{'class':'pg-help'},'速率与流量来自当前核心，内存与 CPU 来自核心进程。'),
+            connectivity.element,
             E('details',{'class':'pg-fold'},[E('summary',{},'诊断信息'),technical,E('div',{'class':'pg-actions'},[
                 pg.button('读取资源详情',resources,'pg-action pg-refresh'),pg.button('依赖与恢复诊断',showDiagnostics,'pg-action pg-refresh')]),
                 E('p',{'class':'pg-help'},'点击“依赖与恢复诊断”核对保存配置和系统接管；结论仅对应本次实例与核验时间。'),extra,diagnostics])

@@ -87,6 +87,15 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.doesNotMatch(direct,/VPS/);
   assert.match(proxy,/请求编号核对 VPS 日志/);
   assert.doesNotMatch(proxy,/重置/);
+  const transferIssues=logs.render({text:[
+    'DIAL cause=broken-pipe os_error=unknown side=client kind=TCP stage=forward route=PROXY',
+    'DIAL cause=connection-reset os_error=104 side=client kind=TCP stage=forward route=DIRECT'
+  ].map(v=>'Sun Dec 21 02:01:40 2026 daemon.err passgo-core[123]: '+v).join('\n')});
+  const [resetRow,pipeRow]=walk(transferIssues,n=>n.tagName==='TBODY').children;
+  assert.match(resetRow.children[3].textContent,/传输中被重置.*系统错误码：104/);
+  assert.match(pipeRow.children[3].textContent,/写入 TCP 数据时连接已关闭/);
+  assert.doesNotMatch(pipeRow.children[3].textContent,/unknown|系统错误码|正常结束/);
+  assert.equal(pipeRow.children[1].children[0].attrs['data-level'],'error');
   const missingPage=logs.render({text:[
     'OPEN_DNS cause=DNS stage=restore-target kind=UDP route=UNKNOWN',
     'OPEN_FAKE_IP_MISSING cause=DNS stage=restore-target kind=TCP route=UNKNOWN',
@@ -157,7 +166,11 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   gate.update(pendingGate);assert.equal(gateButton.disabled,false);
   await gateButton.attrs.click({currentTarget:gateButton});assert.equal(submittedId,pendingGate.activation);assert.equal(gateButton.disabled,true);
   global.document={hidden:false};
-  const overview=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,pg,E);
+  const checkModule=new Function('baseclass','pg','E','fetch','Image','setTimeout','clearTimeout',fs.readFileSync('platforms/openwrt/resources/passgo_checks.js','utf8'));
+  const external=[];
+  const checks=checkModule(view,pg,E,(url)=>{external.push(url);throw Error('blocked');},class {},setTimeout,clearTimeout);
+  const loadOverview=new Function('view','poll','pg','E','checks',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'));
+  const overview=loadOverview(view,poll,pg,E,checks);
   current={...current,running:true};const overviewPage=overview.render({core:current});
   const running=walk(overviewPage,n=>n.tagName==='DD' && n.textContent==='运行中');
   assert.ok(running);
@@ -168,20 +181,70 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(cell(overviewPage,'节点凭据文件'),'状态未知');
   assert.equal(cell(overviewPage,'设备配置文件'),'状态未知');
   failStatus=false;await poll.tick();assert.equal(running.textContent,'运行中','retain cell identity after recovery');
+  assert.deepEqual(external,[],'page load and polling must never issue public requests');
+  {
+    const replies=['192.0.2.1','当前 IP：192.0.2.1 来自于：测试地区',
+      '{"ip":"2001:db8::7","country":"示例"}','{"ip":"999.1.1.1"}'];
+    class Icon {
+      set src(url){queueMicrotask(()=>url.includes('github.com')?this.onerror():this.onload());}
+    }
+    const valid=checkModule(view,pg,E,async()=>new Response(replies.shift()),Icon,setTimeout,clearTimeout).create();
+    const has=text=>walk(valid.element,n=>n.textContent===text);
+    await click(valid.element,'开始检查');
+    assert.ok(has('192.0.2.1') && has('测试地区') && has('2001:db8::7'));
+    assert.ok(has('地址格式无效') && has('图标加载失败'));
+    assert.ok(walk(valid.element,n=>n.textContent.includes('国内 2/2 · 国外 1/2')));
+    await click(valid.element,'隐藏 IP');
+    assert.ok(!has('192.0.2.1') && !has('测试地区') && !has('2001:db8::7'));
+    await click(valid.element,'显示 IP');
+    assert.ok(has('2001:db8::7'));
+    valid.invalidate();
+    assert.ok(!has('2001:db8::7'));
+  }
+  {
+    const timers=new Set(),requests=[],aborted=[];
+    class SlowImage {
+      set src(value){assert.equal(this.referrerPolicy,'no-referrer');requests.push(value);}
+      removeAttribute(key){aborted.push(key);}
+    }
+    const slow=checkModule(view,pg,E,(url,opts)=>new Promise((resolve,reject)=>{
+      assert.equal(opts.credentials,'omit');assert.equal(opts.referrerPolicy,'no-referrer');assert.equal(opts.redirect,'error');
+      requests.push(url);opts.signal.addEventListener('abort',()=>{aborted.push(url);reject(Error('abort'));});
+    }),SlowImage,(fn,ms)=>{assert.equal(ms,8000);timers.add(fn);return fn;},fn=>timers.delete(fn));
+    let generation=1;
+    const status=()=>({core:{...current,generation,network_generation:1}});
+    const pane=loadOverview(view,poll,{...pg,dashboard:async()=>status()},E,slow).render(status());
+    const inFlight=click(pane,'开始检查');await Promise.resolve();
+    assert.equal(requests.length,4);await click(pane,'开始检查');assert.equal(requests.length,4);
+    await poll.tick();assert.equal(aborted.length,0);
+    generation++;await poll.tick();await inFlight;
+    assert.equal(aborted.length,4);assert.equal(requests.length,4);assert.equal(timers.size,0);
+    assert.ok(walk(pane,n=>n.textContent.includes('运行状态已变化')));
+    const again=click(pane,'开始检查');await Promise.resolve();
+    for(let wave=0;wave<2;wave++){
+      assert.equal(timers.size,4);
+      Array.from(timers).forEach(fn=>fn());
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+    await again;
+    assert.equal(timers.size,0);assert.equal(requests.length,12);
+    assert.ok(walk(pane,n=>n.textContent==='8 秒超时'));
+    assert.ok(walk(pane,n=>n.textContent.includes('国内 0/2 · 国外 0/2')));
+  }
   const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
   assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'累计上传'),'0 B');assert.equal(cell(known,'累计下载'),'0 B');assert.equal(cell(known,'活动连接'),'0');
   assert.equal(pg.bytes(1572864),'1.5 MiB');assert.equal(pg.bytes(null),'状态未知');
   let releaseProof,live={core:{...current,network_generation:1},gateway:{phase:'active',configured:true}},mismatch=false;
   let verification='verified',kernelDirect;
   const diagPg={...pg,dashboard:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:verification,kernel_direct:kernelDirect};await new Promise(ok=>releaseProof=ok);return r;}};
-  const overview2=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,poll,diagPg,E);
+  const overview2=loadOverview(view,poll,diagPg,E,checks);
   const statusPage=overview2.render(live),diag=walk(statusPage,n=>n.tagName==='BUTTON' && n.textContent==='依赖与恢复诊断');
   assert.match(cell(statusPage,'系统接管核验'),/尚无/);assert.match(cell(statusPage,'核心实际配置'),/未核对/);
   const resources={flows_used:43,flows_limit:0,flow_buffer_used:1048576,flow_buffer_limit:33554432,
     remote:{carrier:'H3',node:'fixture',age_ms:20,capacity:{global_used:45,global_limit:0,device_used:43,device_limit:null,buffer_used:2097152,buffer_limit:67108864}}};
   const capacityCore={...live.core,flows_total:43,resources};
   const capacityPg={...pg,status:async()=>({core:capacityCore}),mutate:async()=>capacityCore};
-  const capacityView=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'))(view,{add:()=>{}},capacityPg,E);
+  const capacityView=loadOverview(view,{add:()=>{}},capacityPg,E,checks);
   const capacityPage=capacityView.render({...live,core:capacityCore});
   await click(capacityPage,'读取资源详情');
   assert.equal(cell(capacityPage,'活动连接'),'43');
@@ -402,6 +465,22 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     finish({snapshot:old,probe:{node:'one',protocol:'quota',carrier:'h2',delay_ms:42}});await pending;
     assert.ok(walk(probePage,n=>n.textContent==='测量结果已过期，请在当前配置与网络下重新测量'),change);
     assert.equal(walk(probePage,n=>n.textContent.includes('42 ms')),undefined,change);
+  }
+  for(const scenario of ['success','denied','changed']){
+    const core={...current,running:true,network_generation:2,protocol_order:['anchor','quota','folio'],protocol_strategy:'auto',url_test:{samples:[],total:0}};
+    const seen=[];
+    const mock={...pg,mutate:async(method,[node,protocol])=>{
+      assert.equal(method,'test_node');seen.push(protocol);
+      if(scenario==='denied' && protocol==='quota')throw new Error('PROBE_DENIED');
+      return {snapshot:scenario==='changed'?{...core,network_generation:3}:core,
+        probe:{node,protocol,carrier:'H3',delay_ms:protocol==='quota'?25:70,cached:protocol==='quota',age_ms:2800}};
+    }};
+    const probePage=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,poll,mock,E).render({core});
+    walk(probePage,n=>n.attrs.role==='tab' && n.textContent==='按需测量').attrs.click();
+    await click(probePage,'对比全部协议');
+    assert.deepEqual(seen,core.protocol_order.slice(0,scenario==='success'?3:scenario==='denied'?2:1));
+    assert.ok(walk(probePage,n=>n.textContent.includes(({success:'最低延迟 · 缓存 · 3 秒前',denied:'PROBE_DENIED',changed:'测量结果已过期'})[scenario])));
+    assert.equal(!!walk(probePage,n=>n.textContent==='25 ms'),scenario==='success');
   }
   const connections=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/connections.js','utf8'))(view,poll,pg,E);
   const flow={id:1,node:'one',protocol:'quota',carrier:'h2',node_family:'ipv4',target_family:'unverified',application_upload_bytes:1,application_download_bytes:2};

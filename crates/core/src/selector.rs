@@ -16,6 +16,20 @@ pub(crate) enum Objective {
     Goodput,
     DatagramCoverage,
 }
+impl Objective {
+    fn improves(self, best: f64, current: f64) -> bool {
+        if best >= current * passgo_control::AUTO_COST_RATIO {
+            return false;
+        }
+        match self {
+            Self::Open | Self::FirstByte => {
+                let tolerance = Duration::from_millis(passgo_control::AUTO_LATENCY_TOLERANCE_MS);
+                current > best + tolerance.as_secs_f64()
+            }
+            Self::Goodput | Self::DatagramCoverage => true,
+        }
+    }
+}
 #[derive(Clone, Copy)]
 pub(crate) enum Sample {
     FirstByte(Duration),
@@ -181,6 +195,49 @@ impl Selector {
         if strategy != Strategy::Auto || candidates.len() < 2 {
             return "ELIGIBLE_ORDER";
         }
+        // A fast handshake can mask a stalled download. Keep slow paths available
+        // for pre-OPEN fallback, but don't keep sampling them ahead of usable ones.
+        let preferred = self.prefer_responsive_tcp(candidates, goal, now);
+        let reason = self.rank_auto(scope, &mut candidates[..preferred], goal, now);
+        if preferred < candidates.len() {
+            return "SLOW_TRANSFER";
+        }
+        reason
+    }
+    fn prefer_responsive_tcp<T>(
+        &self,
+        candidates: &mut [(String, T)],
+        goal: Objective,
+        now: Instant,
+    ) -> usize {
+        if !matches!(goal, Objective::FirstByte | Objective::Goodput) {
+            return candidates.len();
+        }
+        // Compute each median once. A missing measurement cannot disqualify a path.
+        let rates: Vec<_> = candidates
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (key, _))| Some((i, self.health.get(key)?.goodput.score(false, now)?)))
+            .collect();
+        let fastest = rates.iter().map(|(_, rate)| *rate).fold(0., f64::max);
+        let cutoff = (fastest / 2.).min((passgo_control::AUTO_SLOW_KIB_PER_SEC * 1024) as f64);
+        let mut preferred = candidates.len();
+        // Move from the back so earlier indices and both groups' order stay intact.
+        for (i, rate) in rates.into_iter().rev() {
+            if rate < cutoff {
+                candidates[i..preferred].rotate_left(1);
+                preferred -= 1;
+            }
+        }
+        preferred
+    }
+    fn rank_auto<T>(
+        &self,
+        scope: &str,
+        candidates: &mut [(String, T)],
+        goal: Objective,
+        now: Instant,
+    ) -> &'static str {
         let score = |key: &String, goal| self.health.get(key).and_then(|h| h.score(goal, now));
         let goal = if candidates.iter().all(|(key, _)| score(key, goal).is_some()) {
             goal
@@ -209,11 +266,9 @@ impl Selector {
             costs.insert(key.clone(), cost);
         }
         candidates.sort_by(|a, b| costs[&a.0].total_cmp(&costs[&b.0]));
-        if let Some((current, since)) = self.choices.get(scope)
+        if let Some(current) = self.current(scope)
             && let Some(i) = candidates.iter().position(|(k, _)| k == current)
-            && (now.saturating_duration_since(*since)
-                < Duration::from_secs(passgo_control::AUTO_HOLD_SECS)
-                || costs[&candidates[0].0] >= costs[current] * passgo_control::AUTO_COST_RATIO)
+            && !goal.improves(costs[&candidates[0].0], costs[current])
         {
             candidates[..=i].rotate_right(1);
             return "STABILITY_HOLD";
@@ -465,11 +520,11 @@ mod tests {
     }
 
     #[test]
-    fn auto_uses_passive_objective_and_holds_each_scopes_own_choice() {
+    fn auto_switches_on_material_improvement_without_waiting_for_a_timer() {
         let now = Instant::now();
         let mut selector = Selector::default();
         for _ in 0..MIN_SAMPLES {
-            for (key, latency, rate, coverage) in [("a", 50, 100., 0.95), ("b", 10, 50., 0.7)] {
+            for (key, latency, rate, coverage) in [("a", 90, 100., 0.95), ("b", 10, 50., 0.7)] {
                 selector.success_in(key, key.into(), Duration::from_millis(20), now);
                 selector.observe(key, Sample::FirstByte(Duration::from_millis(latency)));
                 selector.observe(key, Sample::Goodput(rate));
@@ -489,11 +544,11 @@ mod tests {
         };
         assert_eq!(
             first("a", Objective::FirstByte, 1),
-            ("a".into(), "STABILITY_HOLD")
+            ("b".into(), "FIRST_BYTE_P95")
         );
         assert_eq!(
             first("b", Objective::Goodput, 1),
-            ("b".into(), "STABILITY_HOLD")
+            ("a".into(), "APPLICATION_GOODPUT")
         );
         assert_eq!(
             first("a", Objective::FirstByte, 31),
@@ -511,6 +566,87 @@ mod tests {
             first("b", Objective::Open, 31),
             ("b".into(), "STABILITY_HOLD")
         );
+    }
+
+    #[test]
+    fn latency_requires_both_absolute_and_relative_improvement() {
+        for goal in [Objective::Open, Objective::FirstByte] {
+            assert!(!goal.improves(0.050, 0.100));
+            assert!(!goal.improves(0.400, 0.500));
+            assert!(!goal.improves(0.010, 0.040));
+            assert!(goal.improves(0.049, 0.100));
+        }
+        assert!(Objective::Goodput.improves(0.001, 0.002));
+        assert!(Objective::DatagramCoverage.improves(0.001, 0.002));
+    }
+
+    #[test]
+    fn slow_threshold_is_strict_and_preserves_unknown_and_fallback_order() {
+        let now = Instant::now();
+        let mut s = Selector::default();
+        let rates = [("low", 15.), ("half", 50.), ("lower", 10.), ("best", 100.)];
+        for (key, kib) in rates {
+            s.success(key.into(), Duration::ZERO, now);
+            for _ in 0..MIN_SAMPLES {
+                s.observe(key, Sample::Goodput(kib * 1024.));
+            }
+        }
+        let mut paths = ["low", "unknown", "half", "lower", "best"].map(|k| (k.to_string(), ()));
+        assert_eq!(
+            s.prefer_responsive_tcp(&mut paths, Objective::FirstByte, now),
+            3
+        );
+        assert_eq!(
+            paths.map(|p| p.0),
+            ["unknown", "half", "best", "low", "lower"]
+        );
+        for (key, kib) in [("usable", 64.), ("faster", 200.)] {
+            s.success(key.into(), Duration::ZERO, now);
+            for _ in 0..MIN_SAMPLES {
+                s.observe(key, Sample::Goodput(kib * 1024.));
+            }
+        }
+        let mut paths = [("usable".into(), ()), ("faster".into(), ())];
+        assert_eq!(
+            s.prefer_responsive_tcp(&mut paths, Objective::Goodput, now),
+            2
+        );
+    }
+
+    #[test]
+    fn sustained_slow_tcp_yields_even_during_bootstrap_but_remains_a_fallback() {
+        let now = Instant::now();
+        let mut selector = Selector::default();
+        let rank = |s: &Selector, goal, strategy, at| {
+            let mut paths = vec![("slow".into(), ()), ("fast".into(), ())];
+            let reason = s.rank("scope", &mut paths, strategy, goal, at);
+            (paths.into_iter().map(|p| p.0).collect::<Vec<_>>(), reason)
+        };
+        for (key, kib) in [("slow", 20.), ("fast", 100.)] {
+            selector.success_in("scope", key.into(), Duration::from_millis(1), now);
+            for _ in 0..MIN_SAMPLES - 1 {
+                selector.observe(key, Sample::Goodput(kib * 1024.));
+            }
+        }
+        let tcp = Objective::FirstByte;
+        let auto = Strategy::Auto;
+        selector.observe("slow", Sample::Goodput(20. * 1024.));
+        assert_eq!(rank(&selector, tcp, auto, now).1, "PASSIVE_BOOTSTRAP");
+        selector.observe("fast", Sample::Goodput(100. * 1024.));
+        assert_eq!(
+            rank(&selector, tcp, auto, now),
+            (vec!["fast".into(), "slow".into()], "SLOW_TRANSFER")
+        );
+        assert_eq!(rank(&selector, tcp, Strategy::Fallback, now).0[0], "slow");
+        assert_eq!(rank(&selector, tcp, Strategy::Manual, now).0, ["slow"]);
+        assert_eq!(
+            rank(&selector, Objective::DatagramCoverage, auto, now).0[0],
+            "slow"
+        );
+        let expired = Instant::now() + SAMPLE_TTL;
+        assert_eq!(rank(&selector, tcp, auto, expired).1, "PASSIVE_BOOTSTRAP");
+        selector.network_changed();
+        assert_eq!(rank(&selector, tcp, auto, now).0[0], "slow");
     }
 
     #[test]

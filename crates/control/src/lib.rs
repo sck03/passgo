@@ -7,8 +7,8 @@ mod strategy;
 pub use capabilities::ingress_capabilities;
 use serde::{Deserialize, Serialize};
 pub use strategy::{
-    AUTO_COST_RATIO, AUTO_HOLD_SECS, AUTO_MIN_SAMPLES, AUTO_SAMPLE_TTL_SECS, Strategy,
-    selection_explanation, selection_policy, selection_reasons,
+    AUTO_COST_RATIO, AUTO_LATENCY_TOLERANCE_MS, AUTO_MIN_SAMPLES, AUTO_SAMPLE_TTL_SECS,
+    AUTO_SLOW_KIB_PER_SEC, Strategy, selection_explanation, selection_policy, selection_reasons,
 };
 pub const VERSION: u16 = 2;
 /// Snapshot summary only. The measurement cache and individual results are independent.

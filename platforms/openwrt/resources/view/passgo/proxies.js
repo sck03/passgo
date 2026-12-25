@@ -103,28 +103,62 @@ return view.extend({
         var adaptiveButton=bind('大流自适应退让',[adaptive],values.adaptive,()=>['adaptive',String(adaptive.checked),'']);
         networkRows.push(pg.setting('大流自适应退让',[adaptive,adaptiveButton],'触发时优先让出共享上行，不改变预算上限。'));
 
-        var measuring=false, samples=E('div');
+        var measuring=false, samples=E('div'),comparison=E('div',{'class':'pg-protocol-comparison'});
         var probeNode=pg.select((c.nodes || []).map(function(n){return[n,n];}),(c.nodes || [])[0]);
         var probeProtocol=pg.select(['anchor','quota','folio'].map(function(n){return[n,n.toUpperCase()];}),'quota');
         probeNode.className+=' pg-control';probeProtocol.className+=' pg-control';
         probeNode.setAttribute('aria-label','测速节点');probeProtocol.setAttribute('aria-label','测速协议');
         var probeResult=E('p',{'class':'pg-status-note','role':'status','aria-live':'polite'});
         function canMeasure(){return !!(!measuring && !stale && c.instance && c.running && c.url_test && probeNode.value);}
-        var measure=pg.button('测量节点',async function(){
-            var observed=c;measuring=true;
+        function controls(){
+            measure.disabled=compare.disabled=!canMeasure();
+            probeNode.disabled=probeProtocol.disabled=measuring;
+        }
+        function sameState(a,b){
+            return b && a.instance===b.instance && a.generation===b.generation && a.network_generation===b.network_generation;
+        }
+        async function runMeasurements(all){
+            if(!canMeasure())return;
+            var observed=c,node=probeNode.value,results=[];
+            var protocols=all?(c.protocol_order || []).map(p=>p.toLowerCase()):[probeProtocol.value];
+            measuring=true;controls();comparison.replaceChildren();
             try {
-                var r=await pg.mutate('test_node',[probeNode.value,probeProtocol.value],['node','protocol'],c);
-                var snapshot=r.snapshot;
-                if(stale || !c.running || !c.url_test || !snapshot || snapshot.instance!==observed.instance || snapshot.generation!==observed.generation || snapshot.network_generation!==observed.network_generation || snapshot.instance!==c.instance || snapshot.generation!==c.generation || snapshot.network_generation!==c.network_generation) {
-                    probeResult.textContent='测量结果已过期，请在当前配置与网络下重新测量';return;
+                // The router serializes test_node. Stop on denial, a changed state or an uncertain result.
+                for(var protocol of protocols){
+                    probeResult.textContent='正在测量 '+node+' / '+protocol.toUpperCase()+'…';
+                    var r=await pg.mutate('test_node',[node,protocol],['node','protocol'],observed);
+                    if(stale || !c.running || !c.url_test || !sameState(observed,c) || !sameState(observed,r.snapshot)){
+                        probeResult.textContent='测量结果已过期，请在当前配置与网络下重新测量';return;
+                    }
+                    var p=r.probe;
+                    if(!p || p.node!==node || p.protocol?.toLowerCase()!==protocol || !Number.isSafeInteger(p.delay_ms) || p.delay_ms<0)
+                        throw new Error('未收到匹配的测量结果');
+                    if(r.snapshot.url_test)publish(r.snapshot);
+                    results.push(p);
                 }
-                if(observed===c && snapshot.url_test)publish(snapshot);
-                var p=r.probe || {};probeResult.textContent=p.delay_ms!=null ? p.node+' / '+p.protocol+' / '+p.carrier+' · '+p.delay_ms+' ms（'+(p.cached?'缓存结果':'本次测量')+'，来源：'+(p.source||'未知')+'，返回时样本年龄 '+(p.age_ms||0)+' ms；HTTP 响应不代表原生 UDP 质量）' : '未返回测量结果';
-            } finally {measuring=false;}
-        },'pg-action pg-play pg-primary',canMeasure);
-        measureRows.push(pg.setting('测量路径',[probeNode,probeProtocol,measure],'仅请求已配置的测试地址，不进行空闲探测。'),probeResult,samples);
+                var lowest=Math.min(...results.map(p=>p.delay_ms));
+                comparison.replaceChildren(...results.map(function(p){
+                    var best=results.length>1 && p.delay_ms===lowest;
+                    return E('div',{'class':'pg-check-card','data-state':best?'ok':'sample'},[
+                        E('div',{'class':'pg-check-name'},[p.protocol+' / '+p.carrier]),
+                        E('strong',{},[p.delay_ms+' ms']),
+                        E('small',{},[(best?'最低延迟 · ':'')+(p.cached?'缓存 · '+Math.ceil(p.age_ms/1000)+' 秒前':'本次测量')])
+                    ]);
+                }));
+                probeResult.textContent=node+' · 当前协议策略为'+strategyLabel(c.protocol_strategy)+'。结果仅供对比，不修改策略。';
+            } catch(error){
+                probeResult.textContent='测量中止 · '+error.message;
+            } finally {measuring=false;controls();}
+        }
+        var measure=pg.button('测量节点',()=>runMeasurements(false),'pg-action pg-play',canMeasure);
+        var compare=pg.button('对比全部协议',()=>runMeasurements(true),'pg-action pg-primary',canMeasure);
+        probeNode.onchange=probeProtocol.onchange=()=>drawMeasurements(true);
+        measureRows.push(pg.setting('测量路径',[probeNode,probeProtocol,measure,compare],
+            '对比所选节点已配置的协议。每个协议显示首条可用承载的 HTTP 延迟，可能使用缓存。自动选择依据真实业务表现，按需测速按延迟和容差选路。'),
+            probeResult,comparison,samples);
         function drawMeasurements(reset){
-            measure.disabled=!canMeasure();
+            controls();
+            if(reset)comparison.replaceChildren();
             if(reset)probeResult.textContent=stale?'核心状态已变化':!c.url_test?'测速不可用：未配置 URLTest。':!c.running?'核心未运行。':'';
             var test=c.url_test;
             if(stale || !test){samples.replaceChildren();return;}

@@ -47,6 +47,12 @@ function entry(raw){
     var missingFakeIp='Fake-IP 映射缺失，无法还原目标域名。请让终端重新解析域名。“保存 Fake-IP 缓存”可在重启后保留已有映射。';
     var forwardFailure=message.includes('route=PROXY') && !/\bcause=[a-z]/.test(message)
         ?'代理连接在收发数据时中断，请用请求编号核对 VPS 日志。':'连接在收发数据时中断。';
+    if(code==='DIAL' && /\bstage=forward\b/.test(message) && /\bkind=TCP\b/.test(message)){
+        var transfer={'broken-pipe':'写入 TCP 数据时连接已关闭，未完成传输。','connection-reset':'TCP 连接在传输中被重置。'};
+        message=message.replace(/\bcause=(broken-pipe|connection-reset)\b/,function(_,cause){
+            forwardFailure=transfer[cause];return '';
+        });
+    }
     var faults={OPEN_LIMIT:'可用连接资源不足。',OPEN_DENIED:'目标被出口规则拒绝。',
         OPEN_DEVICE_LIMIT:'服务端为此身份配置的业务配额已满。',
         OPEN_GLOBAL_LIMIT:(message.includes('stage=capacity')?'本机':'服务端')+'缓冲预算不足或已达到配置的业务配额。',
@@ -85,7 +91,7 @@ function entry(raw){
         .replace(/cause=([A-Za-z_-]+)/g,(_,v)=>'原因：'+(({'connection-refused':'目标拒绝连接','connection-reset':'连接被重置','network-unreachable':'网络不可达',
             'host-unreachable':'目标不可达',timeout:'超时','permission-denied':'权限不足','broken-pipe':'连接已关闭',truncated:'响应不完整'})[v] || v))
         .replace(/trace=([a-f0-9]{32})/g,'请求编号：$1').replace(/target_port=(\d+)/g,'目标端口：$1')
-        .replace(/elapsed_ms=(\d+)/g,'耗时：$1 ms').replace(/os_error=([\w-]+)/g,'系统错误码：$1').trim();
+        .replace(/elapsed_ms=(\d+)/g,'耗时：$1 ms').replace(/os_error=([\w-]+)/g,(_,v)=>v==='unknown'?'':'系统错误码：'+v).trim();
     return {time:time,level:level,source:tag==='passgo-supervisor' || explanations[parts[4]]?'管理':tag==='passgo-core'?'核心':'程序',message:message};
 }
 return view.extend({
