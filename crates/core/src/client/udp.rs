@@ -114,7 +114,8 @@ impl UdpTunnel {
         .await;
         // Drop aborts a task that cannot finish (e.g. peer backpressure or lost transport).
     }
-    pub(super) fn proxy(mut link: Link, context: Context, guard: FlowGuard) -> Self {
+    pub(super) fn proxy(mut link: Link, context: Context, guard: FlowGuard, port: u16) -> Self {
+        let time_query = idle::TimeQuery::new(context.options.metadata.ingress.as_deref(), port);
         let id = guard.id;
         let link_window = link.n.window;
         let (tx, mut queue) = mpsc::channel::<Queued>(8);
@@ -132,7 +133,7 @@ impl UdpTunnel {
             let mut guard = guard;
             let result = tokio::select! { biased;
                 _ = cancel.cancelled() => Err(Error::Cancelled),
-                result = forward_udp(&mut link, &context, &guard, &mut queue, &incoming, &current_limit) => result,
+                result = forward_udp(&mut link, &context, &guard, &mut queue, &incoming, &current_limit, time_query) => result,
             };
             guard.finish(&result);
             if let Err(e) = result {
@@ -189,6 +190,7 @@ async fn forward_udp(
     queue: &mut mpsc::Receiver<Queued>,
     incoming: &mpsc::Sender<Result<Bytes>>,
     current_limit: &AtomicUsize,
+    mut time_query: idle::TimeQuery,
 ) -> Result<()> {
     let mut state = UdpState::new(link);
     let mut idle = Idle::new();
@@ -207,6 +209,7 @@ async fn forward_udp(
                 let Some(data) = packet.data else {
                     return Ok(None);
                 };
+                time_query.sent(&data);
                 state.send_at(data, link, packet.at).await?;
                 idle.touch();
                 Ok(Packets::EMPTY)
@@ -237,6 +240,7 @@ async fn forward_udp(
                         .await;
                 }
                 for packet in packets {
+                    time_query.received(&packet, &mut idle);
                     if !handoff.offer(incoming, packet).await {
                         guard.counters.udp_dropped.fetch_add(1, Ordering::Relaxed);
                     }

@@ -54,7 +54,7 @@ pub fn selection_explanation(reason: &str) -> String {
                 "INSUFFICIENT_SAMPLES" => "有效业务样本不足，保留候选顺序",
                 "PASSIVE_BOOTSTRAP" => "用新业务补齐样本，空闲不探测",
                 "STABILITY_HOLD" => "保留当前路径，其他候选未超过切换容差",
-                "SLOW_TRANSFER" => "实测速率持续偏低，优先使用其他候选",
+                "SLOW_TRANSFER" => "候选或共享承载持续偏慢，优先使用其他候选",
                 "HTTP_DELAY_TOLERANCE" => "按有效 HTTP 延迟和切换容差选择",
                 "OPEN_LATENCY" => "按业务开流延迟选择",
                 "FIRST_BYTE_P95" => "按业务首响应 p95 选择",

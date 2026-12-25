@@ -245,7 +245,7 @@ impl Client {
                 .filter(|&(_, c)| c != Carrier::H2 || !options.needs_datagrams())
                 .map(|(p, c)| (candidate_key(&node_key, p, c), (p, c)))
                 .collect();
-            let reason = self.selector.lock().await.rank(
+            let reason = self.selector.lock().await.rank_paths(
                 &node_key,
                 &mut candidates,
                 strategy,
@@ -322,7 +322,7 @@ impl Client {
             if new_flow && config.protocol_strategy == Strategy::Auto {
                 let mut selector = self.selector.lock().await;
                 let now = Instant::now();
-                reason = selector.rank(&node_key, &mut candidates, strategy, goal, now);
+                reason = selector.rank_paths(&node_key, &mut candidates, strategy, goal, now);
                 if let Some(((key, (p, carrier)), rest)) = candidates.split_first() {
                     first_is_trial = rest.iter().any(|(other, (q, alternative))| {
                         p == q

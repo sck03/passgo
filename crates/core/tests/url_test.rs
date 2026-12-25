@@ -34,6 +34,9 @@ struct ProbeServer {
 
 impl ProbeServer {
     async fn start(status: u16) -> Self {
+        Self::with_shutdown(status, 0, Duration::ZERO).await
+    }
+    async fn with_shutdown(status: u16, tail: usize, linger: Duration) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let config = toml::from_str(&format!(
@@ -71,6 +74,12 @@ impl ProbeServer {
                     active.fetch_sub(1, SeqCst);
                     let response = format!("HTTP/1.1 {status} Test\r\nContent-Length: 0\r\n\r\n");
                     let _ = reader.get_mut().write_all(response.as_bytes()).await;
+                    if tail > 0 {
+                        let _ = reader.get_mut().write_all(&vec![0; tail]).await;
+                    }
+                    if !linger.is_zero() {
+                        sleep(linger).await;
+                    }
                 });
             }
         });
@@ -111,6 +120,60 @@ fn client(mut config: ClientConfig, token: &str, probe: &ProbeServer) -> Arc<Cli
     config.url_test = Some(probe.config.clone());
     let token = token.to_owned();
     Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_head_completes_without_server_reset_on_every_path() {
+    let f = support::Fixture::new(false).await;
+    let mut events = f.server.server.subscribe_event_log();
+    let probe = ProbeServer::start(204).await;
+    for carrier in [Carrier::H2, Carrier::H3] {
+        for protocol in Protocol::ALL {
+            let client = client(f.config(protocol, carrier), &f.token, &probe);
+            let snapshot = client.snapshot();
+            let response = client
+                .command(Command::TestNode {
+                    expected_instance: snapshot.instance,
+                    expected_generation: snapshot.generation,
+                    name: snapshot.nodes[0].clone(),
+                    protocol: format!("{protocol:?}").to_ascii_lowercase(),
+                })
+                .await;
+            let result = response.probe.expect("fresh HEAD measurement");
+            assert!(!result.cached);
+            assert_eq!(result.carrier, format!("{carrier:?}"));
+            if let Ok(event) = timeout(Duration::from_millis(100), events.recv()).await {
+                panic!("{protocol:?}/{carrier:?}: {}", event.unwrap().reason);
+            }
+        }
+    }
+    assert_eq!(probe.count.load(SeqCst), 6);
+    f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_shutdown_bounds_excess_bytes_and_unresponsive_peers() {
+    let f = support::Fixture::new(false).await;
+    for (tail, linger) in [(8192, Duration::ZERO), (0, Duration::from_secs(10))] {
+        let probe = ProbeServer::with_shutdown(204, tail, linger).await;
+        let client = client(f.config(Protocol::Quota, Carrier::H2), &f.token, &probe);
+        let snapshot = client.snapshot();
+        let result = timeout(
+            Duration::from_secs(5),
+            client.command(Command::TestNode {
+                expected_instance: snapshot.instance,
+                expected_generation: snapshot.generation,
+                name: snapshot.nodes[0].clone(),
+                protocol: "quota".into(),
+            }),
+        )
+        .await
+        .expect("bounded shutdown");
+        assert!(result.probe.is_none());
+        assert!(result.error.is_some());
+        assert_eq!(probe.count.load(SeqCst), 1);
+    }
+    f.server.shutdown().await;
 }
 
 async fn slow_path(upstream: SocketAddr) -> (u16, JoinHandle<()>) {

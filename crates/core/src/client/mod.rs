@@ -457,7 +457,12 @@ impl Client {
                     .await?;
                 log.stage = "forward";
                 let guard = self.track(&ready, permit, *log);
-                Ok(UdpTunnel::proxy(ready.link, ready.context, guard))
+                Ok(UdpTunnel::proxy(
+                    ready.link,
+                    ready.context,
+                    guard,
+                    target.port,
+                ))
             }
         }
     }

@@ -1,5 +1,7 @@
 //! Candidate ordering uses only bounded observations from application traffic.
 use crate::config::Strategy;
+use passgo_protocol::Protocol;
+use passgo_transport::Carrier;
 use std::{
     collections::HashMap,
     sync::{Arc, Weak},
@@ -9,6 +11,7 @@ use std::{
 const LIMIT: usize = 512;
 const MIN_SAMPLES: usize = passgo_control::AUTO_MIN_SAMPLES;
 const SAMPLE_TTL: Duration = Duration::from_secs(passgo_control::AUTO_SAMPLE_TTL_SECS);
+type Path = (Protocol, Carrier);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Objective {
     Open,
@@ -183,6 +186,27 @@ impl Selector {
         goal: Objective,
         now: Instant,
     ) -> &'static str {
+        self.rank_by(scope, candidates, strategy, goal, now, |_| None)
+    }
+    pub(crate) fn rank_paths(
+        &self,
+        scope: &str,
+        candidates: &mut Vec<(String, Path)>,
+        strategy: Strategy,
+        goal: Objective,
+        now: Instant,
+    ) -> &'static str {
+        self.rank_by(scope, candidates, strategy, goal, now, |path| Some(*path))
+    }
+    fn rank_by<T>(
+        &self,
+        scope: &str,
+        candidates: &mut Vec<(String, T)>,
+        strategy: Strategy,
+        goal: Objective,
+        now: Instant,
+        path: fn(&T) -> Option<Path>,
+    ) -> &'static str {
         if strategy == Strategy::Manual {
             candidates.truncate(1);
             return "PINNED";
@@ -197,7 +221,7 @@ impl Selector {
         }
         // A fast handshake can mask a stalled download. Keep slow paths available
         // for pre-OPEN fallback, but don't keep sampling them ahead of usable ones.
-        let preferred = self.prefer_responsive_tcp(candidates, goal, now);
+        let preferred = self.prefer_responsive_tcp(candidates, goal, now, path);
         let reason = self.rank_auto(scope, &mut candidates[..preferred], goal, now);
         if preferred < candidates.len() {
             return "SLOW_TRANSFER";
@@ -209,22 +233,39 @@ impl Selector {
         candidates: &mut [(String, T)],
         goal: Objective,
         now: Instant,
+        path: fn(&T) -> Option<Path>,
     ) -> usize {
         if !matches!(goal, Objective::FirstByte | Objective::Goodput) {
             return candidates.len();
         }
-        // Compute each median once. A missing measurement cannot disqualify a path.
+        // Only eligible paths in this node and flow scope may share evidence.
         let rates: Vec<_> = candidates
             .iter()
-            .enumerate()
-            .filter_map(|(i, (key, _))| Some((i, self.health.get(key)?.goodput.score(false, now)?)))
+            .map(|(key, item)| {
+                let rate = self
+                    .health
+                    .get(key)
+                    .and_then(|h| h.goodput.score(false, now));
+                (path(item), rate)
+            })
             .collect();
-        let fastest = rates.iter().map(|(_, rate)| *rate).fold(0., f64::max);
+        let fastest = rates
+            .iter()
+            .filter_map(|(_, rate)| *rate)
+            .fold(0., f64::max);
         let cutoff = (fastest / 2.).min((passgo_control::AUTO_SLOW_KIB_PER_SEC * 1024) as f64);
+        if cutoff == 0. {
+            return candidates.len();
+        }
         let mut preferred = candidates.len();
         // Move from the back so earlier indices and both groups' order stay intact.
-        for (i, rate) in rates.into_iter().rev() {
-            if rate < cutoff {
+        for (i, &(path, rate)) in rates.iter().enumerate().rev() {
+            let slow = match (path, rate) {
+                (_, Some(rate)) => rate < cutoff,
+                (Some((_, carrier)), None) => slow_carrier(&rates, carrier, cutoff),
+                (None, None) => false,
+            };
+            if slow {
                 candidates[i..preferred].rotate_left(1);
                 preferred -= 1;
             }
@@ -394,6 +435,26 @@ impl Selector {
     pub(crate) fn path_reachable(&mut self, key: &str) {
         self.health.remove(key);
     }
+}
+
+// Protocols can share a carrier connection. Defer unmeasured paths only
+// when two distinct protocols are slow and no measured peer contradicts them.
+fn slow_carrier(rates: &[(Option<Path>, Option<f64>)], carrier: Carrier, cutoff: f64) -> bool {
+    let mut first = None;
+    let mut corroborated = false;
+    for &entry in rates {
+        let (Some((protocol, c)), Some(rate)) = entry else {
+            continue;
+        };
+        if c != carrier {
+            continue;
+        }
+        if rate >= cutoff {
+            return false;
+        }
+        corroborated |= *first.get_or_insert(protocol) != protocol;
+    }
+    corroborated
 }
 
 #[cfg(test)]
@@ -593,7 +654,7 @@ mod tests {
         }
         let mut paths = ["low", "unknown", "half", "lower", "best"].map(|k| (k.to_string(), ()));
         assert_eq!(
-            s.prefer_responsive_tcp(&mut paths, Objective::FirstByte, now),
+            s.prefer_responsive_tcp(&mut paths, Objective::FirstByte, now, |_| None),
             3
         );
         assert_eq!(
@@ -608,9 +669,66 @@ mod tests {
         }
         let mut paths = [("usable".into(), ()), ("faster".into(), ())];
         assert_eq!(
-            s.prefer_responsive_tcp(&mut paths, Objective::Goodput, now),
+            s.prefer_responsive_tcp(&mut paths, Objective::Goodput, now, |_| None),
             2
         );
+    }
+
+    #[test]
+    fn carrier_evidence_needs_two_slow_protocols_in_the_same_eligible_set() {
+        for (shared, other) in [(Carrier::H3, Carrier::H2), (Carrier::H2, Carrier::H3)] {
+            let now = Instant::now();
+            let mut s = Selector::default();
+            let rank = |s: &Selector, goal, strategy, at| {
+                let mut paths = vec![
+                    ("trial".into(), (Protocol::Anchor, shared)),
+                    ("q".into(), (Protocol::Quota, shared)),
+                    ("f".into(), (Protocol::Folio, shared)),
+                    ("fast".into(), (Protocol::Anchor, other)),
+                ];
+                s.rank_paths("node", &mut paths, strategy, goal, at);
+                paths.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
+            };
+            let auto = |s: &Selector| rank(s, Objective::FirstByte, Strategy::Auto, now);
+            let measure = |s: &mut Selector, key: &str, kib: f64| {
+                s.success(key.into(), Duration::ZERO, now);
+                for _ in 0..MIN_SAMPLES {
+                    s.observe(key, Sample::Goodput(kib * 1024.));
+                }
+            };
+            measure(&mut s, "fast", 120.);
+            measure(&mut s, "q", 20.);
+            assert_eq!(auto(&s)[0], "trial");
+            measure(&mut s, "f", 30.);
+            assert_eq!(auto(&s), ["fast", "trial", "q", "f"]);
+            assert_eq!(rank(&s, Objective::Goodput, Strategy::Auto, now)[0], "fast");
+            assert_eq!(
+                rank(&s, Objective::DatagramCoverage, Strategy::Auto, now)[0],
+                "trial"
+            );
+            assert_eq!(
+                rank(&s, Objective::FirstByte, Strategy::Manual, now),
+                ["trial"]
+            );
+            assert_eq!(
+                rank(&s, Objective::FirstByte, Strategy::Fallback, now)[0],
+                "trial"
+            );
+            let expired = Instant::now() + SAMPLE_TTL;
+            assert_eq!(
+                rank(&s, Objective::FirstByte, Strategy::Auto, expired)[0],
+                "trial"
+            );
+            measure(&mut s, "trial", 100.);
+            assert_eq!(auto(&s)[0], "trial", "own evidence takes precedence");
+            s.path_reachable("trial");
+            for _ in 0..2 {
+                s.failure("q".into(), now);
+            }
+            assert_eq!(auto(&s), ["trial", "fast", "f"]);
+            s.network_changed();
+            assert_eq!(auto(&s), ["trial", "q", "f", "fast"]);
+        }
     }
 
     #[test]

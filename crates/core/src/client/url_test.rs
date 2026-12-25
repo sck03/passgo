@@ -2,6 +2,7 @@
 use super::*;
 use crate::config::UrlTestConfig;
 use futures_util::future::try_join_all;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) struct Plan<'a> {
     pub node: &'a Node,
@@ -405,42 +406,67 @@ impl Client {
             Ok(Err(error)) => return Outcome::Terminal(session::reason(&error)),
             Err(_) => return Outcome::Terminal(Reject::Timeout),
         };
-        let result = tokio::time::timeout(Duration::from_secs(4), async {
-            let (http, pipe) = tokio::io::duplex(4096);
-            let mut state = session::tcp::TcpState::new(Box::new(pipe), &link)?;
-            let drive = async {
-                loop {
-                    let input = state.next(&mut link).await?;
-                    state.process(input, &mut link).await?;
-                    if state.finished() {
-                        return Ok::<_, Error>(());
-                    }
-                }
-            };
-            tokio::pin!(drive);
-            let head = config.url.head(http);
-            tokio::pin!(head);
-            tokio::select! { biased;
-                response = &mut head => response.map_err(Error::from),
-                closed = &mut drive => { closed?; head.await.map_err(Error::from) },
-            }
-        })
-        .await;
-        let delay = started.elapsed();
-        // Release the probe socket explicitly, including an Anchor lease after a short HEAD.
-        let reset = link.bound("RESET", vec![V::from("EXPIRED")]);
-        let _ = tokio::time::timeout(Duration::from_millis(250), link.send(&reset)).await;
+        let result = measure_head(&mut link, config, started).await;
+        if result.is_err() {
+            // A failed probe must also release any outstanding Anchor lease.
+            let reset = link.bound("RESET", vec![V::from("EXPIRED")]);
+            let _ = tokio::time::timeout(Duration::from_millis(250), link.send(&reset)).await;
+        }
         match result {
-            Ok(Ok(())) => Outcome::Measured(delay),
-            Ok(Err(Error::Protocol(reason @ (Reject::Denied | Reject::Auth)))) => {
+            Ok(delay) => Outcome::Measured(delay),
+            Err(Error::Protocol(reason @ (Reject::Denied | Reject::Auth))) => {
                 Outcome::Terminal(reason)
             }
-            Ok(Err(Error::Transport(passgo_transport::Error::Tls))) => {
-                Outcome::Terminal(Reject::Auth)
-            }
+            Err(Error::Transport(passgo_transport::Error::Tls)) => Outcome::Terminal(Reject::Auth),
             _ => Outcome::Unavailable("HTTP_FAILED"),
         }
     }
+}
+
+async fn measure_head(
+    link: &mut Link,
+    config: &UrlTestConfig,
+    started: Instant,
+) -> Result<Duration> {
+    let (mut http, pipe) = tokio::io::duplex(4096);
+    let mut state = session::tcp::TcpState::new(Box::new(pipe), link)?;
+    let drive = async {
+        while !state.finished() {
+            let input = state.next(link).await?;
+            state.process(input, link).await?;
+        }
+        state.finish_confirmed(link).await?;
+        Ok::<_, Error>(())
+    };
+    tokio::pin!(drive);
+    // Keep the duplex endpoint alive until the FIN exchange. An early driver
+    // failure is terminal for this request, even if the HTTP read is pending.
+    tokio::select! { biased;
+        response = tokio::time::timeout(Duration::from_secs(4), config.url.head(&mut http)) => {
+            response.map_err(|_| Reject::Timeout)??;
+        }
+        closed = &mut drive => {
+            closed?;
+            return Err(passgo_transport::Error::Eof.into());
+        }
+    }
+    let delay = started.elapsed();
+    // HEAD has no body. Allow a bounded TLS shutdown tail and finish TCP
+    // normally without including peer close latency in the measured delay.
+    let drain = async {
+        http.shutdown().await?;
+        let mut tail = http.take(4097);
+        if tokio::io::copy(&mut tail, &mut tokio::io::sink()).await? > 4096 {
+            return Err(passgo_transport::Error::Http.into());
+        }
+        Ok::<_, Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(2), async {
+        tokio::try_join!(drive, drain)
+    })
+    .await
+    .map_err(|_| Reject::Timeout)??;
+    Ok(delay)
 }
 
 #[cfg(test)]
