@@ -1,3 +1,4 @@
+pub(crate) mod close;
 pub(crate) mod tcp;
 #[cfg(test)]
 pub(crate) mod test_support;

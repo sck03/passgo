@@ -217,6 +217,11 @@ impl Client {
         reason: &str,
         context: Option<LogContext>,
     ) {
+        // Sample admission pressure before taking the event lock. Keep these
+        // details in the process log, outside the bounded control event ring.
+        let capacity = context
+            .filter(|context| context.stage == "capacity")
+            .map(|_| self.slots.view(None));
         let mut diagnostics = self.diagnostics.write().expect("diagnostics");
         diagnostics.next = diagnostics.next.saturating_add(1);
         let id = diagnostics.next;
@@ -234,6 +239,18 @@ impl Client {
             let mut logged = event.clone();
             if let Some(context) = context {
                 logged.reason = format!("{reason} {}", context.summary());
+            }
+            if let Some(capacity) = capacity {
+                logged.reason.push_str(&format!(
+                    " global_used={} global_limit={} buffer_used={} buffer_limit={} pending_used={} pending_limit={} opening={}",
+                    capacity.global_used,
+                    capacity.global_limit,
+                    capacity.buffer_used,
+                    capacity.buffer_limit,
+                    capacity.pending_used,
+                    capacity.pending_limit,
+                    capacity.opening,
+                ));
             }
             match logger.try_send(logged) {
                 Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {

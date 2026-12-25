@@ -3,7 +3,7 @@ use crate::{
     Error, Result,
     session::{Link, tcp::TcpState},
 };
-use passgo_protocol::{Protocol, wire::Value as V};
+use passgo_protocol::Protocol;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -60,8 +60,7 @@ async fn forward_proxy(
         };
         if let Err(e) = result {
             if link.n.p != Protocol::Anchor || !lost(&e) {
-                let reset = link.bound("RESET", vec![V::T(crate::session::reason(&e).to_string())]);
-                let _ = tokio::time::timeout(Duration::from_secs(1), link.send(&reset)).await;
+                let _ = crate::session::close::reject(&mut link, crate::session::reason(&e)).await;
                 return Err(e);
             }
             // Keep the same socket and absolute deadline through STATUS, ATTACH and replay.

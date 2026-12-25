@@ -1,4 +1,5 @@
-//! A terminal UDP close is independent of transport recovery and discards late payloads.
+//! Terminal RESET/HTTP draining is independent of recovery and discards late payloads.
+//! Normal CLOSE is used only by UDP; TCP retains its ordered FIN acknowledgement.
 use crate::{Result, session::Link};
 use passgo_protocol::wire::Value;
 use std::time::Duration;
@@ -46,13 +47,13 @@ mod tests {
     #[tokio::test]
     async fn a_terminal_reset_precedes_eof_on_each_protocol_and_carrier() {
         for carrier in [passgo_transport::Carrier::H2, passgo_transport::Carrier::H3] {
-            for protocol in Protocol::ALL {
-                let mut h = crate::session::test_support::harness_on(
-                    protocol,
-                    Options::udp(false),
-                    carrier,
-                )
-                .await;
+            for (protocol, options) in Protocol::ALL.into_iter().flat_map(|protocol| {
+                [Options::tcp(), Options::udp(false)]
+                    .into_iter()
+                    .map(move |options| (protocol, options))
+            }) {
+                let mut h =
+                    crate::session::test_support::harness_on(protocol, options, carrier).await;
                 let closing = reject(&mut h.link, passgo_protocol::Error::Dial);
                 tokio::pin!(closing);
                 tokio::select! {

@@ -31,7 +31,9 @@ def identity():
     package = f'{version}-r{build}'
     return {'PASSGO_VERSION': version, 'PASSGO_BUILD': str(build), 'PASSGO_PACKAGE': package,
             'PASSGO_LABEL': f'{package} ({date}, {revision})',
-            'PASSGO_ARTIFACT': f'v{package}-{date}-{revision}',
+            # GitHub's draft ordering compares the revision text; r99 used to
+            # precede r103. Pad the tag only, keeping the user-facing version.
+            'PASSGO_ARTIFACT': f'v{version}-r{build:06d}-{date}-{revision}',
             'PASSGO_COMMIT': commit, 'PASSGO_DATE': date}
 
 

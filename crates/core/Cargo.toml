@@ -34,6 +34,7 @@ http-body-util = "0.1"
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 [dev-dependencies]
+socket2.workspace = true
 h2.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 rcgen.workspace = true

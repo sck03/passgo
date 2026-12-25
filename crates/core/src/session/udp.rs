@@ -1,5 +1,4 @@
 use super::Link;
-pub(crate) mod close;
 use crate::Result;
 use bytes::Bytes;
 use passgo_protocol::folio::{AdaptiveRepair, PathSample, Repairs, fold_parity};

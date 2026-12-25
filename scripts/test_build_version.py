@@ -13,6 +13,22 @@ import build_version
 ROOT = Path(__file__).resolve().parents[1]
 
 class BuildVersionTest(unittest.TestCase):
+    def test_draft_tags_sort_in_revision_order_across_digit_boundaries(self):
+        tags = []
+        for build in (9, 10, 99, 100, 103):
+            values = {
+                ('show', '-s', '--format=%H %ct', 'HEAD'): 'a' * 40 + ' 1797772800',
+                ('rev-parse', '--is-shallow-repository'): 'false',
+                ('rev-list', '--first-parent', '--count', 'HEAD'): str(build),
+                ('status', '--porcelain'): '',
+            }
+            with patch.object(build_version, 'git', side_effect=lambda *args: values[args]), \
+                    patch.object(build_version.os, 'environ', {**os.environ, 'GITHUB_ACTIONS': 'false'}):
+                identity = build_version.identity()
+            self.assertEqual(f'0.2.0-r{build}', identity['PASSGO_PACKAGE'])
+            tags.append(identity['PASSGO_ARTIFACT'])
+        self.assertEqual(tags[::-1], sorted(tags, reverse=True))
+
     def test_release_bundles_verify_content_and_exact_source(self):
         parent = ROOT / '.local/tests'
         parent.mkdir(parents=True, exist_ok=True)

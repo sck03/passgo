@@ -219,9 +219,7 @@ async fn tcp(
             match next {
                 Next::Policy => {
                     if let Err(e) = policy.check(peer) {
-                        let _ = active
-                            .send(&active.bound("RESET", vec![V::from("DENIED")]))
-                            .await;
+                        let _ = session::close::reject(active, session::reason(&e)).await;
                         return Err(e);
                     }
                 }
@@ -229,7 +227,10 @@ async fn tcp(
                     status(stream, &owner, &budget, &n).await
                 }
                 Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
-                    policy.check(peer)?;
+                    if let Err(error) = policy.check(peer) {
+                        let _ = session::close::reject(active, session::reason(&error)).await;
+                        return Err(error);
+                    }
                     match attach(
                         stream,
                         frame,
@@ -270,9 +271,11 @@ async fn tcp(
                 }
                 Next::Command(None) => return Err(Error::Cancelled),
                 Next::Input(input) => {
-                    policy.check(peer)?;
-                    let result = match input {
-                        Ok(input) => state.process(input, active).await,
+                    let result = match policy.check(peer) {
+                        Ok(()) => match input {
+                            Ok(input) => state.process(input, active).await,
+                            Err(e) => Err(e),
+                        },
                         Err(e) => Err(e),
                     };
                     if let Err(e) = result {
@@ -282,13 +285,9 @@ async fn tcp(
                             link = None;
                             deadline = Instant::now() + Duration::from_secs(15)
                         } else {
-                            let _ =
-                                active
-                                    .send(&active.bound(
-                                        "RESET",
-                                        vec![V::T(session::reason(&e).to_string())],
-                                    ))
-                                    .await;
+                            // Keep the carrier alive until the terminal reason
+                            // reaches the peer. A target error cannot be resumed.
+                            let _ = session::close::reject(active, session::reason(&e)).await;
                             return Err(e);
                         }
                     }
@@ -376,7 +375,7 @@ async fn udp(
                 Tick,
                 Policy,
             }
-            let next = tokio::select! {biased;_ = tokio::time::sleep_until(activity+idle)=>return crate::session::udp::close::finish(active).await,_ = changes.changed()=>Next::Policy,command=commands.recv(),if n.p==Protocol::Anchor=>Next::Command(command),_ = tokio::time::sleep_until(state.deadline()),if state.pending()=>Next::Tick,event=active.stream.recv()=>Next::Wire(event),n=socket.recv(&mut buffer)=>Next::Packet(n)};
+            let next = tokio::select! {biased;_ = tokio::time::sleep_until(activity+idle)=>return crate::session::close::finish(active).await,_ = changes.changed()=>Next::Policy,command=commands.recv(),if n.p==Protocol::Anchor=>Next::Command(command),_ = tokio::time::sleep_until(state.deadline()),if state.pending()=>Next::Tick,event=active.stream.recv()=>Next::Wire(event),n=socket.recv(&mut buffer)=>Next::Packet(n)};
             let result: Result<Packets> = match next {
                 Next::Policy => policy.check(peer).map(|_| Packets::EMPTY),
                 Next::Command(Some(LeaseCommand::Status { stream })) => {
@@ -385,7 +384,7 @@ async fn udp(
                 }
                 Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
                     if let Err(error) = policy.check(peer) {
-                        let _ = session::udp::close::reject(active, session::reason(&error)).await;
+                        let _ = session::close::reject(active, session::reason(&error)).await;
                         return Err(error);
                     }
                     match attach(
@@ -449,13 +448,12 @@ async fn udp(
                         }
                         .await;
                         if let Err(error) = sent {
-                            let _ =
-                                session::udp::close::reject(active, session::reason(&error)).await;
+                            let _ = session::close::reject(active, session::reason(&error)).await;
                             return Err(error);
                         }
                     }
                     if state.closed {
-                        return crate::session::udp::close::respond(active).await;
+                        return crate::session::close::respond(active).await;
                     }
                 }
                 Err(e) => {
@@ -465,7 +463,7 @@ async fn udp(
                         link = None;
                         deadline = Instant::now() + Duration::from_secs(15)
                     } else {
-                        let _ = session::udp::close::reject(active, session::reason(&e)).await;
+                        let _ = session::close::reject(active, session::reason(&e)).await;
                         return Err(e);
                     }
                 }

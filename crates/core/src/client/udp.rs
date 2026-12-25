@@ -1,6 +1,6 @@
 use super::flows::lost;
 use super::{Context, FlowGuard};
-use crate::session::udp::close;
+use crate::session::close;
 use crate::{
     Error, Result,
     session::{

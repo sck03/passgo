@@ -460,6 +460,176 @@ async fn rejected_tcp_dials_keep_original_server_error_and_matching_request_ids(
     }
 }
 
+#[tokio::test]
+async fn reset_tcp_targets_are_terminal_and_preserve_the_shared_carrier() {
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let f = support::Fixture::new(false).await;
+        let mut server_events = f.server.server.subscribe_event_log();
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = Target::new("127.0.0.1", target.local_addr().unwrap().port()).unwrap();
+        for protocol in Protocol::ALL {
+            let client = f.client(protocol, carrier);
+            let tunnel = client
+                .open_tcp(destination.clone(), FlowOptions::tcp())
+                .await
+                .unwrap();
+            let mut peer = target.accept().await.unwrap().0;
+            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut app = TcpStream::connect(local.local_addr().unwrap())
+                .await
+                .unwrap();
+            let io = local.accept().await.unwrap().0;
+            let forwarding = tokio::spawn(tunnel.forward(io));
+            app.write_u8(7).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(2), peer.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                7
+            );
+            socket2::SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer);
+            let result = tokio::time::timeout(Duration::from_secs(4), forwarding)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(result, Err(Error::Protocol(passgo_protocol::Error::Dial))),
+                "{protocol:?}/{carrier:?}: {result:?}"
+            );
+            let event = tokio::time::timeout(Duration::from_secs(4), server_events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(event.reason.contains("cause=connection-reset"));
+            assert!(event.reason.contains("stage=forward"));
+            let snapshot = client.snapshot();
+            assert_eq!(snapshot.resources.flows_used, 0);
+            assert!(!snapshot.events.iter().any(|event| {
+                event.reason.contains("RECOVERY") || event.reason.starts_with("EXPIRED")
+            }));
+
+            // The reset terminates one request; another flow on the same carrier
+            // must still deliver data in both directions.
+            let healthy = client
+                .open_tcp(destination.clone(), FlowOptions::tcp())
+                .await
+                .unwrap();
+            let mut peer = target.accept().await.unwrap().0;
+            let mut app = TcpStream::connect(local.local_addr().unwrap())
+                .await
+                .unwrap();
+            let io = local.accept().await.unwrap().0;
+            let forwarding = tokio::spawn(healthy.forward(io));
+            app.write_u8(9).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 9);
+            peer.write_u8(11).await.unwrap();
+            assert_eq!(app.read_u8().await.unwrap(), 11);
+            app.shutdown().await.unwrap();
+            peer.shutdown().await.unwrap();
+            assert_eq!(
+                app.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            tokio::time::timeout(Duration::from_secs(4), forwarding)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+        }
+        f.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn tcp_policy_denial_reaches_the_peer_without_anchor_recovery() {
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let f = support::Fixture::new(false).await;
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let destination = Target::new("127.0.0.1", target.local_addr().unwrap().port()).unwrap();
+        for protocol in Protocol::ALL {
+            let client = f.client(protocol, carrier);
+            let tunnel = client
+                .open_tcp(destination.clone(), FlowOptions::tcp())
+                .await
+                .unwrap();
+            let mut peer = target.accept().await.unwrap().0;
+            let local = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut app = TcpStream::connect(local.local_addr().unwrap())
+                .await
+                .unwrap();
+            let forwarding = tokio::spawn(tunnel.forward(local.accept().await.unwrap().0));
+            app.write_u8(7).await.unwrap();
+            assert_eq!(peer.read_u8().await.unwrap(), 7);
+            let mut denied = f.server_config.clone();
+            denied.egress.deny = vec!["127.0.0.1/32".parse().unwrap()];
+            f.server.server.reload(denied).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(4), forwarding)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                matches!(result, Err(Error::Protocol(passgo_protocol::Error::Denied))),
+                "{protocol:?}/{carrier:?}: {result:?}"
+            );
+            let snapshot = client.snapshot();
+            assert_eq!(snapshot.resources.flows_used, 0);
+            assert!(!snapshot.events.iter().any(|event| {
+                event.reason.contains("RECOVERY") || event.reason.starts_with("EXPIRED")
+            }));
+            f.server.server.reload(f.server_config.clone()).unwrap();
+        }
+        f.server.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn client_capacity_timeout_logs_pressure_without_expanding_control_events() {
+    let f = support::Fixture::new(false).await;
+    let mut config = f.config(Protocol::Quota, Carrier::H2);
+    config.resources.flows = 1;
+    config.resources.queue_ms = 30;
+    let token = f.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let mut logs = client.subscribe_event_log();
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = Target::new("127.0.0.1", target.local_addr().unwrap().port()).unwrap();
+    let held = client
+        .open_tcp(destination.clone(), FlowOptions::tcp())
+        .await
+        .unwrap();
+    let _peer = target.accept().await.unwrap().0;
+    assert!(matches!(
+        client.open_tcp(destination, FlowOptions::tcp()).await,
+        Err(Error::Protocol(passgo_protocol::Error::QueueTimeout))
+    ));
+    let logged = logs.try_recv().unwrap();
+    assert!(logged.reason.starts_with("OPEN_QUEUE_TIMEOUT"));
+    assert!(logged.reason.contains("global_used=1 global_limit=1"));
+    assert!(logged.reason.contains("buffer_used="));
+    assert!(logged.reason.contains("pending_used=0 pending_limit="));
+    assert!(!logged.reason.contains("127.0.0.1"));
+    assert!(
+        !client
+            .snapshot()
+            .events
+            .last()
+            .unwrap()
+            .reason
+            .contains("buffer_used=")
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), target.accept())
+            .await
+            .is_err()
+    );
+    drop(held);
+    f.server.shutdown().await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn refused_udp_targets_end_with_the_original_error_without_anchor_recovery() {
