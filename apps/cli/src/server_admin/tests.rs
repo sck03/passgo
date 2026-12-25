@@ -251,6 +251,7 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
             assert!(!yaml.contains(&token));
             assert!(!yaml.contains("ca-pem"));
             assert!(!yaml.contains("routing:"));
+            assert!(!yaml.contains("fake-ip-store"));
             continue;
         }
         let path = fixture.root.path().join(name);
@@ -258,20 +259,14 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         let config = passgo_core::config::ClientConfig::load(&path).unwrap();
         assert_eq!(config.nodes[0].token.as_deref(), Some(token.as_str()));
         assert!(config.url_test.is_some());
-        let store = config.dns.as_ref().unwrap().fake_ip_store.as_ref().unwrap();
+        let dns = config.dns.as_ref().unwrap();
+        assert!(dns.fake_ip);
         let expected = if name == "openwrt.yaml" {
-            "/etc/passgo/fakeip.db"
+            PathBuf::from("/etc/passgo/fakeip.db")
         } else {
-            "fakeip.db"
+            fixture.root.path().join("fakeip.db")
         };
-        assert_eq!(
-            store,
-            &if std::path::Path::new(expected).is_absolute() {
-                std::path::PathBuf::from(expected)
-            } else {
-                fixture.root.path().join(expected)
-            }
-        );
+        assert_eq!(dns.fake_ip_store.as_ref(), Some(&expected));
         assert_eq!(
             config.protocol_strategy,
             passgo_core::config::Strategy::Auto
@@ -347,11 +342,14 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
                 .unwrap();
             assert_eq!(local.action, passgo_core::route::Action::Direct);
         }
-        passgo_core::client::Client::with_credentials(
-            config.clone(),
-            std::sync::Arc::new(|_| None),
-        )
-        .unwrap();
+        // Client construction opens the store. Never touch the host's OpenWrt
+        // database or share state between templates in this test.
+        let mut runtime = config.clone();
+        let database = path.with_extension("db");
+        runtime.dns.as_mut().unwrap().fake_ip_store = Some(database.clone());
+        passgo_core::client::Client::with_credentials(runtime, std::sync::Arc::new(|_| None))
+            .unwrap();
+        assert!(database.is_file());
         config.validate_runtime(name != "desktop.yaml").unwrap();
         assert_eq!(
             config.routing.profile,
