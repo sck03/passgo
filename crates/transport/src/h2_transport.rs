@@ -211,6 +211,7 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
     })
     .abort_handle();
     Stream {
+        activity: None,
         _request: None,
         trace: Default::default(),
         failed: Default::default(),
@@ -234,7 +235,7 @@ pub async fn serve(
     cancel: CancellationToken,
 ) -> Result<()> {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-    let slots = Arc::new(Semaphore::new(64));
+    let pending = Arc::new(Semaphore::new(64));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -243,13 +244,12 @@ pub async fn serve(
             accepted = listener.accept() => {
                 let (tcp, peer) = accepted?;
                 if tcp.set_nodelay(true).is_err() { continue; }
-                let Ok(permit) = slots.clone().try_acquire_owned() else { continue; };
+                let Ok(permit) = pending.clone().try_acquire_owned() else { continue; };
                 let (acceptor, gateway, cancel) = (acceptor.clone(), gateway.clone(), cancel.clone());
                 tasks.spawn(async move {
-                    let _permit = permit;
                     tokio::select! {
                         _ = cancel.cancelled() => {},
-                        _ = handle(tcp, peer, acceptor, gateway) => {},
+                        _ = handle(tcp, peer, acceptor, gateway, permit) => {},
                     }
                 });
             }
@@ -264,6 +264,7 @@ async fn handle(
     peer: SocketAddr,
     acceptor: tokio_rustls::TlsAcceptor,
     gateway: Gateway,
+    pending: tokio::sync::OwnedSemaphorePermit,
 ) -> Result<()> {
     let tls = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp))
         .await
@@ -272,7 +273,8 @@ async fn handle(
     if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(Error::Capability);
     }
-    let mut admission = crate::admission::Admission::new();
+    let mut admission = crate::admission::Admission::new(pending);
+    let life = Arc::new(crate::lifecycle::Lifetime::default());
     let mut builder = h2::server::Builder::new();
     builder
         .enable_connect_protocol()
@@ -284,7 +286,12 @@ async fn handle(
         .wait(builder.handshake::<_, Bytes>(tls))
         .await?
         .map_err(|_| Error::Http)?;
-    while let Some(accepted) = admission.wait(conn.accept()).await? {
+    loop {
+        let accepted = tokio::select! {
+            _ = life.idle(), if admission.authenticated() => return Ok(()),
+            accepted = admission.wait(conn.accept()) => accepted?,
+        };
+        let Some(accepted) = accepted else { break };
         let (request, mut response) = accepted.map_err(|_| Error::Closed)?;
         if request.method() == http::Method::GET
             && request.body().is_end_stream()
@@ -302,7 +309,21 @@ async fn handle(
             // access never grants an unlimited proxy transport lifetime.
             continue;
         }
-        let Some(identity) = admission.authorize(&gateway, request.headers()) else {
+        let authorized = match admission.authorize(&gateway, request.headers(), Carrier::H2) {
+            Ok(identity) => identity,
+            Err(Error::Busy) => {
+                let _ = response.send_response(
+                    http::Response::builder()
+                        .status(429)
+                        .body(())
+                        .expect("constant response"),
+                    true,
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(identity) = authorized else {
             let _ = response.send_response(
                 http::Response::builder()
                     .status(401)
@@ -362,6 +383,7 @@ async fn handle(
         };
         if let Ok(send) = response.send_response(http::Response::new(()), false) {
             let mut stream = bridge(send, request.into_body(), peer);
+            stream.activity = Some(life.request());
             stream.trace = trace;
             slot.send(Incoming {
                 identity,

@@ -68,6 +68,7 @@ mod tests {
             let token = "a".repeat(64);
             let expected = token.clone();
             let gateway = Gateway {
+                reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
                 authenticate: Arc::new(move |token| {
                     (token == expected).then(|| Identity {
                         id: "test".into(),

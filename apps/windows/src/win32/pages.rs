@@ -267,7 +267,8 @@ impl Layout {
                         32,
                     );
                 }
-                l.put(RELEASE_MEMORY, left, 347, inner, 32);
+                l.put(RELEASE_MEMORY, left, 347, bw, 32);
+                l.put(CLEAR_DNS_CACHE, left + bw + 8, 347, bw, 32);
                 l.card(x, 404, width, 116);
                 l.put(PREFERENCES_LABEL, left, 414, inner, 22);
                 let cell = (inner - 12) / 2;

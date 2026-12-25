@@ -12,7 +12,7 @@ use std::{
     },
 };
 use tokio::{
-    sync::{Notify, mpsc, oneshot},
+    sync::{mpsc, oneshot},
     task::AbortHandle,
 };
 const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
@@ -49,7 +49,6 @@ pub struct Event {
 }
 pub(crate) struct RouteTable {
     entries: Mutex<HashMap<u64, crate::datagram::Inbox>>,
-    pub changed: Notify,
 }
 impl RouteTable {
     pub fn lock(
@@ -63,7 +62,6 @@ pub(crate) type Routes = Arc<RouteTable>;
 pub(crate) fn routes() -> Routes {
     Arc::new(RouteTable {
         entries: Mutex::new(HashMap::new()),
-        changed: Notify::new(),
     })
 }
 pub(crate) struct Route {
@@ -75,7 +73,6 @@ impl Drop for Route {
         if let Ok(mut map) = self.routes.lock() {
             map.remove(&self.id);
         }
-        self.routes.changed.notify_one();
     }
 }
 pub(crate) struct Tasks(pub Vec<AbortHandle>);
@@ -144,6 +141,7 @@ impl Drop for Request {
     }
 }
 pub struct Stream {
+    pub(crate) activity: Option<crate::lifecycle::Active>,
     pub(crate) _request: Option<Request>,
     pub trace: crate::TraceId,
     pub carrier: crate::Carrier,

@@ -114,6 +114,7 @@ mod tests {
             listener,
             tls,
             Gateway {
+                reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
                 download: None,
                 authenticate: Arc::new(|_| {
                     Some(Identity {

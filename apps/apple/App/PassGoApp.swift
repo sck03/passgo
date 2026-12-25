@@ -431,6 +431,8 @@ private extension ToolsView {
     @ViewBuilder var diagnostics: some View {
         if !model.confirmed { Text("核心状态待核对") }
         Button("释放空闲内存") {Task {await model.command("release_memory")}}.disabled(!model.confirmed || model.busy)
+        Button("清理 DNS 缓存") {Task {await model.command("clear_dns_cache")}}.disabled(!model.confirmed || model.busy)
+        Text("清理 DNS 正回答缓存，保留稳定 Fake-IP 映射和现有连接。").font(.caption)
         Text("释放可重建缓存，正在使用的连接和稳定 Fake-IP 映射保留。").font(.caption)
         if let budget=model.snapshot["budget"] as? [String:Any] {
             DisclosureGroup("共享预算") {

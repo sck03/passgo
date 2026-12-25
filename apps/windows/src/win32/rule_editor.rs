@@ -4,6 +4,7 @@ use passgo_control::profile::{
     Action, Response,
     rules::{self, Draft, Edit, Kind},
 };
+use std::sync::mpsc;
 use std::{collections::BTreeMap, path::PathBuf};
 const KIND: usize = 4000;
 const LIST: usize = 4001;

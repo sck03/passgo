@@ -517,6 +517,18 @@ pub enum Command {
     },
 }
 impl Command {
+    /// Read classification shared by native scheduling and core consumers.
+    pub fn read_only(&self) -> bool {
+        matches!(
+            self,
+            Self::Health
+                | Self::VerifySavedConfig
+                | Self::Snapshot
+                | Self::Watch { .. }
+                | Self::Diagnostics { .. }
+                | Self::FlowPage { .. }
+        )
+    }
     /// Required mutation precondition. A restart must invalidate every old command.
     pub fn expected_instance(&self) -> Option<&str> {
         match self {

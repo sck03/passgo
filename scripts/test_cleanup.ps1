@@ -99,6 +99,21 @@ Require (Test-Path -LiteralPath (Join-Path $fixture 'target/x86_64-unknown-linux
 foreach ($kept in @($current, (Join-Path $fixture $evidence), (Join-Path $fixture '.local/state/fakeip.journal'), (Join-Path $fixture '.local/private/client.toml'))) {
     Require (Test-Path -LiteralPath $kept) 'Cleanup removed a protected file.'
 }
+Put '.local/state/fakeip.db' ''
+Put '.local/state/advanced-fakeip.db' 'live mappings'
+Put '.local/logs/ci-job-123.log' 'duplicate remote CI log'
+Put '.local/logs/runtime/owned.log' 'product log'
+Put '.local/reports/failure.log' 'original failure evidence'
+Put '.local/tools/browsers/review-cache' 'rebuildable browser'
+& $cleaner -KeepTools -PruneTestArtifacts | Out-Null
+Require (Test-Path -LiteralPath (Join-Path $fixture '.local/state/fakeip.db')) 'Test artifact preview deleted a database.'
+& $cleaner -Apply -KeepTools -PruneTestArtifacts | Out-Null
+foreach ($removed in @('.local/state/fakeip.db', '.local/logs/ci-job-123.log', '.local/tools/browsers/review-cache')) {
+    Require (!(Test-Path -LiteralPath (Join-Path $fixture $removed))) 'Disposable test artifact was retained.'
+}
+foreach ($kept in @('.local/state/advanced-fakeip.db', '.local/logs/runtime/owned.log', '.local/reports/failure.log', '.local/private/client.toml', '.local/tools/keep')) {
+    Require (Test-Path -LiteralPath (Join-Path $fixture $kept)) 'Test artifact cleanup removed persistent data or evidence.'
+}
 
 $linuxPackage = "dist/ci/$head/linux-x86_64"
 Put "$linuxPackage/passgo" 'current Linux build'

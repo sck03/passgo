@@ -76,6 +76,16 @@ pub(crate) struct IngressReservation {
     pool: Arc<Pool>,
     bytes: usize,
 }
+pub(crate) struct ConnectionReservation {
+    pool: Arc<Pool>,
+    bytes: usize,
+}
+impl Drop for ConnectionReservation {
+    fn drop(&mut self) {
+        self.pool.state.lock().expect("resource state").total.bytes -= self.bytes;
+        self.pool.changed.notify_waiters();
+    }
+}
 impl Drop for IngressReservation {
     fn drop(&mut self) {
         let mut s = self.pool.state.lock().expect("resource state");
@@ -153,6 +163,31 @@ impl Pool {
     }
     fn quota(&self, key: &str) -> Option<usize> {
         self.overrides.get(key).copied().or(self.group_limit)
+    }
+    /// Reserve bounded connection metadata/headers and QUIC datagram queues.
+    /// Per-request windows remain charged by the existing flow reservation.
+    /// This is controlled storage accounting, not a measurement of RSS or kernel buffers.
+    pub(crate) fn try_connection(
+        self: &Arc<Self>,
+        carrier: passgo_transport::Carrier,
+    ) -> Option<ConnectionReservation> {
+        let bytes = 384 * 1024
+            + if carrier == passgo_transport::Carrier::H3 {
+                512 * 1024
+            } else {
+                0
+            };
+        let mut state = self.state.lock().expect("resource state");
+        if bytes > self.buffer_limit.saturating_sub(state.total.bytes)
+            || self.first_ready(&state).is_some()
+        {
+            return None;
+        }
+        state.total.bytes += bytes;
+        Some(ConnectionReservation {
+            pool: self.clone(),
+            bytes,
+        })
     }
     pub(crate) fn try_ingress(self: &Arc<Self>, bytes: usize) -> Option<IngressReservation> {
         let mut s = self.state.lock().expect("resource state");
@@ -379,6 +414,28 @@ pub(crate) fn negotiated_reservation(n: &Negotiated) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn connection_storage_shares_the_flow_budget_without_consuming_flow_or_device_counts() {
+        let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 1024 * 1024);
+        let h2 = pool
+            .try_connection(passgo_transport::Carrier::H2)
+            .expect("H2 reservation");
+        assert_eq!(pool.view(None).global_used, 0);
+        assert_eq!(pool.view(None).buffer_used, 384 * 1024);
+        assert!(pool.try_connection(passgo_transport::Carrier::H3).is_none());
+        let flow = pool
+            .acquire_reserved_with("device".into(), Kind::Tcp, 640 * 1024, || {})
+            .await
+            .expect("remaining flow storage");
+        drop(h2);
+        drop(flow);
+        assert_eq!(pool.view(None).buffer_used, 0);
+        let h3 = pool
+            .try_connection(passgo_transport::Carrier::H3)
+            .expect("released storage");
+        drop(h3);
+        assert_eq!(pool.view(None).buffer_used, 0);
+    }
     #[tokio::test]
     async fn buffer_reservations_bound_memory_without_an_identity_or_flow_ceiling() {
         let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 4);

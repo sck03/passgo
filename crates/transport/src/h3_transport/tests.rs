@@ -25,6 +25,7 @@ async fn stalled_open_does_not_lock_settings_or_poison_the_next_request() {
     let token = "a".repeat(64);
     let expected = token.clone();
     let gateway = Gateway {
+        reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
         authenticate: Arc::new(move |value| {
@@ -97,6 +98,7 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
     let stop = CancellationToken::new();
     let (incoming, _requests) = mpsc::channel(1);
     let gateway = Gateway {
+        reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
         authenticate: Arc::new(|_| {

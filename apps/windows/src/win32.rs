@@ -22,7 +22,6 @@ use std::{
     ffi::OsString,
     os::windows::ffi::OsStringExt,
     ptr::{null, null_mut},
-    sync::mpsc,
 };
 use theme::Theme;
 use windows_sys::Win32::{
@@ -118,6 +117,7 @@ const ADVANCED: usize = 126;
 const RULE_EDITOR: usize = 129;
 const SYSTEM_PROXY: usize = 130;
 const RELEASE_MEMORY: usize = 128;
+const CLEAR_DNS_CACHE: usize = 135;
 const RESET_DRAFT: usize = 131;
 const REPORT: usize = 132;
 const BACK: usize = 133;
@@ -142,7 +142,7 @@ struct App {
     prefs: Preferences,
     traffic: Traffic,
     tx: tokio::sync::mpsc::Sender<Work>,
-    rx: mpsc::Receiver<worker::Event>,
+    rx: worker::outbox::Receiver,
     snapshot: Option<Snapshot>,
     controls: Vec<Control>,
     rows: Vec<FlowView>,
@@ -185,7 +185,7 @@ pub fn run() {
         }
     }
     let (tx, commands) = tokio::sync::mpsc::channel(8);
-    let (results, rx) = mpsc::sync_channel(8);
+    let (results, rx) = worker::outbox::channel();
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
@@ -321,6 +321,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
             UPDATE => {
                 while let Ok(result) = app.rx.try_recv() {
                     match result {
+                        worker::Event::Overflow => {
+                            app.pending = false;
+                            app.measuring = false;
+                            app.update(
+                                hwnd,
+                                Reply {
+                                    operation: false,
+                                    measurement: false,
+                                    result: Err("界面回执积压，操作结果须只读核对".into()),
+                                },
+                            );
+                            let _ = app.tx.try_send(Work::Control(Command::Snapshot));
+                        }
                         worker::Event::Core(reply) => app.update(hwnd, *reply),
                         worker::Event::Download(result) => {
                             app.pending = false;
@@ -706,6 +719,7 @@ impl App {
             self.button(h, ADAPTIVE, "开启大流退让");
             self.button(h, SYSTEM_PROXY, "启用系统代理");
             self.button(h, RELEASE_MEMORY, "释放空闲内存");
+            self.button(h, CLEAR_DNS_CACHE, "清理 DNS 缓存");
             self.button(h, RESET_DRAFT, "重置本页草稿");
             self.label(h, COUNT, "0 条", 1, false, true);
             self.button(h, CLOSE_FLOW, "关闭所选连接");
@@ -909,6 +923,7 @@ impl App {
                 CLOSE_FLOW,
                 RESET_DRAFT,
                 RELEASE_MEMORY,
+                CLEAR_DNS_CACHE,
             ] {
                 EnableWindow(self.h(id), (ready && (id == CONNECT || connected)) as i32);
             }

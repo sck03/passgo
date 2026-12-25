@@ -38,9 +38,13 @@ async fn forward_proxy(
     let mut state = TcpState::new(io, &link)?;
     let mut quality = Some(super::quality::TcpQuality::default());
     loop {
+        let quiescent = state.quiescent(&link);
         let result = match state.next(&mut link).await {
             Ok(input) => {
                 let now = std::time::Instant::now();
+                if let Some(q) = &mut quality {
+                    q.begin(&input, quiescent, now);
+                }
                 if let Some(sample) = quality.as_mut().and_then(|q| q.input(&input, now)) {
                     context.observe(link.stream.carrier, sample).await;
                 }
@@ -50,6 +54,7 @@ async fn forward_proxy(
                         state.committed_upload(&link.n),
                         state.rx.written,
                         std::time::Instant::now(),
+                        link.local_budget_wait(),
                     )
                 {
                     context.observe(link.stream.carrier, sample).await;

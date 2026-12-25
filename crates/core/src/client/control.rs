@@ -41,8 +41,18 @@ impl Client {
             snapshot.resources.remote = self.remote_resources(&state);
             return Response::ok(snapshot);
         }
-        if let Command::FlowPage { after, .. } = command {
-            return Response::ok(self.snapshot_page(after));
+        if let Command::FlowPage {
+            after,
+            expected_generation,
+            ..
+        } = command
+        {
+            let snapshot = self.snapshot_page(after);
+            return if snapshot.generation == expected_generation {
+                Response::ok(snapshot)
+            } else {
+                Response::error("CONFLICT")
+            };
         }
         if let Command::UpdateSubscription {
             expected_generation,

@@ -133,7 +133,15 @@ impl Server {
         let auth = server.clone();
         let caps = server.clone();
         let downloads = server.clone();
+        let connection_resources = server.slots.clone();
         let gateway = Gateway {
+            reserve_connection: Arc::new(move |carrier| {
+                connection_resources
+                    .try_connection(carrier)
+                    .map(|reservation| {
+                        Box::new(reservation) as passgo_transport::ConnectionReservation
+                    })
+            }),
             authenticate: Arc::new(move |token| auth.authenticate(token)),
             capabilities: Arc::new(move |identity| {
                 serde_json::to_vec(&caps.capabilities_for(identity))

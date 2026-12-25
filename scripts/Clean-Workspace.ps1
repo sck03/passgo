@@ -1,4 +1,4 @@
-param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$BuildOnly)
+param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$PruneTestArtifacts, [switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 $rootPrefix = $project.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
@@ -54,6 +54,21 @@ $relativeTargets = @(
 # verified package pruning). Never consume a caller-supplied target path.
 if ($BuildOnly) {
     $relativeTargets = @($relativeTargets | Where-Object { $_ -like 'target/*' })
+}
+$emptyDatabases = @('.local/state/fakeip.db', '.local/state/advanced-fakeip.db')
+if ($PruneTestArtifacts -and !$BuildOnly) {
+    # Disposable review tools and duplicated CI downloads; preserve raw failure
+    # evidence, product logs, configurations and all nonempty persistent stores.
+    $relativeTargets += '.local/tools/browsers', '.local/tools/pdf-python', '.local/tools/pdf-review'
+    $logs = SafeTarget '.local/logs'
+    if ($logs) {
+        $relativeTargets += @(Get-ChildItem -LiteralPath $logs -File -Filter 'ci-job-*.log' |
+            ForEach-Object { [IO.Path]::GetRelativePath($project, $_.FullName) })
+    }
+    foreach ($relative in $emptyDatabases) {
+        $file = SafeTarget $relative
+        if ($file -and (Get-Item -LiteralPath $file).Length -eq 0) { $relativeTargets += $relative }
+    }
 }
 $relativeTargets += @($relativeTargets | Where-Object { $_ -like 'target/*' } | ForEach-Object { ".local/$_" })
 function PackageGroup([string]$name) {
@@ -199,6 +214,9 @@ foreach ($item in $plan) {
         try {
             $verified = SafeTarget $item.Relative
             if ($verified) {
+                if ($item.Relative.Replace('\','/') -in $emptyDatabases -and (Get-Item -LiteralPath $verified).Length -ne 0) {
+                    throw 'A formerly empty database now contains data; refusing removal.'
+                }
                 # Continue across transient directory-removal errors, then verify
                 # the whole tree is gone before declaring this target removed.
                 Remove-Item -LiteralPath $verified -Recurse -Force -ErrorAction SilentlyContinue

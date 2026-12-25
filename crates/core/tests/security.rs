@@ -215,6 +215,7 @@ async fn open_ack_lost_after_real_dial_is_terminal_even_with_a_healthy_fallback(
     let caps = bytes::Bytes::from(serde_json::to_vec(&f.server.server.capabilities()).unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let gateway = Gateway {
+        reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         authenticate: Arc::new(move |offered| {
             (offered == token).then(|| Identity {

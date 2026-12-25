@@ -11,8 +11,28 @@ pub(super) struct TcpQuality {
     sampled: u64,
     sampled_at: Option<Instant>,
     live_sample: bool,
+    budget_wait: u64,
+    sampled_wait: u64,
+    total_wait: u64,
 }
 impl TcpQuality {
+    /// A new local request after a drained interval begins a new rate window.
+    /// Remote download stalls are not classified as application think time.
+    pub fn begin(&mut self, input: &Input, quiescent: bool, now: Instant) {
+        if matches!(input, Input::Data(_))
+            && self.first_reply
+            && quiescent
+            && self
+                .last_progress
+                .is_some_and(|at| now.saturating_duration_since(at) >= Duration::from_secs(1))
+        {
+            self.sampled = self.delivered;
+            self.sampled_at = Some(now);
+            self.sampled_wait = self.budget_wait;
+            self.total_wait = self.budget_wait;
+            self.started = Some(now);
+        }
+    }
     pub fn input(&mut self, input: &Input, now: Instant) -> Option<Sample> {
         if matches!(input, Input::Data(_)) {
             self.started.get_or_insert(now);
@@ -25,7 +45,14 @@ impl TcpQuality {
         }
         None
     }
-    pub fn progress(&mut self, uploaded: u64, downloaded: u64, now: Instant) -> Option<Sample> {
+    pub fn progress(
+        &mut self,
+        uploaded: u64,
+        downloaded: u64,
+        now: Instant,
+        budget_wait: u64,
+    ) -> Option<Sample> {
+        self.budget_wait = budget_wait;
         // Only acknowledged uploads or actual application writes are useful bytes.
         let delivered = uploaded.max(downloaded);
         if delivered > self.delivered {
@@ -35,11 +62,16 @@ impl TcpQuality {
             let at = *self
                 .sampled_at
                 .get_or_insert_with(|| self.started.unwrap_or(now));
-            let elapsed = now.saturating_duration_since(at);
+            let elapsed = now
+                .saturating_duration_since(at)
+                .saturating_sub(Duration::from_micros(
+                    budget_wait.saturating_sub(self.sampled_wait),
+                ));
             let bytes = delivered.saturating_sub(self.sampled);
             if bytes >= 65536 && elapsed >= Duration::from_secs(1) {
                 self.sampled = delivered;
                 self.sampled_at = Some(now);
+                self.sampled_wait = budget_wait;
                 self.live_sample = true;
                 return Some(Sample::Goodput(bytes as f64 / elapsed.as_secs_f64()));
             }
@@ -47,9 +79,15 @@ impl TcpQuality {
         None
     }
     pub fn goodput(&self) -> Option<Sample> {
-        let elapsed = self.last_progress?.saturating_duration_since(self.started?);
-        (!self.live_sample && self.delivered >= 65536 && elapsed >= Duration::from_millis(100))
-            .then(|| Sample::Goodput(self.delivered as f64 / elapsed.as_secs_f64()))
+        let elapsed = self
+            .last_progress?
+            .saturating_duration_since(self.started?)
+            .saturating_sub(Duration::from_micros(
+                self.budget_wait.saturating_sub(self.total_wait),
+            ));
+        let bytes = self.delivered.saturating_sub(self.sampled);
+        (!self.live_sample && bytes >= 65536 && elapsed >= Duration::from_millis(100))
+            .then(|| Sample::Goodput(bytes as f64 / elapsed.as_secs_f64()))
     }
 }
 
@@ -64,18 +102,38 @@ mod tests {
         for window in 1..=5 {
             let at = now + Duration::from_secs(window);
             let sample = quality
-                .progress(window * 65536, 0, at)
+                .progress(window * 65536, 0, at, 0)
                 .expect("live goodput");
             assert!(matches!(sample, Sample::Goodput(value) if value == 65536.0));
             assert!(
                 quality
-                    .progress(window * 65536, 0, at + Duration::from_millis(100))
+                    .progress(window * 65536, 0, at + Duration::from_millis(100), 0)
                     .is_none()
             );
         }
         assert!(
             quality.goodput().is_none(),
             "finishing does not duplicate a live sample"
+        );
+    }
+    #[test]
+    fn drained_application_pauses_and_local_budget_wait_do_not_make_a_path_slow() {
+        let now = Instant::now();
+        let data = Input::Data(bytes::Bytes::from_static(b"request"));
+        let mut quality = TcpQuality::default();
+        quality.input(&data, now);
+        quality.input(&Input::Written(1), now + Duration::from_secs(1));
+        assert!(
+            matches!(quality.progress(65536, 0, now + Duration::from_secs(2), 1_000_000), Some(Sample::Goodput(rate)) if rate == 65536.0)
+        );
+        quality.begin(&data, true, now + Duration::from_secs(10));
+        assert!(
+            matches!(quality.progress(131072, 0, now + Duration::from_secs(12), 2_000_000), Some(Sample::Goodput(rate)) if rate == 65536.0)
+        );
+        // A remote stall is retained when work has not drained.
+        quality.begin(&data, false, now + Duration::from_secs(20));
+        assert!(
+            matches!(quality.progress(196608, 0, now + Duration::from_secs(22), 2_000_000), Some(Sample::Goodput(rate)) if rate < 7000.0)
         );
     }
 }

@@ -1,6 +1,7 @@
 use passgo_control::{Command, Request, Response, VERSION, ipc};
 use std::{os::windows::process::CommandExt, sync::mpsc, time::Duration};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
+pub mod outbox;
 
 pub enum Work {
     Download(String, std::path::PathBuf),
@@ -15,6 +16,7 @@ pub struct Reply {
     pub result: Result<Response, String>,
 }
 pub enum Event {
+    Overflow,
     Core(Box<Reply>),
     Download(Result<std::path::PathBuf, String>),
     Scan(Option<String>),
@@ -40,7 +42,7 @@ pub fn start(
     endpoint: String,
     window: usize,
     mut rx: tokio::sync::mpsc::Receiver<Work>,
-    tx: mpsc::SyncSender<Event>,
+    tx: outbox::Sender,
     visibility: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -118,7 +120,12 @@ pub fn start(
                                         flow_page = snapshot.flows_after.map(|after| Command::FlowPage { expected_instance: snapshot.instance.clone(), expected_generation: snapshot.generation, after: Some(after) });
                                         last_full = std::time::Instant::now();
                                         idle_stamp = (snapshot.resources.flows_used == 0).then(|| (snapshot.instance.clone(), snapshot.generation, snapshot.network_generation, snapshot.sequence, snapshot.running));
-                                    } else { idle_stamp = None; }
+                                    } else {
+                                        idle_stamp = None; flow_page = None;
+                                        if matches!(response.error.as_deref(), Some("INSTANCE_CONFLICT" | "CONFLICT")) {
+                                            pending_read = None; refresh = true;
+                                        }
+                                    }
                                 } else { idle_stamp = None; flow_page = None; }
                                 publish(window, &tx, result, kind);
                             } else { refresh = true; }
@@ -152,7 +159,7 @@ pub fn start(
                         continue;
                     }
                     Work::Control(command) => {
-                        let kind = match command { Command::Snapshot | Command::Watch { .. } | Command::Diagnostics { .. } | Command::FlowPage {..} => Kind::Read, Command::TestNode { .. } => Kind::Measurement, _ => Kind::Operation };
+                        let kind = if command.read_only() { Kind::Read } else if matches!(command, Command::TestNode { .. }) { Kind::Measurement } else { Kind::Operation };
                         (command, kind)
                     }
                 };
@@ -210,12 +217,7 @@ async fn request(endpoint: &str, command: Command) -> Result<Response, String> {
     }
     Ok(response)
 }
-fn publish(
-    window: usize,
-    tx: &mpsc::SyncSender<Event>,
-    result: Result<Response, String>,
-    kind: Kind,
-) {
+fn publish(window: usize, tx: &outbox::Sender, result: Result<Response, String>, kind: Kind) {
     notify(
         window,
         tx,
@@ -226,11 +228,13 @@ fn publish(
         })),
     );
 }
-fn notify(window: usize, tx: &mpsc::SyncSender<Event>, event: Event) {
-    if tx.send(event).is_ok() {
+fn notify(window: usize, tx: &outbox::Sender, event: Event) {
+    if tx.send(event) {
         // HWND carries no Rust pointers. Only completion wakes the native UI.
         unsafe {
-            PostMessageW(window as _, super::UPDATE, 0, 0);
+            if PostMessageW(window as _, super::UPDATE, 0, 0) == 0 {
+                tx.retry_wake();
+            }
         }
     }
 }
@@ -239,6 +243,59 @@ fn notify(window: usize, tx: &mpsc::SyncSender<Event>, event: Event) {
 mod tests {
     use super::*;
     use std::sync::{Arc, atomic::AtomicBool};
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_flow_page_reconciles_after_a_daemon_instance_change_without_ui_help() {
+        use std::sync::atomic::Ordering;
+        let endpoint = format!(r"\\.\pipe\passgo-page-reconcile-{}", std::process::id());
+        let replaced = Arc::new(AtomicBool::new(false));
+        let refreshed = Arc::new(tokio::sync::Notify::new());
+        let changed = replaced.clone();
+        let notified = refreshed.clone();
+        let handler: ipc::Handler = Arc::new(move |request| {
+            let changed = changed.clone();
+            let notified = notified.clone();
+            Box::pin(async move {
+                if matches!(request.command, Command::FlowPage { .. }) {
+                    changed.store(true, Ordering::Release);
+                    return Response::error("INSTANCE_CONFLICT");
+                }
+                let new = changed.load(Ordering::Acquire);
+                if new {
+                    notified.notify_one();
+                }
+                Response::ok(passgo_control::Snapshot {
+                    instance: if new { "new" } else { "old" }.into(),
+                    generation: 1,
+                    flows_after: (!new).then_some(7),
+                    ..Default::default()
+                })
+            })
+        });
+        let serving = endpoint.clone();
+        let server = tokio::spawn(async move { ipc::serve(&serving, handler).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (commands, rx) = tokio::sync::mpsc::channel(8);
+        let (tx, events) = outbox::channel();
+        start(endpoint, 0, rx, tx, Arc::new(AtomicBool::new(false)));
+        let events = tokio::task::spawn_blocking(move || {
+            assert!(matches!(events.recv_timeout(Duration::from_secs(2)).expect("initial snapshot"), Event::Core(reply) if reply.result.as_ref().ok().and_then(|r| r.snapshot.as_ref()).is_some_and(|s| s.instance == "old")));
+            events
+        }).await.expect("initial read");
+        commands
+            .send(Work::Control(Command::FlowPage {
+                expected_instance: "old".into(),
+                expected_generation: 1,
+                after: Some(7),
+            }))
+            .await
+            .expect("page request");
+        tokio::time::timeout(Duration::from_secs(2), refreshed.notified())
+            .await
+            .expect("automatic snapshot reconciliation");
+        drop(events);
+        drop(commands);
+        server.abort();
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slow_measurement_does_not_block_refresh_or_stop() {
         let endpoint = format!(r"\\.\pipe\passgo-ui-scheduling-{}", std::process::id());
@@ -262,7 +319,7 @@ mod tests {
         let server = tokio::spawn(async move { ipc::serve(&serving_endpoint, handler).await });
         tokio::time::sleep(Duration::from_millis(30)).await;
         let (commands, rx) = tokio::sync::mpsc::channel(8);
-        let (tx, events) = mpsc::sync_channel(8);
+        let (tx, events) = outbox::channel();
         start(endpoint, 0, rx, tx, Arc::new(AtomicBool::new(true)));
         commands
             .send(Work::Control(Command::TestNode {

@@ -57,6 +57,7 @@ async fn loopback(carrier: crate::Carrier) -> Loopback {
     let stop = CancellationToken::new();
     let (incoming, requests) = mpsc::channel(1);
     let gateway = crate::Gateway {
+        reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
         authenticate: Arc::new(|_| {

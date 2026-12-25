@@ -302,7 +302,10 @@ impl App {
                         _ => "操作未生效，请检查配置或查看诊断",
                     };
                     self.set(DETAIL, error);
-                    if response.error.as_deref() == Some("CONFLICT") {
+                    if matches!(
+                        response.error.as_deref(),
+                        Some("CONFLICT" | "INSTANCE_CONFLICT")
+                    ) {
                         let _ = self.tx.try_send(Work::Control(Command::Snapshot));
                     }
                 }

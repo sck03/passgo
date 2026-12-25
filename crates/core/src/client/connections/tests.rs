@@ -55,6 +55,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
     let stop = CancellationToken::new();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
+        reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
         incoming,
@@ -282,6 +283,7 @@ async fn native_response_before_open_ok_is_quarantined_until_control_validation(
     let serving = tokio::spawn(passgo_transport::serve_h3(
         endpoint,
         Gateway {
+            reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
             download: None,
             authenticate: Arc::new(|token| {
                 (token == "ab".repeat(32)).then(|| Identity {

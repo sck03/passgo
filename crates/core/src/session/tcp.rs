@@ -80,6 +80,12 @@ impl TcpState {
     pub fn finished(&self) -> bool {
         self.tx.fin.is_some() && self.tx.fin_acked && self.rx.fin.is_some()
     }
+    pub fn quiescent(&self, link: &Link) -> bool {
+        self.pending.is_empty()
+            && !self.awaiting_feedback(link)
+            && !self.commit_pending
+            && self.pages.is_empty()
+    }
     /// In Quota, sending can release replay storage; only GRANT or FIN_ACK proves a peer write.
     pub fn committed_upload(&self, n: &super::Negotiated) -> u64 {
         if n.p == Protocol::Quota && !self.tx.fin_acked {

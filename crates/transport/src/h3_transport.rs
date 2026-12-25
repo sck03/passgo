@@ -70,7 +70,6 @@ macro_rules! bridge {
             .lock()
             .map_err(|_| Error::Closed)?
             .insert(id.into_inner(), native);
-        routes.changed.notify_one();
         let mut send = channel::ResetOnDrop::new(send, |send| {
             send.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
         });
@@ -119,6 +118,7 @@ macro_rules! bridge {
         })
         .abort_handle();
         Stream {
+            activity: None,
             _request: None,
             trace: Default::default(),
             failed: Default::default(),
@@ -228,12 +228,12 @@ pub async fn serve(
     gateway: Gateway,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let slots = Arc::new(Semaphore::new(64));
+    let pending = Arc::new(Semaphore::new(64));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},incoming=endpoint.accept()=>{
-         let Some(incoming)=incoming else{break};let Ok(permit)=slots.clone().try_acquire_owned()else{incoming.refuse();continue};let gateway=gateway.clone();let cancel=cancel.clone();
-         tasks.spawn(async move{let _permit=permit;tokio::select!{_ = cancel.cancelled()=>{},_ = handle(incoming,gateway)=>{}}});
+         let Some(incoming)=incoming else{break};let Ok(permit)=pending.clone().try_acquire_owned()else{incoming.refuse();continue};let gateway=gateway.clone();let cancel=cancel.clone();
+         tasks.spawn(async move{tokio::select!{_ = cancel.cancelled()=>{},_ = handle(incoming,gateway,permit)=>{}}});
         }}
     }
     endpoint.close(0u32.into(), b"shutdown");
@@ -273,13 +273,18 @@ async fn respond<S: h3::quic::SendStream<Bytes>>(
         }
     }
 }
-async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
+async fn handle(
+    incoming: quinn::Incoming,
+    gateway: Gateway,
+    pending: tokio::sync::OwnedSemaphorePermit,
+) -> Result<()> {
     let conn = tokio::time::timeout(Duration::from_secs(5), incoming)
         .await
         .map_err(|_| Error::Timeout)?
         .map_err(|_| Error::Connect)?;
     let peer = conn.remote_address();
-    let mut admission = crate::admission::Admission::new();
+    let mut admission = crate::admission::Admission::new(pending);
+    let life = Arc::new(crate::lifecycle::Lifetime::default());
     let mut driver = admission
         .wait(
             h3::server::builder()
@@ -292,15 +297,9 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
         .map_err(|_| Error::Http)?;
     let routes = channel::routes();
     let _tasks = Tasks(vec![channel::datagram_router(conn.clone(), routes.clone())]);
-    let mut inactive_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
-        let active = !routes.lock().map_err(|_| Error::Closed)?.is_empty();
         let resolver = tokio::select! { biased;
-            _ = routes.changed.notified() => {
-                inactive_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-                continue;
-            },
-            _ = tokio::time::sleep_until(inactive_deadline), if !active => {
+            _ = life.idle(), if admission.authenticated() => {
                 conn.close(0u32.into(), b"no active requests");
                 return Ok(());
             },
@@ -309,7 +308,6 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
         let Some(resolver) = resolver else {
             break;
         };
-        inactive_deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         let (request, mut stream) = admission
             .wait(tokio::time::timeout(
                 Duration::from_secs(5),
@@ -333,7 +331,25 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
             respond(&admission, &mut stream, response, Some(body), true).await?;
             continue;
         }
-        let Some(identity) = admission.authorize(&gateway, request.headers()) else {
+        let authorized = match admission.authorize(&gateway, request.headers(), Carrier::H3) {
+            Ok(identity) => identity,
+            Err(Error::Busy) => {
+                respond(
+                    &admission,
+                    &mut stream,
+                    http::Response::builder()
+                        .status(429)
+                        .body(())
+                        .expect("constant response"),
+                    None,
+                    true,
+                )
+                .await?;
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        let Some(identity) = authorized else {
             let response = http::Response::builder()
                 .status(401)
                 .body(())
@@ -413,6 +429,7 @@ async fn handle(incoming: quinn::Incoming, gateway: Gateway) -> Result<()> {
         }
         let native = driver.settings().enable_datagram();
         let mut stream = bridge!(stream, conn.clone(), routes.clone(), native, peer);
+        stream.activity = Some(life.request());
         stream.trace = trace;
         slot.send(Incoming {
             identity,

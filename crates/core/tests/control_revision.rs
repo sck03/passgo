@@ -17,6 +17,34 @@ token_env="TOKEN"
     .unwrap()
 }
 #[tokio::test]
+async fn flow_pages_require_the_observed_instance_and_configuration() {
+    let client = Client::with_credentials(config(), Arc::new(|_| Some("11".repeat(32)))).unwrap();
+    let observed = client.snapshot();
+    for (instance, generation, error) in [
+        (
+            "old".to_owned(),
+            observed.generation,
+            Some("INSTANCE_CONFLICT"),
+        ),
+        (
+            observed.instance.clone(),
+            observed.generation + 1,
+            Some("CONFLICT"),
+        ),
+        (observed.instance.clone(), observed.generation, None),
+    ] {
+        let response = client
+            .command(Command::FlowPage {
+                expected_instance: instance,
+                expected_generation: generation,
+                after: None,
+            })
+            .await;
+        assert_eq!(response.error.as_deref(), error);
+        assert_eq!(client.snapshot().generation, observed.generation);
+    }
+}
+#[tokio::test]
 async fn health_is_bounded_and_labels_are_shared_without_changing_json() {
     let client = Client::with_credentials(config(), Arc::new(|_| Some("11".repeat(32)))).unwrap();
     let a = client.snapshot();

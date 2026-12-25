@@ -37,6 +37,7 @@ pub(crate) async fn harness_on(
     .unwrap();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
+        reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         authenticate: Arc::new(|_| {
             Some(Identity {

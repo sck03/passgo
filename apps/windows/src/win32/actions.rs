@@ -260,6 +260,10 @@ impl App {
                 let expected_generation = self.forms.generation(id, s.generation);
                 let expected_instance = s.instance.clone();
                 let command = match id {
+                    CLEAR_DNS_CACHE => Command::ClearDnsCache {
+                        expected_instance: expected_instance.clone(),
+                        expected_generation,
+                    },
                     SYSTEM_PROXY => {
                         let enabled = s.system_proxy == Some(false);
                         if enabled && MessageBoxW(h, wide("启用当前用户的 HTTP/HTTPS 系统代理？使用 PassGo 本地混合入口；停止核心会恢复原设置，退出界面不影响代理。").as_ptr(),wide("系统代理").as_ptr(), MB_YESNO | MB_ICONQUESTION) != IDYES { return; }

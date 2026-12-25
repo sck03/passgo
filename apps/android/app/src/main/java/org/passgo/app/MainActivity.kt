@@ -244,6 +244,8 @@ class MainActivity : ComponentActivity() {
                 ClientPage.DIAGNOSTICS -> {
                     item { OutlinedButton(onClick = openConnections) { Text("活动连接") } }
                     item { OutlinedButton(onClick={send("release_memory")},enabled=writable){Text("释放空闲内存")} }
+                    item { OutlinedButton(onClick={send("clear_dns_cache")},enabled=writable){Text("清理 DNS 缓存")} }
+                    item { Text("清理 DNS 正回答缓存，保留稳定 Fake-IP 映射和现有连接。",style=MaterialTheme.typography.bodySmall) }
                     item { Text("释放可重建缓存，正在使用的连接和稳定 Fake-IP 映射保留。",style=MaterialTheme.typography.bodySmall) }
                     item(key = "resources") { DiagnosticGroup("资源占用") { Diagnostics.resources(state) } }
                     item(key = "budget") { DiagnosticGroup("共享预算") { Diagnostics.budget(state) } }
