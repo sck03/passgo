@@ -250,6 +250,7 @@ impl Client {
                 &mut candidates,
                 strategy,
                 goal,
+                config.carriers[0],
                 Instant::now(),
             );
             if !candidates.is_empty() {
@@ -322,7 +323,14 @@ impl Client {
             if new_flow && config.protocol_strategy == Strategy::Auto {
                 let mut selector = self.selector.lock().await;
                 let now = Instant::now();
-                reason = selector.rank_paths(&node_key, &mut candidates, strategy, goal, now);
+                reason = selector.rank_paths(
+                    &node_key,
+                    &mut candidates,
+                    strategy,
+                    goal,
+                    config.carriers[0],
+                    now,
+                );
                 if let Some(((key, (p, carrier)), rest)) = candidates.split_first() {
                     first_is_trial = rest.iter().any(|(other, (q, alternative))| {
                         p == q

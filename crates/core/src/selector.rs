@@ -7,6 +7,7 @@ use std::{
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
+mod tcp;
 
 const LIMIT: usize = 512;
 const MIN_SAMPLES: usize = passgo_control::AUTO_MIN_SAMPLES;
@@ -186,7 +187,10 @@ impl Selector {
         goal: Objective,
         now: Instant,
     ) -> &'static str {
-        self.rank_by(scope, candidates, strategy, goal, now, |_| None)
+        if let Some(reason) = self.filter_candidates(candidates, strategy, now) {
+            return reason;
+        }
+        self.rank_eligible(scope, candidates, goal, now, |_| None)
     }
     pub(crate) fn rank_paths(
         &self,
@@ -194,31 +198,46 @@ impl Selector {
         candidates: &mut Vec<(String, Path)>,
         strategy: Strategy,
         goal: Objective,
+        first_carrier: Carrier,
         now: Instant,
     ) -> &'static str {
-        self.rank_by(scope, candidates, strategy, goal, now, |path| Some(*path))
+        if let Some(reason) = self.filter_candidates(candidates, strategy, now) {
+            return reason;
+        }
+        let active = if matches!(goal, Objective::FirstByte | Objective::Goodput) {
+            self.bootstrap_tcp(candidates, first_carrier, now)
+        } else {
+            candidates.len()
+        };
+        self.rank_eligible(scope, &mut candidates[..active], goal, now, |path| {
+            Some(*path)
+        })
     }
-    fn rank_by<T>(
+    fn filter_candidates<T>(
         &self,
-        scope: &str,
         candidates: &mut Vec<(String, T)>,
         strategy: Strategy,
-        goal: Objective,
         now: Instant,
-        path: fn(&T) -> Option<Path>,
-    ) -> &'static str {
+    ) -> Option<&'static str> {
         if strategy == Strategy::Manual {
             candidates.truncate(1);
-            return "PINNED";
+            return Some("PINNED");
         }
         candidates.retain(|(k, _)| {
             self.health
                 .get(k)
                 .is_none_or(|h| h.until.is_none_or(|t| t <= now))
         });
-        if strategy != Strategy::Auto || candidates.len() < 2 {
-            return "ELIGIBLE_ORDER";
-        }
+        (strategy != Strategy::Auto || candidates.len() < 2).then_some("ELIGIBLE_ORDER")
+    }
+    fn rank_eligible<T>(
+        &self,
+        scope: &str,
+        candidates: &mut [(String, T)],
+        goal: Objective,
+        now: Instant,
+        path: fn(&T) -> Option<Path>,
+    ) -> &'static str {
         // A fast handshake can mask a stalled download. Keep slow paths available
         // for pre-OPEN fallback, but don't keep sampling them ahead of usable ones.
         let preferred = self.prefer_responsive_tcp(candidates, goal, now, path);
@@ -686,7 +705,7 @@ mod tests {
                     ("f".into(), (Protocol::Folio, shared)),
                     ("fast".into(), (Protocol::Anchor, other)),
                 ];
-                s.rank_paths("node", &mut paths, strategy, goal, at);
+                s.rank_paths("node", &mut paths, strategy, goal, shared, at);
                 paths.into_iter().map(|(key, _)| key).collect::<Vec<_>>()
             };
             let auto = |s: &Selector| rank(s, Objective::FirstByte, Strategy::Auto, now);

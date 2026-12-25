@@ -5,6 +5,7 @@ pub const AUTO_SAMPLE_TTL_SECS: u64 = 300;
 pub const AUTO_MIN_SAMPLES: usize = 5;
 pub const AUTO_LATENCY_TOLERANCE_MS: u64 = 50;
 pub const AUTO_SLOW_KIB_PER_SEC: u64 = 64;
+pub const AUTO_TRIAL_KIB_PER_SEC: u64 = AUTO_SLOW_KIB_PER_SEC / 2;
 pub const AUTO_COST_RATIO: f64 = 0.8;
 
 pub fn selection_reasons() -> crate::SharedLabels {
@@ -52,7 +53,7 @@ pub fn selection_explanation(reason: &str) -> String {
                 "PINNED" => "手动固定候选",
                 "ELIGIBLE_ORDER" => "按合格候选配置顺序选择",
                 "INSUFFICIENT_SAMPLES" => "有效业务样本不足，保留候选顺序",
-                "PASSIVE_BOOTSTRAP" => "用新业务补齐样本，空闲不探测",
+                "PASSIVE_BOOTSTRAP" => "用新业务补齐样本，TCP 优先在首选承载比较协议",
                 "STABILITY_HOLD" => "保留当前路径，其他候选未超过切换容差",
                 "SLOW_TRANSFER" => "候选或共享承载持续偏慢，优先使用其他候选",
                 "HTTP_DELAY_TOLERANCE" => "按有效 HTTP 延迟和切换容差选择",
@@ -88,11 +89,12 @@ impl Strategy {
                 "按需使用 HTTP 延迟和配置容差；样本过期时等待显式测量或新业务，空闲不探测".into()
             }
             Self::Auto => format!(
-                "样本有效 {} 秒，每项至少 {} 个。成本须降低超过 {}%，比较延迟时还须缩短超过 {} ms。TCP 速率低于 {} KiB/s 且不足最快一半时降低优先级。空闲不探测",
+                "样本有效 {} 秒，每项至少 {} 个。成本须降低超过 {}%，比较延迟时还须缩短超过 {} ms。TCP 首选承载失败或速率低于 {} KiB/s 时可试备用承载。低于 {} KiB/s 且不足最快一半时降低优先级。空闲不探测",
                 AUTO_SAMPLE_TTL_SECS,
                 AUTO_MIN_SAMPLES,
                 ((1.0 - AUTO_COST_RATIO) * 100.0).round(),
                 AUTO_LATENCY_TOLERANCE_MS,
+                AUTO_TRIAL_KIB_PER_SEC,
                 AUTO_SLOW_KIB_PER_SEC,
             ),
         }
