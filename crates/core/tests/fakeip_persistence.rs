@@ -3,6 +3,78 @@
 mod scratch;
 use passgo_core::dns::FakeIp;
 use scratch::Scratch;
+
+fn profile(root: &std::path::Path, node: std::net::SocketAddr) -> std::path::PathBuf {
+    let path = root.join("client.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "listen=['127.0.0.1:1080']\n[[nodes]]\nname='test'\nhost='{}'\nport={}\nserver_name='localhost'\ntoken='{}'\n[dns]\nlisten='127.0.0.1:18553'\ndirect_resolver='127.0.0.1:15553'\nproxy_resolver='127.0.0.1:15553'\nfake_ip=true\nfake_ip_store='fakeip.db'\n",
+            node.ip(), node.port(), "ab".repeat(32)
+        ),
+    )
+    .unwrap();
+    path
+}
+
+#[tokio::test]
+async fn missing_synthetic_targets_fail_before_routing_allocation_or_node_io() {
+    use passgo_core::client::{Client, FlowOptions};
+    use passgo_protocol::{Error, Target};
+    let dir = Scratch::new();
+    let node = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let path = profile(dir.path(), node.local_addr().unwrap());
+    let client = Client::from_file(&path).unwrap();
+    let mut logged = client.subscribe_event_log();
+    for host in ["198.18.0.1", "fd00:7061:7373::1"] {
+        let tcp = client
+            .open_tcp(Target::new(host, 443).unwrap(), FlowOptions::tcp())
+            .await;
+        assert!(matches!(tcp, Err(passgo_core::Error::Protocol(Error::Dns))));
+        let udp = client
+            .open_udp(Target::new(host, 443).unwrap(), FlowOptions::udp(false))
+            .await;
+        assert!(matches!(udp, Err(passgo_core::Error::Protocol(Error::Dns))));
+        for _ in 0..2 {
+            let event = logged.try_recv().unwrap();
+            assert!(event.reason.starts_with("OPEN_FAKE_IP_MISSING "));
+            assert!(event.reason.contains("stage=restore-target"));
+            assert!(event.reason.contains("route=UNKNOWN"));
+            assert!(!event.reason.contains(host));
+        }
+    }
+    let snapshot = client.snapshot();
+    assert!(snapshot.flows.is_empty());
+    assert_eq!(snapshot.resources.flows_used, 0);
+    assert_eq!(snapshot.resources.flow_buffer_used, 0);
+    assert_eq!(snapshot.resources.connections_used, 0);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), node.accept())
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn daemon_restart_preserves_both_address_families_and_never_reassigns_an_id() {
+    use passgo_core::client::Client;
+    let dir = Scratch::new();
+    let path = profile(dir.path(), "127.0.0.1:443".parse().unwrap());
+    let client = Client::from_file(&path).unwrap();
+    let v4 = client.fake_ip.allocate("first.example", false).unwrap();
+    let v6 = client.fake_ip.allocate("first.example", true).unwrap();
+    drop(client);
+    let client = Client::from_file(&path).unwrap();
+    assert_eq!(client.fake_ip.reverse(v4).as_deref(), Some("first.example"));
+    assert_eq!(client.fake_ip.reverse(v6).as_deref(), Some("first.example"));
+    assert_ne!(
+        client.fake_ip.allocate("second.example", false).unwrap(),
+        v4
+    );
+    assert_eq!(client.fake_ip.allocate("first.example", false).unwrap(), v4);
+    assert_eq!(client.fake_ip.allocate("first.example", true).unwrap(), v6);
+}
+
 #[test]
 fn cache_clear_observes_profile_revision_and_running_owner() {
     use sha2::{Digest, Sha256};

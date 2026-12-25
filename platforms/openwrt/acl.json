@@ -41,7 +41,8 @@
           "test_node",
           "update_rules",
           "update_subscription",
-          "release_memory"
+          "release_memory",
+          "clear_dns_cache"
         ]
       }
     }

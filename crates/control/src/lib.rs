@@ -100,6 +100,7 @@ impl EventView {
             | "MEMORY_PRESSURE_NORMAL"
             | "SUBSCRIPTION_APPLIED"
             | "RULES_UPDATED"
+            | "DNS_CACHE_CLEARED"
             | "ANCHOR_REATTACHED"
             | "DOWNLOAD_STARTED"
             | "DOWNLOAD_PROGRESS"
@@ -464,6 +465,11 @@ pub enum Command {
         expected_instance: String,
         expected_generation: u64,
     },
+    /// Clear positive DNS answers without changing stable Fake-IP mappings or live flows.
+    ClearDnsCache {
+        expected_instance: String,
+        expected_generation: u64,
+    },
     CloseFlow {
         expected_instance: String,
         expected_generation: u64,
@@ -551,6 +557,9 @@ impl Command {
                 expected_instance, ..
             }
             | Self::ReleaseMemory {
+                expected_instance, ..
+            }
+            | Self::ClearDnsCache {
                 expected_instance, ..
             }
             | Self::CloseFlow {

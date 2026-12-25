@@ -256,6 +256,8 @@ enum Control {
     UpdateSubscription,
     /// Release reconstructible caches without stopping active flows.
     ReleaseMemory,
+    /// Clear cached DNS answers while preserving Fake-IP mappings and active connections.
+    ClearDnsCache,
     /// Read cumulative local waits without changing configuration or probing the network.
     Diagnostics,
     Routing {
@@ -609,6 +611,10 @@ async fn control(
             expected_generation,
         },
         Control::ReleaseMemory => ControlCommand::ReleaseMemory {
+            expected_instance,
+            expected_generation,
+        },
+        Control::ClearDnsCache => ControlCommand::ClearDnsCache {
             expected_instance,
             expected_generation,
         },

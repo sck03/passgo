@@ -12,11 +12,12 @@ function readStatus(name) {
 }
 var fieldId = 0;
 function method(name, params) { return rpc.declare({ object: 'passgo', method: name, params: params || [], expect: {} }); }
-async function prepareProfileWrite() {
+async function prepareProfileWrite(action) {
     function stopped(status) { return status.core?.running===false || (!status.core && ['stopped','blocked'].includes(status.gateway?.phase)); }
     try {
         var status=await method('summary')().then(checked);
         if(stopped(status))return;
+        if(action==='clear_fake_ip_cache')throw new Error('未确认核心已停止，已取消重置 Fake-IP 映射。');
         if(status.core?.running!==true)throw new Error('核心状态未能确认，未保存；请先核对运行状态。');
         if(!window.confirm('保存配置需要停止核心，现有连接会断开，系统接管将恢复。确认停止并保存？完成后请在运行状态重新启动并确认接管。'))throw new Error('已取消保存，核心继续运行，草稿保留。');
         await method('stop')().then(checked);
@@ -46,7 +47,7 @@ function profileRequest(action, transfer) {
         var input=JSON.stringify({version:1,action:a});
         var writing=['put_rule','move_rule','remove_rule','save','commit_import','import_ca','clear_ca','clear_fake_ip_cache'].includes(a.type) || (a.type==='restore' && a.expected_revision);
         if(new TextEncoder().encode(JSON.stringify({text:input})).length>65536)return Promise.reject(new Error('配置改动超过 64 KiB，请分批保存'));
-        return (writing?prepareProfileWrite():Promise.resolve()).then(function(){return method('profile_editor',['text'])(input);}).then(checked).then(function(r){
+        return (writing?prepareProfileWrite(a.type):Promise.resolve()).then(function(){return method('profile_editor',['text'])(input);}).then(checked).then(function(r){
             if(r.version!==1)throw new Error('配置接口版本不兼容');
             if(writing && r.outcome!=='saved')throw new Error('保存回执缺失');
             return r;

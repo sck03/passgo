@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use std::{
     collections::HashMap,
+    sync::Arc,
     time::{Duration, Instant},
 };
 
@@ -22,6 +23,9 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct Cache {
     entries: HashMap<Key, Entry>,
+    // Replacing the cache invalidates pending inserts, even if the configuration
+    // and network generations do not change. A lookup holds only this token.
+    pub(super) epoch: Arc<()>,
 }
 impl Cache {
     pub fn get(&mut self, key: &Key, now: Instant) -> Option<Vec<u8>> {

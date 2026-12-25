@@ -115,6 +115,18 @@ impl Client {
     }
     async fn mutate(self: &Arc<Self>, command: Command) -> Response {
         let _serial = self.control_lock.lock().await;
+        if let Command::ClearDnsCache {
+            expected_generation,
+            ..
+        } = command
+        {
+            if self.state().generation != expected_generation {
+                return Response::error("CONFLICT");
+            }
+            *self.dns_cache.lock().expect("DNS cache") = Default::default();
+            self.event(None, "DNS_CACHE_CLEARED");
+            return Response::ok(self.snapshot());
+        }
         if let Command::ReleaseMemory {
             expected_generation,
             ..

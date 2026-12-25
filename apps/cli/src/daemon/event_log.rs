@@ -1,13 +1,18 @@
 //! Bounded reason-coded logging; filesystem work belongs to one owned writer.
 use crate::log_store::{Role, Writer};
 use passgo_control::EventView;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 
+struct Entry {
+    key: String,
+    event: EventView,
+    count: u64,
+}
 #[derive(Default)]
 struct Batch {
-    entries: BTreeMap<String, (EventView, u64)>,
+    entries: Vec<Entry>,
     dropped: u64,
 }
 impl Batch {
@@ -26,11 +31,16 @@ impl Batch {
             })
             .collect::<Vec<_>>()
             .join(" ");
-        if let Some((last, count)) = self.entries.get_mut(&key) {
-            *last = event;
-            *count = count.saturating_add(1);
-        } else if self.entries.len() < 32 {
-            self.entries.insert(key, (event, 1));
+        // Keep the order of the last observed events. Identical download
+        // stages can belong to separate requests, even in the same second.
+        let mut count = 1;
+        if !event.reason.starts_with("DOWNLOAD_")
+            && let Some(index) = self.entries.iter().position(|entry| entry.key == key)
+        {
+            count = self.entries.remove(index).count.saturating_add(1);
+        }
+        if self.entries.len() < 32 {
+            self.entries.push(Entry { key, event, count });
         } else {
             self.dropped = self.dropped.saturating_add(1);
         }
@@ -76,7 +86,7 @@ async fn emit_batch(sink: &mut Sink, batch: &mut Batch, dropped: u64, stop: &Can
         sink.emit("warning", format!("LOG_CAPACITY count={dropped}"), stop)
             .await;
     }
-    for (_, (event, count)) in std::mem::take(&mut batch.entries) {
+    for Entry { event, count, .. } in batch.entries.drain(..) {
         if let Some(level) = event.log_level() {
             let reason = event
                 .reason
@@ -174,6 +184,44 @@ impl DownloadLog {
 mod tests {
     use super::*;
     #[test]
+    fn download_stages_keep_arrival_order_across_retries_and_separate_requests() {
+        let mut batch = Batch::default();
+        let stages = [
+            "DOWNLOAD_STARTED attempt=1",
+            "DOWNLOAD_RETRY attempt=1",
+            "DOWNLOAD_STARTED attempt=2",
+            "DOWNLOAD_PROGRESS attempt=2",
+            "DOWNLOAD_COMPLETE attempt=2",
+            "DOWNLOAD_STARTED attempt=1",
+            "DOWNLOAD_COMPLETE attempt=1",
+            "DOWNLOAD_STARTED attempt=1",
+            "DOWNLOAD_COMPLETE attempt=1",
+        ];
+        for reason in stages {
+            batch.push(EventView {
+                reason: reason.into(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            batch
+                .entries
+                .iter()
+                .map(|entry| entry.event.reason.as_str())
+                .collect::<Vec<_>>(),
+            stages
+        );
+        assert!(batch.entries.iter().all(|entry| entry.count == 1));
+        for _ in 0..32 {
+            batch.push(EventView {
+                reason: stages[0].into(),
+                ..Default::default()
+            });
+        }
+        assert_eq!(batch.entries.len(), 32);
+        assert_eq!(batch.dropped, stages.len() as u64);
+    }
+    #[test]
     fn repeated_failures_preserve_the_last_trace_and_distinct_contexts_are_bounded() {
         let mut batch = Batch::default();
         for id in 0..100 {
@@ -184,9 +232,9 @@ mod tests {
             });
         }
         assert_eq!(batch.entries.len(), 1);
-        let (event, count) = batch.entries.values().next().expect("merged");
-        assert_eq!(*count, 100);
-        assert!(event.reason.contains("trace=99"));
+        let merged = batch.entries.first().expect("merged");
+        assert_eq!(merged.count, 100);
+        assert!(merged.event.reason.contains("trace=99"));
         for id in 0..64 {
             batch.push(EventView {
                 id,

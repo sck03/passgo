@@ -78,6 +78,27 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.match(faults,/目标端口：443/);
   assert.match(faults,/等待连接资源超时/);
   assert.doesNotMatch(faults,/OPEN_DIAL|原因：DIAL|业务连接总数已达到上限/);
+  const forwardPage=logs.render({text:[
+    'DIAL stage=forward route=PROXY trace='+'b'.repeat(32),
+    'DIAL cause=connection-reset os_error=104 stage=forward route=DIRECT'
+  ].map(v=>'Sun Dec 21 02:01:40 2026 daemon.err passgo-core[123]: '+v).join('\n')});
+  const [direct,proxy]=walk(forwardPage,n=>n.tagName==='TBODY').children.map(row=>row.children[3].textContent);
+  assert.match(direct,/原因：连接被重置/);
+  assert.doesNotMatch(direct,/VPS/);
+  assert.match(proxy,/请求编号核对 VPS 日志/);
+  assert.doesNotMatch(proxy,/重置/);
+  const missingPage=logs.render({text:[
+    'OPEN_DNS cause=DNS stage=restore-target kind=UDP route=UNKNOWN',
+    'OPEN_FAKE_IP_MISSING cause=DNS stage=restore-target kind=TCP route=UNKNOWN',
+    'OPEN_DNS cause=DNS stage=target-open kind=TCP route=PROXY'
+  ].map(v=>'Sun Dec 21 02:01:40 2026 daemon.err passgo-core[123]: '+v).join('\n')});
+  const missingRows=walk(missingPage,n=>n.tagName==='TBODY').children.map(row=>row.children[3].textContent);
+  assert.match(missingRows[0],/^域名解析失败/);
+  for(const row of missingRows.slice(1)){
+    assert.match(row,/Fake-IP 映射缺失/);
+    assert.match(row,/保存 Fake-IP 缓存/);
+    assert.doesNotMatch(row,/域名解析失败|OPEN_|cause=DNS/);
+  }
   const gateway=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,pg,E);
   const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});
   assert.equal(gatewayPage.attrs.class,'pg-page');
@@ -208,11 +229,32 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     profile:async(action)=>{assert.equal(action.type,'backup');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};},
     call:async()=>({core:current})};
   const profiles=new Function('view','ui','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/profiles.js','utf8'))
-    (view,ui,profilesPg,{load:async()=>{editorLoads++;return {profile:loadedProfile};},render:(data,groups,options)=>E('div',{},options?.actions || [])},E);
+    (view,ui,profilesPg,{load:async()=>{editorLoads++;return {profile:loadedProfile};},render:(data,groups,options)=>{
+      const form=E('div',{},[...(options?.actions || []),...Object.values(options?.cacheRows || {}).flatMap(rows=>rows())]);
+      form.pgRevision=()=>data.profile.revision;return form;
+    }},E);
   const loaded=await profiles.load();
   assert.equal(exports,0,'raw export is deferred until its section is opened');
   assert.equal(editorLoads,1,'settings are loaded on page entry');
   const profilePage=profiles.render(loaded);
+  walk(profilePage,n=>n.attrs.role==='tab' && n.textContent==='DNS 设置').attrs.click();
+  assert.equal(walk(profilePage,n=>n.tagName==='BUTTON' && n.textContent==='清理已保存的 Fake-IP 缓存'),undefined);
+  const cacheRuntime={...current,instance:base,generation:8,running:true};let cacheCalls=0,resets=0;
+  const savedSummary=profilesPg.summary,savedProfile=profilesPg.profile,savedMutate=profilesPg.mutate;
+  profilesPg.summary=async()=>({core:cacheRuntime});
+  profilesPg.mutate=async(name,args,params,core)=>{assert.equal(name,'clear_dns_cache');assert.equal(core,cacheRuntime);cacheCalls++;return core;};
+  profilesPg.profile=async action=>{assert.equal(action.type,'clear_fake_ip_cache');assert.equal(action.revision,base);resets++;return {notice:'已重置'};};
+  const clearButton=walk(profilePage,n=>n.tagName==='BUTTON' && n.textContent==='清理');
+  assert.equal(clearButton.parent.parent.attrs.class,'pg-setting-body');
+  assert.equal(clearButton.parent.parent.parent.children[0].textContent,'清理 DNS 缓存');
+  await click(profilePage,'清理');assert.equal(cacheCalls,1);
+  await click(profilePage,'重置');assert.equal(resets,0,'live core must retain stable Fake-IP mappings');
+  profilesPg.summary=async()=>({});
+  await click(profilePage,'清理');await click(profilePage,'重置');
+  assert.equal(cacheCalls,1);assert.equal(resets,0,'unknown core state must fail closed');
+  profilesPg.summary=async()=>({gateway:{phase:'stopped'}});
+  await click(profilePage,'重置');assert.equal(resets,1);
+  profilesPg.summary=savedSummary;profilesPg.profile=savedProfile;profilesPg.mutate=savedMutate;
   walk(profilePage,n=>n.attrs.role==='tab' && n.textContent==='配置文件').attrs.click();
   await Promise.resolve();await Promise.resolve();
   const codeEditor=walk(profilePage,n=>n.tagName==='TEXTAREA' && n.attrs['aria-label']==='配置文件内容');
@@ -261,6 +303,8 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   await assert.rejects(livePg.prepareProfileWrite(),/已取消保存/);
   assert.equal(stops,0,'cancelled save never stops a core');
   window.confirm=()=>true;
+  await assert.rejects(livePg.profile({type:'clear_fake_ip_cache',revision:base}),/已取消重置/);
+  assert.equal(stops,0,'a restart during reset confirmation must never stop the new core');
   await livePg.prepareProfileWrite();assert.equal(stops,1);
   await livePg.prepareProfileWrite();assert.equal(stops,1,'a stopped core does not need another stop');
   let starts=0,polls=0;
@@ -272,8 +316,36 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const downloadPg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(downloadRpc,ui,{extend:x=>x},E);
   assert.equal((await downloadPg.call('fetch_profile',['https://source.invalid/profile'],['url'])).version,1);
   assert.equal(starts,1,'polling does not restart a download');assert.equal(polls,2);
-  const downloadLogs=logs.render({text:'Sun Dec 21 02:01:40 2026 user.info passgo-core[123]: DOWNLOAD_PROGRESS resource=sites attempt=2 attempts=3 received=2048 total=4096 cause=NONE'});
-  assert.ok(walk(downloadLogs,n=>n.textContent.includes('第 2/3 次，已下载 2 KiB / 4 KiB')));
+  function downloadRows(events){
+    const page=logs.render({text:events.map(event=>'Sun Dec 21 02:01:40 2026 user.info passgo-core[123]: DOWNLOAD_'+event).join('\n')});
+    return walk(page,n=>n.tagName==='TBODY').children.map(row=>row.children[3].textContent);
+  }
+  assert.deepEqual(downloadRows([
+    'STARTED resource=subscription attempt=1 attempts=3 received=0 total=unknown cause=NONE',
+    'PROGRESS resource=subscription attempt=1 attempts=3 received=0 total=170 cause=NONE',
+    'COMPLETE resource=subscription attempt=1 attempts=3 received=170 total=170 cause=NONE'
+  ]),['订阅配置：下载完成，共 170 B（未重试）','订阅配置：开始下载']);
+  const firstPass=[
+    'STARTED resource=subscription attempt=1 attempts=3 received=0 total=unknown cause=NONE',
+    'COMPLETE resource=subscription attempt=1 attempts=3 received=170 total=170 cause=NONE'
+  ];
+  assert.deepEqual(downloadRows([...firstPass,...firstPass]),[
+    '订阅配置：下载完成，共 170 B（未重试）','订阅配置：开始下载',
+    '订阅配置：下载完成，共 170 B（未重试）','订阅配置：开始下载'
+  ],'two independent downloads in the same second are not retries');
+  assert.deepEqual(downloadRows(firstPass.map(event=>event+' occurrences=2')),[
+    '订阅配置：下载完成，共 170 B（未重试）（已合并 2 条同类记录）','订阅配置：开始下载（已合并 2 条同类记录）'
+  ],'legacy merged event counts are separate from attempts');
+  assert.deepEqual(downloadRows([
+    'RETRY resource=sites attempt=1 attempts=3 received=0 total=unknown cause=TIMEOUT',
+    'STARTED resource=sites attempt=2 attempts=3 received=0 total=unknown cause=NONE',
+    'PROGRESS resource=sites attempt=2 attempts=3 received=2048 total=4096 cause=NONE',
+    'COMPLETE resource=sites attempt=2 attempts=3 received=4096 total=4096 cause=NONE'
+  ]),['域名规则：下载完成，共 4 KiB（第 2 次尝试）','域名规则：正在下载（第 2 次尝试），已下载 2 KiB / 4 KiB',
+    '域名规则：开始重试（第 2 次尝试）','域名规则：第 1 次尝试失败，准备重试（最多尝试 3 次），下载超时']);
+  assert.deepEqual(downloadRows([
+    'FAILED resource=subscription attempt=3 attempts=3 received=12 total=unknown cause=INTERRUPTED'
+  ]),['订阅配置：下载失败（第 3 次尝试），正文中断，已下载 12 B（总大小未知）']);
   profilesPg.profile=async(action)=>{assert.equal(action.type,'backup');exports++;if(delayRead)await new Promise(r=>finishRead=r);return {explanation:{text:profileText,revision:base}};};
   delayRead=true;const lateRead=click(profilePage,'重新加载');await Promise.resolve();
   codeEditor.value='edited while reading';codeEditor.attrs.input();finishRead();await lateRead;
@@ -404,7 +476,10 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   }};
   const loadEditor=new Function('baseclass','pg','E',fs.readFileSync('platforms/openwrt/resources/passgo_editor.js','utf8'));
   const editor=loadEditor(view,editorPg,E),cache=n=>n.id?.endsWith('-dns.cache_capacity');
-  const form=editor.render({profile});walk(form,cache).value='42';
+  const form=editor.render({profile},null,{cacheRows:{'DNS':()=>[pg.setting('清理 DNS 缓存',E('button',{},'清理'))]}});
+  const cacheSetting=walk(form,n=>n.attrs.class==='pg-setting-row' && n.children[0]?.textContent==='清理 DNS 缓存');
+  assert.equal(cacheSetting.parent.tagName,'DETAILS','cache action belongs inside the DNS settings group');
+  walk(form,cache).value='42';
   const save=walk(form,n=>n.tagName==='BUTTON' && n.textContent==='保存配置');
   global.window={confirm:()=>false};await save.attrs.click({currentTarget:save});
   assert.deepEqual(edits.map(e=>e.type),['preview'],'cancelled preview must not save');

@@ -266,9 +266,19 @@ impl Client {
     }
     pub(super) fn opening_result<T>(&self, result: Result<T>, context: LogContext) -> Result<T> {
         if let Err(error) = &result {
+            // A synthetic address without a reverse entry failed locally,
+            // before routing or any resolver/target I/O. Keep the wire error
+            // unchanged while distinguishing it from an upstream DNS failure.
+            let reason = if context.stage == "restore-target"
+                && matches!(error, Error::Protocol(Reject::Dns))
+            {
+                "FAKE_IP_MISSING".into()
+            } else {
+                code(error)
+            };
             self.event_context(
                 None,
-                &format!("OPEN_{} {}", code(error), crate::diagnostics::facts(error)),
+                &format!("OPEN_{reason} {}", crate::diagnostics::facts(error)),
                 Some(context),
             );
         }

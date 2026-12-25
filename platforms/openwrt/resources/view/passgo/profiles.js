@@ -28,6 +28,20 @@ return view.extend({
         function form(groups,options){return initial?.profile?editor.render(initial,groups,options):E('p',{'class':'pg-empty'},'配置暂不可读取，请使用订阅导入或配置文件修复。');}
         var subscriptionStatus=E('div');
         var dnsEditor;
+        async function clearDns(){
+            var core=(await pg.summary()).core;
+            if(core?.running!==true)throw new Error('请先启动核心，再清理 DNS 缓存。');
+            await pg.mutate('clear_dns_cache',[],[],core);
+            pg.notice('DNS 解析缓存已清理，Fake-IP 映射和现有连接保持不变。');
+        }
+        async function resetFakeIp(){
+            var summary=await pg.summary();
+            if(!(summary.core?.running===false || (!summary.core && ['stopped','blocked'].includes(summary.gateway?.phase))))
+                throw new Error('请先在运行状态停止核心，再重置 Fake-IP 映射。');
+            if(!window.confirm('重置已保存的 Fake-IP 映射？终端缓存的旧地址将失效，需要重新解析域名。'))return;
+            var result=await pg.profile({type:'clear_fake_ip_cache',revision:dnsEditor.pgRevision()});
+            pg.notice(result.notice);
+        }
         function subscription(c){
             subscriptionStatus.replaceChildren(pg.table([['订阅来源',field('subscription.url')?'已设置':'未设置'],
                 ['更新状态',c.subscription_update_running?'正在更新':c.subscription_update_status || '启动后可更新节点'],['更新范围','仅更新节点，保留本地规则、DNS 和认证信息']]));
@@ -116,13 +130,13 @@ return view.extend({
             pg.section('节点管理','订阅节点自动显示在列表中，按需编辑或添加。',()=>[form(s=>s==='nodes',{nodes:true,credentials:readiness.nodes}),E('h3',{},'认证信息'),credentials,
                 secretRows.length?E('div',{'class':'pg-actions'},[pg.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]):'',credentialStatus],'nodes'),
             pg.section('节点组','创建和编辑命名组；成员只引用现有节点，修改经核心预览后保存。',()=>form(s=>s==='proxy_groups'),'groups'),
-            pg.section('DNS 设置',null,()=>[dnsEditor=form(s=>['inbound','dns'].includes(s)),
-                pg.button('清理已保存的 Fake-IP 缓存',async function(){
-                    if((await pg.summary()).core?.running)throw new Error('请先在运行状态停止核心，再清理缓存。');
-                    if(!window.confirm('清理已保存的 Fake-IP 映射？请确保旧连接已结束，设备可能需要重新解析域名。'))return;
-                    var result=await pg.profile({type:'clear_fake_ip_cache',revision:dnsEditor.pgRevision()});
-                    pg.notice(result.notice);
-                },'pg-action pg-trash',()=>!runtime.running && !!initial?.profile)],'dns'),
+            pg.section('DNS 设置',null,()=>[dnsEditor=form(s=>['inbound','dns'].includes(s),{cacheRows:{
+                'DNS':()=>[pg.setting('清理 DNS 缓存',pg.button('清理',clearDns,'cbi-button cbi-button-neutral'),
+                    '无需停止核心。仅清除 DNS 解析结果，保留 Fake-IP 映射。DNS 缓存关闭时没有解析记录可清理。')],
+                'DNS 例外':()=>[E('details',{'class':'pg-fold'},[E('summary',{},'高级操作'),
+                    pg.setting('重置 Fake-IP 映射',pg.button('重置',resetFakeIp,'cbi-button cbi-button-remove'),
+                        '仅在停止核心后使用。删除持久映射，终端需要重新解析域名。')])]
+            }})],'dns'),
             pg.section('TUN 设置','接管接口和设备范围请在网络设置中配置。',()=>form(s=>['tun','url_test'].includes(s)),'tun'),
             ...(initial?.profile?.fields.some(f=>!['inbound','dns','nodes','proxy_groups','tun','url_test','subscription','profile_source','updates'].includes(f.section))?
                 [pg.section('其他设置','新增配置节仍由核心解释和校验。',()=>form(s=>!['inbound','dns','nodes','proxy_groups','tun','url_test','subscription','profile_source','updates'].includes(s)),'other')]:[]),

@@ -141,7 +141,8 @@ pub(super) fn templates(
             "url_test": {"url":"https://www.gstatic.com/generate_204", "interval_secs":180, "tolerance_ms":50},
             "routing": {"profile": "bypass-cn"},
             "dns": {"listen":"127.0.0.1:1053", "direct_resolver":"223.5.5.5:53", "proxy_resolver":"1.1.1.1:53",
-                "fake_ip":true, "cache_capacity":0, "real_ip_suffixes":["lan","local"]}
+                "fake_ip":true, "cache_capacity":0, "fake_ip_store":if index == 2 { "/etc/passgo/fakeip.db" } else { "fakeip.db" },
+                "real_ip_suffixes":["lan","local"]}
         });
         if index != 0 {
             raw["tun"] = serde_json::json!({"name":"passgo0", "ipv4":"172.19.0.1/30", "ipv6":"fdfe:dcba:9876::1/126", "mtu":1500, "dns_hijack":true});

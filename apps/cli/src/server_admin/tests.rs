@@ -258,6 +258,20 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         let config = passgo_core::config::ClientConfig::load(&path).unwrap();
         assert_eq!(config.nodes[0].token.as_deref(), Some(token.as_str()));
         assert!(config.url_test.is_some());
+        let store = config.dns.as_ref().unwrap().fake_ip_store.as_ref().unwrap();
+        let expected = if name == "openwrt.yaml" {
+            "/etc/passgo/fakeip.db"
+        } else {
+            "fakeip.db"
+        };
+        assert_eq!(
+            store,
+            &if std::path::Path::new(expected).is_absolute() {
+                std::path::PathBuf::from(expected)
+            } else {
+                fixture.root.path().join(expected)
+            }
+        );
         assert_eq!(
             config.protocol_strategy,
             passgo_core::config::Strategy::Auto

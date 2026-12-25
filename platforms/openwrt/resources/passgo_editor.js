@@ -12,7 +12,7 @@ var hints={
     'dns.cache_capacity':'缓存成功解析的 DNS 结果，减少重复查询。0 表示关闭，最多 512 条；按 DNS 有效期过期。',
     'dns.real_ip_domains':'每行一个完整域名。这些域名返回真实 IP，不使用 Fake-IP。',
     'dns.real_ip_suffixes':'每行一个域名后缀，例如 lan、local；该后缀及其子域名返回真实 IP。',
-    'dns.fake_ip_store':'可选。将 Fake-IP 映射保存在文件中，重启后继续使用。',
+    'dns.fake_ip_store':'推荐开启。完整配置模板默认保存映射，重启后继续使用；关闭后终端可能需要重新解析域名。',
     'nodes.name':'节点名称','nodes.host':'服务器地址','nodes.port':'服务器端口',
     'nodes.server_name':'TLS 域名','nodes.bootstrap_resolver':'引导 DNS','nodes.token_env':'凭据标识',
     'nodes.ca_file':'服务器公开证书文件','nodes.ca_pem':'服务器公开证书（自签时）'
@@ -157,6 +157,12 @@ return baseclass.extend({
                 group.items.push({row:row,key:f.key});
                 group.panel.appendChild(row);
             });
+            if(options.cacheRows){
+                for(const [groupName,rows] of Object.entries(options.cacheRows)){
+                    var group=groups.get(groupName);
+                    if(group)rows().forEach(row=>group.panel.appendChild(row));
+                }
+            }
             visibility();
         }
         async function restore(revision){

@@ -199,32 +199,27 @@ async fn resolve(
     // before OPEN, their answers cannot safely share a cache entry.
     let cacheable_exit =
         action == Action::Direct || current.node_strategy == crate::config::Strategy::Manual;
-    let key = if cacheable_exit
+    let pending = if cacheable_exit
         && !client.budget.under_memory_pressure()
         && config.cache_capacity > 0
         && query.len() == q.end
         && matches!(q.kind, 1 | 28)
         && query[10..12] == [0, 0]
     {
-        Some(cache::Key {
+        let key = cache::Key {
             generation: state.generation,
             network: state.network_generation,
             query: query[2..].to_vec(),
-        })
+        };
+        let mut cache = client.dns_cache.lock().expect("DNS cache");
+        if let Some(mut bytes) = cache.get(&key, std::time::Instant::now()) {
+            bytes[..2].copy_from_slice(&query[..2]);
+            return Ok(answer_size(bytes, &query, &q, tcp));
+        }
+        Some((key, cache.epoch.clone()))
     } else {
         None
     };
-    if let Some(key) = &key
-        && let Some(reply) = client
-            .dns_cache
-            .lock()
-            .expect("DNS cache")
-            .get(key, std::time::Instant::now())
-    {
-        let mut bytes = reply;
-        bytes[..2].copy_from_slice(&query[..2]);
-        return Ok(answer_size(bytes, &query, &q, tcp));
-    }
     let id = rand::random::<u16>().to_be_bytes();
     let mut rewritten = query.to_vec();
     rewritten[..2].copy_from_slice(&id);
@@ -291,9 +286,9 @@ async fn resolve(
                 && question(&bytes, true)
                     .is_ok_and(|reply| reply.host == q.host && reply.kind == q.kind) =>
         {
-            if let Some(key) = key {
+            if let Some((key, epoch)) = pending {
                 let mut cache = client.dns_cache.lock().expect("DNS cache");
-                if !client.budget.under_memory_pressure() {
+                if Arc::ptr_eq(&epoch, &cache.epoch) && !client.budget.under_memory_pressure() {
                     cache.insert(
                         key,
                         bytes.clone(),

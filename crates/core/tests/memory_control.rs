@@ -62,6 +62,17 @@ async fn reclamation_and_platform_pressure_keep_active_flows_and_stable_fake_ips
                 Some("CONFLICT")
             );
             assert!(before.resources.memory.in_use_bytes > 0);
+            let cleared = client
+                .command(Command::ClearDnsCache {
+                    expected_instance: before.instance.clone(),
+                    expected_generation: before.generation,
+                })
+                .await
+                .snapshot
+                .unwrap();
+            assert_eq!(cleared.generation, before.generation);
+            assert_eq!(cleared.network_generation, before.network_generation);
+            assert!(cleared.flows.iter().any(|flow| flow.id == id));
             let rejected = client
                 .command(Command::ReleaseMemory {
                     expected_instance: before.instance.clone(),

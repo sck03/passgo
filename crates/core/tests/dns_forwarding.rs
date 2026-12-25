@@ -301,6 +301,55 @@ async fn network_change_cancels_pending_direct_dns_without_retry() {
     f.server.shutdown().await;
 }
 
+async fn positive_reply(sensor: &UdpSocket, last: u8) -> (Vec<u8>, std::net::SocketAddr) {
+    let mut b = [0; 4096];
+    let (n, peer) = tokio::time::timeout(Duration::from_secs(2), sensor.recv_from(&mut b))
+        .await
+        .unwrap()
+        .unwrap();
+    b[2] = 0x81;
+    b[3] = 0x80;
+    b[7] = 1;
+    let mut reply = b[..n].to_vec();
+    reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, last]);
+    (reply, peer)
+}
+
+#[tokio::test]
+async fn late_answer_after_cache_clear_cannot_replace_a_fresh_answer() {
+    let f = support::Fixture::new(false).await;
+    let sensor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut config = configuration(&f, sensor.local_addr().unwrap());
+    config.dns.as_mut().unwrap().cache_capacity = 8;
+    let token = f.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let lookup = || dns::resolve_query(client.clone(), query("printer.lan", 1), false);
+    let delayed = tokio::spawn(lookup());
+    let (old, old_peer) = positive_reply(&sensor, 4).await;
+    let before = client.snapshot();
+    let cleared = client
+        .command(passgo_control::Command::ClearDnsCache {
+            expected_instance: before.instance,
+            expected_generation: before.generation,
+        })
+        .await;
+    assert!(cleared.error.is_none());
+
+    let fresh = tokio::spawn(lookup());
+    let (new, new_peer) = positive_reply(&sensor, 5).await;
+    sensor.send_to(&new, new_peer).await.unwrap();
+    assert_eq!(fresh.await.unwrap().unwrap().last(), Some(&5));
+    sensor.send_to(&old, old_peer).await.unwrap();
+    assert_eq!(delayed.await.unwrap().unwrap().last(), Some(&4));
+
+    let cached = tokio::time::timeout(Duration::from_secs(2), lookup())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cached.last(), Some(&5));
+    f.server.shutdown().await;
+}
+
 #[tokio::test]
 async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configuration() {
     let f = support::Fixture::new(false).await;
@@ -310,22 +359,17 @@ async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configura
     config.dns.as_mut().unwrap().cache_capacity = 8;
     let token = f.token.clone();
     let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let fake = client.fake_ip.allocate("cache.example", false).unwrap();
     let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let count = observed.clone();
     let echo = tokio::spawn(async move {
-        for _ in 0..3 {
-            let mut b = [0; 4096];
-            let (n, peer) = sensor.recv_from(&mut b).await.unwrap();
+        for _ in 0..4 {
+            let (reply, peer) = positive_reply(&sensor, 4).await;
             count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            b[2] = 0x81;
-            b[3] = 0x80;
-            b[7] = 1;
-            let mut reply = b[..n].to_vec();
-            reply.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
             sensor.send_to(&reply, peer).await.unwrap();
         }
     });
-    for step in 0..4 {
+    for step in 0..5 {
         if step == 2 {
             assert!(
                 client
@@ -351,6 +395,44 @@ async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configura
                     .is_none()
             );
         }
+        if step == 4 {
+            let before = client.snapshot();
+            for (instance, generation, error) in [
+                ("stale".into(), before.generation, "INSTANCE_CONFLICT"),
+                (before.instance.clone(), 0, "CONFLICT"),
+            ] {
+                assert_eq!(
+                    client
+                        .command(passgo_control::Command::ClearDnsCache {
+                            expected_instance: instance,
+                            expected_generation: generation,
+                        })
+                        .await
+                        .error
+                        .as_deref(),
+                    Some(error)
+                );
+            }
+            dns::resolve_query(client.clone(), query("printer.lan", 1), false)
+                .await
+                .unwrap();
+            assert_eq!(observed.load(std::sync::atomic::Ordering::Relaxed), 3);
+            let cleared = client
+                .command(passgo_control::Command::ClearDnsCache {
+                    expected_instance: before.instance.clone(),
+                    expected_generation: before.generation,
+                })
+                .await
+                .snapshot
+                .unwrap();
+            assert_eq!(cleared.instance, before.instance);
+            assert_eq!(cleared.generation, before.generation);
+            assert_eq!(cleared.network_generation, before.network_generation);
+            assert_eq!(
+                client.fake_ip.reverse(fake).as_deref(),
+                Some("cache.example")
+            );
+        }
         let mut q = query("printer.lan", 1).to_vec();
         q[0] = step;
         let answer = dns::resolve_query(client.clone(), q.into(), false)
@@ -360,7 +442,7 @@ async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configura
         assert_eq!(&answer[answer.len() - 4..], &[1, 2, 3, 4]);
         assert_eq!(
             observed.load(std::sync::atomic::Ordering::Relaxed),
-            [1, 1, 2, 3][step as usize]
+            [1, 1, 2, 3, 4][step as usize]
         );
     }
     echo.await.unwrap();
