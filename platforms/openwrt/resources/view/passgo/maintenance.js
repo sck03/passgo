@@ -45,6 +45,8 @@ return view.extend({
                 ['恢复控制',pg.bytes(current?.budget?.recovery_control_bytes)],
                 ['预算前过期 UDP / 可选发送未确认',(current?.budget?.udp_expired_before_send ?? '未知')+' / '+(current?.budget?.optional_send_unconfirmed ?? '未知')],
                 ['等待预算任务',current?.budget?.pending_jobs ?? '未知'],
+                ['背压采样时间',current?.backpressure?.sampled_at ?? '尚未读取'],
+                ['进程驻留内存（背压采样时）',pg.bytes(current?.backpressure?.resident_bytes)],
                 ['上次读取的预算 / 承载等待 μs',(current?.backpressure?.budget_wait_micros ?? '尚未读取')+' / '+(current?.backpressure?.transport_send_wait_micros ?? '尚未读取')],
                 ['上次读取的窗口 / 本地待写 μs',(current?.backpressure?.tcp_window_blocked_micros ?? '尚未读取')+' / '+(current?.backpressure?.tcp_write_pending_micros ?? '尚未读取')],
                 ['实际写入 / 待写高水位',pg.bytes(current?.backpressure?.tcp_socket_written_bytes)+' / '+pg.bytes(current?.backpressure?.tcp_pending_peak_bytes)],

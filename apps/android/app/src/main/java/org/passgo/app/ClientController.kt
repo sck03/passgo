@@ -5,7 +5,12 @@ import kotlinx.coroutines.*
 import org.json.JSONObject
 
 /** Confirmed UI state and request coordination. Drafts remain owned by the page. */
-internal class ClientController(private val control: CoreControl, private val scope: CoroutineScope) {
+internal class ClientController(
+    private val control: ControlTransport,
+    private val scope: CoroutineScope,
+    private val handle: () -> Long = { TunnelService.handle },
+    private val operationKind: (String) -> Int = { Native.controlKind(it.toByteArray()) }
+) {
     var state by mutableStateOf<JSONObject?>(null); private set
     var fresh by mutableStateOf(false); private set
     var error by mutableStateOf("")
@@ -14,22 +19,23 @@ internal class ClientController(private val control: CoreControl, private val sc
     var measuring by mutableStateOf(false); private set
     private val revision = ControlRevision()
     fun disconnected() { state=null;fresh=false;revision.advance() }
-    private fun publish(next: JSONObject) {
+    private fun publish(next: JSONObject): Boolean {
         val previous = state
+        if (previous != null && previous.optString("instance") == next.optString("instance") &&
+            next.optLong("sequence") < previous.optLong("sequence")) return false
         if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("backpressure") && previous.has("backpressure"))
             next.put("backpressure", previous.getJSONObject("backpressure"))
         if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("last_probe") && previous.has("last_probe"))
             next.put("last_probe", previous.getJSONObject("last_probe"))
-        if (previous == null || previous.optString("instance") != next.optString("instance") ||
-            next.optLong("sequence") >= previous.optLong("sequence")) {
-            state = next
-            fresh = true
-            revision.advance()
-        }
+        state = next
+        fresh = true
+        if (previous != null && previous.optString("instance") != next.optString("instance")) revision.advance()
+        else revision.published()
+        return true
     }
     fun send(type: String, values: Map<String, Any> = emptyMap(), confirmed: () -> Unit = {}) {
         if (!fresh) { error="核心状态未知待核对；保留当前表单，请先只读刷新"; return }
-        val kind = Native.controlKind(type.toByteArray())
+        val kind = operationKind(type)
         val probe = kind == 2
         val read = kind == 1
         if (if (read) reading else if (probe) measuring || pending else pending) return
@@ -39,28 +45,34 @@ internal class ClientController(private val control: CoreControl, private val sc
         }
         val instance = state?.optString("instance") ?: ""
         val generation = state?.optLong("generation") ?: 0
-        val ticket = revision.capture(TunnelService.handle)
+        val ticket = revision.capture(handle())
         scope.launch {
             try {
                 val command = JSONObject().put("type", type).put("expected_instance", instance).put("expected_generation", generation)
                 values.forEach { (key, value) -> command.put(key, value) }
                 val next = control.request(command)
-                if (ticket.handle != TunnelService.handle || state?.optString("instance") != instance) return@launch
+                if (!revision.belongsToWrite(ticket, handle()) || state?.optString("instance") != instance) return@launch
                 if (probe && (pending || state?.optLong("generation") != generation || next.optLong("generation") != generation || state?.optLong("network_generation") != next.optLong("network_generation"))) return@launch
-                publish(next)
-                confirmed()
-                error = ""
+                if (publish(next)) { confirmed(); error = "" }
             } catch (e: CancellationException) {
+                if (!read && !probe && revision.belongsToWrite(ticket, handle())) {
+                    fresh = false
+                    error = "操作等待已取消，结果未知；请只读核对，勿重复操作"
+                    revision.advance()
+                }
                 throw e
             } catch (e: Exception) {
-                if (revision.isCurrent(ticket, TunnelService.handle)) {
+                // A newer display does not acknowledge this particular mutation.
+                val current = if (!read && !probe) revision.belongsToWrite(ticket, handle())
+                    else revision.isCurrent(ticket, handle())
+                if (current) {
                     error = e.message ?: "操作未确认，请核对当前状态"
                     fresh = false
                     revision.advance()
                     val refresh = revision.capture(ticket.handle)
                     try {
                         val snapshot = control.request(JSONObject().put("type", "snapshot"))
-                        if (revision.isCurrent(refresh, TunnelService.handle)) publish(snapshot)
+                        if (revision.isCurrent(refresh, handle())) publish(snapshot)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -71,19 +83,19 @@ internal class ClientController(private val control: CoreControl, private val sc
         }
     }
     suspend fun refresh(full: Boolean, manual: Boolean = false) {
-        if (reading || pending || TunnelService.handle <= 0) return
-        val ticket = revision.capture(TunnelService.handle)
+        if (reading || pending || handle() <= 0) return
+        val ticket = revision.capture(handle())
         reading = true
         try {
             val next = control.poll(if (fresh) state else null, full)
-            if (revision.isCurrent(ticket, TunnelService.handle) && next != null) {
+            if (revision.isCurrent(ticket, handle()) && next != null) {
                 publish(next)
                 if (manual) error = ""
             }
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {
-            if (revision.isCurrent(ticket, TunnelService.handle)) {
+            if (revision.isCurrent(ticket, handle())) {
                 fresh = false
                 revision.advance()
                 if (manual) error = "只读核对失败，草稿保留"

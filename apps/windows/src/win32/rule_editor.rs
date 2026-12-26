@@ -4,7 +4,11 @@ use passgo_control::profile::{
     Action, Response,
     rules::{self, Draft, Edit, Kind},
 };
-use std::sync::mpsc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
 use std::{collections::BTreeMap, path::PathBuf};
 const KIND: usize = 4000;
 const LIST: usize = 4001;
@@ -48,6 +52,12 @@ struct Editor {
     font: HFONT,
     tx: mpsc::Sender<Result<Response, String>>,
     rx: mpsc::Receiver<Result<Response, String>>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 unsafe fn text(h: HWND, id: usize) -> String {
     unsafe {
@@ -133,6 +143,7 @@ impl Editor {
         }
         let path = self.path.clone();
         let tx = self.tx.clone();
+        let cancel = self.cancel.clone();
         if matches!(action, Action::Draft { .. }) {
             let _ = tx.send(network_editor::exchange(path, action));
             unsafe {
@@ -141,9 +152,11 @@ impl Editor {
         } else {
             let window = h as usize;
             std::thread::spawn(move || {
-                let _ = tx.send(network_editor::exchange(path, action));
-                unsafe {
-                    PostMessageW(window as HWND, WM_TIMER, 1, 0);
+                let _ = tx.send(network_editor::exchange_cancel(path, action, &cancel));
+                if !cancel.load(Ordering::Acquire) {
+                    unsafe {
+                        PostMessageW(window as HWND, WM_TIMER, 1, 0);
+                    }
                 }
             });
         }
@@ -855,6 +868,7 @@ pub(super) unsafe fn show(owner: HWND, path: PathBuf) -> Option<PathBuf> {
         RegisterClassW(&class);
         let (tx, rx) = mpsc::channel();
         let mut app = Box::new(Editor {
+            cancel: Arc::new(AtomicBool::new(false)),
             path,
             saved: None,
             output: None,

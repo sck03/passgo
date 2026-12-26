@@ -110,6 +110,7 @@ import NetworkExtension
             if !read || type == "diagnostics" || type == "flow_page" { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
             let data = try JSONSerialization.data(withJSONObject: ["version": 2, "command": command])
             let response = try await CoreControl.request(session, data: data)
+            try Task.checkCancellation()
             guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
             guard let response else {throw ProfileStore.failure("控制通道关闭")}
             try ControlContract.validate(data,response)
@@ -151,6 +152,11 @@ import NetworkExtension
                 probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "") / \(measured["carrier"] ?? "")：\(measured["delay_ms"] ?? 0) ms（\(source)，来源：\(measured["source"] ?? "未知")，返回时样本年龄 \(measured["age_ms"] ?? 0) ms；HTTP 响应，UDP 质量另计）"
             }
             if type != "snapshot" { error = "" }
+        } catch is CancellationError {
+            if mutation && connected && revision == connectionRevision && observedWrite == writeRevision {
+                confirmed = false
+                error = "操作等待已取消，结果未知；请只读核对，勿重复操作"
+            }
         } catch {
             guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
             guard ((snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0) <= observedSequence else { return }

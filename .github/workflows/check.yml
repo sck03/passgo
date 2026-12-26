@@ -33,6 +33,7 @@ jobs:
       - run: python scripts/check_publish.py
       - run: python -B scripts/test_build_version.py
       - run: node scripts/test_luci.js
+      - run: python scripts/check_control_surfaces.py
       - run: cargo check --locked -p passgo-control --no-default-features
       - run: python -B scripts/test_network_supervisor.py
       - run: python -B scripts/test_openwrt_startup.py

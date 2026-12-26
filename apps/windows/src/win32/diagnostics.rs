@@ -7,8 +7,20 @@ fn quota(n: usize) -> String {
     }
 }
 pub(super) fn describe(s: &Snapshot) -> String {
-    let backpressure=s.backpressure.as_ref().map_or_else(||"背压累计尚未主动读取；打开诊断可读取当前计数。".into(),|p|format!("上次主动读取的背压累计：预算等待 {} μs；承载提交 {} μs；TCP 窗口 {} μs；本地待写 {} μs；实际写入 {} B；待写高水位 {} B。累计等待可能重叠，不能相加。",p.budget_wait_micros,p.transport_send_wait_micros,p.tcp_window_blocked_micros,p.tcp_write_pending_micros,p.tcp_socket_written_bytes,p.tcp_pending_peak_bytes));
+    let backpressure = s.backpressure.as_ref().map_or_else(
+        || "背压累计尚未主动读取；打开诊断可读取当前计数。".into(),
+        |p| format!("背压采样时间：{}\n上次主动读取的背压累计：预算等待 {} μs；承载提交 {} μs；TCP 窗口 {} μs；本地待写 {} μs；实际写入 {} B；待写高水位 {} B。累计等待可能重叠，不能相加。",
+            p.sampled_at.as_deref().unwrap_or("未知"), p.budget_wait_micros,
+            p.transport_send_wait_micros, p.tcp_window_blocked_micros,
+            p.tcp_write_pending_micros, p.tcp_socket_written_bytes, p.tcp_pending_peak_bytes));
     let r = &s.resources;
+    let backpressure = format!(
+        "{backpressure}\n背压采样时的进程驻留内存：{}（独立于受控预留）",
+        s.backpressure
+            .as_ref()
+            .and_then(|p| p.resident_bytes)
+            .map_or_else(|| "未知".into(), |n| format!("{n} B"))
+    );
     let remote = r.remote.as_ref().map_or_else(|| "远端容量尚未采样".into(), |v| {
         let c = &v.capacity;
         format!("远端 {} / {}，业务 {} 条（配额 {}），当前身份 {} 条（配额 {}），缓冲预留 {} / {} B，其中承载 {} B，开流中 {}，TCP {}，UDP {}，脱离 {}（{} ms 前采样）",

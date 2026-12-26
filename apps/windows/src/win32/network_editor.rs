@@ -1,14 +1,15 @@
 //! Native offline editor. Core owns the schema and validation; this window only
 //! renders fields and stages a new profile through the CLI's versioned API.
 use super::*;
-use passgo_control::profile::{Action, Request, Response, View};
+use passgo_control::profile::{Action, Response, View};
 use std::{
     collections::BTreeMap,
-    io::{Read, Write},
-    os::windows::process::CommandExt,
     path::PathBuf,
-    process::{Command as Process, Stdio},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SetActiveWindow, SetFocus};
@@ -43,39 +44,29 @@ struct Editor {
     saved: Option<PathBuf>,
     verify_path: Option<PathBuf>,
     staged: Option<Action>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Editor {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
 }
 
 pub(super) fn exchange(path: PathBuf, action: Action) -> Result<Response, String> {
-    let next_path = match &action {
-        Action::Save {
-            output: Some(output),
-            ..
-        } => PathBuf::from(output),
-        _ => path.clone(),
-    };
-    let deadline = Instant::now() + Duration::from_secs(60);
-    passgo_control::profile::transfer::exchange(action, |action| {
-        if Instant::now() >= deadline {
-            return Err("配置读取超时".into());
-        }
-        let target = if matches!(action, Action::InspectPage { .. }) {
-            next_path.clone()
-        } else {
-            path.clone()
-        };
-        exchange_one(target, action)
-    })
+    exchange_cancel(path, action, &AtomicBool::new(false))
 }
 pub(super) fn backup(path: PathBuf) -> Result<Response, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
+    let mut session = super::profile_session::Session::start(&path)?;
     passgo_control::profile::transfer::export(&mut |action| {
-        if Instant::now() >= deadline {
-            return Err("配置读取超时".into());
-        }
-        exchange_one(path.clone(), action)
+        session.exchange(action, deadline, &AtomicBool::new(false))
     })
 }
-fn exchange_one(path: PathBuf, action: Action) -> Result<Response, String> {
+pub(super) fn exchange_cancel(
+    path: PathBuf,
+    action: Action,
+    cancel: &AtomicBool,
+) -> Result<Response, String> {
     if let Action::Draft {
         kind,
         document,
@@ -90,49 +81,14 @@ fn exchange_one(path: PathBuf, action: Action) -> Result<Response, String> {
             })
             .map_err(str::to_owned);
     }
-    let run = || -> Option<Response> {
-        let exe = std::env::current_exe().ok()?.with_file_name("passgo.exe");
-        let mut child = Process::new(exe)
-            .arg("edit-profile")
-            .arg("--config")
-            .arg(path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .creation_flags(0x08000000)
-            .spawn()
-            .ok()?;
-        let input = serde_json::to_vec(&Request { version: 1, action }).ok()?;
-        let mut stdin = child.stdin.take()?;
-        let writer = std::thread::spawn(move || stdin.write_all(&input));
-        let stdout = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut bytes = Vec::new();
-            stdout.take(65537).read_to_end(&mut bytes).ok()?;
-            (bytes.len() <= 65536).then_some(bytes)
-        });
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let status = loop {
-            match child.try_wait() {
-                Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(25))
-                }
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-            }
-        };
-        let written = writer.join().ok()?.is_ok();
-        let bytes = reader.join().ok()??;
-        if !written || !status?.success() {
-            return None;
-        }
-        serde_json::from_slice(&bytes).ok()
-    };
-    run().ok_or_else(|| "配置操作未确认，请检查文件及同目录核心程序；不要重复覆盖文件".into())
+    if cancel.load(Ordering::Acquire) {
+        return Err("编辑已关闭".into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut session = super::profile_session::Session::start(&path)?;
+    passgo_control::profile::transfer::exchange(action, |action| {
+        session.exchange(action, deadline, cancel)
+    })
 }
 
 impl Editor {
@@ -178,8 +134,9 @@ impl Editor {
             self.path.clone()
         };
         let tx = self.tx.clone();
+        let cancel = self.cancel.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(exchange(path, action));
+            let _ = tx.send(exchange_cancel(path, action, &cancel));
         });
     }
     unsafe fn add(&mut self, h: HWND, id: usize, class: &str, text: &str, style: u32) -> HWND {
@@ -806,6 +763,7 @@ pub(super) unsafe fn show(owner: HWND, path: PathBuf) -> Option<PathBuf> {
         RegisterClassW(&class);
         let (tx, rx) = mpsc::channel();
         let mut app = Box::new(Editor {
+            cancel: Arc::new(AtomicBool::new(false)),
             path,
             view: None,
             controls: Vec::new(),

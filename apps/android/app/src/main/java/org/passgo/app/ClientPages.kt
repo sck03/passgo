@@ -121,7 +121,7 @@ internal fun DiagnosticGroup(title: String, details: () -> String) {
 }
 
 @Composable
-private fun <T> Segments(options: List<T>, selected: T, enabled: Boolean, label: (T) -> String, select: (T) -> Unit) {
+internal fun <T> Segments(options: List<T>, selected: T, enabled: Boolean, label: (T) -> String, select: (T) -> Unit) {
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         options.forEachIndexed { index, option ->
             SegmentedButton(selected = option == selected, onClick = { if (option != selected) select(option) },
@@ -131,46 +131,6 @@ private fun <T> Segments(options: List<T>, selected: T, enabled: Boolean, label:
     }
 }
 
-@Composable
-internal fun Dashboard(state: JSONObject?, service: String, active: Boolean, fresh: Boolean, writable: Boolean,
-    saved: Boolean, toggle: () -> Unit, openConnections: () -> Unit, mode: (String) -> Unit) {
-    Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(Modifier.weight(1f)) {
-                Text("系统 VPN", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                Text(service, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-            }
-            Button(onClick = toggle, enabled = service != "正在断开") {
-                Text(when { service == "正在连接" -> "取消连接"; active -> "断开"; else -> "连接" })
-            }
-        }
-        SectionTitle("出站模式")
-        Segments(listOf("rule", "global", "direct"), state?.optString("outbound_mode").orEmpty(), writable,
-            { when (it) { "rule" -> "规则"; "global" -> "全局"; else -> "直连" } }, mode)
-        HorizontalDivider()
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            for ((field, title) in listOf("upload" to "应用上传", "download" to "应用下载")) {
-                Column(Modifier.weight(1f)) {
-                    Text(title, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(Diagnostics.traffic(state, "application_${field}_rate", true), style = MaterialTheme.typography.titleLarge)
-                    Text("累计 " + Diagnostics.traffic(state, "application_${field}_bytes"), style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-        OutlinedButton(onClick = openConnections, modifier = Modifier.fillMaxWidth()) {
-            Text("活动连接 · ${state?.opt("flows_total") ?: "未知"}")
-        }
-        HorizontalDivider()
-        SectionTitle("配置状态")
-        Text("本机文件 · ${if (saved) "已保存" else "尚未导入"}")
-        Text("配置版本 · ${if (fresh) state?.opt("generation") ?: "未确认" else "未确认"}")
-        state?.optJSONObject("fake_ip")?.let {
-            Text("FakeIP · ${it.opt("used")} / ${it.optInt("capacity")} · ${it.optString("state")}")
-        }
-        Text("客户端 v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant)
-    }
-}
 
 @Composable
 internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map<String, Any>) -> Unit) {

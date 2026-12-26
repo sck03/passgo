@@ -1,6 +1,8 @@
 //! Bounded host observations for an automatic deployment budget; never wire policy.
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 mod linux;
+mod resident;
+pub use resident::resident_bytes;
 
 pub fn budget(server: bool) -> usize {
     let fallback = if server { 64 } else { 32 } * 1024 * 1024;

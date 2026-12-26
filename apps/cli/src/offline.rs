@@ -3,6 +3,8 @@ use super::{Command, Result, Role};
 use std::io::Read;
 #[cfg(feature = "client")]
 use std::io::Write;
+#[cfg(feature = "client")]
+mod profile_session;
 
 pub(super) fn run(command: Command) -> Result<Option<Command>> {
     match command {
@@ -39,11 +41,19 @@ pub(super) fn run(command: Command) -> Result<Option<Command>> {
             println!("configuration validated");
         }
         #[cfg(feature = "client")]
-        Command::EditProfile { config } => {
-            let mut request = Vec::new();
-            std::io::stdin().take(65537).read_to_end(&mut request)?;
-            std::io::stdout()
-                .write_all(&passgo_core::config::editor::request(&config, &request))?;
+        Command::EditProfile { config, session } => {
+            if session {
+                profile_session::run(
+                    &config,
+                    &mut std::io::stdin().lock(),
+                    &mut std::io::stdout().lock(),
+                )?;
+            } else {
+                let mut request = Vec::new();
+                std::io::stdin().take(65537).read_to_end(&mut request)?;
+                std::io::stdout()
+                    .write_all(&passgo_core::config::editor::request(&config, &request))?;
+            }
         }
         #[cfg(feature = "client")]
         Command::ImportProfile {

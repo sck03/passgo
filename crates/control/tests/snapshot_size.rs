@@ -220,6 +220,8 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
     );
     snapshot.resources.remote = remote;
     snapshot.backpressure = Some(BackpressureView {
+        sampled_at: Some("2026-12-27 23:59:59.999999999 +00:00:00".into()),
+        resident_bytes: Some(u64::MAX),
         budget_wait_micros: u64::MAX,
         transport_send_wait_micros: u64::MAX,
         tcp_window_blocked_micros: u64::MAX,

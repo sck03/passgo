@@ -2,6 +2,8 @@ use passgo_control::{Command, Request, Response, VERSION, ipc};
 use std::{os::windows::process::CommandExt, sync::mpsc, time::Duration};
 use windows_sys::Win32::UI::WindowsAndMessaging::PostMessageW;
 pub mod outbox;
+mod reads;
+use reads::periodic as passive_read;
 
 pub enum Work {
     Download(String, std::path::PathBuf),
@@ -79,7 +81,7 @@ pub fn start(
             let mut busy = [false; 3];
             let mut revision = 0u64;
             let mut refresh = true;
-            let mut pending_read=None;
+            let mut pending_reads = reads::Reads::default();
             let mut flow_page=None;
             let mut idle_stamp: Option<(String, u64, u64, u64, bool)> = None;
             let mut last_full = std::time::Instant::now();
@@ -90,7 +92,7 @@ pub fn start(
                     refresh = false;
                     busy[Kind::Read as usize] = true;
                     let endpoint = endpoint.clone();
-                    let command = pending_read.take().or_else(|| flow_page.clone()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
+                    let command = pending_reads.next().or_else(|| flow_page.clone()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
                     let passive = passive_read(&command);
                     jobs.spawn(async move { (Kind::Read, revision, passive, request(&endpoint, command).await) });
                 }
@@ -103,7 +105,7 @@ pub fn start(
                     result = jobs.join_next(), if !jobs.is_empty() => {
                         if let Some(Ok((kind, observed, passive, result))) = result {
                             busy[kind as usize] = false;
-                            if kind==Kind::Read && pending_read.is_some() {refresh=true;}
+                            if kind==Kind::Read && pending_reads.pending() {refresh=true;}
                             if kind == Kind::Operation {
                                 revision = revision.wrapping_add(1);
                                 idle_stamp = None;
@@ -113,7 +115,7 @@ pub fn start(
                             // the old daemon instance. Reconcile instead of publishing it.
                             if kind != Kind::Read || observed == revision {
                                 if let Ok(response) = &result {
-                                    if let Some(health) = &response.health {
+                                    if let Some(health) = &response.health && passive {
                                         let stamp = (health.instance.clone(), health.generation, health.network_generation, health.sequence, health.running);
                                         if idle_stamp.as_ref() != Some(&stamp) { idle_stamp = None; refresh = true; }
                                         continue;
@@ -125,12 +127,15 @@ pub fn start(
                                     } else {
                                         idle_stamp = None; flow_page = None;
                                         if matches!(response.error.as_deref(), Some("INSTANCE_CONFLICT" | "CONFLICT")) {
-                                            pending_read = None; refresh = true;
+                                            refresh = true;
                                         }
                                     }
                                 } else { idle_stamp = None; flow_page = None; }
                                 publish(window, &tx, result, kind, passive);
-                            } else { refresh = true; }
+                            } else {
+                                if !passive { publish(window, &tx, Err("读取期间配置或实例已变化，请重新读取".into()), kind, false); }
+                                refresh = true;
+                            }
                         } else {
                             jobs.abort_all();
                             while jobs.join_next().await.is_some() {}
@@ -166,7 +171,10 @@ pub fn start(
                     }
                 };
                 if busy[kind as usize] {
-                    if kind == Kind::Read { if matches!(command,Command::Diagnostics {..}|Command::FlowPage {..}) {pending_read=Some(command);} refresh = true; }
+                    if kind == Kind::Read {
+                        if let Err(error) = pending_reads.defer(command) { publish(window, &tx, Err(error.into()), kind, false); }
+                        refresh = true;
+                    }
                     else { publish(window, &tx, Err("控制任务繁忙".into()), kind, false); }
                     continue;
                 }
@@ -179,7 +187,7 @@ pub fn start(
     });
 }
 async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
-    std::env::current_exe()
+    let mut child = std::env::current_exe()
         .and_then(|exe| {
             let parent = exe.parent().ok_or(std::io::ErrorKind::NotFound)?;
             std::process::Command::new(parent.join("passgo.exe"))
@@ -188,16 +196,33 @@ async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
                 .spawn()
         })
         .map_err(|_| "无法启动核心，请检查配置及同目录的 passgo.exe".to_owned())?;
+    let process_id = child.id();
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
-            if let Ok(response) = request(endpoint, Command::Snapshot).await {
-                return response;
+            if child
+                .try_wait()
+                .map_err(|_| "无法核对后台进程状态")?
+                .is_some()
+            {
+                return Err("所选配置未能启动；请检查配置、监听冲突或刷新已有核心".into());
+            }
+            if let Ok(response) = request(endpoint, Command::Snapshot).await
+                && launched(&response, process_id)
+            {
+                return Ok(response);
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     })
     .await
-    .map_err(|_| "核心启动后未能连接，请检查配置".into())
+    .map_err(|_| "未能核对所启动的核心实例；请刷新状态，勿重复启动".to_owned())?
+}
+fn launched(response: &Response, process_id: u32) -> bool {
+    response.error.is_none()
+        && response
+            .snapshot
+            .as_ref()
+            .is_some_and(|snapshot| process_id != 0 && snapshot.process_id == process_id)
 }
 async fn request(endpoint: &str, command: Command) -> Result<Response, String> {
     let observed = command.clone();
@@ -221,12 +246,6 @@ async fn request(endpoint: &str, command: Command) -> Result<Response, String> {
         return Err("未收到核心确认，操作结果未知，请刷新状态后核对".into());
     }
     Ok(response)
-}
-fn passive_read(command: &Command) -> bool {
-    matches!(
-        command,
-        Command::Snapshot | Command::Health | Command::Watch { .. }
-    )
 }
 fn publish(
     window: usize,
@@ -261,6 +280,103 @@ fn notify(window: usize, tx: &outbox::Sender, event: Event) {
 mod tests {
     use super::*;
     use std::sync::{Arc, atomic::AtomicBool};
+    #[test]
+    fn launch_confirmation_requires_the_child_process_identity() {
+        let mut reply = Response::ok(passgo_control::Snapshot {
+            process_id: 17,
+            instance: "fixture".into(),
+            ..Default::default()
+        });
+        assert!(launched(&reply, 17));
+        assert!(!launched(&reply, 19));
+        assert!(!launched(&reply, 0));
+        reply.error = Some("CONFLICT".into());
+        assert!(!launched(&reply, 17));
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn explicit_reads_wait_in_order_behind_an_inflight_snapshot() {
+        let endpoint = format!(r"\\.\pipe\passgo-read-fifo-{}", std::process::id());
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered_notify, gate, seen) = (entered.clone(), release.clone(), observed.clone());
+        let handler: ipc::Handler = Arc::new(move |request| {
+            let (entered_notify, gate, seen) = (entered_notify.clone(), gate.clone(), seen.clone());
+            Box::pin(async move {
+                match request.command {
+                    Command::Snapshot => {
+                        entered_notify.notify_one();
+                        gate.notified().await;
+                    }
+                    Command::Diagnostics { .. } => {
+                        seen.lock().expect("observations").push("diagnostics")
+                    }
+                    Command::FlowPage { .. } => {
+                        seen.lock().expect("observations").push("flow_page")
+                    }
+                    _ => {}
+                }
+                Response::ok(passgo_control::Snapshot {
+                    instance: "fixture".into(),
+                    generation: 1,
+                    ..Default::default()
+                })
+            })
+        });
+        let serving = endpoint.clone();
+        let server = tokio::spawn(async move { ipc::serve(&serving, handler).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let (commands, rx) = tokio::sync::mpsc::channel(8);
+        let (tx, events) = outbox::channel();
+        start(endpoint, 0, rx, tx, Arc::new(AtomicBool::new(false)));
+        tokio::time::timeout(Duration::from_secs(2), entered.notified())
+            .await
+            .expect("snapshot entered");
+        for command in [
+            Command::Diagnostics {
+                expected_instance: "fixture".into(),
+                expected_generation: 1,
+            },
+            Command::FlowPage {
+                expected_instance: "fixture".into(),
+                expected_generation: 1,
+                after: Some(3),
+            },
+        ] {
+            commands
+                .send(Work::Control(command))
+                .await
+                .expect("explicit read queued");
+        }
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while commands.capacity() != 8 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("both reads consumed while snapshot remains blocked");
+        release.notify_one();
+        tokio::task::spawn_blocking(move || {
+            let mut explicit = 0;
+            while explicit < 2 {
+                if let Event::Core(reply) = events
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("read receipt")
+                {
+                    assert!(reply.result.is_ok());
+                    explicit += usize::from(!reply.passive);
+                }
+            }
+        })
+        .await
+        .expect("receipts");
+        assert_eq!(
+            *observed.lock().expect("observations"),
+            ["diagnostics", "flow_page"]
+        );
+        drop(commands);
+        server.abort();
+    }
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_flow_page_reconciles_after_a_daemon_instance_change_without_ui_help() {
         use std::sync::atomic::Ordering;

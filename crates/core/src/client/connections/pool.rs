@@ -113,7 +113,7 @@ impl Client {
         };
         for (conn, caps, at, created) in cached {
             if matches!(mode, ConnectionMode::Avoid(blocked) if blocked.iter().any(|old| Arc::ptr_eq(old, &conn)))
-                || !(node.bootstrap_resolver.is_none() || created.elapsed() < Duration::from_secs(60))
+                || !super::reuse::eligible(created.elapsed(), node.bootstrap_resolver.is_some())
             // H2 readiness may be contending for the request handle. It must
             // not extend the per-key creation lease past the dial deadline.
                 || setup.wait("reuse", conn.is_closed()).await?

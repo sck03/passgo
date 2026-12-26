@@ -1,4 +1,4 @@
-param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$PruneTestArtifacts, [switch]$PruneSupersededArtifacts, [switch]$BuildOnly)
+param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$PruneTestArtifacts, [switch]$PruneSupersededArtifacts, [switch]$PruneStagingArtifacts, [switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 $rootPrefix = $project.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
@@ -102,7 +102,7 @@ function VerifyPackage([string]$directory) {
         }
     }
 }
-if ($PruneSupersededArtifacts -and !$BuildOnly) {
+if (($PruneSupersededArtifacts -or $PruneStagingArtifacts) -and !$BuildOnly) {
     # Preserve the newest verified package of each architecture, independently
     # of whether the current source commit has already produced CI artifacts.
     $ci = SafeTarget 'dist/ci'
@@ -130,7 +130,7 @@ if ($PruneSupersededArtifacts -and !$BuildOnly) {
     foreach ($group in $records | Group-Object Group) {
         $latest = ($group.Group | Sort-Object Build -Descending | Select-Object -First 1)
         VerifyPackage $latest.Path
-        foreach ($old in $group.Group | Where-Object Build -lt $latest.Build) {
+        foreach ($old in $group.Group | Where-Object { $PruneSupersededArtifacts -and $_.Build -lt $latest.Build }) {
             VerifyPackage $old.Path
             $relativeTargets += [IO.Path]::GetRelativePath($project, $old.Path)
         }
@@ -145,6 +145,37 @@ if ($PruneSupersededArtifacts -and !$BuildOnly) {
             $relativeTargets += '.local/target/release/passgo.exe', '.local/target/release/passgo-desktop.exe'
         }
     }
+}
+if ($PruneStagingArtifacts -and !$BuildOnly) {
+    # Deployment copies are disposable only after both architecture replacements
+    # verify and their source belongs to the current main history. Reports stay.
+    $replacements = @{}
+    foreach ($group in @('openwrt-aarch64-unknown-linux-musl', 'vps-x86_64')) {
+        $latest = $records | Where-Object Group -eq $group | Sort-Object Build -Descending | Select-Object -First 1
+        if (!$latest) { throw "No verified staging replacement for $group" }
+        VerifyPackage $latest.Path
+        $replacements[$group] = $latest.Build
+    }
+    $reports = SafeTarget '.local/reports'
+    if ($reports) { foreach ($reportDirectory in Get-ChildItem -LiteralPath $reports -Directory -Force) {
+        if ($reportDirectory.Name -notmatch '^(r[0-9]+|audit-20261226)$') { continue }
+        $relative = [IO.Path]::GetRelativePath($project, (Join-Path $reportDirectory.FullName 'deploy'))
+        $directory = SafeTarget $relative
+        if (!$directory) { continue }
+        $metadata = Join-Path $directory 'BUILD.json'
+        if (!(Test-Path -LiteralPath $metadata) -or (Get-Item -LiteralPath $metadata).Length -gt 65536) { continue }
+        $identity = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
+        if ($identity.PASSGO_COMMIT -notmatch '^[0-9a-f]{40}$' -or $identity.PASSGO_BUILD -notmatch '^[0-9]+$') { continue }
+        git -C $project merge-base --is-ancestor $identity.PASSGO_COMMIT HEAD
+        if ($LASTEXITCODE -ne 0) { continue }
+        if (@($replacements.Values | Where-Object { $_ -lt [long]$identity.PASSGO_BUILD }).Count) { continue }
+        $private = @(Get-ChildItem -LiteralPath $directory -Recurse -File -Force | Where-Object {
+            $_.Name -like '*.private.*' -or $_.Extension -in @('.log','.db','.sqlite','.sqlite3','.pcap','.pcapng','.toml','.yaml','.yml','.env')
+        })
+        if ($private.Count) { continue }
+        VerifyPackage $directory
+        $relativeTargets += $relative
+    } }
 }
 if ($PruneOldArtifacts -or $PruneDownloadedArchives) {
     $verifiedPackages = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -253,9 +284,14 @@ function PlanTarget([string]$relative) {
         return
     }
     $files = @(Get-ChildItem -LiteralPath $absolute -Recurse -File -Force)
-    [pscustomobject]@{Relative=$relative; Path=$absolute; Bytes=[long](($files | Measure-Object Length -Sum).Sum); Files=$files.Count}
+    [pscustomobject]@{Relative=$relative; Path=$absolute; Directory=(Get-Item -LiteralPath $absolute).PSIsContainer; Bytes=[long](($files | Measure-Object Length -Sum).Sum); Files=$files.Count}
 }
-$plan = @($relativeTargets | ForEach-Object { PlanTarget $_ })
+$plan = [Collections.Generic.List[object]]::new()
+foreach ($item in @($relativeTargets | ForEach-Object { PlanTarget $_ }) | Sort-Object { $_.Path.Length }) {
+    $covered = @($plan | Where-Object { $_.Path -eq $item.Path -or
+        ($_.Directory -and $item.Path.StartsWith($_.Path.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) })
+    if (!$covered.Count) { $plan.Add($item) }
+}
 $plan | Select-Object Relative,Bytes,Files | Format-Table -AutoSize
 $total = [long](($plan | Measure-Object Bytes -Sum).Sum)
 Write-Output "Eligible bytes: $total"

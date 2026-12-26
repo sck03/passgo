@@ -8,8 +8,8 @@ license.workspace = true
 tokio.workspace = true
 socket2 = { workspace = true, features = ["all"] }
 [target.'cfg(windows)'.dependencies]
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_SystemInformation"] }
-[target.'cfg(target_vendor = "apple")'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock", "Win32_System_Threading", "Win32_System_SystemInformation", "Win32_System_ProcessStatus"] }
+[target.'cfg(unix)'.dependencies]
 libc.workspace = true
 [lints.rust]
 unsafe_code = "deny"

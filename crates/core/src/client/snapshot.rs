@@ -32,6 +32,7 @@ impl Client {
             state.running,
         );
         Snapshot {
+            process_id: std::process::id(),
             protocol_catalog: passgo_control::protocol_catalog(),
             backpressure: None,
             proxy_groups: config
@@ -68,7 +69,7 @@ impl Client {
                 memory: self.budget.memory_view(),
                 capabilities: passgo_control::ingress_capabilities(),
                 limits: format!(
-                    "身份配额默认不另设上限，共享服务端资源；实际以认证节点采样为准。普通原生 UDP 按路径容量协商，业务上界 {} B；Mosaic 可分片承载，可靠载包上界 {} B。逐流协商值与交付模式见连接详情。",
+                    "身份配额默认不另设上限，共享服务端资源；实际以认证节点采样为准。承载建连 30 分钟后不再分配新请求，存量连接继续完成；明确引导 DNS 的 60 秒边界保持。普通原生 UDP 按路径容量协商，业务上界 {} B；Mosaic 可分片承载，可靠载包上界 {} B。逐流协商值与交付模式见连接详情。",
                     crate::session::NATIVE_PACKET,
                     crate::session::STREAM_PACKET
                 ),

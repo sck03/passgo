@@ -59,6 +59,7 @@ private struct ContentView: View {
         }
         .formStyle(.grouped)
         .frame(minWidth: 320, minHeight: 440)
+        .tint(.indigo)
         .task { await model.load() }
         .task(id: scene) {
             while !Task.isCancelled && scene == .active {
@@ -91,72 +92,6 @@ private struct ContentView: View {
     }
 }
 
-private struct DashboardView: View {
-    @ObservedObject var model: Model
-    let openConnections: () -> Void
-    private let modes = ["rule", "global", "direct"]
-    private var mode: Binding<String> {
-        Binding(get: { model.snapshot["outbound_mode"] as? String ?? "" }, set: { value in
-            guard modes.contains(value), value != model.snapshot["outbound_mode"] as? String else { return }
-            Task { await model.command("outbound_mode", values: ["mode": value]) }
-        })
-    }
-    private var traffic: some View {
-        HStack(spacing: 16) {
-            metric("应用上传", key: "upload", symbol: "arrow.up")
-            metric("应用下载", key: "download", symbol: "arrow.down")
-        }.padding(.vertical, 5)
-    }
-    private func metric(_ title: String, key: String, symbol: String) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            Label(title, systemImage: symbol).font(.subheadline).foregroundStyle(.secondary)
-            Text(trafficText(model.snapshot, "application_" + key + "_rate", rate: true)).font(.title3.bold())
-            Text("累计 " + trafficText(model.snapshot, "application_" + key + "_bytes")).font(.caption)
-        }.monospacedDigit().frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
-    }
-    var body: some View {
-        Form {
-            Section {
-                HStack {
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text("系统 VPN").font(.caption).foregroundStyle(.secondary)
-                        Text(model.status).font(.headline)
-                    }
-                    Spacer()
-                    Button(model.active ? "断开" : "连接") { Task { await model.toggle() } }
-                        .buttonStyle(.borderedProminent).disabled(model.busy && !model.active)
-                }
-                if model.connected && !model.confirmed { Button("只读核对") { Task { await model.command("snapshot") } } }
-                if modes.contains(mode.wrappedValue) {
-                    Picker("出站模式", selection: mode) {
-                        Text("规则").tag("rule")
-                        Text("全局").tag("global")
-                        Text("直连").tag("direct")
-                    }.pickerStyle(.segmented).disabled(!model.confirmed || model.busy)
-                } else { LabeledContent("出站模式", value: "未确认") }
-            }
-            Section {
-                traffic
-                Button(action: openConnections) {
-                    LabeledContent("活动连接", value: (model.snapshot["flows_total"] as? NSNumber)?.stringValue ?? "未知")
-                }
-            }
-            Section("配置状态") {
-                let saved = (try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath: $0.path) }
-                LabeledContent("本机文件", value: saved.map { $0 ? "已保存" : "未保存" } ?? "未知")
-                LabeledContent("配置版本", value: model.confirmed ? (model.snapshot["generation"] as? NSNumber)?.stringValue ?? "未确认" : "未确认")
-                LabeledContent("系统接管", value: model.connected ? "已确认" : "未确认")
-                if let fake = model.snapshot["fake_ip"] as? [String: Any] {
-                    LabeledContent("FakeIP", value: "\(fake["used"] ?? "未知") / \(fake["capacity"] ?? "未知") · \(fake["state"] ?? "未知")")
-                }
-                LabeledContent("客户端版本", value: Bundle.main.object(forInfoDictionaryKey: "PassGoBuildLabel") as? String ?? "未知")
-                    .font(.footnote).textSelection(.enabled)
-                    .accessibilityIdentifier("build-version")
-            }
-            if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
-        }.formStyle(.grouped)
-    }
-}
 
 private struct ProxiesView: View {
     @ObservedObject var model: Model
@@ -459,6 +394,8 @@ private extension ToolsView {
         }
         Button("读取背压累计") {Task {await model.command("diagnostics")}}.disabled(!model.confirmed || model.busy)
         if let pressure=model.snapshot["backpressure"] as? [String:Any] {
+            Text("背压采样时间：\(pressure["sampled_at"] ?? "未知")").font(.caption).foregroundStyle(.secondary)
+            Text("进程驻留内存：\(trafficText(pressure,"resident_bytes"))（独立于受控预留）").font(.caption)
             DisclosureGroup("上次主动读取的背压累计") {
                 ForEach(["budget_wait_micros","transport_send_wait_micros","tcp_window_blocked_micros","tcp_write_pending_micros"],id:\.self) {key in
                     let labels=["budget_wait_micros":"预算等待","transport_send_wait_micros":"承载提交等待","tcp_window_blocked_micros":"TCP 窗口等待","tcp_write_pending_micros":"本地待写时间"]

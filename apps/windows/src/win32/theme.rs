@@ -40,6 +40,8 @@ pub struct Theme {
     pub border: COLORREF,
     pub accent: COLORREF,
     pub on_accent: COLORREF,
+    pub positive: COLORREF,
+    pub attention: COLORREF,
     pub brushes: [HBRUSH; 2],
     pub fonts: [HFONT; 6],
 }
@@ -54,13 +56,15 @@ impl Theme {
             let contrast = hc.dwFlags & HCF_HIGHCONTRASTON != 0;
             let mut theme = Self {
                 dark: dark && !contrast,
-                background: rgb(243, 245, 249),
+                background: rgb(245, 247, 251),
                 surface: rgb(255, 255, 255),
                 ink: rgb(24, 40, 65),
                 muted: rgb(100, 116, 139),
                 border: rgb(225, 231, 239),
                 accent: rgb(74, 94, 211),
                 on_accent: rgb(255, 255, 255),
+                positive: rgb(0, 120, 86),
+                attention: rgb(144, 93, 0),
                 brushes: [null_mut(); 2],
                 fonts: [null_mut(); 6],
             };
@@ -72,6 +76,8 @@ impl Theme {
                 theme.border = rgb(70, 81, 99);
                 theme.accent = rgb(155, 184, 255);
                 theme.on_accent = rgb(18, 37, 72);
+                theme.positive = rgb(126, 218, 184);
+                theme.attention = rgb(255, 200, 118);
             }
             if contrast {
                 theme.background = GetSysColor(COLOR_WINDOW);
@@ -81,6 +87,8 @@ impl Theme {
                 theme.border = GetSysColor(COLOR_WINDOWTEXT);
                 theme.accent = GetSysColor(COLOR_HIGHLIGHT);
                 theme.on_accent = GetSysColor(COLOR_HIGHLIGHTTEXT);
+                theme.positive = theme.ink;
+                theme.attention = theme.ink;
             }
             theme.brushes = [
                 CreateSolidBrush(theme.background),
@@ -197,7 +205,7 @@ impl Theme {
                     } else {
                         self.border
                     },
-                    8 * dpi / 96,
+                    10 * dpi / 96,
                 );
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, fg);

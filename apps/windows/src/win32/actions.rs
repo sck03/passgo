@@ -196,10 +196,18 @@ impl App {
                     if id == DIAGNOSTICS
                         && let Some(snapshot) = &self.snapshot
                     {
-                        let _ = self.tx.try_send(Work::Control(Command::Diagnostics {
-                            expected_instance: snapshot.instance.clone(),
-                            expected_generation: snapshot.generation,
-                        }));
+                        if self
+                            .tx
+                            .try_send(Work::Control(Command::Diagnostics {
+                                expected_instance: snapshot.instance.clone(),
+                                expected_generation: snapshot.generation,
+                            }))
+                            .is_err()
+                        {
+                            self.set(DETAIL, "读取队列繁忙；诊断请求未执行，请稍后重试");
+                            return;
+                        }
+                        self.set(DETAIL, "正在读取诊断；当前显示上次确认快照");
                     }
                     let content = if id == FLOW_DETAIL {
                         let Some(flow) = self.selected_flow() else {
@@ -235,12 +243,17 @@ impl App {
                 FLOW_FIRST | FLOW_NEXT => {
                     if let Some(s) = &self.snapshot {
                         let after = if id == FLOW_NEXT { s.flows_next } else { None };
-                        if id == FLOW_FIRST || after.is_some() {
-                            let _ = self.tx.try_send(Work::Control(Command::FlowPage {
-                                expected_instance: s.instance.clone(),
-                                expected_generation: s.generation,
-                                after,
-                            }));
+                        if (id == FLOW_FIRST || after.is_some())
+                            && self
+                                .tx
+                                .try_send(Work::Control(Command::FlowPage {
+                                    expected_instance: s.instance.clone(),
+                                    expected_generation: s.generation,
+                                    after,
+                                }))
+                                .is_err()
+                        {
+                            self.set(DETAIL, "读取队列繁忙；分页请求未执行，请稍后重试");
                         }
                     }
                     return;

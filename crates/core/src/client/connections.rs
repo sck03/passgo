@@ -3,6 +3,7 @@ mod key;
 mod pool;
 mod resume;
 pub(super) mod retention;
+mod reuse;
 mod setup;
 pub(super) use key::PoolKey;
 pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> PoolKey {

@@ -34,6 +34,10 @@ impl Client {
                 return Response::error("CONFLICT");
             }
             snapshot.backpressure = Some(self.budget.backpressure());
+            if let Some(backpressure) = &mut snapshot.backpressure {
+                backpressure.sampled_at = Some(time::OffsetDateTime::now_utc().to_string());
+                backpressure.resident_bytes = passgo_socket::memory::resident_bytes();
+            }
             let state = self.state();
             if state.generation != snapshot.generation {
                 return Response::error("CONFLICT");

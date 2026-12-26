@@ -151,6 +151,28 @@ Require (!(Test-Path -LiteralPath (Join-Path $fixture 'target/x86_64-unknown-lin
 Require (Test-Path -LiteralPath (Join-Path $fixture $evidence)) 'Pruning a historical executable removed its evidence.'
 
 Archive $archive 'passgo.exe' 'changed'
+$armPackage = "dist/ci/$head/openwrt-aarch64-unknown-linux-musl"
+Put "$armPackage/passgo.apk" 'verified ARM replacement'
+Put "$armPackage/BUILD.json" ('{"commit":"'+$fullHead+'","build":83}')
+$armHash = (Get-FileHash -LiteralPath (Join-Path $fixture "$armPackage/passgo.apk") -Algorithm SHA256).Hash.ToLowerInvariant()
+Put "$armPackage/SHA256SUMS" "$armHash  passgo.apk`n"
+foreach ($release in @('r80','r81')) {
+    Put ".local/reports/$release/deploy/BUILD.json" ('{"PASSGO_COMMIT":"'+$fullHead+'","PASSGO_BUILD":"80"}')
+    Put ".local/reports/$release/deploy/passgo.apk" 'old staging package'
+    $stageHash = (Get-FileHash -LiteralPath (Join-Path $fixture ".local/reports/$release/deploy/passgo.apk") -Algorithm SHA256).Hash.ToLowerInvariant()
+    Put ".local/reports/$release/deploy/SHA256SUMS" "$stageHash  passgo.apk`n"
+}
+Put '.local/reports/r80/failure.log' 'preserve evidence outside staging'
+Put '.local/reports/r81/deploy/config.private.toml' 'preserve private configuration'
+Put '.local/tools/pdf-python/cache' 'duplicated cleanup child'
+& $cleaner -PruneTestArtifacts -PruneStagingArtifacts | Out-Null
+Require (Test-Path -LiteralPath (Join-Path $fixture '.local/reports/r80/deploy')) 'Staging preview removed files.'
+& $cleaner -Apply -PruneTestArtifacts -PruneStagingArtifacts | Out-Null
+Require (!(Test-Path -LiteralPath (Join-Path $fixture '.local/reports/r80/deploy'))) 'Verified disposable staging remained.'
+Require (Test-Path -LiteralPath (Join-Path $fixture '.local/reports/r80/failure.log')) 'Staging cleanup removed evidence.'
+Require (Test-Path -LiteralPath (Join-Path $fixture '.local/reports/r81/deploy/config.private.toml')) 'Staging cleanup removed private data.'
+$cleanup = Get-Content -LiteralPath (Join-Path $fixture '.local/reports/cleanup.json') -Raw | ConvertFrom-Json
+Require (@($cleanup.removed | Where-Object path -like '.local/tools*').Count -eq 1) 'Overlapping cleanup targets were counted twice.'
 & $cleaner -Apply -KeepTools -PruneDownloadedArchives | Out-Null
 Require (Test-Path -LiteralPath $archive) 'Archive with different contents was removed.'
 Archive $archive 'missing.exe' 'current'

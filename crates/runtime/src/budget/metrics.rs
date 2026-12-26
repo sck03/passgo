@@ -74,6 +74,8 @@ impl Budget {
     pub fn backpressure(&self) -> passgo_control::BackpressureView {
         let m = &self.metrics;
         passgo_control::BackpressureView {
+            sampled_at: None,
+            resident_bytes: None,
             budget_wait_micros: m.wait.load(Ordering::Relaxed),
             transport_send_wait_micros: m.transport.load(Ordering::Relaxed),
             tcp_window_blocked_micros: m.window.load(Ordering::Relaxed),

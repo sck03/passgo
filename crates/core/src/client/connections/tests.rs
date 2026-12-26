@@ -153,7 +153,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
     assert!(requests.try_recv().is_err());
     // Clear the pool while a real authenticated refresh is waiting on I/O.
     // Neither the weak index nor the short strong lease may be restored.
-    let (held, _) = acquire().await.unwrap();
+    let (held, held_caps) = acquire().await.unwrap();
     let mut refresh = Box::pin(client.connection(
         &key,
         &node,
@@ -170,6 +170,28 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
     assert!(client.pool.lock().await.is_empty());
     assert!(client.warm.lock().await.is_empty());
     assert!(requests.try_recv().is_err());
+    client.pool.lock().await.insert(
+        key.clone(),
+        vec![(
+            Arc::downgrade(&held),
+            held_caps,
+            Instant::now(),
+            Instant::now() - Duration::from_secs(30 * 60),
+        )],
+    );
+    let (replacement, _) = acquire().await.unwrap();
+    assert!(
+        !Arc::ptr_eq(&held, &replacement),
+        "expired connections cannot accept new requests"
+    );
+    assert!(
+        !held.is_closed().await,
+        "age rotation cannot close existing ownership"
+    );
+    assert!(
+        requests.try_recv().is_err(),
+        "rotation must not invent a target OPEN"
+    );
     stop.cancel();
     serving.await.unwrap().unwrap();
 }

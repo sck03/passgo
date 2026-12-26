@@ -144,6 +144,9 @@ enum Command {
     EditProfile {
         #[arg(short, long)]
         config: PathBuf,
+        /// Reuse one bounded editor process for length-framed local requests.
+        #[arg(long)]
+        session: bool,
     },
     /// Preview a complete profile from stdin, or commit its exact digest and revision.
     #[cfg(feature = "client")]

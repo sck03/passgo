@@ -65,7 +65,7 @@ internal object Diagnostics {
             "\n预算前过期 UDP ${b.opt("udp_expired_before_send") ?: "未知"}；可选发送未确认 ${b.opt("optional_send_unconfirmed") ?: "未知"}；等待任务 ${b.opt("pending_jobs") ?: "未知"}\n提交与预算计费不代表 WAN 字节或对端交付。"
     } ?: "未知"
     fun backpressure(state:JSONObject?) = state?.optJSONObject("backpressure")?.let {b ->
-        listOf("budget_wait_micros" to "预算等待","transport_send_wait_micros" to "承载提交等待","tcp_window_blocked_micros" to "TCP 窗口等待","tcp_write_pending_micros" to "本地待写时间").joinToString("\n"){(key,label)->"$label · ${b.opt(key) ?: "未知"} μs"} +
+        "背压采样时间：${b.opt("sampled_at") ?: "未知"}\n进程驻留内存：${traffic(b,"resident_bytes")}（独立于受控预留）\n" + listOf("budget_wait_micros" to "预算等待","transport_send_wait_micros" to "承载提交等待","tcp_window_blocked_micros" to "TCP 窗口等待","tcp_write_pending_micros" to "本地待写时间").joinToString("\n"){(key,label)->"$label · ${b.opt(key) ?: "未知"} μs"} +
             "\n实际写入 ${traffic(b,"tcp_socket_written_bytes")}；待写高水位 ${traffic(b,"tcp_pending_peak_bytes")}\n累计等待可能重叠，不能相加；只代表上次主动读取。"
     } ?: "尚未主动读取"
     fun datagrams(value: JSONObject?) = value?.let {

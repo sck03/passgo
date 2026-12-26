@@ -6,11 +6,15 @@ import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
 /** Bounded independent reads/probes; mutations still serialize and retain CAS. */
-class CoreControl {
+internal interface ControlTransport {
+    suspend fun request(command: JSONObject): JSONObject
+    suspend fun poll(current: JSONObject?, full: Boolean): JSONObject?
+}
+internal class CoreControl : ControlTransport {
     private val writes = Mutex()
     private val reads = Mutex()
     private val probes = Mutex()
-    suspend fun request(command: JSONObject): JSONObject {
+    override suspend fun request(command: JSONObject): JSONObject {
         val gate = when (Native.controlKind(command.optString("type").toByteArray())) {
             1 -> reads
             2 -> probes
@@ -42,7 +46,7 @@ class CoreControl {
         return snapshot
     }
 
-    suspend fun poll(current: JSONObject?, full: Boolean): JSONObject? {
+    override suspend fun poll(current: JSONObject?, full: Boolean): JSONObject? {
         if (current == null || full || current.optJSONObject("resources")?.optInt("flows_used", 0) != 0) {
             val command = JSONObject().put("type", "snapshot")
             if (current != null && !current.isNull("flows_after")) command.put("type", "flow_page")

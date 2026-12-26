@@ -182,6 +182,12 @@ pub struct PathView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct BackpressureView {
+    /// Display timestamp of an explicit diagnostic observation, never a timeout clock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampled_at: Option<String>,
+    /// Actual resident bytes sampled with explicit diagnostics; unknown is omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_bytes: Option<u64>,
     /// Cumulative local waits, including cancellation; concurrent waits overlap.
     #[serde(default)]
     pub budget_wait_micros: u64,
@@ -326,6 +332,9 @@ pub struct NodeGroupView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    /// Local process identity; permits a launcher to confirm its own daemon.
+    #[serde(default)]
+    pub process_id: u32,
     #[serde(default)]
     pub protocol_catalog: ProtocolCatalog,
     /// Explicit diagnostics only; omitted from periodic snapshots.

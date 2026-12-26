@@ -152,7 +152,13 @@ pub(super) unsafe extern "system" fn window_proc(
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(
                     dc,
-                    if c.is_some_and(|c| c.muted) {
+                    if l as HWND == app.h(TITLE) {
+                        match app.snapshot.as_ref().map(|s| s.running) {
+                            Some(true) => app.theme.positive,
+                            Some(false) => app.theme.ink,
+                            None => app.theme.attention,
+                        }
+                    } else if c.is_some_and(|c| c.muted) {
                         app.theme.muted
                     } else {
                         app.theme.ink

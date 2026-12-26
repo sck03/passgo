@@ -10,6 +10,7 @@ mod messages;
 mod network_editor;
 mod pages;
 mod preferences;
+mod profile_session;
 mod profiles;
 mod rule_editor;
 mod snapshot;

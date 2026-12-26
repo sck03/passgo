@@ -1,34 +1,27 @@
 import Foundation
 import NetworkExtension
 
-private final class CoreReply {
-    private let lock = NSLock()
-    private var continuation: CheckedContinuation<Data?, Error>?
-    init(_ continuation: CheckedContinuation<Data?, Error>) { self.continuation = continuation }
-    func finish(_ result: Result<Data?, Error>) {
-        lock.lock()
-        let pending = continuation; continuation = nil
-        lock.unlock()
-        pending?.resume(with: result)
-    }
-}
-
 enum CoreControl {
     static func request(_ session: NETunnelProviderSession, data: Data) async throws -> Data? {
-        try await withCheckedThrowingContinuation { continuation in
-            let reply = CoreReply(continuation)
-            let timeout = DispatchWorkItem {
-                reply.finish(.failure(ProfileStore.failure("核心响应超时，请刷新状态")))
-            }
-            // The native control handler can run for 35 seconds before replying.
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 40, execute: timeout)
-            do {
-                try session.sendProviderMessage(data) { response in
-                    timeout.cancel(); reply.finish(.success(response))
+        let reply = ControlReply()
+        return try await withTaskCancellationHandler(operation: {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                guard reply.install(continuation) else { return }
+                let timeout = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                timeout.schedule(deadline: .now() + 40)
+                timeout.setEventHandler {
+                    reply.finish(.failure(ProfileStore.failure("核心响应超时，请刷新状态")))
                 }
-            } catch {
-                timeout.cancel(); reply.finish(.failure(error))
+                timeout.activate()
+                guard reply.arm(timeout) else { timeout.setEventHandler {}; timeout.cancel(); return }
+                // Cancellation ends only this wait, never replays a core command.
+                do {
+                    try session.sendProviderMessage(data) { response in reply.finish(.success(response)) }
+                } catch {
+                    reply.finish(.failure(error))
+                }
             }
-        }
+        }, onCancel: { reply.finish(.failure(CancellationError())) })
     }
 }
