@@ -483,11 +483,7 @@ impl App {
             let strategies = Strategy::ALL.map(Strategy::label);
             self.combo(h, NODE_STRATEGY, &strategies);
             self.button(h, NODE, "应用节点");
-            self.combo(
-                h,
-                PROTOCOL,
-                &["Anchor · 锚桥", "Quota · 时契", "Folio · 补页"],
-            );
+            self.combo(h, PROTOCOL, &passgo_control::protocol_labels());
             self.combo(h, STRATEGY, &strategies);
             self.button(h, SELECT, "应用协议");
             self.combo(

@@ -41,6 +41,7 @@ pub(super) async fn downstream_erasure(modes: &[bool], delay_pair: bool) {
         let expected = fixture.token.clone();
         let stop = CancellationToken::new();
         let gateway = Gateway {
+            pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
             reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
             authenticate: Arc::new(move |token| {
                 (token == expected).then(|| Identity {

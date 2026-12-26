@@ -11,7 +11,9 @@ use std::{
 mod dependencies;
 pub mod document;
 pub mod groups;
+mod ports;
 mod resources;
+pub use ports::{PortStrategy, listener_group, parse_ports};
 mod validation;
 pub use groups::NodeGroup;
 pub use resources::{ClientResources, ServerResources};
@@ -76,6 +78,10 @@ fn default_token_env() -> String {
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ports: Vec<u16>,
+    #[serde(default)]
+    pub port_strategy: PortStrategy,
     pub name: String,
     pub host: String,
     pub port: u16,
@@ -199,14 +205,15 @@ fn path() -> String {
     "/passgo".into()
 }
 fn rate() -> u64 {
-    2_500_000
+    0
 }
 fn udp_idle_secs() -> u64 {
     120
 }
 fn check_common(path: &str, rate: u64, protocols: &[Protocol]) -> Result<()> {
     validation::path(path)?;
-    if !(1024..=1_000_000_000).contains(&rate) || protocols.is_empty() || protocols.len() > 3 {
+    let _ = rate;
+    if protocols.is_empty() || protocols.len() > Protocol::ALL.len() {
         return Err(Error::Config("invalid path/rate/protocol list"));
     }
     for (i, p) in protocols.iter().enumerate() {
@@ -237,7 +244,17 @@ impl ServerConfig {
             ));
         }
         check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
-        if self.listen.is_empty() || self.listen.len() > 4 || self.devices.len() > 16 {
+        if self.listen.is_empty()
+            || self.listen.len() > 64
+            || self.devices.len() > 16
+            || self
+                .listen
+                .iter()
+                .map(|address| address.port())
+                .collect::<std::collections::HashSet<_>>()
+                .len()
+                > ports::MAX_PORTS
+        {
             return Err(Error::Config("invalid listener/device count"));
         }
         validation::devices(&self.devices)?;
@@ -336,6 +353,12 @@ impl ClientConfig {
             return Err(Error::Config("invalid local listeners/nodes/carriers"));
         }
         for (i, n) in self.nodes.iter().enumerate() {
+            if n.endpoint_ports(n.port).len() > ports::MAX_PORTS || n.ports.contains(&0) {
+                return Err(Error::ConfigField {
+                    key: format!("nodes.{i}.ports"),
+                    reason: "主端口与端口组合计最多 32 个非零端口",
+                });
+            }
             passgo_transport::tls::validate_server_name(&n.server_name).map_err(|_| {
                 Error::ConfigField {
                     key: format!("nodes.{i}.server_name"),

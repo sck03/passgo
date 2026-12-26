@@ -9,7 +9,8 @@ impl Client {
         carrier: Carrier,
     ) -> Result<passgo_transport::ClientTls> {
         let generation = self.tls_configs.generation();
-        if let Some(tls) = self.tls_configs.get(key) {
+        let tls_key = key.at_port(0);
+        if let Some(tls) = self.tls_configs.get(&tls_key) {
             return Ok(tls);
         }
         // Disk I/O and parsing never hold the cache lock. The key includes
@@ -19,12 +20,18 @@ impl Client {
         } else {
             node.ca_pem.as_ref().map(|pem| pem.as_bytes().to_vec())
         };
-        let tls = passgo_transport::ClientTls::new(ca.as_deref(), carrier)?;
+        let window = if key.window == 0 {
+            self.slots.buffer_limit() / 8
+        } else {
+            key.window.min(self.slots.buffer_limit() / 8)
+        };
+        let tls = passgo_transport::ClientTls::new(ca.as_deref(), carrier)?.with_parameters(
+            passgo_transport::Parameters::new(window.max(passgo_protocol::WINDOW), key.congestion),
+        );
         if self.budget.under_memory_pressure() {
             return Ok(tls);
         }
-        self.tls_configs
-            .insert(key.into(), tls.clone(), 1, generation);
+        self.tls_configs.insert(tls_key, tls.clone(), 1, generation);
         Ok(tls)
     }
     pub(in crate::client) async fn connection(
@@ -73,15 +80,29 @@ impl Client {
                 entries.retain(|(c, ..)| c.strong_count() > 0);
                 !entries.is_empty()
             });
-            let mut candidates: Vec<_> = pool
-                .get(key)
-                .into_iter()
+            let lookup = match node.port_strategy {
+                crate::config::PortStrategy::Ordered => node.endpoint_ports(key.port),
+                crate::config::PortStrategy::Random => vec![key.port],
+            };
+            let mut candidates: Vec<_> = lookup
+                .iter()
+                .flat_map(|port| pool.get(&key.at_port(*port)))
                 .flatten()
-                .filter_map(|(c, caps, at, created)| {
-                    c.upgrade().map(|c| (c, caps.clone(), *at, *created))
+                .filter_map(|(connection, caps, at, created)| {
+                    connection
+                        .upgrade()
+                        .map(|connection| (connection, caps.clone(), *at, *created))
                 })
                 .collect();
-            candidates.sort_by_key(|(c, ..)| c.active_streams());
+            candidates.sort_by_key(|(connection, ..)| {
+                (
+                    lookup
+                        .iter()
+                        .position(|port| *port == connection.peer.port())
+                        .unwrap_or(usize::MAX),
+                    connection.active_streams(),
+                )
+            });
             candidates
         };
         for (conn, caps, at, created) in cached {
@@ -90,7 +111,7 @@ impl Client {
             // H2 readiness may be contending for the request handle. It must
             // not extend the per-key creation lease past the dial deadline.
                 || setup.wait("reuse", conn.is_closed()).await?
-                || !setup.wait("reuse", conn.has_capacity(self.state().config.resources.streams)).await?
+                || !setup.wait("reuse", conn.has_capacity(key.streams)).await?
             {
                 continue;
             }
@@ -100,17 +121,26 @@ impl Client {
                 caps
             } else {
                 let fresh = match setup
-                    .capabilities(conn.try_capabilities(&authority(node), token))
+                    .capabilities(
+                        conn.try_capabilities(&authority_at(node, conn.peer.port()), token),
+                    )
                     .await?
                 {
                     Err(passgo_transport::Error::Busy) => continue,
                     result => Capabilities::decode(&result?)?,
                 };
-                self.remember_connection(key, &conn, &fresh, created, epoch)
-                    .await;
+                self.remember_connection(
+                    &key.at_port(conn.peer.port()),
+                    &conn,
+                    &fresh,
+                    created,
+                    epoch,
+                )
+                .await;
                 fresh
             };
-            self.retain_connection(key, &conn, epoch).await;
+            self.retain_connection(&key.at_port(conn.peer.port()), &conn, epoch)
+                .await;
             return Ok((conn, caps));
         }
         let tls = setup
@@ -147,7 +177,17 @@ impl Client {
         if addresses.is_empty() {
             return Err(Reject::Dns.into());
         }
-        let path_key = |address: &std::net::SocketAddr| format!("{key}:{address}");
+        let ips: Vec<_> = addresses.iter().map(|address| address.ip()).collect();
+        addresses = node
+            .endpoint_ports(key.port)
+            .into_iter()
+            .flat_map(|port| {
+                ips.iter()
+                    .map(move |ip| std::net::SocketAddr::new(*ip, port))
+            })
+            .collect();
+        let path_key =
+            |address: &std::net::SocketAddr| format!("{}:{address}", key.at_port(address.port()));
         let keys: Vec<_> = addresses.iter().map(path_key).collect();
         let order =
             self.address_selector
@@ -191,9 +231,16 @@ impl Client {
             }
         };
         self.address_selector.lock().await.path_reachable(&path);
-        self.remember_connection(key, &conn, &caps, Instant::now(), epoch)
+        self.remember_connection(
+            &key.at_port(conn.peer.port()),
+            &conn,
+            &caps,
+            Instant::now(),
+            epoch,
+        )
+        .await;
+        self.retain_connection(&key.at_port(conn.peer.port()), &conn, epoch)
             .await;
-        self.retain_connection(key, &conn, epoch).await;
         Ok((conn, caps))
     }
     async fn remember_connection(
@@ -224,7 +271,11 @@ impl Client {
         node: &Node,
         token: &str,
     ) -> Result<Capabilities> {
-        Capabilities::decode(&conn.capabilities(&authority(node), token).await?)
+        Capabilities::decode(
+            &conn
+                .capabilities(&authority_at(node, conn.peer.port()), token)
+                .await?,
+        )
     }
 }
 
@@ -234,7 +285,7 @@ impl Capabilities {
         if caps.instance.len() != 32
             || !caps.instance.bytes().all(|b| b.is_ascii_hexdigit())
             || caps.generation == 0
-            || caps.protocols.len() > 3
+            || caps.protocols.len() > Protocol::ALL.len()
             || caps
                 .protocols
                 .iter()

@@ -2,7 +2,7 @@
 use super::*;
 
 pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -> Result<View> {
-    let json = serde_json::json!({"transport":{"udp_mode":config.default_udp_mode},"inbound":{"listen":config.listen},"dns": config.dns, "tun": config.tun, "url_test": config.url_test,
+    let json = serde_json::json!({"transport":{"udp_mode":config.default_udp_mode,"congestion":config.resources.congestion},"inbound":{"listen":config.listen},"dns": config.dns, "tun": config.tun, "url_test": config.url_test,
             "profile_source":config.profile_source,"subscription":config.subscription,"updates":config.routing.updates,"resources":config.resources});
     let fields: Vec<Field> = FIELDS
         .iter()
@@ -52,8 +52,10 @@ pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -
                     "同一 TCP 端口同时接受 SOCKS5、HTTP CONNECT 和 HTTP 转发；仅允许本机回环地址。0 为启动时自动分配；节点订阅须使用固定的首个监听端口。LAN 接管接口、TUN 与远端节点端口在各自分组配置。"
                 } else if section == "resources" {
                     "业务和等待名额为客户端共享资源；一条底层承载可以复用多条业务，承载满后按需新建。单承载复用数为 0 时不另设限制，仍服从 HTTP/QUIC 协商额度。排队时间或队列上限为 0 时关闭排队。修改后须重新启动核心。"
+                } else if key == "transport.congestion" {
+                    "作用于新建 H3 连接，支持 cubic、bbr、new-reno；BBR 为当前 Quinn 实现，不宣称 BBRv3。H2 的 TCP 拥塞控制由操作系统执行。保存后须重新启动核心。"
                 } else if section == "transport" {
-                    "推荐 stream-dgram：可靠载包支持后续较大包，最多 16000 B。auto 按首包容量选择；native-dgram 原生载荷当前最多 1000 B。只影响新代理关联；显式规则、native-only 与修复要求保持优先，直连不改变。"
+                    "stream-dgram 为可靠载包，业务上界 16000 B。auto 按实际路径选择；普通原生载荷受路径限制，Mosaic 支持协商后的原生分片。只影响新代理关联；显式规则、native-only 与修复要求优先。"
                 } else if section == "profile_source" {
                     "完整配置下载先预览，再确认替换；只保存来源，不自动覆盖运行配置。链接可能含私密查询参数，仅保存在私有配置和显式编辑页中。"
                 } else if section == "subscription" {

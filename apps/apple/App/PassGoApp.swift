@@ -222,7 +222,7 @@ private struct ProxiesView: View {
         Section("默认协议") {
             strategyMenu("protocol", title: "协议策略", member: firstProtocol)
             Menu("手动协议 · " + (firstProtocol ?? "未知")) {
-                ForEach(["anchor", "quota", "folio"], id: \.self) { name in
+                ForEach(ControlContract.protocolKeys, id: \.self) { name in
                     Button(name) { Task { await model.command("select", values: ["protocol": name, "strategy": "manual"]) } }
                 }
             }
@@ -291,7 +291,7 @@ private struct ToolsView: View {
             TextField("新共享上限 B/s", text: Binding(get: { model.limitDraft }, set: model.editLimit))
             if model.limitConflict { Button("版本已变化，放弃草稿") { model.editLimit("") } }
             Button("应用共享上限") { Task { await model.applyLimit() } }
-                .disabled(model.limitConflict || !(1024...1000000000).contains(UInt64(model.limitDraft) ?? 0))
+                .disabled(model.limitConflict || UInt64(model.limitDraft) == nil)
             if let enabled = model.snapshot["adaptive_upload"] as? Bool {
                 Toggle("大流退让", isOn: Binding(get: { enabled }, set: { value in
                     Task { await model.command("adaptive_upload", values: ["enabled": value]) }
@@ -306,6 +306,7 @@ private struct ToolsView: View {
 
 private func trafficText(_ snapshot: [String: Any], _ field: String, rate: Bool = false) -> String {
     guard let value = snapshot[field] as? NSNumber else { return rate ? "待采样" : "未知" }
+    if field == "upload_bytes_per_second" && value.uint64Value == 0 {return "未设置固定限速"}
     let units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
     var amount = value.doubleValue, index = 0
     while amount >= 1024 && index < units.count - 1 { amount /= 1024; index += 1 }
@@ -380,6 +381,10 @@ private struct ConnectionsView: View {
     @ViewBuilder private func connectionRow(_ item: Connection) -> some View {
         let flow = item.flow
         Text(description(flow))
+        if let port=flow["node_port"] as? NSNumber {Text("入口端口 \(port) · 下行端口 \(flow["download_port"] ?? "未知")")}
+        if let window=flow["negotiated_window"] as? NSNumber {Text("协商窗口上界 \(window) B（按进展增长）")}
+        if let carrier=flow["download_carrier"] as? String, !carrier.isEmpty {Text("下行承载 \(carrier)")}
+        if let profile=flow["profile"] as? String, !profile.isEmpty {Text("交付配置 \(profile)")}
         Text(selection(flow))
         if let payload = flow["negotiated_payload"] as? Int {
             Text("\(flow["mode"] ?? "未知") 协商载荷上限 \(payload) B")

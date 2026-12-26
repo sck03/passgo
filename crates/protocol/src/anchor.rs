@@ -57,6 +57,9 @@ impl ReplayBuffer {
     pub fn available(&self) -> usize {
         self.limit - self.bytes.len()
     }
+    pub fn grow(&mut self, limit: usize) {
+        self.limit = self.limit.max(limit);
+    }
     pub fn append(&mut self, data: &[u8]) -> Result<u64> {
         if self.fin.is_some() {
             return Err(Error::Offset);
@@ -100,6 +103,14 @@ impl ReplayBuffer {
         Ok(Bytes::copy_from_slice(
             &self.bytes[(cursor - self.base) as usize..],
         ))
+    }
+    pub fn range(&self, cursor: u64, length: usize) -> Result<Bytes> {
+        let end = checked_add(cursor, length)?;
+        if cursor < self.base || end > self.next {
+            return Err(Error::Offset);
+        }
+        let start = (cursor - self.base) as usize;
+        Ok(Bytes::copy_from_slice(&self.bytes[start..start + length]))
     }
     /// A resumed peer must report one consistent byte/FIN commit point.
     pub fn validate_resume(&self, cursor: u64, fin: Option<u64>) -> Result<()> {

@@ -84,3 +84,22 @@ impl EgressUdp {
         .await
     }
 }
+impl passgo_runtime::io::DatagramIo for EgressUdp {
+    fn peer_addr(&self) -> io::Result<SocketAddr> {
+        EgressUdp::peer_addr(self)
+    }
+    fn poll_recv(&self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut read = ReadBuf::new(buffer);
+        match self.socket.poll_recv(cx, &mut read) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(read.filled().len())),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn poll_send(&self, cx: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> {
+        if let Err(error) = check(&self.policy, self.peer) {
+            return Poll::Ready(Err(error));
+        }
+        self.socket.poll_send(cx, buffer)
+    }
+}

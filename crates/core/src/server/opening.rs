@@ -62,6 +62,7 @@ mod tests {
             let (incoming, mut requests) = tokio::sync::mpsc::channel(1);
             let stop = CancellationToken::new();
             let gateway = Gateway {
+                pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
                 reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
                 download: None,
                 authenticate: Arc::new(|_| {

@@ -100,6 +100,19 @@ pub(super) fn templates(
         "server_name": settings.server_name, "token_env": "PASSGO_TOKEN",
         "bootstrap_resolver": "223.5.5.5:53"
     });
+    let primary = node["port"].as_u64().ok_or("缺少主端口")? as u16;
+    let mut ports: Vec<u16> = server
+        .listen
+        .iter()
+        .map(|address| address.port())
+        .filter(|port| *port != primary)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    if !ports.is_empty() {
+        node["ports"] = serde_json::json!(ports);
+        node["port_strategy"] = serde_json::json!("random");
+    }
     if settings.private_ca {
         node["ca_pem"] = files::text(&server.certificate, 8192)?.into();
     }
@@ -162,7 +175,7 @@ pub(super) fn templates(
         config.validate()?;
         config.validate_runtime(index != 0)?;
         let yaml = passgo_core::config::document::encode(&config)?;
-        let notes = "# PassGo 通用模板：局域网及大陆直连；其他目标代理；三协议按业务表现自动选择。\n# 自动出口组用于网页和视频；固定 VPS 组用于代码托管，按需调整规则或组成员。\n# UDP/443 使用可靠载包以承载 1200 B QUIC 首包；可靠重传可能增加延迟。\n# 小包弱网业务可显式设置 requirements.repair=true，启用 Folio/H3 自适应纠错。\n# 规则可指定节点或命名组及固定协议；默认策略只影响未被显式规则固定的新连接。\n# 已包含节点认证信息；请私下保存配置与订阅链接。\n# DNS/节点引导使用独立数值解析器；不产生空闲测速流量。\n# H2 为可靠载包；H3 原生 UDP 的协商上限至多 1000 B。\n";
+        let notes = "# PassGo 通用模板：局域网及大陆直连；其他目标代理；各协议按业务表现自动选择。\n# 自动出口组用于网页和视频；固定 VPS 组用于代码托管，按需调整规则或组成员。\n# UDP/443 使用可靠载包以承载 1200 B QUIC 首包；可靠重传可能增加延迟。\n# 小包弱网业务可显式设置 requirements.repair=true，启用 Folio/H3 自适应纠错。\n# 规则可指定节点或命名组及固定协议；默认策略只影响未被显式规则固定的新连接。\n# 已包含节点认证信息；请私下保存配置与订阅链接。\n# DNS/节点引导使用独立数值解析器；不产生空闲测速流量。\n# H2 为可靠载包；普通 H3 原生载荷按路径协商；Mosaic 支持原生分片，实际业务上限见连接页。\n";
         profiles.insert(name.to_string(), format!("{notes}{yaml}"));
     }
     Ok(profiles)

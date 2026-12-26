@@ -191,7 +191,7 @@ pub(super) fn describe(s: &Snapshot) -> String {
         .collect::<Vec<_>>()
         .join("\n");
     format!(
-        "核心：{} · 配置 {} · 网络 {}\n活动连接 {} 条；待预算任务 {} / 256\n应用上传 {} B · 应用下载 {} B\n预算计费 {} B；共享上限 {} B/s\n提交给承载：数据 {} B · 控制 {} B · 补洞 {} B · 校验 {} B · 恢复控制 {} B\n预算前过期 UDP {}；可选发送未确认 {}\nWAN：未测量；重传及封装字节不能由以上数字推断。\n接管：{}\n\n{}\n\n最近事件：\n{}",
+        "核心：{} · 配置 {} · 网络 {}\n活动连接 {} 条；待预算任务 {} / 256\n应用上传 {} B · 应用下载 {} B\n预算计费 {} B；共享上限 {}\n提交给承载：数据 {} B · 控制 {} B · 补洞 {} B · 校验 {} B · 恢复控制 {} B\n预算前过期 UDP {}；可选发送未确认 {}\nWAN：未测量；重传及封装字节不能由以上数字推断。\n接管：{}\n\n{}\n\n最近事件：\n{}",
         s.status,
         s.generation,
         s.network_generation,
@@ -200,7 +200,11 @@ pub(super) fn describe(s: &Snapshot) -> String {
         s.application_upload_bytes,
         s.application_download_bytes,
         s.upload_bytes,
-        s.upload_bytes_per_second,
+        if s.upload_bytes_per_second == 0 {
+            "未设置固定限速".into()
+        } else {
+            format!("{} B/s", s.upload_bytes_per_second)
+        },
         s.budget.encoded_data_bytes,
         s.budget.control_bytes,
         s.budget.repair_bytes,

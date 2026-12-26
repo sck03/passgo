@@ -28,6 +28,7 @@ async fn authenticated_connections_exceed_sixty_four_and_resources_release_on_di
             let identity_cancel = revoke.clone();
             let (incoming, _requests) = mpsc::channel(1);
             let gateway = Gateway {
+                pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
                 reserve_connection: Arc::new(move |_| {
                     count
                         .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {

@@ -200,6 +200,8 @@ pub struct View {
 }
 #[derive(Deserialize, Serialize)]
 pub struct Response {
+    #[serde(default)]
+    pub protocol_catalog: crate::ProtocolCatalog,
     pub version: u16,
     pub profile: Option<View>,
     pub error: Option<String>,
@@ -221,6 +223,7 @@ pub struct Response {
 impl Response {
     pub fn empty() -> Self {
         Self {
+            protocol_catalog: crate::protocol_catalog(),
             version: 1,
             profile: None,
             error: None,

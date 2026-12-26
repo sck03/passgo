@@ -287,7 +287,8 @@ impl App {
                         expected_instance: expected_instance.clone(),
                         expected_generation,
                         name: text(self.h(NODES)),
-                        protocol: ["anchor", "quota", "folio"][selection(self.h(PROTOCOL)).min(2)]
+                        protocol: passgo_control::protocol_key(selection(self.h(PROTOCOL)))
+                            .unwrap_or("")
                             .into(),
                     },
                     ADAPTIVE => Command::AdaptiveUpload {
@@ -312,10 +313,12 @@ impl App {
                             .parse::<f64>()
                             .ok()
                             .filter(|rate| {
-                                rate.is_finite() && *rate >= 0.008192 && *rate <= 8000.0
+                                rate.is_finite()
+                                    && *rate >= 0.0
+                                    && *rate * 125_000.0 < u64::MAX as f64
                             });
                         let Some(rate) = rate else {
-                            self.set(DETAIL, "请输入 0.008192–8000 Mbit/s 的上行上限");
+                            self.set(DETAIL, "请输入非负 Mbit/s 上限；0 不设置固定限速");
                             return;
                         };
                         Command::UploadLimit {
@@ -385,9 +388,9 @@ impl App {
                             Command::Select {
                                 expected_instance: expected_instance.clone(),
                                 expected_generation,
-                                protocol: ["anchor", "quota", "folio"]
-                                    [selection(self.h(PROTOCOL)).min(2)]
-                                .into(),
+                                protocol: passgo_control::protocol_key(selection(self.h(PROTOCOL)))
+                                    .unwrap_or("")
+                                    .into(),
                                 strategy: strategy.key().into(),
                             }
                         }

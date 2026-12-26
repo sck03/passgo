@@ -24,7 +24,8 @@ impl TcpState {
                 .await?;
         }
         if frame.op == "BYTES" {
-            link.budget.observe_transport(started.elapsed());
+            link.budget
+                .observe_path(started.elapsed(), link.stream.path_sample());
         }
         Ok(())
     }
@@ -34,6 +35,52 @@ impl TcpState {
     pub(super) fn receive_reliable(&mut self, f: &Frame, n: &Negotiated) -> Result<()> {
         let fields = n.fields(f)?;
         match f.op.as_str() {
+            "BYTES" | "FILL_BYTES" if self.mosaic.is_some() => {
+                let state = self.mosaic.as_mut().expect("mosaic state");
+                state.receiver.set_credit(self.rx_limit);
+                let effects = state
+                    .receiver
+                    .reliable(fields[0].u()?, fields[1].b()?.clone())?;
+                for (offset, bytes) in effects.data {
+                    self.queue_bytes(offset, bytes, n.window)?;
+                }
+            }
+            "CREDIT" if n.window > WINDOW => {
+                let cursor = fields[0].u()?;
+                let granted = fields[1].u()?;
+                let fin = fields[2].boolean()?;
+                if cursor < self.confirmed_tx
+                    || cursor > self.credit.sent
+                    || granted < cursor
+                    || granted > checked_add(cursor, n.window)?
+                {
+                    return Err(Error::Limit.into());
+                }
+                let window = usize::try_from(granted - cursor)
+                    .map_err(|_| Error::Limit)?
+                    .min(n.window);
+                if !Self::retains_data(n) {
+                    if fin {
+                        self.tx.acknowledge(cursor, true)?;
+                    }
+                } else {
+                    self.tx.acknowledge(cursor, fin)?;
+                }
+                self.confirmed_tx = cursor;
+                self.pages.retain(|_, page| page.end > cursor);
+                self.credit.grant(granted)?;
+                if window > self.send_window
+                    && let Some(storage) = &mut self.send_storage
+                {
+                    let accepted = storage.grow_window(
+                        window,
+                        WINDOW,
+                        if Self::retains_data(n) { 2 } else { 1 },
+                    );
+                    self.send_window = self.send_window.max(accepted);
+                    self.tx.grow(self.send_window);
+                }
+            }
             "BYTES" => {
                 let offset = fields[0].u()?;
                 let data = fields[1].b()?.clone();
@@ -51,7 +98,16 @@ impl TcpState {
             "COMMIT" => {
                 let cursor = fields[0].u()?;
                 let fin = n.p == Protocol::Anchor && fields[1].boolean()?;
-                self.tx.acknowledge(cursor, fin)?;
+                if cursor < self.confirmed_tx || cursor > self.credit.sent {
+                    return Err(Error::Offset.into());
+                }
+                if Self::retains_data(n) || fin {
+                    self.tx.acknowledge(cursor, fin)?;
+                }
+                self.confirmed_tx = cursor;
+                if n.window <= WINDOW {
+                    self.credit.grant(checked_add(cursor, n.window)?)?;
+                }
                 self.pages.retain(|_, page| page.end > cursor);
             }
             "GRANT" if n.p == Protocol::Quota => {
@@ -63,6 +119,12 @@ impl TcpState {
             }
             "FIN" => {
                 let final_offset = fields[0].u()?;
+                if let Some(state) = &mut self.mosaic {
+                    state.receiver.set_credit(self.rx_limit);
+                    state.receiver.finish(final_offset)?;
+                    self.pending_fin = Some(final_offset);
+                    return Ok(());
+                }
                 if final_offset < self.accepted
                     || self.pending_fin.is_some_and(|old| old != final_offset)
                     || (!n.repair && final_offset != self.accepted)

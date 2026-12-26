@@ -70,7 +70,11 @@ const ROUTE: &[Spec] = &[
     ("name", "规则名称", "text"),
     ("action", "动作：proxy / direct / reject", "text"),
     ("node", "固定节点（可空）", "text"),
-    ("protocol", "协议：anchor / quota / folio（可空）", "text"),
+    (
+        "protocol",
+        "指定代理协议（可空，支持值来自核心协议目录）",
+        "text",
+    ),
     (
         "requirements.class",
         "业务：bulk / normal / interactive（可空）",
@@ -179,7 +183,7 @@ fn field(node: &Value, (key, label, input): Spec) -> Field {
         hint: match key {
             "process" if cfg!(windows) => "Windows TUN TCP 按需查询完整可执行文件路径（精确匹配）；限时 100 ms、最多 2 个查询、无 PID 缓存。UDP、其他入口及查询失败为 Unknown，取反仍未知。",
             "application" | "process" => "本平台/字段尚无系统身份采集；平台未提供可信身份时为 Unknown，正向或取反都不会命中。VPN 应用接管范围独立配置。",
-            "requirements.udp_mode" => "native 必须使用已协商的 HTTP/3 数据报；当前实现单包至多 1000 B，路径实际值可能更小，请核对连接页的有效载荷。不能承载 1200 B QUIC Initial；H2 仅为可靠载包。",
+            "requirements.udp_mode" => "native 必须使用已协商的 HTTP/3 数据报。普通原生载荷受路径容量限制；Mosaic 可分片，最大业务包以连接页协商值为准。H2 仅为可靠载包。",
             _ => "空值移除可选条件；同字段 OR，不同字段 AND；未知值取反仍未知",
         }.into(),
         ..Field::default()

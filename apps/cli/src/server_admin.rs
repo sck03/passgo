@@ -244,7 +244,7 @@ async fn configure(manager: &Manager) -> Result<()> {
         addresses.push(format!("[::]:{port}"));
     }
     let value = format!(
-        "listen = {}\ncertificate = 'server.pem'\nprivate_key = 'server-key.pem'\nupload_bytes_per_second = 20971520\n{}\n[egress]\nrule_cache = {}\nupdate_interval_hours = 24\n",
+        "listen = {}\ncertificate = 'server.pem'\nprivate_key = 'server-key.pem'\nupload_bytes_per_second = 0\n{}\n[egress]\nrule_cache = {}\nupdate_interval_hours = 24\n",
         serde_json::to_string(&addresses)?,
         files::text(&draft.join("device.toml"), 4096)?,
         serde_json::to_string(&manager.data.join("rules"))?

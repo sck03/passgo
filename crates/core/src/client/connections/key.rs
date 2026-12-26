@@ -7,8 +7,17 @@ pub(in crate::client) struct PoolKey {
     family: u8,
     path: u64,
     network: u64,
+    pub streams: usize,
+    pub window: usize,
+    pub congestion: passgo_transport::Congestion,
+    pub port: u16,
 }
 impl PoolKey {
+    pub fn at_port(&self, port: u16) -> Self {
+        let mut key = self.clone();
+        key.port = port;
+        key
+    }
     pub fn new(state: &ClientState, node: &Node, carrier: Carrier) -> Self {
         Self {
             node: Arc::from(node.name.as_str()),
@@ -16,6 +25,10 @@ impl PoolKey {
             family: state.config.family as u8,
             path: state.path_generation,
             network: state.network_generation,
+            streams: state.config.resources.streams,
+            window: state.config.resources.window_bytes,
+            congestion: state.config.resources.congestion,
+            port: node.preferred_port(),
         }
     }
     #[cfg(test)]
@@ -26,6 +39,10 @@ impl PoolKey {
             family: 0,
             path: 0,
             network: 0,
+            streams: 0,
+            window: 0,
+            congestion: Default::default(),
+            port: 0,
         }
     }
 }

@@ -6,7 +6,6 @@ use bytes::Buf;
 use futures_util::future::poll_fn;
 use h3::ConnectionState;
 use passgo_protocol::wire::Decoder;
-use tokio::sync::Semaphore;
 mod setup;
 pub(crate) use setup::connect;
 #[cfg(test)]
@@ -34,6 +33,30 @@ fn transport_config() -> Arc<quinn::TransportConfig> {
         })
         .clone()
 }
+fn configured_transport(parameters: Parameters) -> Arc<quinn::TransportConfig> {
+    if parameters == Parameters::default() {
+        return transport_config();
+    }
+    let mut config = quinn::TransportConfig::default();
+    config
+        .max_concurrent_bidi_streams(32u32.into())
+        .max_concurrent_uni_streams(8u32.into())
+        .stream_receive_window(parameters.window.into())
+        .receive_window(parameters.connection_window().into())
+        .send_window(parameters.connection_window() as u64)
+        .datagram_receive_buffer_size(Some(256 * 1024))
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
+        .max_idle_timeout(None)
+        .keep_alive_interval(None);
+    let controller: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
+        match parameters.congestion {
+            Congestion::Cubic => Arc::new(quinn::congestion::CubicConfig::default()),
+            Congestion::Bbr => Arc::new(quinn::congestion::BbrConfig::default()),
+            Congestion::NewReno => Arc::new(quinn::congestion::NewRenoConfig::default()),
+        };
+    config.congestion_controller_factory(controller);
+    Arc::new(config)
+}
 pub fn endpoint(addr: SocketAddr, tls: Arc<rustls::ServerConfig>) -> Result<quinn::Endpoint> {
     endpoint_from_socket(crate::socket::udp_socket(addr)?, tls)
 }
@@ -41,10 +64,17 @@ pub(crate) fn endpoint_from_socket(
     socket: std::net::UdpSocket,
     tls: Arc<rustls::ServerConfig>,
 ) -> Result<quinn::Endpoint> {
+    endpoint_configured(socket, tls, Parameters::default())
+}
+pub(crate) fn endpoint_configured(
+    socket: std::net::UdpSocket,
+    tls: Arc<rustls::ServerConfig>,
+    parameters: Parameters,
+) -> Result<quinn::Endpoint> {
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from((*tls).clone())
         .map_err(|_| Error::Tls)?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
-    config.transport_config(transport_config());
+    config.transport_config(configured_transport(parameters));
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
         Some(config),
@@ -118,6 +148,9 @@ macro_rules! bridge {
         })
         .abort_handle();
         Stream {
+            paired: None,
+            pair_outbound: false,
+            pair_eof: [false; 2],
             activity: None,
             _request: None,
             trace: Default::default(),
@@ -228,7 +261,7 @@ pub async fn serve(
     gateway: Gateway,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let pending = Arc::new(Semaphore::new(64));
+    let pending = gateway.pending.clone();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},incoming=endpoint.accept()=>{

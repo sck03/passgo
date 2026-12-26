@@ -4,6 +4,11 @@
 
 JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_profile(JNIEnv *, jobject, jbyteArray, jbyteArray);
 static jbyteArray result(JNIEnv *, const uint8_t *, intptr_t);
+JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_protocolCatalog(JNIEnv *env, jobject self) {
+    (void)self;
+    uint8_t output[8192];
+    return result(env,output,pg_protocol_catalog(output,sizeof(output)));
+}
 JNIEXPORT jint JNICALL Java_org_passgo_app_Native_controlKind(JNIEnv *env, jobject self, jbyteArray name) {
     (void)self;
     if (!name) return -1;

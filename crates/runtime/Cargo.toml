@@ -1,0 +1,25 @@
+[package]
+name = "passgo-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[features]
+default = ["client"]
+client = []
+[dependencies]
+passgo-protocol.workspace = true
+passgo-transport.workspace = true
+passgo-control.workspace = true
+passgo-rules.workspace = true
+passgo-socket.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+[dev-dependencies]
+futures-util.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+[lints]
+workspace = true

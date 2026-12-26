@@ -32,6 +32,7 @@ impl Client {
             state.running,
         );
         Snapshot {
+            protocol_catalog: passgo_control::protocol_catalog(),
             backpressure: None,
             proxy_groups: config
                 .proxy_groups
@@ -67,7 +68,7 @@ impl Client {
                 memory: self.budget.memory_view(),
                 capabilities: passgo_control::ingress_capabilities(),
                 limits: format!(
-                    "身份配额默认为不另设上限，共享服务端全局资源；实际以认证节点采样为准。原生 UDP 单包至多 {} B，可靠载包至多 {} B。原生上限不足以承载内层 QUIC 的 1200 B Initial。",
+                    "身份配额默认不另设上限，共享服务端资源；实际以认证节点采样为准。普通原生 UDP 按路径容量协商，业务上界 {} B；Mosaic 可分片承载，可靠载包上界 {} B。逐流协商值与交付模式见连接详情。",
                     crate::session::NATIVE_PACKET,
                     crate::session::STREAM_PACKET
                 ),

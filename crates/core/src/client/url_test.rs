@@ -67,11 +67,7 @@ impl Measurements {
         entries.sort_unstable_by_key(|((node, p, c), _)| {
             (
                 node.as_str(),
-                match p {
-                    Protocol::Anchor => 0,
-                    Protocol::Folio => 1,
-                    Protocol::Quota => 2,
-                },
+                *p as u8,
                 match c {
                     Carrier::H2 => 0,
                     Carrier::H3 => 1,

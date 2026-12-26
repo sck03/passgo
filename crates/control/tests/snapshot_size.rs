@@ -110,9 +110,18 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         reason: "R".repeat(128),
         rule_update_status: "R".repeat(128),
         subscription_update_status: "S".repeat(128),
-        protocol_order: vec!["anchor".into(), "quota".into(), "folio".into()],
+        protocol_catalog: passgo_control::protocol_catalog(),
+        protocol_order: passgo_control::protocol_catalog()
+            .iter()
+            .map(|p| p.key.clone())
+            .collect(),
         flows: (0..FLOW_PAGE_SIZE)
             .map(|_| FlowView {
+                node_port: Some(65535),
+                download_port: Some(65535),
+                profile: "split-download".into(),
+                download_carrier: "H3".into(),
+                negotiated_window: Some(usize::MAX / 16),
                 selection_reason: "A".repeat(64),
                 datagrams: Some(DatagramView {
                     sent: u64::MAX,
@@ -140,6 +149,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
             .collect(),
         paths: (0..32)
             .map(|index| PathView {
+                node_port: Some(65535),
                 node: node.clone(),
                 protocols: vec!["Anchor".into(), "Quota".into(), "Folio".into()],
                 reason: "A".repeat(64),

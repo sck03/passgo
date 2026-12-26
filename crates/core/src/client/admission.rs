@@ -26,6 +26,7 @@ impl Client {
         let target = self.restore(target)?;
         log.stage = "routing";
         let config = &state.config;
+        options.window_bytes = config.resources.window_limit(self.slots.buffer_limit());
         let rule = if force_proxy {
             None
         } else {
@@ -104,7 +105,10 @@ impl Client {
                 crate::resources::reservation(
                     kind,
                     protocol,
-                    options.repair || options.require_repair,
+                    options.repair
+                        || options.require_repair
+                        || protocol.is_none()
+                        || protocol == Some(Protocol::Mosaic),
                     options.modes == [Mode::NativeDgram],
                 )
             }

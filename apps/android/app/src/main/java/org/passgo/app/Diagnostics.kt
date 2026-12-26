@@ -6,6 +6,7 @@ import org.json.JSONObject
 internal object Diagnostics {
     fun traffic(state: JSONObject?, key: String, rate: Boolean = false): String {
         val amount = (state?.opt(key) as? Number)?.toDouble() ?: return if (rate) "待采样" else "未知"
+        if (key == "upload_bytes_per_second" && amount == 0.0) return "未设置固定限速"
         var value = amount
         var index = 0
         while (value >= 1024 && index < units.lastIndex) { value /= 1024; index++ }
@@ -57,7 +58,7 @@ internal object Diagnostics {
         else -> key
     }
     fun uploadBytes(value: String): Long? = value.toBigDecimalOrNull()?.multiply(java.math.BigDecimal(125000))?.let {
-        runCatching { it.longValueExact() }.getOrNull()?.takeIf { bytes -> bytes in 1024L..1000000000L }
+        runCatching { it.longValueExact() }.getOrNull()?.takeIf { bytes -> bytes >= 0 }
     }
     fun budget(state:JSONObject?) = state?.optJSONObject("budget")?.let {b ->
         listOf("encoded_data_bytes" to "编码数据","control_bytes" to "控制","repair_bytes" to "可靠补洞","redundancy_bytes" to "校验","recovery_control_bytes" to "恢复控制").joinToString("\n"){(key,label)->"$label · ${traffic(b,key)}"} +

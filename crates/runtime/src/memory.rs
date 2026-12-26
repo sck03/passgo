@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-pub(crate) const BUFFER_BYTES: usize = 16 * 1024;
+pub const BUFFER_BYTES: usize = 16 * 1024;
 const CACHED_BUFFERS: usize = 8;
 const IDLE_TTL: Duration = Duration::from_secs(5);
 struct State {
@@ -19,13 +19,13 @@ struct State {
     suppressed_until: Option<Instant>,
     trimming: bool,
 }
-pub(crate) struct Pool {
+pub struct Pool {
     state: Mutex<State>,
     used: AtomicUsize,
     cancel: CancellationToken,
 }
 impl Pool {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(State {
                 active: true,
@@ -38,7 +38,7 @@ impl Pool {
             cancel: CancellationToken::new(),
         })
     }
-    pub(crate) fn take(self: &Arc<Self>) -> Buffer {
+    pub fn take(self: &Arc<Self>) -> Buffer {
         let cached = { self.state.lock().expect("buffer cache").free.pop() };
         let bytes = cached.unwrap_or_else(|| vec![0; BUFFER_BYTES].into_boxed_slice());
         self.used.fetch_add(1, Ordering::Relaxed);
@@ -48,10 +48,10 @@ impl Pool {
         }
     }
     #[cfg(any(feature = "client", test))]
-    pub(crate) fn trim(&self) {
+    pub fn trim(&self) {
         self.state.lock().expect("buffer cache").free.clear();
     }
-    pub(crate) fn set_active(&self, active: bool) {
+    pub fn set_active(&self, active: bool) {
         let mut state = self.state.lock().expect("buffer cache");
         state.active = active;
         if !active {
@@ -59,7 +59,7 @@ impl Pool {
         }
     }
     #[cfg(any(feature = "client", test))]
-    pub(crate) fn pressure(&self, level: u8) {
+    pub fn pressure(&self, level: u8) {
         let mut state = self.state.lock().expect("buffer cache");
         state.suppressed_until =
             (level != 0).then(|| Instant::now() + Duration::from_secs(30 * u64::from(level)));
@@ -68,7 +68,7 @@ impl Pool {
         }
     }
     #[cfg(any(feature = "client", test))]
-    pub(crate) fn retention_suppressed(&self) -> bool {
+    pub fn retention_suppressed(&self) -> bool {
         let state = self.state.lock().expect("buffer cache");
         !state.active
             || state
@@ -76,7 +76,7 @@ impl Pool {
                 .is_some_and(|until| until > Instant::now())
     }
     #[cfg(any(feature = "client", test))]
-    pub(crate) fn view(&self) -> passgo_control::MemoryView {
+    pub fn view(&self) -> passgo_control::MemoryView {
         let state = self.state.try_lock().ok();
         passgo_control::MemoryView {
             cached_bytes: state.as_ref().map(|s| (s.free.len() * BUFFER_BYTES) as u64),
@@ -138,7 +138,7 @@ impl Drop for Pool {
         self.cancel.cancel();
     }
 }
-pub(crate) struct Buffer {
+pub struct Buffer {
     bytes: Option<Box<[u8]>>,
     pool: Arc<Pool>,
 }

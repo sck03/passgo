@@ -292,11 +292,8 @@ impl Client {
             Command::Select {
                 protocol, strategy, ..
             } => {
-                let p = match protocol.to_ascii_lowercase().as_str() {
-                    "anchor" => Protocol::Anchor,
-                    "quota" => Protocol::Quota,
-                    "folio" => Protocol::Folio,
-                    _ => return Response::error("PROTOCOL"),
+                let Some(p) = Protocol::parse(&protocol) else {
+                    return Response::error("PROTOCOL");
                 };
                 let Ok(strategy) = strategy.parse() else {
                     return Response::error("STRATEGY");

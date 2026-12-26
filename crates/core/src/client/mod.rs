@@ -5,6 +5,7 @@ mod control;
 mod flows;
 mod ingress;
 pub use ingress::{IngressDrop, UdpAssociations, UdpInbox};
+mod bindings;
 mod quality;
 mod rules;
 mod selection;
@@ -13,10 +14,7 @@ mod subscription;
 mod telemetry;
 mod udp;
 mod url_test;
-pub use crate::session::{
-    Options as FlowOptions,
-    tcp::{BoxIo, Io},
-};
+pub use crate::session::Options as FlowOptions;
 use crate::{
     budget::Budget,
     config::{ClientConfig, Family, Node, Strategy},
@@ -31,6 +29,7 @@ use passgo_protocol::{
     Error as Reject, Kind, Protocol, Target,
     wire::{Frame, Value as V},
 };
+pub use passgo_runtime::io::{BoxIo, Io};
 use passgo_transport::{Carrier, ClientConnection};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -106,7 +105,6 @@ pub(super) struct Context {
     pub protocol: Protocol,
     pub instance: String,
     selection_scope: selection::Key,
-    pub authority: String,
     pub path: String,
     state: ClientState,
 }
@@ -244,6 +242,7 @@ impl Client {
         budget.set_adaptive(config.adaptive_upload);
         let process_identity = config_needs_process(&config);
         let slots = crate::resources::Pool::client(&config.resources);
+        budget.bind_resources(slots.clone());
         Ok(Arc::new(Self {
             credentials,
             budget,
@@ -527,9 +526,25 @@ impl Client {
     ) -> FlowGuard {
         permit.negotiated(&ready.link.n);
         let flow = FlowView {
+            node_port: Some(ready.link.stream.peer.port()),
+            download_port: Some(if ready.link.n.mode == passgo_protocol::Mode::NativeDgram {
+                ready.link.stream.peer.port()
+            } else {
+                ready.link.stream.download_port()
+            }),
+            profile: ready.link.n.session.profile().into(),
             node: ready.node_name.clone(),
             protocol: format!("{:?}", ready.link.n.p),
             carrier: format!("{:?}", ready.carrier),
+            download_carrier: format!(
+                "{:?}",
+                if ready.link.n.mode == passgo_protocol::Mode::NativeDgram {
+                    ready.carrier
+                } else {
+                    ready.link.stream.download_carrier()
+                }
+            ),
+            negotiated_window: Some(ready.link.n.window),
             mode: ready.link.n.mode.text().into(),
             node_family: if ready.link.stream.peer.is_ipv6() {
                 "IPv6"
@@ -581,10 +596,13 @@ impl Client {
     }
 }
 fn authority(node: &Node) -> String {
+    authority_at(node, node.port)
+}
+fn authority_at(node: &Node, port: u16) -> String {
     if node.server_name.contains(':') {
-        format!("[{}]:{}", node.server_name, node.port)
+        format!("[{}]:{}", node.server_name, port)
     } else {
-        format!("{}:{}", node.server_name, node.port)
+        format!("{}:{}", node.server_name, port)
     }
 }
 fn token(node: &Node, credentials: &TokenProvider) -> Result<String> {

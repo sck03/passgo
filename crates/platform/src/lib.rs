@@ -21,6 +21,19 @@ const MAX_MESSAGE: usize = 65536;
 const ERROR: isize = -1;
 const BUSY: isize = -2;
 const TOO_SMALL: isize = -3;
+/// Read the immutable protocol catalogue without a core handle or runtime.
+/// # Safety
+/// The caller owns a writable buffer of capacity bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_protocol_catalog(out: *mut u8, capacity: usize) -> isize {
+    guarded(|| {
+        static CATALOG: std::sync::LazyLock<Vec<u8>> = std::sync::LazyLock::new(|| {
+            serde_json::to_vec(&passgo_control::protocol_catalog())
+                .expect("static protocol catalogue")
+        });
+        unsafe { copy(&CATALOG, out, capacity) }
+    })
+}
 /// Pure classification; it neither accesses a core handle nor creates a runtime.
 /// # Safety
 /// The name buffer must be valid for len bytes.

@@ -9,6 +9,7 @@ default = ["ipc"]
 ipc = ["dep:tokio", "dep:windows-sys"]
 
 [dependencies]
+passgo-protocol.workspace = true
 serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true

@@ -26,6 +26,7 @@ intptr_t pg_output_batch(uint64_t handle, uint8_t *packets, size_t capacity);
 intptr_t pg_settings(uint64_t handle, uint8_t *out, size_t capacity);
 intptr_t pg_command(uint64_t handle, const uint8_t *request, size_t len, uint8_t *out, size_t capacity);
 intptr_t pg_control_kind(const uint8_t *name, size_t len);
+intptr_t pg_protocol_catalog(uint8_t *out, size_t capacity);
 intptr_t pg_control_validate(const uint8_t *request, size_t request_len, const uint8_t *reply, size_t reply_len, uint8_t *out, size_t capacity);
 intptr_t pg_network_changed(uint64_t handle);
 /* 0 normal, 1 warning, 2 critical; stale handles have no effect. */

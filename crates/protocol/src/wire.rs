@@ -113,7 +113,7 @@ pub fn decode_target(v: &Value) -> Result<Target> {
 #[derive(Clone)]
 pub struct Frame {
     pub protocol: Protocol,
-    pub op: String,
+    pub op: crate::operation::Operation,
     pub fields: Vec<Value>,
 }
 /// A validated, immutable frame. Admission can use its exact size without
@@ -196,6 +196,25 @@ impl Frame {
         use Field::{Array as A, Bool, Bytes as B, OptionalUint as O, Text as T, Uint as U};
         let (p, o) = (self.protocol, self.op.as_str());
         let fields: &[Field] = match (p, o) {
+            (Protocol::Mosaic, "OPEN") => &[U, A, T, A, A, A, A],
+            (Protocol::Mosaic, "OK") => &[U, T, T, A, A],
+            (Protocol::Mosaic, "SOURCE") => &[U, U, U, U, B],
+            (Protocol::Mosaic, "CODE") => &[U, U, A, B],
+            (Protocol::Mosaic, "MAP" | "COMMIT" | "FIN" | "FIN_ACK") => &[U],
+            (Protocol::Mosaic, "NEED") => &[U, U],
+            (Protocol::Mosaic, "BYTES" | "FILL_BYTES" | "PACKET") => &[U, B],
+            (Protocol::Mosaic, "CREDIT") => &[U, U, Bool],
+            (Protocol::Mosaic, "CLOSE" | "RESET") => &[T],
+            (Protocol::Weave, "OPEN") => &[U, A, T, A, A],
+            (Protocol::Weave, "OK") => &[U, B, T, A],
+            (Protocol::Weave, "BIND") => &[U, B, B],
+            (Protocol::Weave, "BOUND") => &[U, B],
+            (Protocol::Weave, "BYTES" | "PACKET") => &[U, B],
+            (Protocol::Weave, "COMMIT" | "FIN" | "FIN_ACK") => &[U],
+            (Protocol::Weave, "CREDIT") => &[U, U, Bool],
+            (Protocol::Weave, "CLOSE" | "RESET") => &[T],
+            (Protocol::Anchor, "CREDIT") => &[U, U, U, Bool],
+            (Protocol::Quota | Protocol::Folio, "CREDIT") => &[U, U, Bool],
             (Protocol::Anchor, "OPEN") => &[U, A, T, A, A],
             (Protocol::Anchor, "OK") => &[U, B, U, T, A, U],
             (Protocol::Anchor, "ATTACH") => &[U, B, U, B, U, O, A],
@@ -285,12 +304,14 @@ impl Frame {
             [b'A', b'_', ..] => Protocol::Anchor,
             [b'B', b'_', ..] => Protocol::Quota,
             [b'C', b'_', ..] => Protocol::Folio,
+            [b'D', b'_', ..] => Protocol::Weave,
+            [b'E', b'_', ..] => Protocol::Mosaic,
             _ => return Err(Error::Protocol),
         };
         op.drain(..2);
         let f = Self {
             protocol,
-            op,
+            op: op.into(),
             fields: a,
         };
         f.validate()?;

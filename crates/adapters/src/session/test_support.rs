@@ -3,10 +3,12 @@ use super::*;
 use crate::budget::Budget;
 use crate::session;
 use bytes::Bytes;
+use passgo_protocol::{Protocol, Target};
 use passgo_transport::{Carrier, ClientConnection, Gateway, Identity, Stream};
+use std::sync::Arc;
 use tokio::{net::TcpListener, sync::mpsc};
 use tokio_util::sync::CancellationToken;
-pub(crate) struct Harness {
+pub struct Harness {
     pub link: Link,
     pub remote: Stream,
     serving: tokio::task::JoinHandle<passgo_transport::Result<()>>,
@@ -16,10 +18,10 @@ impl Drop for Harness {
         self.serving.abort();
     }
 }
-pub(crate) async fn harness(protocol: Protocol, options: session::Options) -> Harness {
+pub async fn harness(protocol: Protocol, options: session::Options) -> Harness {
     harness_on(protocol, options, Carrier::H2).await
 }
-pub(crate) async fn harness_on(
+pub async fn harness_on(
     protocol: Protocol,
     mut options: session::Options,
     carrier: Carrier,
@@ -37,6 +39,7 @@ pub(crate) async fn harness_on(
     .unwrap();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
+        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         authenticate: Arc::new(|_| {
@@ -76,12 +79,15 @@ pub(crate) async fn harness_on(
         .unwrap();
     let remote = requests.recv().await.unwrap().stream;
     let packet_limit = options.bind_path(stream.native_limit()).unwrap();
-    let opening = session::open_frame(
+    let mut opening = session::open_frame(
         protocol,
         &Target::new("localhost", 1).unwrap(),
         &options,
         packet_limit,
     );
+    if protocol == Protocol::Mosaic && !options.repair && !options.require_repair {
+        opening.fields[4] = passgo_protocol::wire::list(&["plain"]);
+    }
     let (_, mut n) = session::negotiate(&opening, &stream).unwrap();
     n.window = 4096;
     n.rx_grant = 4096;

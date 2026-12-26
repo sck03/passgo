@@ -2,6 +2,14 @@ import Foundation
 import PassGoCore
 
 enum ControlContract {
+    struct ProtocolDescriptor: Decodable, Sendable {let key:String;let label:String}
+    static let protocols: [ProtocolDescriptor] = {
+        var output=[UInt8](repeating:0,count:8192)
+        let count=output.withUnsafeMutableBufferPointer {pg_protocol_catalog($0.baseAddress,$0.count)}
+        guard count>0, count<=output.count else {return []}
+        return (try? JSONDecoder().decode([ProtocolDescriptor].self,from:Data(output.prefix(count)))) ?? []
+    }()
+    static var protocolKeys: [String] {protocols.map(\.key)}
     static func kind(_ name: String) -> Int {
         let data=Data(name.utf8)
         return data.withUnsafeBytes {Int(pg_control_kind($0.bindMemory(to:UInt8.self).baseAddress,data.count))}

@@ -6,6 +6,7 @@ return view.extend({
     load:function(){return Promise.all([pg.status(),pg.configuration().catch(function(){return {};})]).then(function(v){v[0].saved=v[1];return v[0];});},
     render:function(value){
         var c=value.core || {}, modeRows=[], nodeRows=[], protocolRows=[], networkRows=[], measureRows=[];
+        var protocolOptions=(c.protocol_catalog || []).map(function(p){return[p.key,p.label];});
         var confirmed=E('span',{'class':'pg-count','role':'status'},'核心版本 '+(c.generation || '未知'));
         var strategyOptions=[['manual','手动选择'],['fallback','按顺序回退'],['urltest','按需测速（响应延迟）'],['auto','自动选择（业务表现）']];
         function strategyLabel(value){
@@ -97,7 +98,7 @@ return view.extend({
             nodeRows.push(pg.setting(group.name,[select,bind(group.name,[select],read,()=>['group',group.name,select.value],'应用组选择')]));
         });
 
-        add(protocolRows,'默认协议','protocol',['anchor','quota','folio'].map(function(n){return[n,n.toUpperCase()];}),String((c.protocol_order || [])[0] || '').toLowerCase(),c.protocol_strategy || 'auto','推荐自动选择：按真实业务响应、有效速率及失败情况选择新连接，保留冷却和切换容差。按需测速向配置的 URL 发送请求，比较响应延迟；需要 URLTest 设置。两者均先检查业务要求，已有连接保持原路径。');
+        add(protocolRows,'默认协议','protocol',protocolOptions,String((c.protocol_order || [])[0] || '').toLowerCase(),c.protocol_strategy || 'auto','推荐自动选择：按真实业务响应、有效速率及失败情况选择新连接，保留冷却和切换容差。按需测速向配置的 URL 发送请求，比较响应延迟；需要 URLTest 设置。两者均先检查业务要求，已有连接保持原路径。');
         add(networkRows,'到节点地址族','family',[['auto','自动'],['ipv4-only','仅 IPv4'],['ipv6-only','仅 IPv6']],c.node_family,null,'改变后仅影响新建连接。');
         var adaptive=E('input',{type:'checkbox',checked:c.adaptive_upload?'':null});
         var adaptiveButton=bind('大流自适应退让',[adaptive],values.adaptive,()=>['adaptive',String(adaptive.checked),'']);
@@ -105,7 +106,7 @@ return view.extend({
 
         var measuring=false, samples=E('div'),comparison=E('div',{'class':'pg-protocol-comparison'});
         var probeNode=pg.select((c.nodes || []).map(function(n){return[n,n];}),(c.nodes || [])[0]);
-        var probeProtocol=pg.select(['anchor','quota','folio'].map(function(n){return[n,n.toUpperCase()];}),'quota');
+        var probeProtocol=pg.select(protocolOptions,String((c.protocol_order || [])[0] || '').toLowerCase());
         probeNode.className+=' pg-control';probeProtocol.className+=' pg-control';
         probeNode.setAttribute('aria-label','测速节点');probeProtocol.setAttribute('aria-label','测速协议');
         var probeResult=E('p',{'class':'pg-status-note','role':'status','aria-live':'polite'});
@@ -179,8 +180,8 @@ return view.extend({
         }
         drawMeasurements(true);
 
-        var limit=E('input',{type:'number',min:1024,max:1000000000,value:c.upload_bytes_per_second || 2500000,'class':'pg-control'});
-        networkRows.push(pg.setting('共享上行限额 B/s',[limit,bind('上行限额',[limit],values.limit,()=>['limit',limit.value,''])],'三种协议共享总上限；全网整形由系统 SQM 管理。'));
+        var limit=E('input',{type:'number',min:0,value:c.upload_bytes_per_second ?? 0,'class':'pg-control'});
+        networkRows.push(pg.setting('共享上行限额 B/s',[limit,bind('上行限额',[limit],values.limit,()=>['limit',limit.value,''])],'0 不设置固定限速；全部协议共享用户指定的上限。全网整形由系统 SQM 管理。'));
 
         var refresh=pg.button('读取当前策略与路径',async function(){
             var start=epoch,next=await pg.status();

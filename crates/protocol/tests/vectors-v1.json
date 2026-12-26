@@ -430,6 +430,334 @@
       "record": "0f8267435f5245534554654c494d4954"
     },
     {
+      "tag": "A_CREDIT",
+      "fields": [
+        1,
+        8,
+        65544,
+        false
+      ],
+      "record": "128568415f43524544495401081a00010008f4"
+    },
+    {
+      "tag": "B_CREDIT",
+      "fields": [
+        8,
+        65544,
+        false
+      ],
+      "record": "118468425f435245444954081a00010008f4"
+    },
+    {
+      "tag": "C_CREDIT",
+      "fields": [
+        8,
+        65544,
+        false
+      ],
+      "record": "118468435f435245444954081a00010008f4"
+    },
+    {
+      "tag": "D_OPEN",
+      "fields": [
+        1,
+        [
+          0,
+          "echo.invalid",
+          443
+        ],
+        "tcp",
+        [
+          "stream"
+        ],
+        [
+          65536,
+          0,
+          65536
+        ]
+      ],
+      "record": "338666445f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616d831a00010000001a00010000"
+    },
+    {
+      "tag": "D_OK",
+      "fields": [
+        1,
+        {
+          "bytes": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        },
+        "stream",
+        [
+          65536,
+          0,
+          65536
+        ]
+      ],
+      "record": "3c8564445f4f4b015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f6673747265616d831a00010000001a00010000"
+    },
+    {
+      "tag": "D_BIND",
+      "fields": [
+        1,
+        {
+          "bytes": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        },
+        {
+          "bytes": "000102030405060708090a0b0c0d0e0f"
+        }
+      ],
+      "record": "3c8466445f42494e44015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f50000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "tag": "D_BOUND",
+      "fields": [
+        1,
+        {
+          "bytes": "000102030405060708090a0b0c0d0e0f"
+        }
+      ],
+      "record": "1b8367445f424f554e440150000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "tag": "D_BYTES",
+      "fields": [
+        0,
+        {
+          "bytes": "616263"
+        }
+      ],
+      "record": "0e8367445f42595445530043616263"
+    },
+    {
+      "tag": "D_PACKET",
+      "fields": [
+        0,
+        {
+          "bytes": ""
+        }
+      ],
+      "record": "0c8368445f5041434b45540040"
+    },
+    {
+      "tag": "D_COMMIT",
+      "fields": [
+        8
+      ],
+      "record": "0b8268445f434f4d4d495408"
+    },
+    {
+      "tag": "D_CREDIT",
+      "fields": [
+        8,
+        65544,
+        false
+      ],
+      "record": "118468445f435245444954081a00010008f4"
+    },
+    {
+      "tag": "D_FIN",
+      "fields": [
+        8
+      ],
+      "record": "088265445f46494e08"
+    },
+    {
+      "tag": "D_FIN_ACK",
+      "fields": [
+        8
+      ],
+      "record": "0c8269445f46494e5f41434b08"
+    },
+    {
+      "tag": "D_CLOSE",
+      "fields": [
+        "NORMAL"
+      ],
+      "record": "108267445f434c4f5345664e4f524d414c"
+    },
+    {
+      "tag": "D_RESET",
+      "fields": [
+        "DENIED"
+      ],
+      "record": "108267445f52455345546644454e494544"
+    },
+    {
+      "tag": "E_OPEN",
+      "fields": [
+        1,
+        [
+          0,
+          "echo.invalid",
+          443
+        ],
+        "tcp",
+        [
+          "stream"
+        ],
+        [
+          "sliding-code",
+          "plain"
+        ],
+        [
+          "normal",
+          "ordinary",
+          0,
+          0,
+          65536,
+          65536
+        ],
+        [
+          65536,
+          0,
+          65536
+        ]
+      ],
+      "record": "40648866455f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616d826c736c6964696e672d636f646565706c61696e86666e6f726d616c686f7264696e61727900001a000100001a00010000831a00010000001a00010000"
+    },
+    {
+      "tag": "E_OK",
+      "fields": [
+        1,
+        "stream",
+        "sliding-code",
+        [
+          65536,
+          0,
+          65536
+        ],
+        [
+          "normal",
+          "ordinary",
+          0,
+          0,
+          65536,
+          65536
+        ]
+      ],
+      "record": "40448664455f4f4b016673747265616d6c736c6964696e672d636f6465831a00010000001a0001000086666e6f726d616c686f7264696e61727900001a000100001a00010000"
+    },
+    {
+      "tag": "E_SOURCE",
+      "fields": [
+        0,
+        0,
+        0,
+        3,
+        {
+          "bytes": "616263"
+        }
+      ],
+      "record": "128668455f534f555243450000000343616263"
+    },
+    {
+      "tag": "E_CODE",
+      "fields": [
+        0,
+        0,
+        [
+          [
+            0,
+            0,
+            3,
+            3
+          ]
+        ],
+        {
+          "bytes": "616263"
+        }
+      ],
+      "record": "148566455f434f4445000081840000030343616263"
+    },
+    {
+      "tag": "E_MAP",
+      "fields": [
+        3
+      ],
+      "record": "088265455f4d415003"
+    },
+    {
+      "tag": "E_NEED",
+      "fields": [
+        0,
+        3
+      ],
+      "record": "0a8366455f4e4545440003"
+    },
+    {
+      "tag": "E_FILL_BYTES",
+      "fields": [
+        0,
+        {
+          "bytes": "616263"
+        }
+      ],
+      "record": "13836c455f46494c4c5f42595445530043616263"
+    },
+    {
+      "tag": "E_BYTES",
+      "fields": [
+        0,
+        {
+          "bytes": "616263"
+        }
+      ],
+      "record": "0e8367455f42595445530043616263"
+    },
+    {
+      "tag": "E_PACKET",
+      "fields": [
+        0,
+        {
+          "bytes": ""
+        }
+      ],
+      "record": "0c8368455f5041434b45540040"
+    },
+    {
+      "tag": "E_COMMIT",
+      "fields": [
+        8
+      ],
+      "record": "0b8268455f434f4d4d495408"
+    },
+    {
+      "tag": "E_CREDIT",
+      "fields": [
+        8,
+        65544,
+        false
+      ],
+      "record": "118468455f435245444954081a00010008f4"
+    },
+    {
+      "tag": "E_FIN",
+      "fields": [
+        8
+      ],
+      "record": "088265455f46494e08"
+    },
+    {
+      "tag": "E_FIN_ACK",
+      "fields": [
+        8
+      ],
+      "record": "0c8269455f46494e5f41434b08"
+    },
+    {
+      "tag": "E_CLOSE",
+      "fields": [
+        "NORMAL"
+      ],
+      "record": "108267455f434c4f5345664e4f524d414c"
+    },
+    {
+      "tag": "E_RESET",
+      "fields": [
+        "DENIED"
+      ],
+      "record": "108267455f52455345546644454e494544"
+    },
+    {
       "tag": "A_OPEN",
       "fields": [
         1,
@@ -1255,6 +1583,542 @@
     {
       "case": "C_RESET/extra-field",
       "record": "108367435f5245534554654c494d4954f6"
+    },
+    {
+      "case": "A_CREDIT/field-0",
+      "record": "128568415f435245444954f6081a00010008f4"
+    },
+    {
+      "case": "A_CREDIT/field-1",
+      "record": "128568415f43524544495401f61a00010008f4"
+    },
+    {
+      "case": "A_CREDIT/field-2",
+      "record": "0e8568415f4352454449540108f6f4"
+    },
+    {
+      "case": "A_CREDIT/field-3",
+      "record": "128568415f43524544495401081a00010008f6"
+    },
+    {
+      "case": "A_CREDIT/missing-field",
+      "record": "118468415f43524544495401081a00010008"
+    },
+    {
+      "case": "A_CREDIT/extra-field",
+      "record": "138668415f43524544495401081a00010008f4f6"
+    },
+    {
+      "case": "B_CREDIT/field-0",
+      "record": "118468425f435245444954f61a00010008f4"
+    },
+    {
+      "case": "B_CREDIT/field-1",
+      "record": "0d8468425f43524544495408f6f4"
+    },
+    {
+      "case": "B_CREDIT/field-2",
+      "record": "118468425f435245444954081a00010008f6"
+    },
+    {
+      "case": "B_CREDIT/missing-field",
+      "record": "108368425f435245444954081a00010008"
+    },
+    {
+      "case": "B_CREDIT/extra-field",
+      "record": "128568425f435245444954081a00010008f4f6"
+    },
+    {
+      "case": "C_CREDIT/field-0",
+      "record": "118468435f435245444954f61a00010008f4"
+    },
+    {
+      "case": "C_CREDIT/field-1",
+      "record": "0d8468435f43524544495408f6f4"
+    },
+    {
+      "case": "C_CREDIT/field-2",
+      "record": "118468435f435245444954081a00010008f6"
+    },
+    {
+      "case": "C_CREDIT/missing-field",
+      "record": "108368435f435245444954081a00010008"
+    },
+    {
+      "case": "C_CREDIT/extra-field",
+      "record": "128568435f435245444954081a00010008f4f6"
+    },
+    {
+      "case": "D_OPEN/field-0",
+      "record": "338666445f4f50454ef683006c6563686f2e696e76616c69641901bb63746370816673747265616d831a00010000001a00010000"
+    },
+    {
+      "case": "D_OPEN/field-1",
+      "record": "228666445f4f50454e01f663746370816673747265616d831a00010000001a00010000"
+    },
+    {
+      "case": "D_OPEN/field-2",
+      "record": "308666445f4f50454e0183006c6563686f2e696e76616c69641901bbf6816673747265616d831a00010000001a00010000"
+    },
+    {
+      "case": "D_OPEN/field-3",
+      "record": "2c8666445f4f50454e0183006c6563686f2e696e76616c69641901bb63746370f6831a00010000001a00010000"
+    },
+    {
+      "case": "D_OPEN/field-4",
+      "record": "288666445f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616df6"
+    },
+    {
+      "case": "D_OPEN/missing-field",
+      "record": "278566445f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616d"
+    },
+    {
+      "case": "D_OPEN/extra-field",
+      "record": "348766445f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616d831a00010000001a00010000f6"
+    },
+    {
+      "case": "D_OK/field-0",
+      "record": "3c8564445f4f4bf65820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f6673747265616d831a00010000001a00010000"
+    },
+    {
+      "case": "D_OK/field-1",
+      "record": "1b8564445f4f4b01f66673747265616d831a00010000001a00010000"
+    },
+    {
+      "case": "D_OK/field-2",
+      "record": "368564445f4f4b015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ff6831a00010000001a00010000"
+    },
+    {
+      "case": "D_OK/field-3",
+      "record": "318564445f4f4b015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f6673747265616df6"
+    },
+    {
+      "case": "D_OK/missing-field",
+      "record": "308464445f4f4b015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f6673747265616d"
+    },
+    {
+      "case": "D_OK/extra-field",
+      "record": "3d8664445f4f4b015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f6673747265616d831a00010000001a00010000f6"
+    },
+    {
+      "case": "D_BIND/field-0",
+      "record": "3c8466445f42494e44f65820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f50000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "case": "D_BIND/field-1",
+      "record": "1b8466445f42494e4401f650000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "case": "D_BIND/field-2",
+      "record": "2c8466445f42494e44015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1ff6"
+    },
+    {
+      "case": "D_BIND/missing-field",
+      "record": "2b8366445f42494e44015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+    },
+    {
+      "case": "D_BIND/extra-field",
+      "record": "3d8566445f42494e44015820000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f50000102030405060708090a0b0c0d0e0ff6"
+    },
+    {
+      "case": "D_BOUND/field-0",
+      "record": "1b8367445f424f554e44f650000102030405060708090a0b0c0d0e0f"
+    },
+    {
+      "case": "D_BOUND/field-1",
+      "record": "0b8367445f424f554e4401f6"
+    },
+    {
+      "case": "D_BOUND/missing-field",
+      "record": "0a8267445f424f554e4401"
+    },
+    {
+      "case": "D_BOUND/extra-field",
+      "record": "1c8467445f424f554e440150000102030405060708090a0b0c0d0e0ff6"
+    },
+    {
+      "case": "D_BYTES/field-0",
+      "record": "0e8367445f4259544553f643616263"
+    },
+    {
+      "case": "D_BYTES/field-1",
+      "record": "0b8367445f425954455300f6"
+    },
+    {
+      "case": "D_BYTES/missing-field",
+      "record": "0a8267445f425954455300"
+    },
+    {
+      "case": "D_BYTES/extra-field",
+      "record": "0f8467445f42595445530043616263f6"
+    },
+    {
+      "case": "D_PACKET/field-0",
+      "record": "0c8368445f5041434b4554f640"
+    },
+    {
+      "case": "D_PACKET/field-1",
+      "record": "0c8368445f5041434b455400f6"
+    },
+    {
+      "case": "D_PACKET/missing-field",
+      "record": "0b8268445f5041434b455400"
+    },
+    {
+      "case": "D_PACKET/extra-field",
+      "record": "0d8468445f5041434b45540040f6"
+    },
+    {
+      "case": "D_COMMIT/field-0",
+      "record": "0b8268445f434f4d4d4954f6"
+    },
+    {
+      "case": "D_COMMIT/missing-field",
+      "record": "0a8168445f434f4d4d4954"
+    },
+    {
+      "case": "D_COMMIT/extra-field",
+      "record": "0c8368445f434f4d4d495408f6"
+    },
+    {
+      "case": "D_CREDIT/field-0",
+      "record": "118468445f435245444954f61a00010008f4"
+    },
+    {
+      "case": "D_CREDIT/field-1",
+      "record": "0d8468445f43524544495408f6f4"
+    },
+    {
+      "case": "D_CREDIT/field-2",
+      "record": "118468445f435245444954081a00010008f6"
+    },
+    {
+      "case": "D_CREDIT/missing-field",
+      "record": "108368445f435245444954081a00010008"
+    },
+    {
+      "case": "D_CREDIT/extra-field",
+      "record": "128568445f435245444954081a00010008f4f6"
+    },
+    {
+      "case": "D_FIN/field-0",
+      "record": "088265445f46494ef6"
+    },
+    {
+      "case": "D_FIN/missing-field",
+      "record": "078165445f46494e"
+    },
+    {
+      "case": "D_FIN/extra-field",
+      "record": "098365445f46494e08f6"
+    },
+    {
+      "case": "D_FIN_ACK/field-0",
+      "record": "0c8269445f46494e5f41434bf6"
+    },
+    {
+      "case": "D_FIN_ACK/missing-field",
+      "record": "0b8169445f46494e5f41434b"
+    },
+    {
+      "case": "D_FIN_ACK/extra-field",
+      "record": "0d8369445f46494e5f41434b08f6"
+    },
+    {
+      "case": "D_CLOSE/field-0",
+      "record": "0a8267445f434c4f5345f6"
+    },
+    {
+      "case": "D_CLOSE/missing-field",
+      "record": "098167445f434c4f5345"
+    },
+    {
+      "case": "D_CLOSE/extra-field",
+      "record": "118367445f434c4f5345664e4f524d414cf6"
+    },
+    {
+      "case": "D_RESET/field-0",
+      "record": "0a8267445f5245534554f6"
+    },
+    {
+      "case": "D_RESET/missing-field",
+      "record": "098167445f5245534554"
+    },
+    {
+      "case": "D_RESET/extra-field",
+      "record": "118367445f52455345546644454e494544f6"
+    },
+    {
+      "case": "E_OPEN/field-0",
+      "record": "40648866455f4f50454ef683006c6563686f2e696e76616c69641901bb63746370816673747265616d826c736c6964696e672d636f646565706c61696e86666e6f726d616c686f7264696e61727900001a000100001a00010000831a00010000001a00010000"
+    },
+    {
+      "case": "E_OPEN/field-1",
+      "record": "40538866455f4f50454e01f663746370816673747265616d826c736c6964696e672d636f646565706c61696e86666e6f726d616c686f7264696e61727900001a000100001a00010000831a00010000001a00010000"
+    },
+    {
+      "case": "E_OPEN/field-2",
+      "record": "40618866455f4f50454e0183006c6563686f2e696e76616c69641901bbf6816673747265616d826c736c6964696e672d636f646565706c61696e86666e6f726d616c686f7264696e61727900001a000100001a00010000831a00010000001a00010000"
+    },
+    {
+      "case": "E_OPEN/field-3",
+      "record": "405d8866455f4f50454e0183006c6563686f2e696e76616c69641901bb63746370f6826c736c6964696e672d636f646565706c61696e86666e6f726d616c686f7264696e61727900001a000100001a00010000831a00010000001a00010000"
+    },
+    {
+      "case": "E_OPEN/field-4",
+      "record": "40518866455f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616df686666e6f726d616c686f7264696e61727900001a000100001a00010000831a00010000001a00010000"
+    },
+    {
+      "case": "E_OPEN/field-5",
+      "record": "40488866455f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616d826c736c6964696e672d636f646565706c61696ef6831a00010000001a00010000"
+    },
+    {
+      "case": "E_OPEN/field-6",
+      "record": "40598866455f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616d826c736c6964696e672d636f646565706c61696e86666e6f726d616c686f7264696e61727900001a000100001a00010000f6"
+    },
+    {
+      "case": "E_OPEN/missing-field",
+      "record": "40588766455f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616d826c736c6964696e672d636f646565706c61696e86666e6f726d616c686f7264696e61727900001a000100001a00010000"
+    },
+    {
+      "case": "E_OPEN/extra-field",
+      "record": "40658966455f4f50454e0183006c6563686f2e696e76616c69641901bb63746370816673747265616d826c736c6964696e672d636f646565706c61696e86666e6f726d616c686f7264696e61727900001a000100001a00010000831a00010000001a00010000f6"
+    },
+    {
+      "case": "E_OK/field-0",
+      "record": "40448664455f4f4bf66673747265616d6c736c6964696e672d636f6465831a00010000001a0001000086666e6f726d616c686f7264696e61727900001a000100001a00010000"
+    },
+    {
+      "case": "E_OK/field-1",
+      "record": "3e8664455f4f4b01f66c736c6964696e672d636f6465831a00010000001a0001000086666e6f726d616c686f7264696e61727900001a000100001a00010000"
+    },
+    {
+      "case": "E_OK/field-2",
+      "record": "388664455f4f4b016673747265616df6831a00010000001a0001000086666e6f726d616c686f7264696e61727900001a000100001a00010000"
+    },
+    {
+      "case": "E_OK/field-3",
+      "record": "398664455f4f4b016673747265616d6c736c6964696e672d636f6465f686666e6f726d616c686f7264696e61727900001a000100001a00010000"
+    },
+    {
+      "case": "E_OK/field-4",
+      "record": "288664455f4f4b016673747265616d6c736c6964696e672d636f6465831a00010000001a00010000f6"
+    },
+    {
+      "case": "E_OK/missing-field",
+      "record": "278564455f4f4b016673747265616d6c736c6964696e672d636f6465831a00010000001a00010000"
+    },
+    {
+      "case": "E_OK/extra-field",
+      "record": "40458764455f4f4b016673747265616d6c736c6964696e672d636f6465831a00010000001a0001000086666e6f726d616c686f7264696e61727900001a000100001a00010000f6"
+    },
+    {
+      "case": "E_SOURCE/field-0",
+      "record": "128668455f534f55524345f600000343616263"
+    },
+    {
+      "case": "E_SOURCE/field-1",
+      "record": "128668455f534f5552434500f6000343616263"
+    },
+    {
+      "case": "E_SOURCE/field-2",
+      "record": "128668455f534f555243450000f60343616263"
+    },
+    {
+      "case": "E_SOURCE/field-3",
+      "record": "128668455f534f55524345000000f643616263"
+    },
+    {
+      "case": "E_SOURCE/field-4",
+      "record": "0f8668455f534f5552434500000003f6"
+    },
+    {
+      "case": "E_SOURCE/missing-field",
+      "record": "0e8568455f534f5552434500000003"
+    },
+    {
+      "case": "E_SOURCE/extra-field",
+      "record": "138768455f534f555243450000000343616263f6"
+    },
+    {
+      "case": "E_CODE/field-0",
+      "record": "148566455f434f4445f60081840000030343616263"
+    },
+    {
+      "case": "E_CODE/field-1",
+      "record": "148566455f434f444500f681840000030343616263"
+    },
+    {
+      "case": "E_CODE/field-2",
+      "record": "0f8566455f434f44450000f643616263"
+    },
+    {
+      "case": "E_CODE/field-3",
+      "record": "118566455f434f44450000818400000303f6"
+    },
+    {
+      "case": "E_CODE/missing-field",
+      "record": "108466455f434f44450000818400000303"
+    },
+    {
+      "case": "E_CODE/extra-field",
+      "record": "158666455f434f4445000081840000030343616263f6"
+    },
+    {
+      "case": "E_MAP/field-0",
+      "record": "088265455f4d4150f6"
+    },
+    {
+      "case": "E_MAP/missing-field",
+      "record": "078165455f4d4150"
+    },
+    {
+      "case": "E_MAP/extra-field",
+      "record": "098365455f4d415003f6"
+    },
+    {
+      "case": "E_NEED/field-0",
+      "record": "0a8366455f4e454544f603"
+    },
+    {
+      "case": "E_NEED/field-1",
+      "record": "0a8366455f4e45454400f6"
+    },
+    {
+      "case": "E_NEED/missing-field",
+      "record": "098266455f4e45454400"
+    },
+    {
+      "case": "E_NEED/extra-field",
+      "record": "0b8466455f4e4545440003f6"
+    },
+    {
+      "case": "E_FILL_BYTES/field-0",
+      "record": "13836c455f46494c4c5f4259544553f643616263"
+    },
+    {
+      "case": "E_FILL_BYTES/field-1",
+      "record": "10836c455f46494c4c5f425954455300f6"
+    },
+    {
+      "case": "E_FILL_BYTES/missing-field",
+      "record": "0f826c455f46494c4c5f425954455300"
+    },
+    {
+      "case": "E_FILL_BYTES/extra-field",
+      "record": "14846c455f46494c4c5f42595445530043616263f6"
+    },
+    {
+      "case": "E_BYTES/field-0",
+      "record": "0e8367455f4259544553f643616263"
+    },
+    {
+      "case": "E_BYTES/field-1",
+      "record": "0b8367455f425954455300f6"
+    },
+    {
+      "case": "E_BYTES/missing-field",
+      "record": "0a8267455f425954455300"
+    },
+    {
+      "case": "E_BYTES/extra-field",
+      "record": "0f8467455f42595445530043616263f6"
+    },
+    {
+      "case": "E_PACKET/field-0",
+      "record": "0c8368455f5041434b4554f640"
+    },
+    {
+      "case": "E_PACKET/field-1",
+      "record": "0c8368455f5041434b455400f6"
+    },
+    {
+      "case": "E_PACKET/missing-field",
+      "record": "0b8268455f5041434b455400"
+    },
+    {
+      "case": "E_PACKET/extra-field",
+      "record": "0d8468455f5041434b45540040f6"
+    },
+    {
+      "case": "E_COMMIT/field-0",
+      "record": "0b8268455f434f4d4d4954f6"
+    },
+    {
+      "case": "E_COMMIT/missing-field",
+      "record": "0a8168455f434f4d4d4954"
+    },
+    {
+      "case": "E_COMMIT/extra-field",
+      "record": "0c8368455f434f4d4d495408f6"
+    },
+    {
+      "case": "E_CREDIT/field-0",
+      "record": "118468455f435245444954f61a00010008f4"
+    },
+    {
+      "case": "E_CREDIT/field-1",
+      "record": "0d8468455f43524544495408f6f4"
+    },
+    {
+      "case": "E_CREDIT/field-2",
+      "record": "118468455f435245444954081a00010008f6"
+    },
+    {
+      "case": "E_CREDIT/missing-field",
+      "record": "108368455f435245444954081a00010008"
+    },
+    {
+      "case": "E_CREDIT/extra-field",
+      "record": "128568455f435245444954081a00010008f4f6"
+    },
+    {
+      "case": "E_FIN/field-0",
+      "record": "088265455f46494ef6"
+    },
+    {
+      "case": "E_FIN/missing-field",
+      "record": "078165455f46494e"
+    },
+    {
+      "case": "E_FIN/extra-field",
+      "record": "098365455f46494e08f6"
+    },
+    {
+      "case": "E_FIN_ACK/field-0",
+      "record": "0c8269455f46494e5f41434bf6"
+    },
+    {
+      "case": "E_FIN_ACK/missing-field",
+      "record": "0b8169455f46494e5f41434b"
+    },
+    {
+      "case": "E_FIN_ACK/extra-field",
+      "record": "0d8369455f46494e5f41434b08f6"
+    },
+    {
+      "case": "E_CLOSE/field-0",
+      "record": "0a8267455f434c4f5345f6"
+    },
+    {
+      "case": "E_CLOSE/missing-field",
+      "record": "098167455f434c4f5345"
+    },
+    {
+      "case": "E_CLOSE/extra-field",
+      "record": "118367455f434c4f5345664e4f524d414cf6"
+    },
+    {
+      "case": "E_RESET/field-0",
+      "record": "0a8267455f5245534554f6"
+    },
+    {
+      "case": "E_RESET/missing-field",
+      "record": "098167455f5245534554"
+    },
+    {
+      "case": "E_RESET/extra-field",
+      "record": "118367455f52455345546644454e494544f6"
     }
   ]
 }

@@ -12,7 +12,7 @@ use crate::{
 };
 use bytes::Bytes;
 use passgo_protocol::{Kind, Protocol, wire::Frame};
-use passgo_transport::{Gateway, Identity, Incoming, Stream};
+use passgo_transport::{Gateway, Identity, Incoming};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -40,11 +40,9 @@ struct DeviceState {
     hash: [u8; 32],
     identity: Identity,
 }
-pub(super) enum LeaseCommand {
-    Attach { stream: Stream, frame: Frame },
-    Status { stream: Stream },
-}
+use passgo_adapters::server::LeaseCommand;
 struct Lease {
+    protocol: Protocol,
     device: String,
     tx: mpsc::Sender<LeaseCommand>,
 }
@@ -109,9 +107,18 @@ impl Server {
         let h2tls = passgo_transport::tls::server(&cert, &key, b"h2")?;
         let h3tls = passgo_transport::tls::server(&cert, &key, b"h3")?;
         let mut listeners = Vec::new();
+        let slots = crate::resources::Pool::server(&config.resources);
+        let parameters = passgo_transport::Parameters::new(
+            config.resources.window_limit(slots.buffer_limit()),
+            config.resources.congestion,
+        );
         let mut addresses = Vec::new();
         for addr in &config.listen {
-            let (tcp, quic, actual) = passgo_transport::server_listeners(*addr, h3tls.clone())?;
+            let (tcp, quic, actual) = passgo_transport::server_listeners_with_parameters(
+                *addr,
+                h3tls.clone(),
+                parameters,
+            )?;
             addresses.push(actual);
             listeners.push((tcp, quic));
         }
@@ -122,19 +129,21 @@ impl Server {
             devices: RwLock::new(devices),
             policy,
             leases: Mutex::new(HashMap::new()),
-            slots: crate::resources::Pool::server(&config.resources),
+            slots,
             instance: hex::encode(rand::random::<[u8; 16]>()),
             generation: std::sync::atomic::AtomicU64::new(1),
             logger: Mutex::new(None),
             log_sequence: std::sync::atomic::AtomicU64::new(0),
             log_dropped: std::sync::atomic::AtomicU64::new(0),
         });
+        server.budget.bind_resources(server.slots.clone());
         let (incoming, mut rx) = mpsc::channel(32);
         let auth = server.clone();
         let caps = server.clone();
         let downloads = server.clone();
         let connection_resources = server.slots.clone();
         let gateway = Gateway {
+            pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
             reserve_connection: Arc::new(move |carrier| {
                 connection_resources
                     .try_connection(carrier)
@@ -173,7 +182,7 @@ impl Server {
             let tls = h2tls.clone();
             let c = cancel.clone();
             tasks.spawn(async move {
-                passgo_transport::serve_h2(tcp, tls, g, c)
+                passgo_transport::serve_h2_with_parameters(tcp, tls, g, c, parameters)
                     .await
                     .map_err(Error::from)
             });
@@ -341,35 +350,40 @@ impl Server {
         if frame.protocol != request.protocol {
             return;
         }
-        if request.protocol == Protocol::Anchor && (frame.op == "ATTACH" || frame.op == "STATUS") {
-            let lease = frame
-                .data(1)
-                .ok()
-                .and_then(|b| <[u8; 32]>::try_from(b.as_ref()).ok());
-            let tx = lease.and_then(|key| {
-                self.leases.lock().ok().and_then(|m| {
-                    m.get(&key)
-                        .filter(|l| l.device == request.identity.id)
-                        .map(|l| l.tx.clone())
-                })
-            });
-            if frame.uint(0) != Ok(1) || tx.is_none() {
-                self.reject(&request, passgo_protocol::Error::Expired).await;
+        let control = match request.protocol.control(&frame) {
+            Ok(control) => control,
+            Err(error) => {
+                self.reject(&request, error).await;
                 return;
             }
-            if let Some(tx) = tx {
-                let command = if frame.op == "STATUS" {
-                    LeaseCommand::Status {
-                        stream: request.stream,
-                    }
-                } else {
-                    LeaseCommand::Attach {
-                        stream: request.stream,
-                        frame,
-                    }
-                };
-                let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(command)).await;
-            }
+        };
+        if let Some(control) = control {
+            let tx = self.leases.lock().ok().and_then(|leases| {
+                leases
+                    .get(&control.session)
+                    .filter(|lease| {
+                        lease.device == request.identity.id && lease.protocol == request.protocol
+                    })
+                    .map(|lease| lease.tx.clone())
+            });
+            let Some(tx) = tx else {
+                self.reject(&request, passgo_protocol::Error::Expired).await;
+                return;
+            };
+            let command = match control.kind {
+                passgo_protocol::registry::ControlKind::Download => LeaseCommand::Bind {
+                    stream: request.stream,
+                    frame,
+                },
+                passgo_protocol::registry::ControlKind::Status => LeaseCommand::Status {
+                    stream: request.stream,
+                },
+                passgo_protocol::registry::ControlKind::Attach => LeaseCommand::Attach {
+                    stream: request.stream,
+                    frame,
+                },
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(5), tx.send(command)).await;
             return;
         }
         let enabled = self.capabilities().protocols.contains(&request.protocol);
@@ -385,6 +399,16 @@ impl Server {
                 return;
             }
         };
+        n.window = n.window.min(
+            self.config
+                .read()
+                .expect("server config")
+                .resources
+                .window_limit(self.slots.buffer_limit()),
+        );
+        n.contract = n.contract.tighten(n.window);
+        n.tx_grant = n.tx_grant.min(n.window.min(passgo_protocol::WINDOW) as u64);
+        n.rx_grant = n.rx_grant.min(n.window.min(passgo_protocol::WINDOW) as u64);
         let authorized = self
             .devices
             .read()
@@ -423,8 +447,17 @@ impl Server {
         drop(handshake);
         let opening = async {
             match n.kind {
-                Kind::Tcp => self.policy.tcp(&target).await.map(flows::Socket::Tcp),
-                Kind::Udp => self.policy.udp(&target).await.map(flows::Socket::Udp),
+                Kind::Tcp => {
+                    let socket = self.policy.tcp(&target).await?;
+                    let peer = socket.peer_addr()?;
+                    Ok(flows::Socket::Tcp(passgo_runtime::io::TcpSocket {
+                        peer,
+                        io: Box::new(socket),
+                    }))
+                }
+                Kind::Udp => self.policy.udp(&target).await.map(|socket| {
+                    flows::Socket::Udp(passgo_runtime::io::Datagram::new(Box::new(socket)))
+                }),
             }
         };
         // A reset/EOF during DNS or dial owns cancellation, not an eventual
@@ -447,13 +480,14 @@ impl Server {
             }
         };
         let (tx, rx) = mpsc::channel(1);
-        let key = if n.p == Protocol::Anchor {
+        let key = if n.p.descriptor().session_handle() {
             let key = rand::random::<[u8; 32]>();
             n.lease = Some(key);
             if let Ok(mut leases) = self.leases.lock() {
                 leases.insert(
                     key,
                     Lease {
+                        protocol: n.p,
                         device: request.identity.id.clone(),
                         tx,
                     },

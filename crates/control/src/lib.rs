@@ -1,5 +1,9 @@
 //! Versioned local control contract. Never carries credentials or proxy payloads.
 mod capabilities;
+mod protocols;
+pub use protocols::{
+    ProtocolCatalog, ProtocolView, protocol_catalog, protocol_key, protocol_labels,
+};
 #[cfg(feature = "ipc")]
 pub mod ipc;
 pub mod profile;
@@ -17,7 +21,7 @@ pub const VERSION: u16 = 2;
 /// Snapshot summary only. The measurement cache and individual results are independent.
 pub const URL_TEST_VIEW_LIMIT: usize = 6;
 /// Leave space for recent events, escaped node names and diagnostics in a 64 KiB response.
-pub const FLOW_PAGE_SIZE: usize = 28;
+pub const FLOW_PAGE_SIZE: usize = 24;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FakeIpView {
     pub capacity: usize,
@@ -48,6 +52,16 @@ pub struct UrlTestView {
 pub type SharedLabels = std::sync::Arc<std::collections::BTreeMap<String, String>>;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FlowView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub download_carrier: String,
+    #[serde(default)]
+    pub negotiated_window: Option<usize>,
     #[serde(default)]
     pub selection_reason: String,
     #[serde(default)]
@@ -141,6 +155,8 @@ pub struct PathQualityView {
 pub const PATH_QUALITY_VIEW_LIMIT: usize = 4;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct PathView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_port: Option<u16>,
     pub node: String,
     pub carrier: String,
     pub node_family: String,
@@ -257,17 +273,17 @@ pub struct FlowCapacity {
 }
 impl FlowCapacity {
     pub fn valid(&self) -> bool {
-        self.global_limit <= 1024
-            && self.global_used <= 1024
+        self.global_limit <= usize::MAX / 16
+            && self.global_used <= usize::MAX / 16
             && (self.global_limit == 0 || self.global_used <= self.global_limit)
-            && self.buffer_limit <= 128 * 1024 * 1024
+            && self.buffer_limit <= usize::MAX / 16
             && self.buffer_used <= self.buffer_limit
             && self.connection_buffer_used <= self.buffer_used
             && self.pending_limit <= 64
             && self.pending_used <= self.pending_limit
             && self.device_limit.is_none_or(|n| {
                 n > 0
-                    && n <= 1024
+                    && n <= usize::MAX / 16
                     && (self.global_limit == 0 || n <= self.global_limit)
                     && self.device_used <= n
             })
@@ -306,6 +322,8 @@ pub struct NodeGroupView {
 }
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub protocol_catalog: ProtocolCatalog,
     /// Explicit diagnostics only; omitted from periodic snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backpressure: Option<BackpressureView>,

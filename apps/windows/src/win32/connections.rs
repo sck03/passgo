@@ -56,6 +56,21 @@ pub(super) fn describe(f: &FlowView) -> String {
     if let Some(n) = f.negotiated_payload {
         report.push_str(&format!("\n协商载荷 {n} B"));
     }
+    if let Some(window) = f.negotiated_window {
+        report.push_str(&format!("\n协商窗口上界 {window} B（按进展增长）"));
+    }
+    if let Some(port) = f.node_port {
+        report.push_str(&format!("\n入口端口 {port}"));
+    }
+    if let Some(port) = f.download_port {
+        report.push_str(&format!("\n下行端口 {port}"));
+    }
+    if !f.download_carrier.is_empty() {
+        report.push_str(&format!("\n下行承载 {}", f.download_carrier));
+    }
+    if !f.profile.is_empty() {
+        report.push_str(&format!("\n交付配置 {}", f.profile));
+    }
     if let Some(d) = &f.datagrams {
         report.push_str(&format!(
             "\n提交 {} · 匹配 {} · 队列丢弃 {} · 应用丢弃 {} · 超限 {} · 发送失败 {}",

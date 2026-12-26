@@ -57,6 +57,7 @@ async fn loopback(carrier: crate::Carrier) -> Loopback {
     let stop = CancellationToken::new();
     let (incoming, requests) = mpsc::channel(1);
     let gateway = crate::Gateway {
+        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
@@ -121,7 +122,9 @@ async fn expiring_packet_stall(
             Frame::new(protocol, "STATUS", vec![V::U(1), V::B(vec![0; 32].into())])
         }
         passgo_protocol::Protocol::Quota => Frame::new(protocol, "GRANT", vec![V::U(65536)]),
-        passgo_protocol::Protocol::Folio => Frame::new(protocol, "COMMIT", vec![V::U(0)]),
+        passgo_protocol::Protocol::Folio
+        | passgo_protocol::Protocol::Weave
+        | passgo_protocol::Protocol::Mosaic => Frame::new(protocol, "COMMIT", vec![V::U(0)]),
     };
     stream.send(&first).await.unwrap();
     let fields = if protocol == passgo_protocol::Protocol::Anchor {

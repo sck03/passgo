@@ -31,6 +31,14 @@ pub struct Policy {
     changes: watch::Sender<u64>,
     resolves: Semaphore,
 }
+impl passgo_runtime::io::EgressPolicy for Policy {
+    fn check(&self, peer: std::net::IpAddr) -> Result<()> {
+        Policy::check(self, peer)
+    }
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        Policy::subscribe(self)
+    }
+}
 impl Policy {
     pub fn new(config: EgressConfig) -> Result<Arc<Self>> {
         let prepared = pgr::prepare(&config, None, None)?;

@@ -16,12 +16,12 @@ import NetworkExtension
     }
     var limitConflict: Bool { !limitDraft.isEmpty && limitBase != configKey }
     func editLimit(_ text: String) {
-        guard text.count <= 10, text.allSatisfy({ $0.isNumber }) else { return }
+        guard text.count <= 20, text.allSatisfy({ $0.isNumber }) else { return }
         if limitDraft.isEmpty { limitBase = configKey }
         limitDraft = text
     }
     func applyLimit() async {
-        guard !limitConflict, let value = UInt64(limitDraft), (1024...1000000000).contains(value) else { return }
+        guard !limitConflict, let value = UInt64(limitDraft) else { return }
         await command("upload_limit", values: ["bytes_per_second":value])
     }
     private var readingRevision: UInt64?

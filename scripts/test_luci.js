@@ -20,7 +20,7 @@ function schema(profile) {
   profile.fields=profile.fields.map(field=>({...field,section:field.key.split('.')[0],sensitive:field.input==='password',removable:field.boolean===true && field.key.endsWith('.enabled')}));
   return profile;
 }
-let current={instance:'a'.repeat(32),generation:1,running:false,node_strategy:'fallback',protocol_strategy:'urltest',nodes:['one'],protocol_order:['quota'],flows:[],events:[]};
+let current={instance:'a'.repeat(32),generation:1,running:false,node_strategy:'fallback',protocol_strategy:'urltest',nodes:['one'],protocol_order:['quota'],protocol_catalog:['anchor','quota','folio','weave','mosaic'].map(key=>({key,label:key.toUpperCase()})),flows:[],events:[]};
 let failStatus=false;
 const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
 const ui={addNotification:()=>{}};
@@ -451,7 +451,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.ok(walk(paused,n=>n.textContent.includes('不提供自动核心安装')));
   for(const change of ['generation','instance','network_generation']) {
     let finish;
-    const old={instance:'a'.repeat(32),generation:1,network_generation:1,running:true,nodes:['one'],url_test:{samples:[],total:0},proxy_groups:[]};
+    const old={instance:'a'.repeat(32),generation:1,network_generation:1,running:true,nodes:['one'],protocol_order:['quota'],protocol_catalog:current.protocol_catalog,url_test:{samples:[],total:0},proxy_groups:[]};
     let latest={...old};
     const localPg={...pg,mutate:(method)=>method==='test_node'?new Promise(resolve=>{finish=resolve;}):Promise.resolve(latest)};
     const viewProbe=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,poll,localPg,E);

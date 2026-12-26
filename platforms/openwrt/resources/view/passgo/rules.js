@@ -36,7 +36,7 @@ return view.extend({
             inputs={};var ordinary=[],advanced=[];(items||[]).forEach(function(f){
                 var input=f.boolean?E('input',{type:'checkbox',checked:f.value==='true'?'':null}):E('textarea',{rows:['lines','numbers'].includes(f.input)?3:1,maxlength:8192},[f.value]);
                 var choices={action:[['proxy','代理'],['direct','直连'],['reject','拦截']],node:nodeOptions,
-                    protocol:[['','自动选择'],['anchor','Anchor'],['quota','Quota'],['folio','Folio']],
+                    protocol:[['','自动选择']].concat((data.protocol_catalog || []).map(p=>[p.key,p.label])),
                     resolver:[['route','按规则'],['proxy','代理解析'],['direct','直连解析'],['reject','拒绝解析']],answer:[['','按默认设置'],['real-ip','真实 IP'],['fake-ip','Fake-IP']]};
                 if(choices[f.key]){var values=choices[f.key].slice();if(f.value && !values.some(v=>v[0]===f.value))values.push([f.value,f.value]);input=pg.select(values,f.value);}
                 else if(!f.boolean && !['lines','numbers'].includes(f.input))input=E('input',{type:f.input==='number'?'number':'text',value:f.value,maxlength:8192});

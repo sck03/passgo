@@ -1574,9 +1574,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "passgo-adapters"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "passgo-protocol",
+ "passgo-runtime",
+ "passgo-transport",
+ "rcgen",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "passgo-control"
 version = "0.2.0"
 dependencies = [
+ "passgo-protocol",
  "serde",
  "serde_json",
  "sha2",
@@ -1598,9 +1612,11 @@ dependencies = [
  "hyper-util",
  "ipnet",
  "libc",
+ "passgo-adapters",
  "passgo-control",
  "passgo-protocol",
  "passgo-rules",
+ "passgo-runtime",
  "passgo-socket",
  "passgo-transport",
  "rand 0.10.5",
@@ -1711,9 +1727,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "passgo-runtime"
+version = "0.2.0"
+dependencies = [
+ "bytes",
+ "futures-util",
+ "passgo-control",
+ "passgo-protocol",
+ "passgo-rules",
+ "passgo-socket",
+ "passgo-transport",
+ "serde",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "passgo-socket"
 version = "0.2.0"
 dependencies = [
+ "libc",
  "socket2",
  "tokio",
  "windows-sys 0.101.0",

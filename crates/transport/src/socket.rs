@@ -41,10 +41,17 @@ pub fn server_listeners(
     addr: SocketAddr,
     tls: std::sync::Arc<rustls::ServerConfig>,
 ) -> crate::Result<(tokio::net::TcpListener, quinn::Endpoint, SocketAddr)> {
+    server_listeners_with_parameters(addr, tls, crate::Parameters::default())
+}
+pub fn server_listeners_with_parameters(
+    addr: SocketAddr,
+    tls: std::sync::Arc<rustls::ServerConfig>,
+    parameters: crate::Parameters,
+) -> crate::Result<(tokio::net::TcpListener, quinn::Endpoint, SocketAddr)> {
     let (tcp, udp, actual) = tcp_udp_listeners(addr)?;
     // Construct QUIC only after both reservations succeed. Passing the bound
     // socket preserves ownership without a close/rebind race or repeated TLS setup.
-    let endpoint = crate::h3_transport::endpoint_from_socket(udp, tls)?;
+    let endpoint = crate::h3_transport::endpoint_configured(udp, tls, parameters)?;
     Ok((tcp, endpoint, actual))
 }
 

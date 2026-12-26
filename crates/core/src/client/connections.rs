@@ -47,7 +47,9 @@ fn terminal_identity(e: &Error) -> bool {
 impl Capabilities {
     pub(super) fn supports(&self, p: Protocol, o: &FlowOptions) -> bool {
         self.protocols.contains(&p)
-            && (!o.require_repair || self.folio_repair)
+            && (!o.require_repair
+                || p.descriptor().repair
+                    && (!p.descriptor().legacy_repair_flag() || self.folio_repair))
             && (!o.require_resume || self.anchor_attach)
             && match o.kind {
                 Kind::Tcp => self.tcp,
@@ -69,6 +71,9 @@ impl FlowOptions {
 }
 impl Context {
     pub(super) async fn observe(&self, carrier: Carrier, sample: Sample) {
+        if self.protocol.descriptor().directional() && matches!(sample, Sample::Goodput(_)) {
+            return;
+        }
         let scope = &self.selection_scope;
         let node = scope.node(self.node.index);
         self.client
@@ -121,8 +126,11 @@ impl Client {
         log.stage = "target-open";
         let started = Instant::now();
         let config = &state.config;
-        let authority = authority(&node);
-        let link = self.negotiate(stream, p, target, &options).await?;
+        let mut link = self.negotiate(stream, p, target, &options).await?;
+        if p.descriptor().directional() {
+            self.bind_download(state, &node, conn.clone(), &caps.instance, &mut link)
+                .await?;
+        }
         let node_key = scope.node(node.index);
         let elapsed = started.elapsed();
         let now = Instant::now();
@@ -148,7 +156,6 @@ impl Client {
             protocol: p,
             instance: caps.instance,
             selection_scope: scope,
-            authority,
             path: config.path.clone(),
             state: state.clone(),
         };
@@ -169,7 +176,7 @@ impl Client {
         options: &FlowOptions,
     ) -> Result<Link> {
         let mut offered = options.clone();
-        let packet_limit = offered.bind_path(stream.native_limit())?;
+        let packet_limit = offered.bind_protocol(p, stream.native_limit())?;
         let open = session::open_frame(p, target, &offered, packet_limit);
         stream.activate_datagrams();
         session::send_control(&stream, &self.budget, crate::budget::local_owner(), &open).await?;
@@ -456,7 +463,7 @@ impl Client {
                 let opened = loop {
                     let opened = conn
                         .open_limited(
-                            &authority(node),
+                            &authority_at(node, conn.peer.port()),
                             &config.path,
                             &token,
                             p,

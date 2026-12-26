@@ -1,5 +1,7 @@
 //! One absolute setup budget per pool acquisition, shared by both IP families.
-use super::{Carrier, Client, ConnectionMode, Duration, Error, Node, Ordering, Reject, authority};
+use super::{
+    Carrier, Client, ConnectionMode, Duration, Error, Node, Ordering, Reject, authority_at,
+};
 use passgo_transport::{ClientConnection, ClientTls};
 use std::{
     net::SocketAddr,
@@ -113,7 +115,7 @@ impl<'a> Setup<'a> {
                 addr,
                 name,
                 tls,
-                &authority(node),
+                &authority_at(node, addr.port()),
                 token,
                 verified,
                 || self.settings_received(),

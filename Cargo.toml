@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/protocol", "crates/transport", "crates/core", "crates/control", "crates/net", "crates/network-watch", "crates/rules", "crates/platform", "crates/socket", "crates/system-proxy", "apps/cli", "apps/windows"]
+members = ["crates/protocol", "crates/transport", "crates/runtime", "crates/adapters", "crates/core", "crates/control", "crates/net", "crates/network-watch", "crates/rules", "crates/platform", "crates/socket", "crates/system-proxy", "apps/cli", "apps/windows"]
 exclude = ["vendor/h3-0.0.9", "vendor/h3-datagram-0.0.3", "vendor/netstack-smoltcp-0.2.5"]
 resolver = "2"
 
@@ -11,6 +11,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 passgo-protocol = { path = "crates/protocol" }
+passgo-runtime = { path = "crates/runtime", default-features = false }
+passgo-adapters = { path = "crates/adapters", default-features = false }
 passgo-transport = { path = "crates/transport" }
 passgo-core = { path = "crates/core", default-features = false }
 passgo-control = { path = "crates/control" }

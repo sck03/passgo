@@ -56,6 +56,7 @@ impl Client {
         let udp = caps.udp && common;
         let native = udp && payload != 0;
         let view = PathView {
+            node_port: Some(conn.peer.port()),
             node: node.name.clone(),
             carrier: format!("{:?}", conn.carrier).to_ascii_lowercase(),
             node_family: if conn.peer.is_ipv4() { "ipv4" } else { "ipv6" }.into(),

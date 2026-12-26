@@ -6,8 +6,10 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = ["client"]
-client = ["dep:hyper", "dep:hyper-util", "dep:http-body-util"]
+client = ["dep:hyper", "dep:hyper-util", "dep:http-body-util", "passgo-runtime/client", "passgo-adapters/client"]
 [dependencies]
+passgo-runtime.workspace = true
+passgo-adapters.workspace = true
 passgo-socket.workspace = true
 passgo-protocol.workspace = true
 passgo-transport.workspace = true

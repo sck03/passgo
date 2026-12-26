@@ -13,25 +13,30 @@ pub enum Protocol {
     Anchor,
     Quota,
     Folio,
+    Weave,
+    Mosaic,
 }
 impl Protocol {
-    pub const ALL: [Self; 3] = [Self::Anchor, Self::Quota, Self::Folio];
-    pub fn prefix(self) -> &'static str {
-        match self {
-            Self::Anchor => "A",
-            Self::Quota => "B",
-            Self::Folio => "C",
+    pub const ALL: [Self; crate::registry::DESCRIPTORS.len()] = {
+        let mut protocols = [Self::Anchor; crate::registry::DESCRIPTORS.len()];
+        let mut index = 0;
+        while index < protocols.len() {
+            protocols[index] = crate::registry::DESCRIPTORS[index].id;
+            index += 1;
         }
+        protocols
+    };
+    pub fn prefix(self) -> &'static str {
+        self.descriptor().prefix
     }
     pub fn http(self) -> &'static str {
-        match self {
-            Self::Anchor => "passgo-anchor",
-            Self::Quota => "passgo-quota",
-            Self::Folio => "passgo-folio",
-        }
+        self.descriptor().http
     }
     pub fn from_http(s: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|p| p.http() == s)
+        crate::registry::DESCRIPTORS
+            .iter()
+            .find(|d| d.http == s)
+            .map(|d| d.id)
     }
     pub fn open_op(self) -> &'static str {
         if self == Self::Quota { "OFFER" } else { "OPEN" }
@@ -44,6 +49,8 @@ impl Protocol {
             Self::Anchor => "ERROR",
             Self::Quota => "REJECT",
             Self::Folio => "RESET",
+            Self::Weave => "RESET",
+            Self::Mosaic => "RESET",
         }
     }
 }

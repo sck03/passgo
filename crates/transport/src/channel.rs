@@ -141,6 +141,9 @@ impl Drop for Request {
     }
 }
 pub struct Stream {
+    pub(crate) paired: Option<Box<Stream>>,
+    pub(crate) pair_outbound: bool,
+    pub(crate) pair_eof: [bool; 2],
     pub(crate) activity: Option<crate::lifecycle::Active>,
     pub(crate) _request: Option<Request>,
     pub trace: crate::TraceId,
@@ -158,6 +161,30 @@ pub struct Stream {
     pub(crate) failed: AtomicBool,
 }
 impl Stream {
+    /// Pair existing request owners. No target, authentication or new task lives here.
+    pub fn pair(&mut self, mut download: Stream, outbound: bool) -> Result<()> {
+        if self.paired.is_some() || download.paired.is_some() || self.failed.load(Ordering::Relaxed)
+        {
+            return Err(Error::Capability);
+        }
+        self._tasks.0.append(&mut download._tasks.0);
+        self.paired = Some(Box::new(download));
+        self.pair_outbound = outbound;
+        Ok(())
+    }
+    pub fn download_carrier(&self) -> crate::Carrier {
+        self.paired
+            .as_ref()
+            .map_or(self.carrier, |stream| stream.carrier)
+    }
+    pub fn download_port(&self) -> u16 {
+        self.paired
+            .as_ref()
+            .map_or(self.peer.port(), |stream| stream.peer.port())
+    }
+    pub fn is_paired(&self) -> bool {
+        self.paired.is_some()
+    }
     fn check_live(&self) -> Result<()> {
         if self.failed.load(Ordering::Relaxed) {
             Err(Error::Closed)
@@ -219,20 +246,41 @@ impl Stream {
             tasks: &self._tasks,
             completed: false,
         };
-        let sending =
-            tokio::time::timeout(SEND_TIMEOUT, Self::submit_record(&self.tx, Some(record)));
+        let (tx, mut secondary) = match self.paired.as_mut() {
+            Some(stream) => (
+                if self.pair_outbound {
+                    &stream.tx
+                } else {
+                    &self.tx
+                },
+                Some(&mut stream.rx),
+            ),
+            None => (&self.tx, None),
+        };
+        let sending = tokio::time::timeout(SEND_TIMEOUT, Self::submit_record(tx, Some(record)));
         tokio::pin!(sending);
         let mut reading = true;
         loop {
+            if secondary.is_some() && self.pair_eof == [true, true] {
+                return Err(Error::Eof.into());
+            }
             tokio::select! { biased;
                 result = &mut sending => {
                     result.map_err(|_| Error::Timeout)??;
                     guard.completed = true;
                     return Ok(());
                 }
-                next = self.rx.recv(), if reading => {
-                    let event = next.ok_or(Error::Closed)??;
-                    reading = receive(event.frame)?;
+                next = self.rx.recv(), if reading && !self.pair_eof[0] => {
+                    match next.ok_or(Error::Closed)? {
+                        Err(Error::Eof) if secondary.is_some() => self.pair_eof[0] = true,
+                        event => reading = receive(event?.frame)?,
+                    }
+                }
+                next = async { secondary.as_mut().expect("paired receiver").recv().await }, if reading && secondary.is_some() && !self.pair_eof[1] => {
+                    match next.ok_or(Error::Closed)? {
+                        Err(Error::Eof) => self.pair_eof[1] = true,
+                        event => reading = receive(event?.frame)?,
+                    }
                 }
             }
         }
@@ -244,6 +292,11 @@ impl Stream {
         bytes: Bytes,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<()> {
+        let tx = if self.pair_outbound {
+            &self.paired.as_ref().expect("paired sender").tx
+        } else {
+            &self.tx
+        };
         self.bounded_send(async {
             let (done, wait) = oneshot::channel();
             let message = Outgoing {
@@ -252,12 +305,12 @@ impl Stream {
                 deadline,
             };
             if let Some(deadline) = deadline {
-                match tokio::time::timeout_at(deadline, self.tx.send(message)).await {
+                match tokio::time::timeout_at(deadline, tx.send(message)).await {
                     Err(_) => return Ok(()),
                     Ok(result) => result.map_err(|_| Error::Closed)?,
                 }
             } else {
-                self.tx.send(message).await.map_err(|_| Error::Closed)?;
+                tx.send(message).await.map_err(|_| Error::Closed)?;
             }
             // Packet age can skip an unstarted record. Once started, the writer
             // must complete it or reset this request at the transport stall bound.
@@ -266,11 +319,21 @@ impl Stream {
         .await
     }
     pub async fn finish(&self) -> Result<()> {
-        self.send_record(None).await
+        self.bounded_send(Self::submit_record(&self.tx, None))
+            .await?;
+        if let Some(stream) = &self.paired {
+            self.bounded_send(Self::submit_record(&stream.tx, None))
+                .await?;
+        }
+        Ok(())
     }
     async fn send_record(&self, bytes: Option<Bytes>) -> Result<()> {
-        self.bounded_send(Self::submit_record(&self.tx, bytes))
-            .await
+        let tx = if self.pair_outbound {
+            &self.paired.as_ref().expect("paired sender").tx
+        } else {
+            &self.tx
+        };
+        self.bounded_send(Self::submit_record(tx, bytes)).await
     }
     async fn bounded_send(
         &self,
@@ -332,6 +395,9 @@ impl Stream {
     }
     pub async fn recv(&mut self) -> Result<Event> {
         self.check_live()?;
+        if self.paired.is_some() {
+            return self.recv_paired(true).await;
+        }
         if let Some(native) = &mut self.native_rx {
             tokio::select! {
                 biased;
@@ -347,7 +413,28 @@ impl Stream {
     /// them as OPEN/ATTACH responses.
     pub async fn recv_control(&mut self) -> Result<Event> {
         self.check_live()?;
+        if self.paired.is_some() {
+            return self.recv_paired(false).await;
+        }
         self.rx.recv().await.ok_or(Error::Closed)?
+    }
+    async fn recv_paired(&mut self, native: bool) -> Result<Event> {
+        loop {
+            if self.pair_eof == [true, true] {
+                return Err(Error::Eof);
+            }
+            let (index, event) = tokio::select! {
+                next = self.rx.recv(), if !self.pair_eof[0] => (0,next),
+                next = self.paired.as_mut().expect("paired receiver").rx.recv(), if !self.pair_eof[1] => (1,next),
+                next = async { self.native_rx.as_mut().expect("native receiver").recv().await }, if native && self.native_rx.is_some() => {
+                    return next.ok_or(Error::Closed)?.decode();
+                }
+            };
+            match event.ok_or(Error::Closed)? {
+                Err(Error::Eof) => self.pair_eof[index] = true,
+                event => return event,
+            }
+        }
     }
 }
 fn encode_datagram(id: h3::quic::StreamId, payload: PreparedFrame<'_>) -> Result<Bytes> {

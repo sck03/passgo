@@ -1,0 +1,21 @@
+[package]
+name = "passgo-adapters"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[features]
+default = ["client"]
+client = ["passgo-runtime/client"]
+[dependencies]
+passgo-runtime.workspace = true
+passgo-protocol.workspace = true
+passgo-transport.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+[dev-dependencies]
+rcgen.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+[lints]
+workspace = true

@@ -16,12 +16,13 @@ impl Pending {
         peer: SocketAddr,
         name: &str,
         config: Arc<rustls::ClientConfig>,
+        parameters: Parameters,
         on_secure: impl FnOnce(),
     ) -> Result<Self> {
         let crypto = quinn::crypto::rustls::QuicClientConfig::try_from((*config).clone())
             .map_err(|_| Error::Tls)?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-        config.transport_config(transport_config());
+        config.transport_config(configured_transport(parameters));
         let bind = if peer.is_ipv6() {
             "[::]:0"
         } else {
@@ -99,9 +100,10 @@ pub(crate) async fn connect(
     addr: SocketAddr,
     name: &str,
     config: Arc<rustls::ClientConfig>,
+    parameters: Parameters,
     on_secure: impl FnOnce(),
 ) -> Result<Arc<ClientConnection>> {
-    Pending::start(addr, name, config, on_secure)
+    Pending::start(addr, name, config, parameters, on_secure)
         .await?
         .ready()
         .await
@@ -123,7 +125,7 @@ impl ClientConnection {
             return Err(Error::Capability);
         }
         tokio::time::timeout(Duration::from_secs(8), async {
-            let pending = Pending::start(addr, name, tls.config, on_secure).await?;
+            let pending = Pending::start(addr, name, tls.config, tls.parameters, on_secure).await?;
             let get = fetch_capabilities(pending.sender.clone(), authority, token, true);
             // Keep both futures owned by this call. Prefer an already available
             // 401/403 to a concurrent close, even if SETTINGS never arrives.

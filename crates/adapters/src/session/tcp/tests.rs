@@ -224,7 +224,7 @@ async fn tiny_frames_bound_storage_and_acknowledge_only_short_writes() {
         let cursor = match protocol {
             Protocol::Anchor => commit.uint(1).unwrap(),
             Protocol::Quota => commit.uint(0).unwrap() - h.link.n.window as u64,
-            Protocol::Folio => commit.uint(0).unwrap(),
+            Protocol::Folio | Protocol::Weave | Protocol::Mosaic => commit.uint(0).unwrap(),
         };
         assert_eq!(cursor, 8);
         assert_eq!(state.pending.len(), 4088);

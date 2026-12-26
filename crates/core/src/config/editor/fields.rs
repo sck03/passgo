@@ -40,7 +40,14 @@ pub(super) fn edit(
     merged.extend(values);
     let values = merged;
     let mut json = document(config)?;
-    for name in ["flows", "pending", "queue_ms", "streams"] {
+    for name in [
+        "flows",
+        "buffer_bytes",
+        "window_bytes",
+        "pending",
+        "queue_ms",
+        "streams",
+    ] {
         let key = format!("resources.{name}");
         let text = values[&key].trim();
         validate_field(&key, text)?;
@@ -59,6 +66,14 @@ pub(super) fn edit(
             ));
         }
     };
+    let congestion = values["transport.congestion"].trim();
+    if !["cubic", "bbr", "new-reno"].contains(&congestion) {
+        return Err(field_error(
+            "transport.congestion",
+            "应为 cubic、bbr 或 new-reno",
+        ));
+    }
+    json["resources"]["congestion"] = serde_json::json!(congestion);
     let mut listeners = Vec::new();
     for line in values["inbound.listen"]
         .lines()
@@ -262,9 +277,9 @@ fn validate_field(key: &str, value: &str) -> Result<()> {
         }
     }
     let range = match key {
-        "resources.flows" => Some((0, 1024)),
-        "resources.buffer_bytes" => Some((4 * 1024 * 1024, 128 * 1024 * 1024)),
-        "resources.streams" => Some((0, 128)),
+        "resources.flows" => Some((0, (usize::MAX / 16) as u64)),
+        "resources.buffer_bytes" | "resources.window_bytes" => Some((0, (usize::MAX / 16) as u64)),
+        "resources.streams" => Some((0, (usize::MAX / 16) as u64)),
         "resources.pending" => Some((0, 16)),
         "resources.queue_ms" => Some((0, 2000)),
         "tun.mtu" => Some((1280, 9000)),
@@ -307,4 +322,39 @@ fn validate_field(key: &str, value: &str) -> Result<()> {
         _ => {}
     }
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn resource_fields_are_saved_and_large_explicit_budgets_are_validated() {
+        let config:ClientConfig=toml::from_str("listen=['127.0.0.1:1080']\n[[nodes]]\nname='fixture'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TEST_TOKEN'").expect("config");
+        let edited = edit(
+            &config,
+            BTreeMap::from([
+                (
+                    "resources.buffer_bytes".into(),
+                    (256 * 1024 * 1024).to_string(),
+                ),
+                (
+                    "resources.window_bytes".into(),
+                    (4 * 1024 * 1024).to_string(),
+                ),
+            ]),
+            Path::new("."),
+            &[],
+        )
+        .expect("resource edit");
+        assert_eq!(edited.resources.buffer_bytes, 256 * 1024 * 1024);
+        assert_eq!(edited.resources.window_bytes, 4 * 1024 * 1024);
+        assert!(
+            edit(
+                &config,
+                BTreeMap::from([("resources.buffer_bytes".into(), "3".into())]),
+                Path::new("."),
+                &[]
+            )
+            .is_err()
+        );
+    }
 }

@@ -1,5 +1,7 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+use passgo_protocol::quota::Contract;
+use passgo_protocol::wire::Value as V;
 
 #[test]
 fn packet_requirement_is_enforced_before_open_and_on_accept() {

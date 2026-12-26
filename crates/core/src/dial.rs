@@ -16,7 +16,7 @@ const STAGGER: Duration = Duration::from_millis(250);
 fn interleave(addresses: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
     let mut result = VecDeque::new();
     let mut unique = Vec::new();
-    for address in addresses.into_iter().take(64) {
+    for address in addresses.into_iter().take(256) {
         if !unique.contains(&address) {
             unique.push(address);
         }

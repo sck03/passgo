@@ -43,14 +43,14 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
     }
     loop {
         println!(
-            "\n常用参数向导：1 主/备用端口与 IPv6  2 共享上行限速  3 协议与路径  4 导入 TLS 证书  0 返回"
+            "\n常用参数：1 主/备用端口与 IPv6  2 共享上限（0 不限速）  3 协议与路径  4 导入证书  5 入口端口组  6 资源与窗口  7 H3 拥塞控制  0 返回"
         );
         let choice = prompt("选择: ")?;
         if choice == "0" {
             return Ok(());
         }
-        if !matches!(choice.as_str(), "1" | "2" | "3" | "4") {
-            println!("请选择 0-4");
+        if !matches!(choice.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+            println!("请选择 0-7");
             continue;
         }
         let draft = if manager.config.join("draft").exists() {
@@ -87,7 +87,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                 config.listen = listeners(primary, backup, dual)?;
             }
             "2" => {
-                let text = prompt("共享上行 KiB/秒（空保留；1024 KiB=1 MiB）: ")?;
+                let text = prompt("共享上行 KiB/秒（空保留，0 不设置固定限速）: ")?;
                 if !text.is_empty() {
                     config.upload_bytes_per_second = text
                         .parse::<u64>()?
@@ -96,7 +96,12 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                 }
             }
             "3" => {
-                let text = prompt("允许协议（逗号分隔 anchor,quota,folio；空保留）: ")?;
+                let choices = passgo_protocol::registry::DESCRIPTORS
+                    .iter()
+                    .map(|d| d.key)
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let text = prompt(&format!("允许协议（逗号分隔 {choices}；空保留）: "))?;
                 if !text.is_empty() {
                     config.protocols = serde_json::from_value(serde_json::json!(
                         text.split(',').map(str::trim).collect::<Vec<_>>()
@@ -124,6 +129,39 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                     settings.issued_at = super::acme::now()?;
                     super::connection::write(&draft, &settings)?;
                 }
+            }
+            "5" => {
+                let text =
+                    prompt("入口端口组（逗号或范围，最多32；空保留，如443,8443,10000-10003）: ")?;
+                if !text.is_empty() {
+                    let ports = passgo_core::config::parse_ports(&text)?;
+                    let dual = config.listen.iter().any(SocketAddr::is_ipv6);
+                    config.listen = passgo_core::config::listener_group(&ports, dual)?;
+                }
+                println!(
+                    "端口组随订阅同步；新流选入口，已建立业务保留。系统和云防火墙需允许这些端口，程序不自动修改防火墙。"
+                );
+            }
+            "6" => {
+                config.resources.buffer_bytes = value(
+                    "共享缓冲预算字节（0 按主机选择，空保留）: ",
+                    config.resources.buffer_bytes,
+                )?;
+                config.resources.window_bytes = value(
+                    "每流协商窗口上界字节（0 自动，空保留）: ",
+                    config.resources.window_bytes,
+                )?;
+                config.resources.flows =
+                    value("可选业务配额（0 不设置，空保留）: ", config.resources.flows)?;
+            }
+            "7" => {
+                let text = prompt("H3 拥塞控制 cubic / bbr / new-reno（空保留）: ")?;
+                if !text.is_empty() {
+                    config.resources.congestion = serde_json::from_value(serde_json::json!(text))?;
+                }
+                println!(
+                    "BBR 使用当前 QUIC 实现；H2 的 TCP 拥塞控制由操作系统执行。保存后需要重启。"
+                );
             }
             _ => unreachable!(),
         }

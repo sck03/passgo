@@ -89,7 +89,12 @@ impl Client {
         let expected = response.uint(1)?;
         drop(query);
         let mut stream = conn
-            .open(&context.authority, &context.path, &token, Protocol::Anchor)
+            .open(
+                &authority_at(&context.node, conn.peer.port()),
+                &context.path,
+                &token,
+                Protocol::Anchor,
+            )
             .await?;
         let attempt = bytes::Bytes::copy_from_slice(&rand::random::<[u8; 16]>());
         stream.activate_datagrams();

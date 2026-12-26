@@ -48,6 +48,27 @@ pub(super) fn append_fields(config: &ClientConfig, fields: &mut Vec<Field>) {
             ),
             ("port", "端口", node.map_or(443, |n| n.port).to_string()),
             (
+                "ports",
+                "附加端口组（逗号/范围，主端口与附加合计最多 32 个）",
+                node.map(|n| {
+                    n.ports
+                        .iter()
+                        .map(u16::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                })
+                .unwrap_or_default(),
+            ),
+            (
+                "port_strategy",
+                "新流端口选择（random 随机 / ordered 有序备用）",
+                node.map_or("random", |n| match n.port_strategy {
+                    crate::config::PortStrategy::Random => "random",
+                    crate::config::PortStrategy::Ordered => "ordered",
+                })
+                .into(),
+            ),
+            (
                 "bootstrap_resolver",
                 "域名引导 DNS（数值 IP:端口，托管域名必填）",
                 node.and_then(|n| n.bootstrap_resolver)
@@ -176,6 +197,22 @@ pub(super) fn edit(
         passgo_protocol::Target::new(field("host")?.to_string(), 1)
             .map_err(|_| field_error(&format!("nodes.{index}.host"), "应为有效数值 IP 或域名"))?;
         nodes.push(crate::config::Node {
+            ports: crate::config::parse_ports(field("ports")?).map_err(|_| {
+                field_error(
+                    &format!("nodes.{index}.ports"),
+                    "应为非零端口或范围，合计最多 32 个",
+                )
+            })?,
+            port_strategy: match field("port_strategy")? {
+                "random" => crate::config::PortStrategy::Random,
+                "ordered" => crate::config::PortStrategy::Ordered,
+                _ => {
+                    return Err(field_error(
+                        &format!("nodes.{index}.port_strategy"),
+                        "应为 random 或 ordered",
+                    ));
+                }
+            },
             bootstrap_resolver: if field("bootstrap_resolver")?.is_empty() {
                 None
             } else {

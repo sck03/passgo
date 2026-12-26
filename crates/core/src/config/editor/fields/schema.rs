@@ -1,14 +1,26 @@
 //! Shared field definitions; frontends consume emitted metadata.
 pub(super) const FIELDS: &[(&str, &str, &str, bool)] = &[
     (
+        "transport.congestion",
+        "H3 拥塞控制（cubic / bbr / new-reno）",
+        "承载控制",
+        false,
+    ),
+    (
         "resources.flows",
-        "可选业务配额（0 不设置，1–1024）",
+        "可选业务配额（0 不设置；活动业务始终服从共享字节预算）",
         "资源预算",
         false,
     ),
     (
         "resources.buffer_bytes",
-        "业务缓冲预留预算（4–128 MiB，以字节填写）",
+        "共享缓冲预算（0 按主机可用内存选择；显式值至少 4 MiB，以字节填写）",
+        "资源预算",
+        false,
+    ),
+    (
+        "resources.window_bytes",
+        "每流协商窗口上界（0 按共享预算选择；按进展增量预留，以字节填写）",
         "资源预算",
         false,
     ),
@@ -26,7 +38,7 @@ pub(super) const FIELDS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "resources.streams",
-        "单条承载复用业务数（0 使用协商额度，1–128）",
+        "单条承载复用业务数（0 使用 HTTP/QUIC 协商额度）",
         "资源限制",
         false,
     ),

@@ -114,6 +114,7 @@ mod tests {
             listener,
             tls,
             Gateway {
+                pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
                 reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
                 download: None,
                 authenticate: Arc::new(|_| {

@@ -4,7 +4,7 @@ use crate::{
 };
 use futures_util::future::poll_fn;
 use passgo_protocol::wire::Decoder;
-use tokio::{net::TcpListener, sync::Semaphore};
+use tokio::net::TcpListener;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +12,7 @@ pub(crate) async fn connect(
     addr: SocketAddr,
     name: &str,
     config: Arc<rustls::ClientConfig>,
+    parameters: Parameters,
     on_secure: impl FnOnce(),
 ) -> Result<Arc<ClientConnection>> {
     let tcp = passgo_socket::tcp(addr).await?;
@@ -25,8 +26,8 @@ pub(crate) async fn connect(
     }
     on_secure();
     let (sender, mut conn) = h2::client::Builder::new()
-        .initial_window_size(65536)
-        .initial_connection_window_size(2 * 1024 * 1024)
+        .initial_window_size(parameters.window)
+        .initial_connection_window_size(parameters.connection_window())
         .max_header_list_size(8192)
         .handshake(tls)
         .await
@@ -211,6 +212,9 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
     })
     .abort_handle();
     Stream {
+        paired: None,
+        pair_outbound: false,
+        pair_eof: [false; 2],
         activity: None,
         _request: None,
         trace: Default::default(),
@@ -234,8 +238,17 @@ pub async fn serve(
     gateway: Gateway,
     cancel: CancellationToken,
 ) -> Result<()> {
+    serve_with_parameters(listener, tls, gateway, cancel, Parameters::default()).await
+}
+pub async fn serve_with_parameters(
+    listener: TcpListener,
+    tls: Arc<rustls::ServerConfig>,
+    gateway: Gateway,
+    cancel: CancellationToken,
+    parameters: Parameters,
+) -> Result<()> {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-    let pending = Arc::new(Semaphore::new(64));
+    let pending = gateway.pending.clone();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -249,7 +262,7 @@ pub async fn serve(
                 tasks.spawn(async move {
                     tokio::select! {
                         _ = cancel.cancelled() => {},
-                        _ = handle(tcp, peer, acceptor, gateway, permit) => {},
+                        _ = handle(tcp, peer, acceptor, gateway, permit, parameters) => {},
                     }
                 });
             }
@@ -265,6 +278,7 @@ async fn handle(
     acceptor: tokio_rustls::TlsAcceptor,
     gateway: Gateway,
     pending: tokio::sync::OwnedSemaphorePermit,
+    parameters: Parameters,
 ) -> Result<()> {
     let tls = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp))
         .await
@@ -279,8 +293,8 @@ async fn handle(
     builder
         .enable_connect_protocol()
         .max_concurrent_streams(32)
-        .initial_window_size(65536)
-        .initial_connection_window_size(2 * 1024 * 1024)
+        .initial_window_size(parameters.window)
+        .initial_connection_window_size(parameters.connection_window())
         .max_header_list_size(8192);
     let mut conn = admission
         .wait(builder.handshake::<_, Bytes>(tls))

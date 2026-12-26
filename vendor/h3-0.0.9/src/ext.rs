@@ -21,14 +21,12 @@ impl Protocol {
     /// Return a &str representation of the `:protocol` pseudo-header value
     #[inline]
     pub fn as_str(&self) -> &str {
-        match self.0 {
+        match &self.0 {
             ProtocolInner::WebTransport => "webtransport",
             ProtocolInner::ConnectUdp => "connect-udp",
             ProtocolInner::ConnectIp => "connect-ip",
             ProtocolInner::WebSocket => "websocket",
-            ProtocolInner::PassgoAnchor => "passgo-anchor",
-            ProtocolInner::PassgoQuota => "passgo-quota",
-            ProtocolInner::PassgoFolio => "passgo-folio",
+            ProtocolInner::Token { bytes, length } => std::str::from_utf8(&bytes[..*length as usize]).expect("validated ASCII protocol token"),
         }
     }
 }
@@ -39,9 +37,7 @@ enum ProtocolInner {
     ConnectUdp,
     ConnectIp,
     WebSocket,
-    PassgoAnchor,
-    PassgoQuota,
-    PassgoFolio,
+    Token { bytes: [u8; 64], length: u8 },
 }
 
 /// Error when parsing the protocol
@@ -56,9 +52,10 @@ impl FromStr for Protocol {
             "connect-udp" => Ok(Self(ProtocolInner::ConnectUdp)),
             "connect-ip" => Ok(Self(ProtocolInner::ConnectIp)),
             "websocket" => Ok(Self(ProtocolInner::WebSocket)),
-            "passgo-anchor" => Ok(Self(ProtocolInner::PassgoAnchor)),
-            "passgo-quota" => Ok(Self(ProtocolInner::PassgoQuota)),
-            "passgo-folio" => Ok(Self(ProtocolInner::PassgoFolio)),
+            _ if !s.is_empty() && s.len()<=64 && s.bytes().all(|b|b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) => {
+                let mut bytes=[0;64];bytes[..s.len()].copy_from_slice(s.as_bytes());
+                Ok(Self(ProtocolInner::Token {bytes,length:s.len() as u8}))
+            },
             _ => Err(InvalidProtocol),
         }
     }

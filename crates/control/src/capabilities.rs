@@ -4,7 +4,7 @@ pub fn ingress_capabilities() -> crate::SharedLabels {
     static LABELS: std::sync::LazyLock<crate::SharedLabels> = std::sync::LazyLock::new(|| {
         std::sync::Arc::new(
     [
-                    ("tcp_udp", "已实现：三协议共用 TCP/UDP 核心；实际载荷受协商限制"),
+                    ("tcp_udp", "已实现：各协议共用 TCP/UDP 核心；实际载荷受协商限制"),
                     ("icmp", "部分：仅本地 MTU 错误反馈；不支持通用 ICMP 转发或远端 ping"),
                     ("fragments", "受限：基础 IPv4/IPv6 TCP/UDP 入站重组；全局 16 组、每来源 4 组（含完成/拒绝记录），每组 32 片、9000 B、15 秒；无输出分片"),
                     ("ipv6_hop_by_hop", "仅解析并移除 Pad1/零值 PadN，必须紧随基础头；与 Destination 合计最多两个头、256 B；其他选项拒绝"),

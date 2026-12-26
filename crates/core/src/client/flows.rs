@@ -3,7 +3,6 @@ use crate::{
     Error, Result,
     session::{Link, tcp::TcpState},
 };
-use passgo_protocol::Protocol;
 use std::time::Duration;
 use tokio::net::TcpStream;
 
@@ -64,7 +63,7 @@ async fn forward_proxy(
             Err(e) => Err(e),
         };
         if let Err(e) = result {
-            if link.n.p != Protocol::Anchor || !lost(&e) {
+            if !link.n.p.descriptor().resume || !lost(&e) {
                 let _ = crate::session::close::reject(&mut link, crate::session::reason(&e)).await;
                 return Err(e);
             }
@@ -140,9 +139,7 @@ impl TcpTunnel {
                                 let n = read.read(&mut buffer).await?;
                                 if n == 0 { break; }
                                 budget.acquire_for(n, crate::budget::local_owner(), class.into()).await;
-                                let started = std::time::Instant::now();
                                 remote_write.write_all(&buffer[..n]).await?;
-                                budget.observe_transport(started.elapsed());
                             }
                             remote_write.shutdown().await
                         };

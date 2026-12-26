@@ -11,6 +11,8 @@ mod download_tests;
 mod h2_transport;
 mod h3_transport;
 mod lifecycle;
+mod parameters;
+pub use parameters::{Congestion, Parameters};
 #[cfg(test)]
 mod probes;
 mod socket;
@@ -19,11 +21,13 @@ mod url_test;
 use bytes::Bytes;
 pub use channel::{Event, Stream};
 pub use datagram::DatagramCounters;
-pub use h2_transport::serve as serve_h2;
+pub use h2_transport::{serve as serve_h2, serve_with_parameters as serve_h2_with_parameters};
 pub use h3_transport::{endpoint as h3_endpoint, serve as serve_h3};
 use passgo_protocol::Protocol;
 use serde::{Deserialize, Serialize};
-pub use socket::{server_listeners, tcp_listener, tcp_udp_listeners};
+pub use socket::{
+    server_listeners, server_listeners_with_parameters, tcp_listener, tcp_udp_listeners,
+};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, mpsc};
 use tokio_util::sync::CancellationToken;
@@ -101,6 +105,8 @@ pub struct Incoming {
 }
 #[derive(Clone)]
 pub struct Gateway {
+    /// One preparation budget across every listener and carrier in the process.
+    pub pending: Arc<tokio::sync::Semaphore>,
     /// Core-owned memory reservation, acquired once after successful authentication.
     pub reserve_connection: ConnectionAdmission,
     pub authenticate: Authenticator,
@@ -165,6 +171,7 @@ pub(crate) enum ClientInner {
 pub struct ClientTls {
     config: Arc<rustls::ClientConfig>,
     carrier: Carrier,
+    parameters: Parameters,
 }
 impl ClientTls {
     pub fn new(ca: Option<&[u8]>, carrier: Carrier) -> Result<Self> {
@@ -177,7 +184,12 @@ impl ClientTls {
                 },
             )?,
             carrier,
+            parameters: Parameters::default(),
         })
+    }
+    pub fn with_parameters(mut self, parameters: Parameters) -> Self {
+        self.parameters = parameters;
+        self
     }
 }
 impl ClientConnection {
@@ -276,8 +288,12 @@ impl ClientConnection {
     ) -> Result<Arc<Self>> {
         tokio::time::timeout(Duration::from_secs(8), async {
             match tls.carrier {
-                Carrier::H2 => h2_transport::connect(addr, name, tls.config, on_secure).await,
-                Carrier::H3 => h3_transport::connect(addr, name, tls.config, on_secure).await,
+                Carrier::H2 => {
+                    h2_transport::connect(addr, name, tls.config, tls.parameters, on_secure).await
+                }
+                Carrier::H3 => {
+                    h3_transport::connect(addr, name, tls.config, tls.parameters, on_secure).await
+                }
             }
         })
         .await

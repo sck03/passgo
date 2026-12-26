@@ -39,29 +39,17 @@ async fn early_native_packets_have_no_egress_and_control_survives_datagram_press
             stream.send_native(&packet(1, seq)).await.unwrap();
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
-        let mut fields = vec![
-            V::U(1),
-            wire::encode_target(&Target::new(address.ip().to_string(), address.port()).unwrap()),
-            V::from("udp"),
-            wire::list(&["native-dgram"]),
-        ];
-        if protocol == Protocol::Quota {
-            fields.push(
-                passgo_protocol::quota::Contract::new(
-                    passgo_protocol::quota::Class::Normal,
-                    0,
-                    65536,
-                )
-                .encode(),
-            );
-        } else if protocol == Protocol::Folio {
-            fields.push(wire::list(&["plain"]));
+        let offer = passgo_protocol::session::Offer::udp(true);
+        let mut opening = passgo_protocol::session::open_frame(
+            protocol,
+            &Target::new(address.ip().to_string(), address.port()).unwrap(),
+            &offer,
+            1000,
+        );
+        if protocol.descriptor().repair {
+            opening.fields[4] = wire::list(&["plain"]);
         }
-        fields.push(wire::limits(1000, 65536));
-        stream
-            .send(&Frame::new(protocol, protocol.open_op(), fields))
-            .await
-            .unwrap();
+        stream.send(&opening).await.unwrap();
         let ok = tokio::time::timeout(Duration::from_secs(2), stream.recv())
             .await
             .unwrap()

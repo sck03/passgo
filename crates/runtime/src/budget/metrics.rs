@@ -1,7 +1,7 @@
 //! Submission accounting; encoded bytes handed to transport are not WAN bytes.
 use super::*;
 #[derive(Default)]
-pub(super) struct Metrics {
+pub struct Metrics {
     wait: AtomicU64,
     transport: AtomicU64,
     window: AtomicU64,
@@ -17,7 +17,7 @@ pub(super) struct Metrics {
     pub optional_unconfirmed: AtomicU64,
 }
 /// Dropping a cancelled future still records its time; no per-flow histories.
-pub(crate) struct Wait<'a> {
+pub struct Wait<'a> {
     counters: [Option<&'a AtomicU64>; 2],
     started: Option<Instant>,
 }
@@ -40,13 +40,13 @@ impl Drop for Wait<'_> {
     }
 }
 impl Budget {
-    pub(crate) fn wait_for_budget(&self) -> Wait<'_> {
+    pub fn wait_for_budget(&self) -> Wait<'_> {
         Wait::new([Some(&self.metrics.wait), None])
     }
-    pub(crate) fn wait_for_transport(&self) -> Wait<'_> {
+    pub fn wait_for_transport(&self) -> Wait<'_> {
         Wait::new([Some(&self.metrics.transport), None])
     }
-    pub(crate) fn wait_for_tcp(&self, window: bool, pending: usize) -> Wait<'_> {
+    pub fn wait_for_tcp(&self, window: bool, pending: usize) -> Wait<'_> {
         self.metrics
             .pending_peak
             .fetch_max(pending as u64, Ordering::Relaxed);
@@ -55,18 +55,18 @@ impl Budget {
             (pending != 0).then_some(&self.metrics.writer),
         ])
     }
-    pub(crate) fn socket_written(&self, bytes: usize) {
+    pub fn socket_written(&self, bytes: usize) {
         self.metrics
             .written
             .fetch_add(bytes as u64, Ordering::Relaxed);
     }
-    pub(crate) fn submitted(&self, op: &str, bytes: usize) {
-        let counter = match op {
-            "BYTES" | "PACKET" | "SYMBOL" => &self.metrics.data,
-            "FILL" => &self.metrics.repair,
-            "PARITY" => &self.metrics.redundancy,
-            "ATTACH" | "ATTACHED" | "STATUS" | "STATE" => &self.metrics.recovery,
-            _ => &self.metrics.control,
+    pub fn submitted(&self, op: &str, bytes: usize) {
+        let counter = match passgo_protocol::Operation::from(op).category() {
+            passgo_protocol::Category::Data => &self.metrics.data,
+            passgo_protocol::Category::Repair => &self.metrics.repair,
+            passgo_protocol::Category::Redundancy => &self.metrics.redundancy,
+            passgo_protocol::Category::Recovery => &self.metrics.recovery,
+            passgo_protocol::Category::Control => &self.metrics.control,
         };
         counter.fetch_add(bytes as u64, Ordering::Relaxed);
     }
@@ -83,7 +83,7 @@ impl Budget {
         }
     }
     #[cfg(any(feature = "client", test))]
-    pub(crate) fn metrics(&self) -> passgo_control::BudgetView {
+    pub fn metrics(&self) -> passgo_control::BudgetView {
         let m = &self.metrics;
         passgo_control::BudgetView {
             encoded_data_bytes: m.data.load(Ordering::Relaxed),
@@ -97,10 +97,10 @@ impl Budget {
             wan_bytes: None,
         }
     }
-    pub(crate) fn expired_udp(&self) {
+    pub fn expired_udp(&self) {
         self.metrics.expired.fetch_add(1, Ordering::Relaxed);
     }
-    pub(crate) fn optional_unconfirmed(&self) {
+    pub fn optional_unconfirmed(&self) {
         self.metrics
             .optional_unconfirmed
             .fetch_add(1, Ordering::Relaxed);

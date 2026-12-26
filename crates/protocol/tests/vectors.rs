@@ -31,12 +31,11 @@ fn all_wire_messages_match_independent_vectors_at_every_split() {
         let tag = case["tag"].as_str().expect("tag");
         tags.insert(tag);
         let (prefix, op) = tag.split_once('_').expect("tag");
-        let protocol = match prefix {
-            "A" => Protocol::Anchor,
-            "B" => Protocol::Quota,
-            "C" => Protocol::Folio,
-            _ => panic!("tag"),
-        };
+        let protocol = passgo_protocol::registry::DESCRIPTORS
+            .iter()
+            .find(|descriptor| descriptor.prefix == prefix)
+            .expect("registered tag")
+            .id;
         let fields: Vec<_> = case["fields"]
             .as_array()
             .expect("fields")
@@ -76,7 +75,7 @@ fn all_wire_messages_match_independent_vectors_at_every_split() {
             assert!(decoder.finish().is_err(), "{tag}/{end} truncated");
         }
     }
-    assert_eq!(tags.len(), 39, "every v1 operation has a fixed vector");
+    assert_eq!(tags.len(), 69, "every operation has a fixed vector");
 }
 
 #[test]

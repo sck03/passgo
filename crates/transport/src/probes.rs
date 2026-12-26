@@ -95,6 +95,7 @@ async fn unauthenticated_probes_are_uniform_and_never_reach_core() {
     let called = Arc::new(AtomicUsize::new(0));
     let observed = called.clone();
     let gateway = Gateway {
+        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         authenticate: Arc::new(move |value| {
@@ -226,6 +227,7 @@ async fn unauthenticated_idle_connections_release_transport_slots() {
     .expect("loopback probe");
     let (incoming, _requests) = mpsc::channel(1);
     let gateway = Gateway {
+        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         authenticate: Arc::new(|_| None),
