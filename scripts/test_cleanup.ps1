@@ -14,6 +14,7 @@ New-Item -ItemType Directory -Path $fixture | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $fixture 'scripts') | Out-Null
 $cleaner = Join-Path $fixture 'scripts/Clean-Workspace.ps1'
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Clean-Workspace.ps1') -Destination $cleaner
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'verify_package_archive.py') -Destination (Join-Path $fixture 'scripts')
 git -C $fixture init -q
 git -C $fixture -c user.name=Fixture -c user.email=fixture@example.invalid -c core.hooksPath=empty-hooks commit --allow-empty --no-gpg-sign -qm fixture
 if ($LASTEXITCODE -ne 0) { throw 'Cannot initialize cleanup fixture.' }

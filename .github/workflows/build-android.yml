@@ -63,14 +63,7 @@ jobs:
           script: |
             adb install -r apps/android/app/build/outputs/apk/debug/app-x86_64-debug.apk
             adb shell appops set org.passgo.app ACTIVATE_VPN allow
-            if [ -n "$PASSGO_ANDROID_TEST_CLASS" ]; then
-              gradle --no-daemon -p apps/android connectedDebugAndroidTest "-Pandroid.testInstrumentationRunnerArguments.class=$PASSGO_ANDROID_TEST_CLASS"
-            else
-              gradle --no-daemon -p apps/android connectedDebugAndroidTest
-            fi
-            adb install -r apps/android/app/build/outputs/apk/debug/app-x86_64-debug.apk
-            adb install -r apps/android/app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk
-            if [ -z "$PASSGO_ANDROID_TEST_CLASS" ]; then python3 scripts/test_android_draft_restart.py; fi
+            bash scripts/test_android_control.sh
       - uses: actions/upload-artifact@v7.0.2
         with:
           name: android-debug-apks-${{ env.PASSGO_ARTIFACT }}

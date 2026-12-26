@@ -30,11 +30,21 @@ async fn authenticated_connections_exceed_sixty_four_and_resources_release_on_di
             let gateway = Gateway {
                 pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
                 reserve_connection: Arc::new(move |_| {
-                    count
-                        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                            (n < 65).then_some(n + 1)
-                        })
-                        .ok()?;
+                    let mut current = count.load(Ordering::SeqCst);
+                    loop {
+                        if current >= 65 {
+                            return None;
+                        }
+                        match count.compare_exchange_weak(
+                            current,
+                            current + 1,
+                            Ordering::SeqCst,
+                            Ordering::SeqCst,
+                        ) {
+                            Ok(_) => break,
+                            Err(actual) => current = actual,
+                        }
+                    }
                     Some(Box::new(Reservation(count.clone())))
                 }),
                 authenticate: Arc::new(move |token| {

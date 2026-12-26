@@ -85,9 +85,19 @@ function PackageGroup([string]$name) {
     }
     return $null
 }
+function ArchiveIdentity([string]$directory) {
+    $archive = SafeTarget ([IO.Path]::GetRelativePath($project, (Join-Path $directory 'artifact.zip')))
+    if (!$archive) { return $null }
+    $result = python (Join-Path $PSScriptRoot 'verify_package_archive.py') $archive
+    if ($LASTEXITCODE -ne 0) { throw 'Replacement archive verification failed.' }
+    return ($result | ConvertFrom-Json)
+}
 function VerifyPackage([string]$directory) {
     $manifests = @(Get-ChildItem -LiteralPath $directory -Recurse -File -Filter SHA256SUMS)
-    if (!$manifests.Count) { throw 'Replacement package has no checksums.' }
+    if (!$manifests.Count) {
+        if (!(ArchiveIdentity $directory)) { throw 'Replacement package has no checksums.' }
+        return
+    }
     foreach ($manifest in $manifests) {
         if ($manifest.Length -gt 1048576) { throw 'Replacement checksum manifest exceeds its bound.' }
         $entries = @(Get-Content -LiteralPath $manifest.FullName | Where-Object { $_.Trim() })
@@ -119,8 +129,15 @@ if (($PruneSupersededArtifacts -or $PruneStagingArtifacts) -and !$BuildOnly) {
             $directory = SafeTarget ([IO.Path]::GetRelativePath($project, $package.FullName))
             $metadata = @(Get-ChildItem -LiteralPath $directory -Recurse -File -Filter BUILD.json)
             if (!$metadata.Count) { $metadata = @(Get-ChildItem -LiteralPath $directory -File -Filter release.json) }
-            if ($metadata.Count -ne 1 -or $metadata[0].Length -gt 65536) { continue }
-            $identity = Get-Content -LiteralPath $metadata[0].FullName -Raw | ConvertFrom-Json
+            if ($metadata.Count -eq 0) {
+                if (@(Get-ChildItem -LiteralPath $directory -Recurse -File -Filter SHA256SUMS).Count) { continue }
+                $archive = ArchiveIdentity $directory
+                if (!$archive) { continue }
+                $identity = $archive.metadata
+            } else {
+                if ($metadata.Count -ne 1 -or $metadata[0].Length -gt 65536) { continue }
+                $identity = Get-Content -LiteralPath $metadata[0].FullName -Raw | ConvertFrom-Json
+            }
             if ($identity.commit -notmatch '^[0-9a-f]{40}$' -or !$identity.commit.StartsWith($revision.Name)) { throw 'Replacement build identity mismatch.' }
             $build = if ($identity.PSObject.Properties['build']) { [long]$identity.build } elseif ($identity.tag -match '-r([0-9]+)-') { [long]$Matches[1] } else { 0 }
             if ($build -lt 1) { continue }

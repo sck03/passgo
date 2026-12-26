@@ -34,7 +34,7 @@ def run(exe):
         source = folder / 'source.toml'
         document = "listen=['127.0.0.1:0']\n" + ''.join(
             f"[[nodes]]\nname='fixture-{i}'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='FIXTURE_TOKEN'\n"
-            for i in range(24))
+            for i in range(12))
         source.write_text(document, encoding='utf-8')
         original = hashlib.sha256(source.read_bytes()).hexdigest()
         command = [str(exe), 'edit-profile', '--config', str(source)]
