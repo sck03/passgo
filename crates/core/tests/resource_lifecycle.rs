@@ -652,24 +652,55 @@ async fn client_capacity_timeout_logs_pressure_without_expanding_control_events(
 #[tokio::test]
 async fn refused_udp_targets_end_with_the_original_error_without_anchor_recovery() {
     // Linux reports the real peer's ICMP refusal through the connected UDP socket.
+    // A released ephemeral port can become the client's QUIC endpoint, consuming
+    // the test datagram instead of producing ICMP. Keep it reserved through OPEN
+    // and choose outside the host's automatic port range; never replay the packet.
+    use std::io::Read as _;
+    let mut range = String::new();
+    std::fs::File::open("/proc/sys/net/ipv4/ip_local_port_range")
+        .unwrap()
+        .take(128)
+        .read_to_string(&mut range)
+        .unwrap();
+    let mut fields = range.split_whitespace();
+    let first: u16 = fields.next().unwrap().parse().unwrap();
+    let last: u16 = fields.next().unwrap().parse().unwrap();
+    assert!(first <= last);
     for carrier in [Carrier::H2, Carrier::H3] {
         let f = support::Fixture::new(false).await;
         let mut events = f.server.server.subscribe_event_log();
         for protocol in Protocol::ALL {
-            let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut reserved = None;
+            for port in (last.saturating_add(1)..=u16::MAX)
+                .chain(1024..first)
+                .filter(|port| !(first..=last).contains(port))
+                .take(128)
+            {
+                match UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, port)).await {
+                    Ok(socket) => {
+                        reserved = Some(socket);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {}
+                    Err(error) => panic!("cannot reserve UDP refusal fixture: {error}"),
+                }
+            }
+            let socket = reserved.expect("a non-ephemeral loopback port must be available");
             let target = Target::new("127.0.0.1", socket.local_addr().unwrap().port()).unwrap();
-            drop(socket);
             let client = f.client(protocol, carrier);
             let mut flow = client
                 .open_udp(target, FlowOptions::udp(false))
                 .await
                 .unwrap();
+            drop(socket);
             flow.send(bytes::Bytes::from_static(b"one attempt"))
                 .await
                 .unwrap();
             let error = tokio::time::timeout(Duration::from_secs(4), flow.recv())
                 .await
-                .unwrap()
+                .unwrap_or_else(|_| {
+                    panic!("{protocol:?}/{carrier:?}: missing connected UDP refusal")
+                })
                 .unwrap_err();
             assert!(
                 matches!(error, Error::Protocol(passgo_protocol::Error::Dial)),

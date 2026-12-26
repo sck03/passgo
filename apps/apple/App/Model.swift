@@ -155,7 +155,7 @@ import NetworkExtension
         } catch is CancellationError {
             if mutation && connected && revision == connectionRevision && observedWrite == writeRevision {
                 confirmed = false
-                error = "操作等待已取消，结果未知；请只读核对，勿重复操作"
+                self.error = "操作等待已取消，结果未知；请只读核对，勿重复操作"
             }
         } catch {
             guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
