@@ -1,16 +1,31 @@
 //! Locate the process's memory controller and honor every enclosing limit.
 use std::path::{Path, PathBuf};
 
+// Unknown controller data falls back to deployment budgets (32 MiB client /
+// 64 MiB server) after their 1/16 and 1/8 conversion, not to 32 MiB of host RAM.
+const UNKNOWN_AVAILABLE: u64 = 512 * 1024 * 1024;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(super) fn available() -> Option<u64> {
     use std::io::Read;
     fn read(path: &Path, limit: u64) -> Option<String> {
         let mut text = String::new();
-        std::fs::File::open(path)
-            .ok()?
-            .take(limit + 1)
-            .read_to_string(&mut text)
-            .ok()?;
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            // The unified root is exempt from memory.max. A controller not
+            // enabled for this existing group has no direct limit either;
+            // enclosing groups are still checked. Permission/read failures
+            // remain unknown and use the effective deployment fallback.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && path.file_name().is_some_and(|name| name == "memory.max")
+                    && path.parent().is_some_and(Path::is_dir) =>
+            {
+                return Some("max".into());
+            }
+            Err(_) => return None,
+        };
+        file.take(limit + 1).read_to_string(&mut text).ok()?;
         (text.len() as u64 <= limit).then_some(text)
     }
     let meminfo = read(Path::new("/proc/meminfo"), 16 * 1024)?;
@@ -120,24 +135,46 @@ pub(super) fn limited(
             (Some(limit), Some(used)) => {
                 match (limit.trim().parse::<u64>(), used.trim().parse::<u64>()) {
                     (Ok(limit), Ok(used)) => remaining = remaining.min(limit.saturating_sub(used)),
-                    _ => remaining = remaining.min(32 * 1024 * 1024),
+                    _ => remaining = remaining.min(UNKNOWN_AVAILABLE),
                 }
             }
-            _ => remaining = remaining.min(32 * 1024 * 1024),
+            _ => remaining = remaining.min(UNKNOWN_AVAILABLE),
         }
         if group == mount {
             return remaining;
         }
         if !group.pop() || !group.starts_with(&mount) {
-            return remaining.min(32 * 1024 * 1024);
+            return remaining.min(UNKNOWN_AVAILABLE);
         }
     }
-    remaining.min(32 * 1024 * 1024)
+    remaining.min(UNKNOWN_AVAILABLE)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unreadable_controllers_preserve_effective_deployment_budgets_and_small_hosts() {
+        let mount = "29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw";
+        let observed = limited(4 * 1024 * 1024 * 1024, "0::/service", mount, |_| None);
+        assert_eq!(observed / 16, 32 * 1024 * 1024);
+        assert_eq!(observed / 8, 64 * 1024 * 1024);
+        assert_eq!(
+            limited(16 * 1024 * 1024, "0::/service", mount, |_| None),
+            16 * 1024 * 1024
+        );
+        assert_eq!(
+            limited(4 * 1024 * 1024 * 1024, "0::/service", mount, |path| Some(
+                if path.ends_with("memory.max") {
+                    "max"
+                } else {
+                    "1"
+                }
+                .into()
+            )),
+            4 * 1024 * 1024 * 1024
+        );
+    }
     #[test]
     fn process_and_parent_limits_use_the_actual_mount_and_saturate() {
         let mount = "29 23 0:26 / /sys/fs/cgroup rw - cgroup2 cgroup rw";
