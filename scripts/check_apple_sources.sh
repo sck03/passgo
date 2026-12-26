@@ -7,6 +7,6 @@ swiftc -frontend -parse apps/apple/App/*.swift apps/apple/Shared/*.swift apps/ap
 for platform in macosx iphoneos; do
   sdk=$(xcrun --sdk "$platform" --show-sdk-path)
   if [ "$platform" = macosx ]; then target=x86_64-apple-macosx13.0; else target=arm64-apple-ios16.0; fi
-  swiftc -swift-version 5 -parse-as-library -typecheck -target "$target" -sdk "$sdk" -module-name PassGoAppCheck apps/apple/App/*.swift apps/apple/Shared/*.swift
-  swiftc -swift-version 5 -parse-as-library -typecheck -target "$target" -sdk "$sdk" -module-name PassGoTunnelCheck apps/apple/Tunnel/*.swift apps/apple/Shared/*.swift
+  swiftc -swift-version 5 -parse-as-library -typecheck -target "$target" -sdk "$sdk" -I "$PWD/crates/platform/include" -module-name PassGoAppCheck apps/apple/App/*.swift apps/apple/Shared/*.swift
+  swiftc -swift-version 5 -parse-as-library -typecheck -target "$target" -sdk "$sdk" -I "$PWD/crates/platform/include" -module-name PassGoTunnelCheck apps/apple/Tunnel/*.swift apps/apple/Shared/*.swift
 done
