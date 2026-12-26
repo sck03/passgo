@@ -14,8 +14,8 @@ jobs:
           fetch-depth: 0
       - name: Identify source version and date
         run: python scripts/build_version.py --github
-      - name: Parse native Swift sources before the Rust and SDK builds
-        run: swiftc -frontend -parse apps/apple/App/*.swift apps/apple/Shared/*.swift apps/apple/Tunnel/*.swift
+      - name: Type-check native Swift sources against both SDKs before building Rust
+        run: bash scripts/check_apple_sources.sh
       - uses: dtolnay/rust-toolchain@1.100.1
       - run: brew install xcodegen
       - name: Check native UI driver under the system Bash before compiling
