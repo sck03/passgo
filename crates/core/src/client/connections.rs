@@ -1,13 +1,12 @@
 use super::*;
+mod key;
 mod pool;
 mod resume;
 pub(super) mod retention;
 mod setup;
-pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> String {
-    format!(
-        "{}:{carrier:?}:{:?}:{}:{}",
-        node.name, state.config.family, state.path_generation, state.network_generation
-    )
+pub(super) use key::PoolKey;
+pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> PoolKey {
+    PoolKey::new(state, node, carrier)
 }
 use crate::selector::{Objective, Sample};
 #[derive(Clone, Copy)]

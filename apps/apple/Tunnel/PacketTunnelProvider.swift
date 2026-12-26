@@ -129,8 +129,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
               let command = request["command"] as? [String: Any], let type = command["type"] as? String else {
             completionHandler?(nil); return
         }
-        let read = ["snapshot", "watch", "health", "diagnostics"].contains(type)
-        let measurement = type == "test_node"
+        let kind = ControlContract.kind(type)
+        let read = kind == 1
+        let measurement = kind == 2
         let slots = read ? readSlots : (measurement ? measurementSlots : commandSlots)
         let queue = read ? reads : (measurement ? measurements : commands)
         guard slots.wait(timeout: .now()) == .success else { completionHandler?(nil); return }

@@ -1,4 +1,4 @@
-param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$PruneTestArtifacts, [switch]$BuildOnly)
+param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$PruneTestArtifacts, [switch]$PruneSupersededArtifacts, [switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 $rootPrefix = $project.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
@@ -76,6 +76,67 @@ function PackageGroup([string]$name) {
         return $Matches[1]
     }
     return $null
+}
+function VerifyPackage([string]$directory) {
+    $manifests = @(Get-ChildItem -LiteralPath $directory -Recurse -File -Filter SHA256SUMS)
+    if (!$manifests.Count) { throw 'Replacement package has no checksums.' }
+    foreach ($manifest in $manifests) {
+        if ($manifest.Length -gt 1048576) { throw 'Replacement checksum manifest exceeds its bound.' }
+        $entries = @(Get-Content -LiteralPath $manifest.FullName | Where-Object { $_.Trim() })
+        if (!$entries.Count) { throw 'Replacement package has an empty checksum manifest.' }
+        foreach ($entry in $entries) {
+            if ($entry -notmatch '^([0-9a-fA-F]{64})\s+\*?(.+)$') { throw 'Invalid replacement checksum entry.' }
+            $expected, $name = $Matches[1], $Matches[2]
+            $candidate = [IO.Path]::GetFullPath((Join-Path $manifest.DirectoryName $name))
+            if (!$candidate.StartsWith($manifest.DirectoryName + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Replacement checksum path escapes its package.' }
+            $file = SafeTarget ([IO.Path]::GetRelativePath($project, $candidate))
+            if (!$file -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Replacement checksum mismatch.' }
+        }
+    }
+}
+if ($PruneSupersededArtifacts -and !$BuildOnly) {
+    # Preserve the newest verified package of each architecture, independently
+    # of whether the current source commit has already produced CI artifacts.
+    $ci = SafeTarget 'dist/ci'
+    $records = @()
+    if ($ci) { foreach ($revision in Get-ChildItem -LiteralPath $ci -Directory -Force) {
+        if ($revision.Name -notmatch '^[0-9a-f]{12}$') { continue }
+        foreach ($package in Get-ChildItem -LiteralPath $revision.FullName -Directory -Force) {
+            $group = PackageGroup $package.Name
+            if (!$group -and $package.Name -eq 'vps') {
+                foreach ($arch in @('x86_64','aarch64')) { if (Test-Path -LiteralPath (Join-Path $package.FullName "passgo-vps-$arch.tar.gz")) { $group="vps-$arch"; break } }
+            }
+            if (!$group -and $package.Name -eq 'openwrt' -and @(Get-ChildItem -LiteralPath $package.FullName -File -Filter '*-aarch64_generic.apk').Count -eq 1) { $group='openwrt-aarch64-unknown-linux-musl' }
+            if (!$group) { continue }
+            $directory = SafeTarget ([IO.Path]::GetRelativePath($project, $package.FullName))
+            $metadata = @(Get-ChildItem -LiteralPath $directory -Recurse -File -Filter BUILD.json)
+            if (!$metadata.Count) { $metadata = @(Get-ChildItem -LiteralPath $directory -File -Filter release.json) }
+            if ($metadata.Count -ne 1 -or $metadata[0].Length -gt 65536) { continue }
+            $identity = Get-Content -LiteralPath $metadata[0].FullName -Raw | ConvertFrom-Json
+            if ($identity.commit -notmatch '^[0-9a-f]{40}$' -or !$identity.commit.StartsWith($revision.Name)) { throw 'Replacement build identity mismatch.' }
+            $build = if ($identity.PSObject.Properties['build']) { [long]$identity.build } elseif ($identity.tag -match '-r([0-9]+)-') { [long]$Matches[1] } else { 0 }
+            if ($build -lt 1) { continue }
+            $records += [pscustomobject]@{Path=$directory;Group=$group;Build=$build}
+        }
+    } }
+    foreach ($group in $records | Group-Object Group) {
+        $latest = ($group.Group | Sort-Object Build -Descending | Select-Object -First 1)
+        VerifyPackage $latest.Path
+        foreach ($old in $group.Group | Where-Object Build -lt $latest.Build) {
+            VerifyPackage $old.Path
+            $relativeTargets += [IO.Path]::GetRelativePath($project, $old.Path)
+        }
+    }
+    $windows = SafeTarget 'dist/windows'
+    if ($windows -and (Test-Path -LiteralPath (Join-Path $windows 'BUILD.json'))) {
+        if ((Get-Item -LiteralPath (Join-Path $windows 'BUILD.json')).Length -gt 65536) { throw 'Windows build identity exceeds its bound.' }
+        $identity = Get-Content -LiteralPath (Join-Path $windows 'BUILD.json') -Raw | ConvertFrom-Json
+        $head = (git -C $project rev-parse HEAD).Trim()
+        if ($LASTEXITCODE -eq 0 -and $identity.commit -eq $head) {
+            VerifyPackage $windows
+            $relativeTargets += '.local/target/release/passgo.exe', '.local/target/release/passgo-desktop.exe'
+        }
+    }
 }
 if ($PruneOldArtifacts -or $PruneDownloadedArchives) {
     $verifiedPackages = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)

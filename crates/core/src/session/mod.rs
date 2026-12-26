@@ -30,6 +30,7 @@ pub(crate) fn native_payload(limit: usize) -> usize {
 }
 
 #[derive(Clone)]
+#[cfg(any(feature = "client", test))]
 pub struct Options {
     pub kind: Kind,
     pub modes: Vec<Mode>,
@@ -44,6 +45,7 @@ pub struct Options {
     pub metadata: crate::route::FlowMetadata,
     pub(crate) proxy_only: bool,
 }
+#[cfg(any(feature = "client", test))]
 impl Options {
     /// Narrow the wire offer to the selected request, before revealing the target.
     pub(crate) fn bind_path(&mut self, native_limit: usize) -> Result<usize> {
@@ -159,6 +161,7 @@ pub(crate) struct Negotiated {
 }
 impl Negotiated {
     /// The peer can tighten our offer, but cannot grant nonexistent carrier space.
+    #[cfg(any(feature = "client", test))]
     pub fn validate_path(&self, native_limit: usize, offered: usize) -> Result<()> {
         let payload = native_payload(native_limit);
         if (self.mode == Mode::NativeDgram || self.repair) && payload == 0
@@ -348,6 +351,7 @@ impl Negotiated {
         }
     }
 }
+#[cfg(any(feature = "client", test))]
 pub(crate) fn open_frame(
     p: Protocol,
     target: &Target,
@@ -523,6 +527,7 @@ pub(crate) fn ok_frame(n: &Negotiated) -> Frame {
     }
     Frame::new(n.p, n.p.ok_op(), fields)
 }
+#[cfg(any(feature = "client", test))]
 pub(crate) fn read_ok(f: &Frame, p: Protocol, options: &Options) -> Result<Negotiated> {
     if f.protocol != p {
         return Err(passgo_protocol::Error::Protocol.into());

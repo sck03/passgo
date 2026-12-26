@@ -114,6 +114,27 @@ foreach ($removed in @('.local/state/fakeip.db', '.local/logs/ci-job-123.log', '
 foreach ($kept in @('.local/state/advanced-fakeip.db', '.local/logs/runtime/owned.log', '.local/reports/failure.log', '.local/private/client.toml', '.local/tools/keep')) {
     Require (Test-Path -LiteralPath (Join-Path $fixture $kept)) 'Test artifact cleanup removed persistent data or evidence.'
 }
+$fullHead = (git -C $fixture rev-parse HEAD).Trim()
+Put "dist/ci/$head/vps-x86_64/passgo-vps-x86_64.tar.gz" 'verified VPS replacement'
+Put "dist/ci/$head/vps-x86_64/BUILD.json" ('{"commit":"'+$fullHead+'","build":83}')
+$vpsHash = (Get-FileHash -LiteralPath (Join-Path $fixture "dist/ci/$head/vps-x86_64/passgo-vps-x86_64.tar.gz") -Algorithm SHA256).Hash.ToLowerInvariant()
+Put "dist/ci/$head/vps-x86_64/SHA256SUMS" "$vpsHash  passgo-vps-x86_64.tar.gz`n"
+Put 'dist/ci/000000000000/vps/passgo-vps-x86_64.tar.gz' 'old VPS archive'
+Put 'dist/ci/000000000000/vps/release.json' '{"commit":"0000000000000000000000000000000000000000","tag":"vps-v0.2.0-r1-2026-12-01-00000000"}'
+$oldVpsHash = (Get-FileHash -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/vps/passgo-vps-x86_64.tar.gz') -Algorithm SHA256).Hash.ToLowerInvariant()
+Put 'dist/ci/000000000000/vps/SHA256SUMS' "$oldVpsHash  passgo-vps-x86_64.tar.gz`n"
+& $cleaner -KeepTools -PruneSupersededArtifacts | Out-Null
+Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/vps')) 'Replacement preview removed an old archive.'
+Put "dist/ci/$head/vps-x86_64/passgo-vps-x86_64.tar.gz" 'corrupt replacement'
+$rejected = $false
+try { & $cleaner -Apply -KeepTools -PruneSupersededArtifacts | Out-Null } catch { $rejected = $true }
+Require $rejected 'Superseded pruning accepted a corrupted replacement.'
+Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/vps')) 'Failed replacement verification removed the old package.'
+Put "dist/ci/$head/vps-x86_64/passgo-vps-x86_64.tar.gz" 'verified VPS replacement'
+& $cleaner -Apply -KeepTools -PruneSupersededArtifacts | Out-Null
+Require (!(Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/vps'))) 'Verified newer architecture did not replace the old archive.'
+Require (Test-Path -LiteralPath (Join-Path $fixture "dist/ci/$head/vps-x86_64")) 'Newest verified package was removed.'
+Require (Test-Path -LiteralPath (Join-Path $fixture $evidence)) 'Replacement pruning removed failure evidence.'
 
 $linuxPackage = "dist/ci/$head/linux-x86_64"
 Put "$linuxPackage/passgo" 'current Linux build'

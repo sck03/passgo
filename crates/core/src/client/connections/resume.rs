@@ -34,7 +34,7 @@ impl Client {
         self.pool
             .lock()
             .await
-            .retain(|key, _| !key.starts_with(&format!("{}:", context.node.name)));
+            .retain(|key, _| key.node.as_ref() != context.node.name);
         let mut state = context.state.clone();
         let network = self.state();
         state.network_generation = network.network_generation;

@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 [dependencies]
-passgo-core.workspace = true
+passgo-core = { workspace = true, features = ["client"] }
 passgo-protocol.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

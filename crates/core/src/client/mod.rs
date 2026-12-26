@@ -43,7 +43,7 @@ use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 pub use udp::UdpTunnel;
 type PoolEntry = (Weak<ClientConnection>, Capabilities, Instant, Instant);
-type Pool = HashMap<String, Vec<PoolEntry>>;
+type Pool = HashMap<connections::PoolKey, Vec<PoolEntry>>;
 const PROBE_SLOTS: usize = 4;
 const CONTROL_SLOTS: usize = 16;
 const INGRESS_SLOTS: usize = 64;
@@ -69,9 +69,9 @@ pub struct Client {
     sequence: watch::Sender<u64>,
     pub budget: Arc<Budget>,
     pool: Mutex<Pool>,
-    warm: Arc<Mutex<BTreeMap<String, connections::retention::Warm>>>,
+    warm: Arc<Mutex<BTreeMap<connections::PoolKey, connections::retention::Warm>>>,
     pool_epoch: AtomicU64,
-    connecting: Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    connecting: Mutex<HashMap<connections::PoolKey, Weak<Mutex<()>>>>,
     connection_count: Arc<std::sync::atomic::AtomicUsize>,
     selector: Mutex<Selector>,
     node_selector: Mutex<Selector>,
@@ -92,7 +92,7 @@ pub struct Client {
     slots: Arc<crate::resources::Pool>,
     ingress_slots: Arc<Semaphore>,
     probe_slots: Semaphore,
-    tls_configs: crate::cache::Cache<String, passgo_transport::ClientTls>,
+    tls_configs: crate::cache::Cache<connections::PoolKey, passgo_transport::ClientTls>,
     pub fake_ip: Arc<crate::dns::FakeIp>,
     rule_updates: rules::UpdateState,
     subscription_updates: rules::UpdateState,

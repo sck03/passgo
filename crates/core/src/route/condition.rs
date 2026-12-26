@@ -149,6 +149,7 @@ pub(crate) struct Validation {
     regexes: usize,
 }
 impl Condition {
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn needs_process(&self) -> bool {
         !self.process.is_empty()
             || self.all.iter().chain(&self.any).any(Self::needs_process)

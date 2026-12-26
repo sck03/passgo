@@ -197,6 +197,7 @@ async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
     .map_err(|_| "核心启动后未能连接，请检查配置".into())
 }
 async fn request(endpoint: &str, command: Command) -> Result<Response, String> {
+    let observed = command.clone();
     let response = ipc::request(
         endpoint,
         Request {
@@ -212,6 +213,7 @@ async fn request(endpoint: &str, command: Command) -> Result<Response, String> {
             "无法连接后台核心".to_owned()
         }
     })?;
+    response.validate_for(&observed).map_err(str::to_owned)?;
     if response.error.as_deref() == Some("TIMEOUT") {
         return Err("未收到核心确认，操作结果未知，请刷新状态后核对".into());
     }
@@ -307,6 +309,9 @@ mod tests {
                 if matches!(request.command, Command::TestNode { .. }) {
                     entered.notify_one();
                     tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                if matches!(request.command, Command::Health) {
+                    return serde_json::from_value(serde_json::json!({"version":VERSION,"snapshot":null,"error":null,"health":{"instance":"fixture","generation":1,"running":false}})).expect("health fixture");
                 }
                 Response::ok(passgo_control::Snapshot {
                     instance: "fixture".into(),

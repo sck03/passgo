@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 [features]
 default = ["client"]
-client = ["dep:passgo-net", "dep:passgo-system-proxy", "dep:passgo-network-watch"]
+client = ["passgo-core/client", "dep:passgo-net", "dep:passgo-system-proxy", "dep:passgo-network-watch"]
 [dependencies]
 bytes.workspace = true
 passgo-socket.workspace = true
@@ -40,4 +40,5 @@ socket2.workspace = true
 [lints]
 workspace = true
 [dev-dependencies]
+passgo-core = { workspace = true, features = ["client"] }
 tokio-rustls.workspace = true

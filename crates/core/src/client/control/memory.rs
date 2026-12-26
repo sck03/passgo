@@ -74,12 +74,22 @@ mod tests {
             .tls_configs
             .insert("fixture".into(), tls, 1, client.tls_configs.generation());
         drop(client.budget.buffer());
-        assert!(client.tls_configs.get("fixture").is_some());
+        assert!(
+            client
+                .tls_configs
+                .get(&connections::PoolKey::fixture("fixture"))
+                .is_some()
+        );
         assert!(matches!(
             client.memory_pressure(2).await,
             Err(Error::Config("CONTROL_BUSY"))
         ));
-        assert!(client.tls_configs.get("fixture").is_none());
+        assert!(
+            client
+                .tls_configs
+                .get(&connections::PoolKey::fixture("fixture"))
+                .is_none()
+        );
         assert_eq!(client.snapshot().resources.memory.cached_bytes, Some(0));
         assert_eq!(
             client.snapshot().resources.memory.retention_suppressed,

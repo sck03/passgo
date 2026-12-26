@@ -19,6 +19,46 @@ const MAX_MESSAGE: usize = 65536;
 const ERROR: isize = -1;
 const BUSY: isize = -2;
 const TOO_SMALL: isize = -3;
+/// Pure classification; it neither accesses a core handle nor creates a runtime.
+/// # Safety
+/// The name buffer must be valid for len bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_control_kind(name: *const u8, len: usize) -> isize {
+    guarded(|| {
+        let Some(name) =
+            (unsafe { bytes(name, len, 64) }).and_then(|b| std::str::from_utf8(b).ok())
+        else {
+            return ERROR;
+        };
+        passgo_control::operation_kind(name) as isize
+    })
+}
+/// Return an empty diagnostic on a valid reply, otherwise a shared fixed message.
+/// # Safety
+/// All buffers must be valid, nonoverlapping and live throughout this call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_control_validate(
+    request: *const u8,
+    request_len: usize,
+    reply: *const u8,
+    reply_len: usize,
+    out: *mut u8,
+    capacity: usize,
+) -> isize {
+    guarded(|| {
+        let request = (unsafe { bytes(request, request_len, MAX_MESSAGE) })
+            .and_then(|b| serde_json::from_slice::<Request>(b).ok());
+        let reply = (unsafe { bytes(reply, reply_len, MAX_MESSAGE) })
+            .and_then(|b| serde_json::from_slice::<Response>(b).ok());
+        let message = match (request, reply) {
+            (Some(request), Some(reply)) if request.version == VERSION => {
+                reply.validate_for(&request.command).err().unwrap_or("")
+            }
+            _ => "控制回执不完整，请只读核对",
+        };
+        unsafe { copy(message.as_bytes(), out, capacity) }
+    })
+}
 static NEXT: AtomicU64 = AtomicU64::new(1);
 static ENGINE: Mutex<Option<(u64, Arc<Engine>)>> = Mutex::new(None);
 mod profile;

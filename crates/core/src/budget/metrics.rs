@@ -82,6 +82,7 @@ impl Budget {
             tcp_pending_peak_bytes: m.pending_peak.load(Ordering::Relaxed),
         }
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn metrics(&self) -> passgo_control::BudgetView {
         let m = &self.metrics;
         passgo_control::BudgetView {

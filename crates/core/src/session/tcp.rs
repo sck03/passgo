@@ -80,6 +80,7 @@ impl TcpState {
     pub fn finished(&self) -> bool {
         self.tx.fin.is_some() && self.tx.fin_acked && self.rx.fin.is_some()
     }
+    #[cfg(feature = "client")]
     pub fn quiescent(&self, link: &Link) -> bool {
         self.pending.is_empty()
             && !self.awaiting_feedback(link)

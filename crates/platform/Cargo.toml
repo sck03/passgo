@@ -9,7 +9,7 @@ license.workspace = true
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-passgo-core.workspace = true
+passgo-core = { workspace = true, features = ["client"] }
 passgo-control.workspace = true
 passgo-net.workspace = true
 tokio.workspace = true

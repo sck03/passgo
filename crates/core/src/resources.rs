@@ -1,9 +1,8 @@
 //! One bounded admission owner, with optional identity quotas and cancellable FIFO waits.
+#[cfg(any(feature = "client", test))]
+use crate::config::ClientResources;
 use crate::session::{NATIVE_PACKET, Negotiated, STREAM_PACKET};
-use crate::{
-    Result,
-    config::{ClientResources, ServerResources},
-};
+use crate::{Result, config::ServerResources};
 use passgo_protocol::{Error as Reject, Kind, Mode, Protocol, WINDOW};
 use std::{
     collections::{BTreeMap, HashMap, VecDeque},
@@ -47,6 +46,7 @@ struct Waiting {
 #[derive(Default)]
 struct State {
     total: Counts,
+    #[cfg(any(feature = "client", test))]
     ingress_bytes: usize,
     groups: HashMap<Arc<str>, Counts>,
     waiting: VecDeque<Waiting>,
@@ -72,6 +72,7 @@ pub(crate) struct Permit {
 }
 /// Ingress queues and control sockets may exist before a target is known.
 /// They share the client byte budget, but cannot consume the half kept for forwarding.
+#[cfg(any(feature = "client", test))]
 pub(crate) struct IngressReservation {
     pool: Arc<Pool>,
     bytes: usize,
@@ -86,6 +87,7 @@ impl Drop for ConnectionReservation {
         self.pool.changed.notify_waiters();
     }
 }
+#[cfg(any(feature = "client", test))]
 impl Drop for IngressReservation {
     fn drop(&mut self) {
         let mut s = self.pool.state.lock().expect("resource state");
@@ -114,6 +116,7 @@ impl Drop for Ticket {
     }
 }
 impl Pool {
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn client(c: &ClientResources) -> Arc<Self> {
         Self::new(
             c.flows,
@@ -189,6 +192,7 @@ impl Pool {
             bytes,
         })
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn try_ingress(self: &Arc<Self>, bytes: usize) -> Option<IngressReservation> {
         let mut s = self.state.lock().expect("resource state");
         if bytes > self.buffer_limit / 2 - s.ingress_bytes
@@ -331,6 +335,7 @@ impl Pool {
 }
 impl Permit {
     /// Before OPEN we covered all offered paths. Only return excess after OK.
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn negotiated(&mut self, n: &Negotiated) {
         let bytes = negotiated_reservation(n);
         debug_assert!(bytes <= self.bytes);

@@ -1,4 +1,43 @@
 use super::*;
+#[test]
+fn shared_control_metadata_and_reply_validation_need_no_runtime_or_engine() {
+    let name = b"flow_page";
+    assert_eq!(unsafe { pg_control_kind(name.as_ptr(), name.len()) }, 1);
+    let request = br#"{"version":2,"command":{"type":"snapshot"}}"#;
+    let valid = serde_json::to_vec(&Response::ok(passgo_control::Snapshot {
+        instance: "instance".into(),
+        generation: 1,
+        ..Default::default()
+    }))
+    .expect("reply");
+    let mut message = [0u8; 256];
+    assert_eq!(
+        unsafe {
+            pg_control_validate(
+                request.as_ptr(),
+                request.len(),
+                valid.as_ptr(),
+                valid.len(),
+                message.as_mut_ptr(),
+                message.len(),
+            )
+        },
+        0
+    );
+    let invalid = br#"{"version":3,"snapshot":null,"error":"CONFLICT"}"#;
+    let n = unsafe {
+        pg_control_validate(
+            request.as_ptr(),
+            request.len(),
+            invalid.as_ptr(),
+            invalid.len(),
+            message.as_mut_ptr(),
+            message.len(),
+        )
+    };
+    assert!(n > 0);
+    assert_eq!(&message[..n as usize], "控制接口版本不兼容".as_bytes());
+}
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 #[test]

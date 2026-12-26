@@ -4,7 +4,7 @@ use super::*;
 impl Client {
     pub(super) async fn prepared_tls(
         &self,
-        key: &str,
+        key: &PoolKey,
         node: &Node,
         carrier: Carrier,
     ) -> Result<passgo_transport::ClientTls> {
@@ -29,7 +29,7 @@ impl Client {
     }
     pub(in crate::client) async fn connection(
         &self,
-        key: &str,
+        key: &PoolKey,
         node: &Node,
         token: &str,
         carrier: Carrier,
@@ -45,7 +45,7 @@ impl Client {
     #[allow(clippy::too_many_arguments)]
     pub(in crate::client) async fn connection_logged(
         &self,
-        key: &str,
+        key: &PoolKey,
         node: &Node,
         token: &str,
         carrier: Carrier,
@@ -198,7 +198,7 @@ impl Client {
     }
     async fn remember_connection(
         &self,
-        key: &str,
+        key: &PoolKey,
         conn: &Arc<ClientConnection>,
         caps: &Capabilities,
         created: Instant,

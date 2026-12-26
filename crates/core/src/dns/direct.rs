@@ -1,7 +1,14 @@
 //! Explicit direct DNS for managed host capture; never recurse through system DNS.
 use super::*;
+use passgo_protocol::{Error as Reject, Target};
 #[cfg(test)]
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::{net::IpAddr, time::Duration};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(test)]
+use tokio::net::TcpListener;
+#[cfg(test)]
+use tokio::net::UdpSocket;
 mod answer;
 
 pub(crate) async fn connect(

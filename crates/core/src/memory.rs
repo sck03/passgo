@@ -47,6 +47,7 @@ impl Pool {
             pool: self.clone(),
         }
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn trim(&self) {
         self.state.lock().expect("buffer cache").free.clear();
     }
@@ -57,6 +58,7 @@ impl Pool {
             state.free.clear();
         }
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn pressure(&self, level: u8) {
         let mut state = self.state.lock().expect("buffer cache");
         state.suppressed_until =
@@ -65,6 +67,7 @@ impl Pool {
             state.free.clear();
         }
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn retention_suppressed(&self) -> bool {
         let state = self.state.lock().expect("buffer cache");
         !state.active
@@ -72,6 +75,7 @@ impl Pool {
                 .suppressed_until
                 .is_some_and(|until| until > Instant::now())
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn view(&self) -> passgo_control::MemoryView {
         let state = self.state.try_lock().ok();
         passgo_control::MemoryView {

@@ -3,6 +3,27 @@
 #include "passgo.h"
 
 JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_profile(JNIEnv *, jobject, jbyteArray, jbyteArray);
+static jbyteArray result(JNIEnv *, const uint8_t *, intptr_t);
+JNIEXPORT jint JNICALL Java_org_passgo_app_Native_controlKind(JNIEnv *env, jobject self, jbyteArray name) {
+    (void)self;
+    if (!name) return -1;
+    jsize n=(*env)->GetArrayLength(env,name); if(n<1 || n>64)return -1;
+    uint8_t input[64]; (*env)->GetByteArrayRegion(env,name,0,n,(jbyte*)input);
+    if((*env)->ExceptionCheck(env))return -1;
+    return (jint)pg_control_kind(input,(size_t)n);
+}
+JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_validateControl(JNIEnv *env, jobject self, jbyteArray request, jbyteArray reply) {
+    (void)self;
+    if(!request || !reply)return result(env,NULL,-1);
+    jsize a=(*env)->GetArrayLength(env,request), b=(*env)->GetArrayLength(env,reply);
+    if(a<1 || a>65536 || b<1 || b>65536)return result(env,NULL,-1);
+    uint8_t input[65536], response[65536], message[256];
+    (*env)->GetByteArrayRegion(env,request,0,a,(jbyte*)input);
+    (*env)->GetByteArrayRegion(env,reply,0,b,(jbyte*)response);
+    if((*env)->ExceptionCheck(env))return NULL;
+    intptr_t n=pg_control_validate(input,(size_t)a,response,(size_t)b,message,sizeof(message));
+    return result(env,message,n);
+}
 
 static jbyteArray result(JNIEnv *env, const uint8_t *data, intptr_t n) {
     if (n < 0) {

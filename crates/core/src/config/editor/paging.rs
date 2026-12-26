@@ -18,6 +18,7 @@ static READS: LazyLock<ReadCache> = LazyLock::new(|| ReadCache::new(2, CACHE_BYT
 pub(super) fn release() {
     READS.clear();
 }
+#[cfg(any(feature = "client", test))]
 pub(super) fn pressure(level: u8) {
     READS.suppress(Duration::from_secs(30 * u64::from(level)));
 }

@@ -79,6 +79,7 @@ pub struct Routing {
     packs: Option<Arc<super::catalogs::Packs>>,
 }
 impl Routing {
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn encoded_packs(&self) -> (bytes::Bytes, bytes::Bytes) {
         let packs = self
             .packs
@@ -174,6 +175,7 @@ impl Routing {
         self.loaded = Arc::new(loaded);
         Ok(())
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn install(
         &mut self,
         packs: Arc<super::catalogs::Packs>,

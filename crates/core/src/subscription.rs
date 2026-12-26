@@ -1,8 +1,7 @@
 //! Bounded HTTPS node feeds. Local policy, trust and credentials remain locally owned.
-use crate::{
-    Error, Result,
-    config::{ClientConfig, MAX_CONFIG, Strategy},
-};
+#[cfg(any(feature = "client", test))]
+use crate::config::{ClientConfig, Strategy};
+use crate::{Error, Result, config::MAX_CONFIG};
 use serde::{Deserialize, Serialize};
 mod published;
 pub use published::{Published, TEMPLATES};
@@ -134,6 +133,7 @@ pub fn http(url: &reqwest::Url, proxy: Option<&str>) -> Result<reqwest::Client> 
         .map_err(|_| Error::Config("subscription client unavailable"))
 }
 
+#[cfg(any(feature = "client", test))]
 pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig> {
     if bytes.len() > MAX_CONFIG {
         return Err(Error::Config("subscription too large"));

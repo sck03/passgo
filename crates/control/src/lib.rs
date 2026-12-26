@@ -4,6 +4,7 @@ mod capabilities;
 pub mod ipc;
 pub mod profile;
 mod strategy;
+mod validation;
 pub use capabilities::ingress_capabilities;
 use serde::{Deserialize, Serialize};
 pub use strategy::{
@@ -11,6 +12,7 @@ pub use strategy::{
     AUTO_SLOW_KIB_PER_SEC, AUTO_TRIAL_KIB_PER_SEC, Strategy, selection_explanation,
     selection_policy, selection_reasons,
 };
+pub use validation::{OperationKind, operation_kind};
 pub const VERSION: u16 = 2;
 /// Snapshot summary only. The measurement cache and individual results are independent.
 pub const URL_TEST_VIEW_LIMIT: usize = 6;
@@ -530,79 +532,128 @@ impl Command {
         )
     }
     /// Required mutation precondition. A restart must invalidate every old command.
-    pub fn expected_instance(&self) -> Option<&str> {
+    pub fn precondition(&self) -> Option<(&str, u64)> {
         match self {
             Self::Health | Self::VerifySavedConfig | Self::Snapshot | Self::Watch { .. } => None,
             Self::Start {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::Diagnostics {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::FlowPage {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::SystemProxy {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::Stop {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::Select {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::SelectGroup {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::SelectNode {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::Family {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::UploadLimit {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::NetworkChanged {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::AdaptiveUpload {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::ReleaseMemory {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::ClearDnsCache {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::CloseFlow {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::Routing {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::OutboundMode {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::TestNode {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::UpdateRules {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::UpdateSubscription {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::RestartFile {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::ApplyFile {
-                expected_instance, ..
+                expected_instance,
+                expected_generation,
+                ..
             }
             | Self::Apply {
-                expected_instance, ..
-            } => Some(expected_instance),
+                expected_instance,
+                expected_generation,
+                ..
+            } => Some((expected_instance, *expected_generation)),
         }
+    }
+    pub fn expected_instance(&self) -> Option<&str> {
+        self.precondition().map(|(instance, _)| instance)
     }
 }
 #[derive(Serialize, Deserialize)]

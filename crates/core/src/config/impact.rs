@@ -3,6 +3,7 @@ use super::ClientConfig;
 use serde_json::{Value, json};
 /// Full imports still invalidate trust loaded from external files. Only explicit
 /// scheduler controls preserve path observations; new commands default to reset.
+#[cfg(any(feature = "client", test))]
 pub(crate) fn preserves_paths(command: &passgo_control::Command) -> bool {
     matches!(
         command,

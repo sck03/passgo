@@ -58,7 +58,8 @@ pub struct Requirements {
     pub udp_queue_ms: u64,
 }
 impl Requirements {
-    pub(crate) fn apply(&self, options: &mut crate::client::FlowOptions) -> Result<()> {
+    #[cfg(feature = "client")]
+    pub(crate) fn apply(&self, options: &mut crate::session::Options) -> Result<()> {
         if let Some(class) = self.class {
             options.class = class;
         }

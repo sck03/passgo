@@ -35,6 +35,7 @@ impl Store {
     pub fn revision(&self) -> String {
         hex::encode(*self.digest.lock().expect("configuration digest"))
     }
+    #[cfg(any(feature = "client", test))]
     pub fn changed(&self) -> Result<bool> {
         let digest = *self.digest.lock().expect("configuration digest");
         let current: [u8; 32] = Sha256::digest(read_bytes(&self.path)?).into();

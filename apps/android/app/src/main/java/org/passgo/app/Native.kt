@@ -11,6 +11,8 @@ object Native {
     external fun output(handle: Long, buffer: ByteArray): Int
     external fun settings(handle: Long): ByteArray
     external fun command(handle: Long, request: ByteArray): ByteArray
+    external fun controlKind(name: ByteArray): Int
+    external fun validateControl(request: ByteArray, reply: ByteArray): ByteArray
     external fun networkChanged(handle: Long): Int
     external fun memoryPressure(handle: Long, level: Int): Int
     external fun profile(path: ByteArray, request: ByteArray): ByteArray

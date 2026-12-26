@@ -69,6 +69,7 @@ impl<K: Eq + Send + 'static, V: Clone + Send + 'static> Cache<K, V> {
         state.generation = state.generation.wrapping_add(1);
         self.wake.changed.notify_one();
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn suppress(&self, duration: Duration) {
         let mut state = self.state.lock().expect("cache");
         if !duration.is_zero() {

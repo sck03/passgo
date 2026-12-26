@@ -1,4 +1,5 @@
 //! Optional facts supplied by the local ingress. Never sent to a proxy peer or inferred from ports.
+#[cfg(any(feature = "client", test))]
 use crate::{Error, Result};
 use std::net::SocketAddr;
 #[derive(Clone, Default)]
@@ -16,6 +17,7 @@ impl FlowMetadata {
             ..Self::default()
         }
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn validate(&self) -> Result<()> {
         if [&self.ingress, &self.application, &self.process]
             .into_iter()

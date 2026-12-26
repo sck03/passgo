@@ -1,5 +1,10 @@
 // Test-only stand-ins exercise the actual provider with delayed OS callbacks.
 import Foundation
+enum ControlContract {
+    static func kind(_ name: String) -> Int {
+        ["snapshot", "watch", "health", "verify_saved_config", "diagnostics", "flow_page"].contains(name) ? 1 : name == "test_node" ? 2 : 0
+    }
+}
 final class Core {
     static var created: [Core] = []
     static var invalidSettings = false

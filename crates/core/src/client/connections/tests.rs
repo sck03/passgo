@@ -89,9 +89,10 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         }),
     };
     let serving = tokio::spawn(passgo_transport::serve_h3(endpoint, gateway, stop.clone()));
+    let key = PoolKey::fixture("key");
     let acquire = || {
         client.connection(
-            "key",
+            &key,
             &node,
             &token,
             Carrier::H3,
@@ -132,7 +133,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
     // Neither the weak index nor the short strong lease may be restored.
     let (held, _) = acquire().await.unwrap();
     let mut refresh = Box::pin(client.connection(
-        "key",
+        &key,
         &node,
         &token,
         Carrier::H3,
@@ -205,8 +206,9 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
         "key".into(),
         vec![(Arc::downgrade(&conn), caps, Instant::now(), Instant::now())],
     );
+    let key = PoolKey::fixture("key");
     let acquire =
-        |mode| client.connection("key", &node, &token, Carrier::H2, Family::Ipv4Only, mode);
+        |mode| client.connection(&key, &node, &token, Carrier::H2, Family::Ipv4Only, mode);
     {
         let mut refresh = Box::pin(acquire(ConnectionMode::FreshCapabilities));
         tokio::select! {
@@ -246,7 +248,7 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
     assert!(matches!(reuse.await, Err(Error::Protocol(Reject::Timeout))));
     drop(pending);
     assert!(!conn.is_closed().await);
-    assert!(client.connecting.lock().await["key"].upgrade().is_none());
+    assert!(client.connecting.lock().await[&key].upgrade().is_none());
     let snapshot = client.snapshot();
     let stages: Vec<_> = snapshot
         .events

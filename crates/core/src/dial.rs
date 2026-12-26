@@ -9,6 +9,7 @@ use tokio::time::Instant;
 // Leave room for the OPEN reply within the client's eight-second wait.
 pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 /// Includes candidate selection, TLS/HTTP preparation and the one target OPEN.
+#[cfg(any(feature = "client", test))]
 pub(crate) const FLOW_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const STAGGER: Duration = Duration::from_millis(250);
 

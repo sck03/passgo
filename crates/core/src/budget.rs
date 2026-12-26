@@ -170,18 +170,22 @@ impl Budget {
     pub(crate) fn buffer(&self) -> crate::memory::Buffer {
         self.memory.take()
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn memory_view(&self) -> passgo_control::MemoryView {
         self.memory.view()
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn trim_memory(&self) {
         self.memory.trim();
     }
     pub(crate) fn set_memory_active(&self, active: bool) {
         self.memory.set_active(active);
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn memory_pressure(&self, level: u8) {
         self.memory.pressure(level);
     }
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn under_memory_pressure(&self) -> bool {
         self.memory.retention_suppressed()
     }

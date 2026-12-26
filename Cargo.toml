@@ -12,7 +12,7 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 passgo-protocol = { path = "crates/protocol" }
 passgo-transport = { path = "crates/transport" }
-passgo-core = { path = "crates/core" }
+passgo-core = { path = "crates/core", default-features = false }
 passgo-control = { path = "crates/control" }
 passgo-net = { path = "crates/net" }
 passgo-rules = { path = "crates/rules" }

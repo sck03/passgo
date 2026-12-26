@@ -23,6 +23,7 @@ use fields::{edit, view};
 pub fn release_read_cache() {
     paging::release();
 }
+#[cfg(any(feature = "client", test))]
 pub(crate) fn memory_pressure(level: u8) {
     paging::pressure(level);
 }

@@ -9,9 +9,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+#[cfg(any(feature = "client", test))]
 use tokio::sync::Semaphore;
+#[cfg(any(feature = "client", test))]
 use tokio_util::sync::CancellationToken;
 
+#[cfg(any(feature = "client", test))]
 const WRITERS: usize = 8;
 #[derive(Default)]
 struct Maps {
@@ -25,6 +28,7 @@ struct Journal {
 pub struct FakeIp {
     maps: RwLock<Maps>,
     journal: Mutex<Journal>,
+    #[cfg(any(feature = "client", test))]
     writers: Arc<Semaphore>,
     capacity: u32,
     range: ipnet::Ipv4Net,
@@ -58,6 +62,7 @@ impl FakeIp {
                 next: 1,
                 file: None,
             }),
+            #[cfg(any(feature = "client", test))]
             writers: Arc::new(Semaphore::new(WRITERS)),
             capacity: capacity.min(131070),
             range: Self::IPV4_POOL,
@@ -150,6 +155,7 @@ impl FakeIp {
         journal.next += 1;
         Ok(self.address(id, v6))
     }
+    #[cfg(any(feature = "client", test))]
     pub(super) async fn allocate_dns(
         self: Arc<Self>,
         name: String,

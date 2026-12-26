@@ -86,9 +86,10 @@ import NetworkExtension
     }
     func command(_ type: String, values: [String: Any] = [:]) async {
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
-        let measurement = type == "test_node"
+        let kind = ControlContract.kind(type)
+        let measurement = kind == 2
         let submittedLimit = limitDraft
-        let read = ["snapshot", "watch", "health", "diagnostics", "flow_page"].contains(type)
+        let read = kind == 1
         let mutation = !measurement && !read
         let reconcile = type == "snapshot" && !confirmed
         guard !busy || reconcile, !(measurement && measuring), !(read && readingRevision == writeRevision) else { return }
@@ -110,11 +111,12 @@ import NetworkExtension
             let data = try JSONSerialization.data(withJSONObject: ["version": 2, "command": command])
             let response = try await CoreControl.request(session, data: data)
             guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
-            guard let response, let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
-            guard object["version"] as? Int == 2 else { throw ProfileStore.failure("控制接口版本不兼容") }
+            guard let response else {throw ProfileStore.failure("控制通道关闭")}
+            try ControlContract.validate(data,response)
+            guard let object = try JSONSerialization.jsonObject(with: response) as? [String: Any] else { throw ProfileStore.failure("控制通道关闭") }
             if let message = object["error"] as? String { throw ProfileStore.failure(message) }
 
-            if type == "health", let health = object["health"] as? [String: Any] {
+            if ["health", "verify_saved_config"].contains(type), let health = object["health"] as? [String: Any] {
                 let unchanged = ["instance", "generation", "network_generation", "sequence", "running"].allSatisfy {
                     guard let a = health[$0] as? NSObject, let b = snapshot[$0] as? NSObject else { return false }
                     return a == b
@@ -128,11 +130,6 @@ import NetworkExtension
                   let generation = next["generation"] as? NSNumber,
                   let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value else {
                 throw ProfileStore.failure("控制回执不完整，请只读核对")
-            }
-            if !read || type == "diagnostics" || type == "flow_page" {
-                guard instance == command["expected_instance"] as? String,
-                      let expected = command["expected_generation"] as? NSNumber,
-                      generation.uint64Value >= expected.uint64Value else { throw ProfileStore.failure("实例或版本已变化，请只读核对") }
             }
             if measurement && (generation != (snapshot["generation"] as? NSNumber) || (next["network_generation"] as? NSNumber) != (snapshot["network_generation"] as? NSNumber)) { return }
             let previousSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0

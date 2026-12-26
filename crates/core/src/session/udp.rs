@@ -113,6 +113,7 @@ impl Packets {
         Self::Repaired(data.into_iter())
     }
 
+    #[cfg(any(feature = "client", test))]
     pub(crate) fn is_empty(&self) -> bool {
         match self {
             Self::Single(packet) => packet.is_none(),
@@ -183,6 +184,7 @@ impl UdpState {
             closed: false,
         }
     }
+    #[cfg(any(feature = "client", test))]
     pub fn settled_count(&self) -> Option<u32> {
         self.seen.settled_count()
     }

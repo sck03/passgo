@@ -29,7 +29,7 @@ impl Client {
     }
     pub(super) async fn retain_connection(
         &self,
-        key: &str,
+        key: &PoolKey,
         connection: &Arc<ClientConnection>,
         epoch: u64,
     ) {
@@ -138,21 +138,25 @@ mod tests {
             Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).expect("client");
         for n in 0..5 {
             client
-                .retain_connection(&n.to_string(), &connection, 0)
+                .retain_connection(&PoolKey::fixture(&n.to_string()), &connection, 0)
                 .await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         {
             let warm = client.warm.lock().await;
             assert_eq!(warm.len(), 4);
-            assert!(!warm.contains_key("0"));
+            assert!(!warm.contains_key(&PoolKey::fixture("0")));
         }
         client.network_changed().await.expect("network");
         assert!(client.warm.lock().await.is_empty());
         // A dial that began before invalidation cannot repopulate the cache.
-        client.retain_connection("late", &connection, 0).await;
+        client
+            .retain_connection(&PoolKey::fixture("late"), &connection, 0)
+            .await;
         assert!(client.warm.lock().await.is_empty());
-        client.retain_connection("stopped", &connection, 1).await;
+        client
+            .retain_connection(&PoolKey::fixture("stopped"), &connection, 1)
+            .await;
         let snapshot = client.snapshot();
         let response = client
             .command(Command::Stop {
@@ -176,7 +180,9 @@ mod tests {
         // Only the cache owns this connection; expiration must free it even
         // when there is no next request to prune the pool.
         let weak = Arc::downgrade(&connection);
-        client.retain_connection("expires", &connection, 2).await;
+        client
+            .retain_connection(&PoolKey::fixture("expires"), &connection, 2)
+            .await;
         drop(connection);
         assert!(weak.upgrade().is_some());
         tokio::time::sleep(Duration::from_millis(2100)).await;
