@@ -1,5 +1,11 @@
 name: Build Android
 on:
+  workflow_dispatch:
+    inputs:
+      verify:
+        description: Run emulator acceptance after building
+        type: boolean
+        default: false
   workflow_call:
     inputs:
       verify:

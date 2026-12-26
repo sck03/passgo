@@ -262,7 +262,13 @@ impl Editor {
                             20,
                             if field.boolean { y + 8 } else { y + 20 },
                             width - 40,
-                            if multiline { 42 } else { 25 },
+                            if !field.choices.is_empty() {
+                                160
+                            } else if multiline {
+                                42
+                            } else {
+                                25
+                            },
                         );
                         row += if multiline { 2 } else { 1 };
                     }
@@ -360,7 +366,13 @@ impl Editor {
                 let c = self.add(
                     h,
                     FIELD + i,
-                    if field.boolean { "BUTTON" } else { "EDIT" },
+                    if field.boolean {
+                        "BUTTON"
+                    } else if !field.choices.is_empty() {
+                        "COMBOBOX"
+                    } else {
+                        "EDIT"
+                    },
                     if field.boolean {
                         &field.label
                     } else {
@@ -369,6 +381,8 @@ impl Editor {
                     WS_TABSTOP
                         | if field.boolean {
                             BS_AUTOCHECKBOX as u32
+                        } else if !field.choices.is_empty() {
+                            CBS_DROPDOWNLIST as u32 | WS_VSCROLL
                         } else if field.input == "lines" {
                             ES_MULTILINE as u32
                                 | ES_AUTOVSCROLL as u32
@@ -376,12 +390,25 @@ impl Editor {
                                 | WS_VSCROLL
                         } else if field.input == "password" {
                             ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32
+                        } else if field.input == "number" {
+                            ES_AUTOHSCROLL as u32 | ES_NUMBER as u32
                         } else {
                             ES_AUTOHSCROLL as u32
                         },
                 );
                 if field.boolean {
                     SendMessageW(c, BM_SETCHECK, usize::from(field.value == "true"), 0);
+                } else if !field.choices.is_empty() {
+                    for choice in &field.choices {
+                        SendMessageW(c, CB_ADDSTRING, 0, wide(choice).as_ptr() as isize);
+                    }
+                    if let Some(index) = field
+                        .choices
+                        .iter()
+                        .position(|choice| choice == &field.value)
+                    {
+                        SendMessageW(c, CB_SETCURSEL, index, 0);
+                    }
                 } else {
                     SendMessageW(c, EM_SETLIMITTEXT, 8192, 0);
                 }

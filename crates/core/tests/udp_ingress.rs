@@ -57,7 +57,11 @@ async fn socks_oversize_does_not_reopen_or_replay_native_udp() {
             let (n, _) = socket.recv_from(&mut buffer).await.unwrap();
             assert_eq!(&buffer[10..n], b"first");
             let flow = client.snapshot().flows[0].id;
-            socket.send_to(&send(&[42; 1001]), relay).await.unwrap();
+            let limit = client.snapshot().flows[0].negotiated_payload.unwrap();
+            socket
+                .send_to(&send(&vec![42; limit + 1]), relay)
+                .await
+                .unwrap();
             socket.send_to(&send(b"last"), relay).await.unwrap();
             let (n, peer) = target.recv_from(&mut buffer).await.unwrap();
             assert_eq!(peer, original_peer);

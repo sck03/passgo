@@ -526,25 +526,9 @@ impl Client {
     ) -> FlowGuard {
         permit.negotiated(&ready.link.n);
         let flow = FlowView {
-            node_port: Some(ready.link.stream.peer.port()),
-            download_port: Some(if ready.link.n.mode == passgo_protocol::Mode::NativeDgram {
-                ready.link.stream.peer.port()
-            } else {
-                ready.link.stream.download_port()
-            }),
-            profile: ready.link.n.session.profile().into(),
             node: ready.node_name.clone(),
             protocol: format!("{:?}", ready.link.n.p),
             carrier: format!("{:?}", ready.carrier),
-            download_carrier: format!(
-                "{:?}",
-                if ready.link.n.mode == passgo_protocol::Mode::NativeDgram {
-                    ready.carrier
-                } else {
-                    ready.link.stream.download_carrier()
-                }
-            ),
-            negotiated_window: Some(ready.link.n.window),
             mode: ready.link.n.mode.text().into(),
             node_family: if ready.link.stream.peer.is_ipv6() {
                 "IPv6"
@@ -578,6 +562,7 @@ impl Client {
             id,
             telemetry::FlowRecord {
                 datagrams: None,
+                download: None,
                 view,
                 counters: counters.clone(),
                 cancel: cancel.clone(),

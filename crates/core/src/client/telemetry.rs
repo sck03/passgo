@@ -45,6 +45,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub(super) struct LogContext {
     pub trace: passgo_transport::TraceId,
     pub setup_trace: Option<passgo_transport::TraceId>,
+    pub setup_budget: Option<(u64, bool)>,
     pub target_port: u16,
     pub source_tag: Option<[u8; 8]>,
     pub started: Instant,
@@ -63,6 +64,7 @@ impl LogContext {
         Self {
             trace: passgo_transport::TraceId::new(),
             setup_trace: None,
+            setup_budget: None,
             target_port: 0,
             source_tag: None,
             started: Instant::now(),
@@ -129,6 +131,9 @@ impl LogContext {
         if let Some(trace) = self.setup_trace {
             summary.push_str(&format!(" setup_trace={}", trace.text()));
         }
+        if let Some((millis, trial)) = self.setup_budget {
+            summary.push_str(&format!(" setup_budget_ms={millis} setup_trial={trial}"));
+        }
         summary
     }
 }
@@ -151,12 +156,24 @@ pub(super) struct FlowRecord {
     pub counters: Arc<Counters>,
     pub cancel: CancellationToken,
     pub datagrams: Option<Arc<passgo_transport::DatagramCounters>>,
+    pub download: Option<std::sync::Weak<passgo_transport::ClientConnection>>,
 }
 impl FlowRecord {
     pub fn snapshot(&self) -> FlowView {
         let mut view = self.view.clone();
         view.application_upload_bytes = self.counters.upload.load(Ordering::Relaxed);
         view.application_download_bytes = self.counters.download.load(Ordering::Relaxed);
+        view.download_quality = self
+            .download
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .and_then(|connection| connection.path_sample())
+            .map(|quality| passgo_control::PathQualityView {
+                rtt_ms: quality.rtt.as_millis().min(u64::MAX as u128) as u64,
+                sent_packets: quality.sent_packets,
+                lost_packets: quality.lost_packets,
+                datagram_mtu: quality.datagram_mtu,
+            });
         view.datagrams = self
             .datagrams
             .as_ref()
@@ -329,10 +346,32 @@ impl FlowGuard {
             .expect("flows lock")
             .get_mut(&self.id)
         {
+            let native = link.n.mode == passgo_protocol::Mode::NativeDgram;
+            let peer = if native {
+                link.stream.peer
+            } else {
+                link.stream.download_peer()
+            };
+            record.view.node_port = Some(link.stream.peer.port());
+            record.view.download_port = Some(peer.port());
+            record.view.download_carrier = format!(
+                "{:?}",
+                if native {
+                    link.stream.carrier
+                } else {
+                    link.stream.download_carrier()
+                }
+            );
+            record.view.download_family = if peer.is_ipv6() { "IPv6" } else { "IPv4" }.into();
+            record.view.negotiated_window = Some(link.n.window);
+            record.view.profile = link.n.session.profile().into();
             record.view.negotiated_payload =
                 (link.n.kind == Kind::Udp).then_some(link.n.max_packet);
             record.datagrams =
                 (link.stream.carrier == Carrier::H3).then(|| link.stream.datagram_counters.clone());
+            record.download = link
+                .stream
+                .download_connection(link.n.mode == passgo_protocol::Mode::NativeDgram);
         }
     }
     pub fn finish(&mut self, result: &Result<()>) {

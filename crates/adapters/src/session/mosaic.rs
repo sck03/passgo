@@ -37,6 +37,10 @@ impl MosaicState {
         }
     }
     pub fn input(&mut self, frame: &Frame, link: &Link) -> Result<Effects> {
+        if frame.op == "MAP" {
+            self.receiver.announce(frame.uint(0)?)?;
+            return Ok(Effects::default());
+        }
         let wanted = self.receiver.reservation(frame)?;
         if !self.reserve(wanted) {
             link.stream
@@ -178,5 +182,58 @@ impl TcpState {
             link.send(&need).await?;
         }
         self.finish_receive(link).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn reliable_progress_survives_exhausted_optional_repair_storage() {
+        let mut h = crate::session::test_support::harness_on(
+            passgo_protocol::Protocol::Mosaic,
+            crate::session::Options::tcp(),
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        h.link.n.window = 512 * 1024;
+        let pool = crate::resources::Pool::server(&passgo_runtime::config::ServerResources {
+            buffer_bytes: 4 * 1024 * 1024,
+            ..Default::default()
+        });
+        let _held = pool
+            .acquire_reserved_with("owner".into(), Kind::Tcp, pool.buffer_limit(), || {})
+            .await
+            .expect("existing admitted storage");
+        h.link.budget.bind_resources(pool);
+        let mut state = MosaicState::new(&h.link);
+        state.receiver.set_credit(512 * 1024);
+        for id in 0..9 {
+            let frame = h.link.frame(
+                "SOURCE",
+                vec![
+                    V::U(id),
+                    V::U(65536 + id * 16000),
+                    V::U(0),
+                    V::U(16000),
+                    V::B(Bytes::from(vec![7; 16000])),
+                ],
+            );
+            state
+                .receiver
+                .input(&frame, Instant::now())
+                .expect("existing out-of-order sources");
+        }
+        let map = h.link.frame("MAP", vec![V::U(65536 + 9 * 16000)]);
+        state
+            .input(&map, &h.link)
+            .expect("reliable MAP requires no additional allocation");
+        assert!(state.receiver.pending());
+        let need = state
+            .receiver
+            .tick(Instant::now() + std::time::Duration::from_secs(1))
+            .expect("TCP hole remains observable");
+        assert_eq!(need.op, "NEED");
+        assert_eq!(need.uint(0).expect("hole start"), 0);
     }
 }

@@ -81,6 +81,8 @@ function entry(raw){
         .replace(/protocol=([A-Za-z][A-Za-z0-9_-]*)/g,(_,v)=>'协议：'+(({direct:'本机 TCP/UDP',unknown:'尚未选定'})[v] || v))
         .replace(/carrier=(H2|H3|local|unknown)/g,(_,v)=>'承载：'+(({local:'本机套接字',unknown:'尚未选定'})[v] || v))
         .replace(/stage=([a-z-]+)/g,(_,v)=>'阶段：'+(stages[v] || v))
+        .replace(/setup_budget_ms=(\d+)/g,'准备期限：$1 毫秒')
+        .replace(/setup_trial=(true|false)/g,(_,v)=>v==='true'?'短时承载试探（尚未向目标开流）':'正常承载准备')
         .replace(/node=(\d+|unknown|local)/g,(_,v)=>v==='unknown'?'节点尚未选定':v==='local'?'本机直连':'节点 #'+v)
         .replace(/config_generation=\d+\s*/g,'').replace(/last_event=\d+\s*/g,'')
         .replace(/occurrences=(\d+)/g,(_,v)=>Number(v)>1?'发生次数：'+v:'')

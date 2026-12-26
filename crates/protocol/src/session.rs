@@ -307,7 +307,7 @@ pub fn negotiate(frame: &Frame, native_limit: usize) -> Result<(Target, Session)
         },
     ))
 }
-pub fn ok_frame(n: &Session) -> Frame {
+pub fn ok_frame(n: &Session) -> Result<Frame> {
     let limits = || {
         V::A(vec![
             V::U(n.max_record as u64),
@@ -324,13 +324,13 @@ pub fn ok_frame(n: &Session) -> Frame {
             fields.push(n.contract.encode());
         }
         Protocol::Weave => {
-            fields.push(V::B(n.lease.expect("session allocated").to_vec().into()));
+            fields.push(V::B(n.lease.ok_or(Error::Protocol)?.to_vec().into()));
             fields.push(V::from(n.mode.text()));
             fields.push(limits());
         }
         Protocol::Anchor => {
             fields.push(V::B(bytes::Bytes::copy_from_slice(
-                &n.lease.expect("lease allocated"),
+                &n.lease.ok_or(Error::Protocol)?,
             )));
             fields.push(V::U(n.epoch));
             fields.push(V::from(n.mode.text()));
@@ -350,8 +350,9 @@ pub fn ok_frame(n: &Session) -> Frame {
             fields.push(limits());
         }
     }
-    Frame::new(n.p, n.p.ok_op(), fields)
+    Ok(Frame::new(n.p, n.p.ok_op(), fields))
 }
+
 pub fn read_ok(f: &Frame, p: Protocol, options: &Offer) -> Result<Session> {
     if f.protocol != p {
         return Err(crate::Error::Protocol);
@@ -482,4 +483,25 @@ pub fn read_ok(f: &Frame, p: Protocol, options: &Offer) -> Result<Session> {
         rx_grant,
         max_record: lim[0].u()? as usize,
     })
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+    #[test]
+    fn missing_session_handles_are_errors_and_allocated_handles_round_trip() {
+        let target = Target::new("127.0.0.1", 443).expect("target");
+        let offer = Offer::tcp();
+        for protocol in [Protocol::Anchor, Protocol::Weave] {
+            let open = open_frame(protocol, &target, &offer, 0);
+            let (_, mut session) = negotiate(&open, 0).expect("reliable negotiation");
+            assert!(matches!(ok_frame(&session), Err(Error::Protocol)));
+            session.lease = Some([7; 32]);
+            let frame = ok_frame(&session).expect("allocated handle");
+            assert_eq!(
+                read_ok(&frame, protocol, &offer).expect("response").lease,
+                Some([7; 32])
+            );
+        }
+    }
 }

@@ -68,6 +68,8 @@ return view.extend({
                 packets+='；'+(f.mode || '未知')+' 协商载荷 '+(f.negotiated_payload==null?'不适用/未知':f.negotiated_payload+' B');
                 if(f.negotiated_window!=null)packets+='；协商窗口上界 '+f.negotiated_window+' B（按进展增长）';
                 if(f.download_carrier)packets+='；下行承载 '+f.download_carrier;
+                if(f.download_family)packets+='；下行到节点 '+f.download_family;
+                if(f.download_quality){var q=f.download_quality;packets+='；下行 QUIC RTT '+q.rtt_ms+' ms，累计丢失/发送 '+q.lost_packets+'/'+q.sent_packets+'，载荷 MTU '+q.datagram_mtu+' B';}
                 if(f.profile)packets+='；交付配置 '+f.profile;
                 if(f.node_port!=null)packets+='；入口端口 '+f.node_port+'，下行端口 '+(f.download_port ?? '未知');
                 var detail=row.children[5].firstChild.children[1], note=pg.selection(f.selection_reason,c.selection_reasons)+'；'+packets;

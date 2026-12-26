@@ -4,13 +4,14 @@ import org.json.JSONObject
 
 /** Schema metadata drives navigation, confirmation and safe draft storage. */
 internal object ProfileFields {
-    val categories = listOf("网络", "DNS", "节点", "节点组", "TUN", "订阅", "数据集", "其他")
+    val categories = listOf("网络", "DNS", "节点", "节点组", "传输与资源", "TUN", "订阅", "数据集", "其他")
     fun fields(profile: JSONObject?): List<JSONObject> {
         val fields = profile?.optJSONArray("fields") ?: return emptyList()
         return (0 until fields.length()).map { fields.getJSONObject(it) }
     }
     fun category(section: String) = when (section) {
         "inbound" -> "网络"; "dns" -> "DNS"; "nodes" -> "节点"; "proxy_groups" -> "节点组"
+        "transport", "resources" -> "传输与资源"
         "tun", "url_test" -> "TUN"; "subscription", "profile_source" -> "订阅"; "updates" -> "数据集"
         else -> "其他"
     }

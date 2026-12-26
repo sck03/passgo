@@ -1,6 +1,20 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use crate::{Protocol, folio::parity};
+#[test]
+fn reserved_tcp_windows_extend_repair_storage_without_growing_udp_or_revoking_credit() {
+    let mut tcp = Repairs::new(Kind::Tcp, 16000);
+    tcp.charge(0, 128 * 1024).unwrap();
+    assert_eq!(tcp.charge(0, 1), Err(Error::Limit));
+    tcp.grow_tcp_window(128 * 1024);
+    tcp.charge(0, 128 * 1024).unwrap();
+    tcp.grow_tcp_window(4096);
+    assert_eq!(tcp.cache_limit, 256 * 1024);
+    assert_eq!(tcp.charge(0, 1), Err(Error::Limit));
+    let mut udp = Repairs::new(Kind::Udp, 1000);
+    udp.grow_tcp_window(1024 * 1024);
+    assert_eq!(udp.cache_limit, 128 * 1024);
+}
 fn receipt_count(r: &Repairs) -> usize {
     match &r.feedback {
         Feedback::Udp { receipts, .. } => receipts.len(),

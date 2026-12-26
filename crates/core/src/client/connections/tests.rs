@@ -90,7 +90,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         }),
     };
     let serving = tokio::spawn(passgo_transport::serve_h3(endpoint, gateway, stop.clone()));
-    let key = PoolKey::fixture("key");
+    let key = PoolKey::fixture("key").at_port(node.port);
     let acquire = || {
         client.connection(
             &key,
@@ -110,6 +110,27 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         assert_eq!(gets.load(Ordering::Relaxed), attempt);
     }
     let (first, _) = acquire().await.unwrap();
+    let spare = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = spare.local_addr().unwrap().port();
+    let mut grouped = node.clone();
+    grouped.ports.push(port);
+    let (fallback, _) = client
+        .connection(
+            &key.at_port(port),
+            &grouped,
+            &token,
+            Carrier::H3,
+            Family::Ipv4Only,
+            ConnectionMode::Normal,
+        )
+        .await
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &fallback),
+        "a randomized endpoint must reuse the live fallback"
+    );
+    drop(fallback);
+    assert_eq!(gets.load(Ordering::Relaxed), 6);
     let weak = Arc::downgrade(&first);
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(1500)).await;
@@ -203,11 +224,11 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
         anchor_attach: true,
         folio_repair: false,
     };
+    let key = PoolKey::fixture("key").at_port(node.port);
     client.pool.lock().await.insert(
-        "key".into(),
+        key.clone(),
         vec![(Arc::downgrade(&conn), caps, Instant::now(), Instant::now())],
     );
-    let key = PoolKey::fixture("key");
     let acquire =
         |mode| client.connection(&key, &node, &token, Carrier::H2, Family::Ipv4Only, mode);
     {
@@ -249,7 +270,11 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
     assert!(matches!(reuse.await, Err(Error::Protocol(Reject::Timeout))));
     drop(pending);
     assert!(!conn.is_closed().await);
-    assert!(client.connecting.lock().await[&key].upgrade().is_none());
+    assert!(
+        client.connecting.lock().await[&key.at_port(0)]
+            .upgrade()
+            .is_none()
+    );
     let snapshot = client.snapshot();
     let stages: Vec<_> = snapshot
         .events
@@ -336,7 +361,7 @@ async fn native_response_before_open_ok_is_quarantined_until_control_validation(
         let mut remote = requests.recv().await.unwrap().stream;
         let request = remote.recv().await.unwrap();
         let (_, mut negotiated) = session::negotiate(&request.frame, &remote).unwrap();
-        if protocol == Protocol::Anchor {
+        if protocol.descriptor().session_handle() {
             negotiated.lease = Some([7; 32]);
         }
         let remote = Link {
@@ -368,7 +393,10 @@ async fn native_response_before_open_ok_is_quarantined_until_control_validation(
             ));
             continue;
         }
-        remote.send(&session::ok_frame(&remote.n)).await.unwrap();
+        remote
+            .send(&session::ok_frame(&remote.n).unwrap())
+            .await
+            .unwrap();
         let mut link = opening.await.unwrap().unwrap();
         let event = tokio::time::timeout(Duration::from_secs(2), link.stream.recv())
             .await

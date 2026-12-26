@@ -155,6 +155,8 @@ pub struct Field {
     pub input: String,
     #[serde(default)]
     pub hint: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<String>,
     /// Stable configuration section; display labels never determine navigation.
     pub section: String,
     /// Sensitive input must never enter persistent draft storage.
@@ -167,6 +169,17 @@ impl Field {
         self.section = self.key.split('.').next().unwrap_or_default().into();
         self.sensitive = self.input == "password";
         self.removable = self.boolean && self.key.ends_with(".enabled");
+        self.choices = match self.key.as_str() {
+            "transport.congestion" => vec!["cubic", "bbr", "new-reno"],
+            "transport.udp_mode" => vec!["auto", "stream-dgram", "native-dgram"],
+            key if key.starts_with("nodes.") && key.ends_with(".port_strategy") => {
+                vec!["ordered", "random"]
+            }
+            _ => Vec::new(),
+        }
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
         self
     }
 }

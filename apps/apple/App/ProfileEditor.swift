@@ -15,6 +15,7 @@ private struct ProfileField: Decodable, Identifiable {
     let boolean: Bool
     let input: String?
     let hint: String?
+    let choices: [String]?
     let section: String
     let sensitive: Bool
     let removable: Bool
@@ -162,6 +163,10 @@ struct ProfileEditor: View {
                             if errorField == field.key { Text("此字段校验失败，请按约束修正；未提交").foregroundStyle(.red) }
                             if field.boolean {
                                 Toggle(field.label, isOn: Binding(get: { values[field.key] == "true" }, set: { values[field.key] = String($0) }))
+                            } else if let choices=field.choices, !choices.isEmpty {
+                                Picker(field.label,selection:Binding(get:{values[field.key] ?? field.value},set:{values[field.key]=$0})) {
+                                    ForEach(choices,id:\.self) {Text($0).tag($0)}
+                                }
                             } else {
                                 VStack(alignment: .leading) {
                                     Text(field.label)

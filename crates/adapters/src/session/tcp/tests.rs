@@ -10,6 +10,61 @@ fn bytes(link: &Link, offset: u64, data: Bytes) -> Input {
 }
 
 #[tokio::test]
+async fn peer_repair_symbols_can_exceed_the_local_transmit_mtu_without_false_acknowledgement() {
+    let mut h = session::test_support::harness_on(
+        Protocol::Folio,
+        session::Options::tcp(),
+        passgo_transport::Carrier::H3,
+    )
+    .await;
+    h.link.n.repair = true;
+    let size = h.link.stream.native_limit() + 32;
+    assert!(size < 4096);
+    let (_app, io) = tokio::io::duplex(1);
+    let mut state = TcpState::new(Box::new(io), &h.link).unwrap();
+    state
+        .process(
+            Input::Wire(Event {
+                native: true,
+                frame: h.link.frame(
+                    "SYMBOL",
+                    vec![
+                        V::U(0),
+                        V::U(0),
+                        V::U(0),
+                        V::U(size as u64),
+                        V::B(Bytes::from(vec![7; size])),
+                    ],
+                ),
+            }),
+            &mut h.link,
+        )
+        .await
+        .unwrap();
+    state
+        .process(
+            Input::Wire(Event {
+                native: false,
+                frame: h.link.frame(
+                    "SEAL",
+                    vec![
+                        V::U(0),
+                        V::U(0),
+                        V::A(vec![V::U(size as u64)]),
+                        V::from("tcp"),
+                    ],
+                ),
+            }),
+            &mut h.link,
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.pending.len(), size);
+    assert_eq!(state.rx.written, 0);
+    assert_eq!(h.remote.recv().await.unwrap().frame.op, "DONE");
+}
+
+#[tokio::test]
 async fn opposing_full_windows_drain_wire_credit_without_acknowledging_unwritten_bytes() {
     use passgo_transport::Carrier;
     // Both sides fill their byte window before either application reads. The

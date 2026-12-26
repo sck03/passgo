@@ -2,7 +2,7 @@ import Foundation
 import PassGoCore
 
 enum ControlContract {
-    struct ProtocolDescriptor: Decodable, Sendable {let key:String;let label:String}
+    struct ProtocolDescriptor: Decodable, Sendable {let key:String;let label:String;let description:String}
     static let protocols: [ProtocolDescriptor] = {
         var output=[UInt8](repeating:0,count:8192)
         let count=output.withUnsafeMutableBufferPointer {pg_protocol_catalog($0.baseAddress,$0.count)}

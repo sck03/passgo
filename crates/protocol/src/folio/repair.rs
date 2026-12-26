@@ -114,6 +114,7 @@ pub struct Repairs {
     early: BTreeMap<u64, Early>,
     pages: BTreeMap<u64, Sealed>,
     cache_bytes: usize,
+    cache_limit: usize,
 }
 pub struct Effects {
     pub data: Vec<(u64, Bytes)>,
@@ -179,12 +180,20 @@ impl Repairs {
             early: BTreeMap::new(),
             pages: BTreeMap::new(),
             cache_bytes: 0,
+            cache_limit: MAX_CACHE_BYTES,
         }
     }
     /// Only newly sealed TCP pages take this wait; existing absolute deadlines stay fixed.
     pub fn set_tcp_wait(&mut self, wait: Duration) {
         if let Feedback::Tcp { wait: current, .. } = &mut self.feedback {
             *current = wait.clamp(Duration::from_millis(15), Duration::from_millis(100));
+        }
+    }
+    /// The runtime has reserved this receive window before publishing credit.
+    /// Data and parity share its conservative allowance; UDP stays fixed.
+    pub fn grow_tcp_window(&mut self, window: usize) {
+        if self.kind() == Kind::Tcp {
+            self.cache_limit = self.cache_limit.max(window.saturating_mul(2));
         }
     }
     /// UDP DONE is only a hint to cancel unsent parity, not an acknowledgement.
@@ -200,7 +209,7 @@ impl Repairs {
             .checked_sub(old)
             .and_then(|value| value.checked_add(new))
             .ok_or(Error::Limit)?;
-        if next > MAX_CACHE_BYTES {
+        if next > self.cache_limit {
             return Err(Error::Limit);
         }
         self.cache_bytes = next;

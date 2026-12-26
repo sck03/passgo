@@ -177,10 +177,19 @@ impl Stream {
             .as_ref()
             .map_or(self.carrier, |stream| stream.carrier)
     }
-    pub fn download_port(&self) -> u16 {
-        self.paired
-            .as_ref()
-            .map_or(self.peer.port(), |stream| stream.peer.port())
+    pub fn download_peer(&self) -> std::net::SocketAddr {
+        self.paired.as_ref().map_or(self.peer, |stream| stream.peer)
+    }
+    pub fn download_connection(
+        &self,
+        native: bool,
+    ) -> Option<std::sync::Weak<crate::ClientConnection>> {
+        let stream = if native {
+            self
+        } else {
+            self.paired.as_deref().unwrap_or(self)
+        };
+        stream._connection.as_ref().map(Arc::downgrade)
     }
     pub fn is_paired(&self) -> bool {
         self.paired.is_some()

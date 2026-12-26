@@ -389,7 +389,18 @@ async fn handle(
                 .expect("constant response");
             respond(&admission, &mut stream, response, None, true).await?;
             if admission.exhausted() {
-                break;
+                // A QUIC FIN is queued, not yet acknowledged. Announce the
+                // boundary and retain the driver until peer close or the
+                // bounded admission/shutdown deadline, without keepalives.
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    admission.wait(async {
+                        let _ = driver.shutdown(0).await;
+                        conn.closed().await;
+                    }),
+                )
+                .await;
+                return Ok(());
             }
             continue;
         };

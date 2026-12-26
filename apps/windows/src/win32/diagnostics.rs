@@ -144,6 +144,13 @@ pub(super) fn describe(s: &Snapshot) -> String {
         "{resources}\n\n{backpressure}\n\n{}\n\n{paths}\n\n活动流选择依据（只影响新流）：\n{choices}",
         s.selection_policy
     );
+    let catalogue = s
+        .protocol_catalog
+        .iter()
+        .map(|protocol| format!("{}：{}", protocol.label, protocol.description))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let paths = format!("{paths}\n\n协议能力说明：\n{catalogue}");
     let fake = s.fake_ip.as_ref().map_or_else(
         || "未启用".into(),
         |v| format!("{:?}/{} · {}", v.used, v.capacity, v.state),

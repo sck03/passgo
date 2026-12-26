@@ -121,6 +121,13 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                 download_port: Some(65535),
                 profile: "split-download".into(),
                 download_carrier: "H3".into(),
+                download_family: "IPv6".into(),
+                download_quality: Some(PathQualityView {
+                    rtt_ms: u64::MAX,
+                    sent_packets: u64::MAX,
+                    lost_packets: u64::MAX,
+                    datagram_mtu: u16::MAX,
+                }),
                 negotiated_window: Some(usize::MAX / 16),
                 selection_reason: "A".repeat(64),
                 datagrams: Some(DatagramView {

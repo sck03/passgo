@@ -1,6 +1,6 @@
 //! Bounded host observations for an automatic deployment budget; never wire policy.
-#[cfg(any(target_os = "linux", target_os = "android"))]
-use std::io::Read;
+#[cfg(any(target_os = "linux", target_os = "android", test))]
+mod linux;
 
 pub fn budget(server: bool) -> usize {
     let fallback = if server { 64 } else { 32 } * 1024 * 1024;
@@ -13,37 +13,7 @@ pub fn budget(server: bool) -> usize {
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn available() -> Option<u64> {
-    let mut text = String::new();
-    std::fs::File::open("/proc/meminfo")
-        .ok()?
-        .take(16 * 1024)
-        .read_to_string(&mut text)
-        .ok()?;
-    let available = text.lines().find_map(|line| {
-        let value = line
-            .strip_prefix("MemAvailable:")?
-            .split_whitespace()
-            .next()?
-            .parse::<u64>()
-            .ok()?;
-        value.checked_mul(1024)
-    })?;
-    let limit = number("/sys/fs/cgroup/memory.max");
-    let used = number("/sys/fs/cgroup/memory.current");
-    Some(match (limit, used) {
-        (Some(limit), Some(used)) => available.min(limit.saturating_sub(used)),
-        _ => available,
-    })
-}
-#[cfg(any(target_os = "linux", target_os = "android"))]
-fn number(path: &str) -> Option<u64> {
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .ok()?
-        .take(64)
-        .read_to_string(&mut text)
-        .ok()?;
-    text.trim().parse().ok()
+    linux::available()
 }
 #[cfg(windows)]
 #[allow(unsafe_code)]

@@ -510,7 +510,14 @@ impl Server {
         // Authorization and target allocation are complete. Arm the inbox
         // before publishing readiness, so an immediate native reply cannot race it.
         link.stream.activate_datagrams();
-        if let Err(error) = link.send(&session::ok_frame(&link.n)).await {
+        let reply = match session::ok_frame(&link.n) {
+            Ok(reply) => reply,
+            Err(error) => {
+                self.record_failure(&log, "open-reply", &error);
+                return;
+            }
+        };
+        if let Err(error) = link.send(&reply).await {
             self.record_failure(&log, "open-reply", &error);
             return;
         }

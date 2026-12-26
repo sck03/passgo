@@ -176,8 +176,8 @@ pub(crate) fn negotiate(frame: &Frame, stream: &Stream) -> Result<(Target, Negot
     let (target, session) = passgo_protocol::session::negotiate(frame, stream.native_limit())?;
     Ok((target, session.into()))
 }
-pub(crate) fn ok_frame(n: &Negotiated) -> Frame {
-    passgo_protocol::session::ok_frame(&n.session)
+pub(crate) fn ok_frame(n: &Negotiated) -> Result<Frame> {
+    Ok(passgo_protocol::session::ok_frame(&n.session)?)
 }
 #[cfg(any(feature = "client", test))]
 pub(crate) fn read_ok(f: &Frame, p: Protocol, options: &Options) -> Result<Negotiated> {

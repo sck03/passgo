@@ -346,7 +346,15 @@ async fn handle(
                 true,
             );
             if admission.exhausted() {
-                break;
+                // send_response only queues HEADERS. Drive GOAWAY and the
+                // final rejection before releasing the authenticated TLS I/O.
+                conn.graceful_shutdown();
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    admission.wait(futures_util::future::poll_fn(|cx| conn.poll_closed(cx))),
+                )
+                .await;
+                return Ok(());
             }
             continue;
         };

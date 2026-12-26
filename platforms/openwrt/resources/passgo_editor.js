@@ -124,6 +124,7 @@ return baseclass.extend({
                 var value=f.parts?f.parts.map(valueOf).filter(Boolean).join('\n'):valueOf(f);
                 var control=f.boolean?E('input',{type:'checkbox',checked:value==='true'?'':null}):E('input',{type:f.input==='number'?'number':f.input==='password'?'password':'text',value:value,maxlength:8192,'class':'cbi-input-text',autocomplete:f.input==='password'?'new-password':null});
                 if(f.input==='lines')control=E('textarea',{rows:4,maxlength:f.parts?f.parts.length*8192:8192},[value]);
+                if(f.choices?.length)control=pg.select(f.choices.map(choice=>[choice,choice]),value);
                 if(f.key==='dns.cache_capacity'){
                     var choices=[['0','关闭'],['256','开启（推荐）']];
                     if(!['0','256'].includes(value))choices.push([value,'开启（当前 '+value+' 项）']);

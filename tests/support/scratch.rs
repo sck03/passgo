@@ -9,11 +9,22 @@ pub struct Scratch(PathBuf);
 impl Scratch {
     pub fn new() -> Self {
         // Both apps/* and crates/* are two levels below the workspace root.
-        let workspace = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .ancestors()
-            .nth(2)
-            .expect("workspace");
-        let mut parent = workspace.to_path_buf();
+        let workspace = std::env::var_os("PASSGO_TEST_WORKSPACE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .ancestors()
+                    .nth(2)
+                    .expect("workspace")
+                    .to_path_buf()
+            });
+        assert!(
+            workspace.is_absolute(),
+            "an explicitly relocated test workspace must be absolute"
+        );
+        let metadata = fs::symlink_metadata(&workspace).expect("test workspace");
+        assert!(metadata.is_dir() && !metadata.is_symlink());
+        let mut parent = workspace;
         for component in [".local", "tests"] {
             parent.push(component);
             fs::create_dir_all(&parent).expect("workspace test directory");

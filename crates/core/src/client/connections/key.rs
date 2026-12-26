@@ -19,6 +19,9 @@ impl PoolKey {
         key
     }
     pub fn new(state: &ClientState, node: &Node, carrier: Carrier) -> Self {
+        Self::at_endpoint(state, node, carrier, node.preferred_port())
+    }
+    pub fn at_endpoint(state: &ClientState, node: &Node, carrier: Carrier, port: u16) -> Self {
         Self {
             node: Arc::from(node.name.as_str()),
             carrier: carrier as u8,
@@ -28,7 +31,7 @@ impl PoolKey {
             streams: state.config.resources.streams,
             window: state.config.resources.window_bytes,
             congestion: state.config.resources.congestion,
-            port: node.preferred_port(),
+            port,
         }
     }
     #[cfg(test)]

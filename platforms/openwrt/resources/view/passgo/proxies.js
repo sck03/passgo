@@ -192,10 +192,11 @@ return view.extend({
             fields.forEach(f=>f.reset());sync();confirmed.textContent='核心版本 '+c.generation;
         },'pg-action pg-reset');
         var selection=E('p',{'class':'pg-status-note'},[c.selection_policy || '请刷新核心以查看选路说明']);
+        var catalogue=E('details',{'class':'pg-fold'},[E('summary',{},'协议能力说明'),E('dl',{},(c.protocol_catalog || []).flatMap(protocol=>[E('dt',{},protocol.label),E('dd',{},protocol.description)]))]);
 
         return pg.page('代理设置',null,[
             pg.section('出站与节点','策略更新只影响新连接，规则指定的出口优先。',modeRows.concat(nodeRows)),
-            pg.section('协议与网络',null,protocolRows.concat(networkRows)),
+            pg.section('协议与网络',null,protocolRows.concat(networkRows,catalogue)),
             pg.section('按需测量',null,measureRows.concat(E('details',{'class':'pg-fold'},[E('summary',{},'选路依据'),selection])))
         ],E('div',{'class':'pg-approval'},[confirmed,refresh,reset]));
     },handleSaveApply:null,handleSave:null,handleReset:null

@@ -11,6 +11,8 @@ pub(super) struct Settings {
     pub private_ca: bool,
     pub issued_at: u64,
     pub acme: Option<acme::Settings>,
+    #[serde(default)]
+    pub template: super::subscription::TemplateSettings,
 }
 
 pub(super) fn read(profile: &Path) -> Result<Option<Settings>> {
@@ -23,6 +25,7 @@ pub(super) fn read(profile: &Path) -> Result<Option<Settings>> {
     if settings.server_name.is_empty() || settings.server_name.len() > 253 {
         return Err("无效 TLS 名称".into());
     }
+    settings.template.validate()?;
     Ok(Some(settings))
 }
 
@@ -93,14 +96,7 @@ pub(super) fn profile(manager: &Manager) -> Result<String> {
     let directory = manager.active()?.ok_or("先完成配置")?;
     let settings = read(&directory)?.ok_or("旧配置缺少连接名称；请使用证书/连接向导补充")?;
     let server = passgo_core::config::ServerConfig::load(&directory.join("server.toml"))?;
-    let mut node = serde_json::json!({
-        "name": "my-vps", "host": settings.host,
-        "port": server.listen.first().ok_or("缺少监听")?.port(),
-        "server_name": settings.server_name, "token_env": "PASSGO_TOKEN"
-    });
-    if settings.private_ca {
-        node["ca_pem"] = files::text(&server.certificate, 8192)?.into();
-    }
+    let node = super::subscription::template::node(&server, &settings)?;
     let config: passgo_core::config::ClientConfig = serde_json::from_value(serde_json::json!({
         "listen": ["127.0.0.1:1080"], "nodes": [node], "path": server.path,
         "protocols": server.protocols, "carriers": ["h2", "h3"],

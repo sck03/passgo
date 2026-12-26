@@ -55,7 +55,7 @@ async fn one_client_six_live_flows_share_budget_and_survive_protocol_reload() {
                     .unwrap(),
             );
         }
-        assert_eq!(client.snapshot().flows.len(), 6);
+        assert_eq!(client.snapshot().flows.len(), Protocol::ALL.len() * 2);
         let charged = client.snapshot().upload_bytes;
         let limit = client
             .command(Command::UploadLimit {
@@ -67,22 +67,20 @@ async fn one_client_six_live_flows_share_budget_and_survive_protocol_reload() {
         assert!(limit.error.is_none());
         assert!(Arc::ptr_eq(&original_budget, &client.budget));
         assert!(client.snapshot().upload_bytes >= charged);
-        let generation = client.snapshot().generation;
-        for invalid in [0, 1023, 1_000_000_001, u64::MAX] {
-            assert_eq!(
-                client
-                    .command(Command::UploadLimit {
-                        expected_instance: client.snapshot().instance,
-                        expected_generation: generation,
-                        bytes_per_second: invalid
-                    })
-                    .await
-                    .error
-                    .as_deref(),
-                Some("UPLOAD_LIMIT")
-            );
-            assert_eq!(client.snapshot().generation, generation);
-            assert_eq!(client.snapshot().upload_bytes_per_second, 1_000_000);
+        for rate in [0, 1, 1023, 1_000_000_001, u64::MAX, 1_000_000] {
+            let observed = client.snapshot();
+            let response = client
+                .command(Command::UploadLimit {
+                    expected_instance: observed.instance,
+                    expected_generation: observed.generation,
+                    bytes_per_second: rate,
+                })
+                .await;
+            assert!(response.error.is_none());
+            assert_eq!(client.snapshot().generation, observed.generation + 1);
+            assert_eq!(client.snapshot().upload_bytes_per_second, rate);
+            assert!(Arc::ptr_eq(&original_budget, &client.budget));
+            assert!(client.snapshot().upload_bytes >= charged);
         }
 
         let mut config = fixture.server_config.clone();

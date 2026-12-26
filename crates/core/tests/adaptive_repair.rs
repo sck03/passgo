@@ -182,6 +182,7 @@ async fn udp_long_path_does_not_pay_for_late_cancellation_records() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn folio_tcp_survives_real_packet_loss_and_live_path_reads_send_no_application_records() {
     let fixture = support::Fixture::new(false).await;
+    let mut server_events = fixture.server.server.subscribe_event_log();
     let server = fixture.server.addresses[0];
     let relay = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let address = relay.local_addr().unwrap();
@@ -222,29 +223,42 @@ async fn folio_tcp_survives_real_packet_loss_and_live_path_reads_send_no_applica
         peer.shutdown().await.unwrap();
     });
     let (mut app, io) = tokio::io::duplex(16384);
-    let transfer = tokio::spawn(tunnel.forward_io(Box::new(io)));
+    let mut transfer = tokio::spawn(tunnel.forward_io(Box::new(io)));
     let bytes: Vec<u8> = (0..524288).map(|i| (i % 251) as u8).collect();
     let result = tokio::time::timeout(Duration::from_secs(30), async {
         let (mut read, mut write) = tokio::io::split(&mut app);
-        let upload = async {
-            write.write_all(&bytes).await.unwrap();
-        };
+        let upload = async { write.write_all(&bytes).await };
         let download = async {
             let mut received = vec![0; bytes.len()];
-            read.read_exact(&mut received).await.unwrap();
+            read.read_exact(&mut received).await?;
             assert_eq!(received, bytes);
+            Ok::<_, std::io::Error>(())
         };
-        tokio::join!(upload, download);
+        tokio::try_join!(upload, download)?;
+        Ok::<_, std::io::Error>(())
     })
     .await;
-    if result.is_err() {
+    if !matches!(result, Ok(Ok(()))) {
         let snapshot = client.snapshot();
-        transfer.abort();
-        let _ = transfer.await;
+        let forwarding = if transfer.is_finished() {
+            format!("{:?}", (&mut transfer).await)
+        } else {
+            transfer.abort();
+            format!("{:?}", (&mut transfer).await)
+        };
+        let mut failures = Vec::new();
+        while let Ok(event) = server_events.try_recv() {
+            failures.push(event.reason);
+        }
         echo.abort();
         relaying.abort();
         panic!(
-            "Folio loss transfer exceeded its unchanged 30 s bound: uploaded={} downloaded={} relay={} backpressure={}",
+            "Folio loss transfer failed: result={result:?} forwarding={forwarding} server={failures:?} events={:?} uploaded={} downloaded={} relay={} backpressure={}",
+            snapshot
+                .events
+                .iter()
+                .map(|event| &event.reason)
+                .collect::<Vec<_>>(),
             snapshot.application_upload_bytes,
             snapshot.application_download_bytes,
             stats.view(),

@@ -147,7 +147,7 @@ async fn successful_head_completes_without_server_reset_on_every_path() {
             }
         }
     }
-    assert_eq!(probe.count.load(SeqCst), 6);
+    assert_eq!(probe.count.load(SeqCst), Protocol::ALL.len() * 2);
     f.server.shutdown().await;
 }
 

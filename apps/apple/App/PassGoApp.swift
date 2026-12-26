@@ -226,6 +226,12 @@ private struct ProxiesView: View {
                     Button(name) { Task { await model.command("select", values: ["protocol": name, "strategy": "manual"]) } }
                 }
             }
+            DisclosureGroup("协议能力说明") {
+                ForEach(ControlContract.protocols,id:\.key) {protocol in
+                    Text(protocol.label).font(.headline)
+                    Text(protocol.description).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
         }
     }
     private func groupSection(_ group: Group) -> some View {
@@ -384,6 +390,8 @@ private struct ConnectionsView: View {
         if let port=flow["node_port"] as? NSNumber {Text("入口端口 \(port) · 下行端口 \(flow["download_port"] ?? "未知")")}
         if let window=flow["negotiated_window"] as? NSNumber {Text("协商窗口上界 \(window) B（按进展增长）")}
         if let carrier=flow["download_carrier"] as? String, !carrier.isEmpty {Text("下行承载 \(carrier)")}
+        if let family=flow["download_family"] as? String, !family.isEmpty {Text("下行到节点 \(family)")}
+        if let q=flow["download_quality"] as? [String:Any] {Text("下行 QUIC RTT \(q["rtt_ms"] ?? "未知") ms · 累计丢失/发送 \(q["lost_packets"] ?? "未知")/\(q["sent_packets"] ?? "未知") · 载荷 MTU \(q["datagram_mtu"] ?? "未知") B")}
         if let profile=flow["profile"] as? String, !profile.isEmpty {Text("交付配置 \(profile)")}
         Text(selection(flow))
         if let payload = flow["negotiated_payload"] as? Int {

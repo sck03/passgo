@@ -1,20 +1,13 @@
 //! Private subscriptions reuse the existing server listener and profile transaction.
+pub(super) mod template;
 use super::{Manager, Result, confirm, connection, files, prompt};
 use clap::{Subcommand, ValueEnum};
 use passgo_core::{
-    config::{ClientConfig, ServerConfig},
+    config::ServerConfig,
     subscription::{Published, TEMPLATES},
 };
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
-const WEB_DOMAINS: &[&str] = &[
-    "google.com",
-    "gstatic.com",
-    "googleapis.com",
-    "youtube.com",
-    "googlevideo.com",
-    "ytimg.com",
-];
 
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Template {
@@ -35,6 +28,8 @@ impl Template {
 }
 #[derive(Subcommand)]
 pub enum Action {
+    /// Inspect or persist client DNS, transport and resource defaults.
+    Defaults(Box<template::Options>),
     Publish,
     Show,
     Rotate,
@@ -86,100 +81,7 @@ fn check_source_certificate(profile: &Path, settings: &connection::Settings) -> 
     }
     Ok(())
 }
-pub(super) fn templates(
-    server: &ServerConfig,
-    settings: &connection::Settings,
-    secret: Option<&str>,
-    device_token: &str,
-) -> Result<BTreeMap<String, String>> {
-    if device_token.len() != 64 || !device_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("节点认证信息无效".into());
-    }
-    let mut node = serde_json::json!({
-        "name": "my-vps", "host": settings.host, "port": server.listen.first().ok_or("缺少监听")?.port(),
-        "server_name": settings.server_name, "token_env": "PASSGO_TOKEN",
-        "bootstrap_resolver": "223.5.5.5:53"
-    });
-    let primary = node["port"].as_u64().ok_or("缺少主端口")? as u16;
-    let mut ports: Vec<u16> = server
-        .listen
-        .iter()
-        .map(|address| address.port())
-        .filter(|port| *port != primary)
-        .collect();
-    ports.sort_unstable();
-    ports.dedup();
-    if !ports.is_empty() {
-        node["ports"] = serde_json::json!(ports);
-        node["port_strategy"] = serde_json::json!("random");
-    }
-    if settings.private_ca {
-        node["ca_pem"] = files::text(&server.certificate, 8192)?.into();
-    }
-    let mut profiles = BTreeMap::new();
-    let pin = pin_suffix(server, settings)?;
-    for (index, name) in TEMPLATES.iter().enumerate() {
-        if index == 3 {
-            // A node feed carries no trust material, credentials, or local policy.
-            let mut feed = node.clone();
-            feed.as_object_mut().ok_or("node object")?.remove("ca_pem");
-            feed.as_object_mut().ok_or("node object")?.remove("token");
-            let config: ClientConfig = serde_json::from_value(
-                serde_json::json!({"listen":["127.0.0.1:1080"], "nodes":[feed]}),
-            )?;
-            profiles.insert(
-                name.to_string(),
-                passgo_core::config::document::encode_nodes(&config.nodes)?,
-            );
-            continue;
-        }
-        node["token"] = device_token.into();
-        let mut raw = serde_json::json!({
-            "listen": ["127.0.0.1:1080"], "nodes": [node.clone()], "path": server.path,
-            "protocols": server.protocols, "carriers": ["h3", "h2"],
-            "node_strategy": "fallback", "protocol_strategy": "auto",
-            "default_udp_mode": "stream-dgram",
-            "proxy_groups": [
-                {"name":"自动出口", "type":"auto", "proxies":["my-vps"]},
-                {"name":"固定 VPS", "type":"select", "proxies":["my-vps"], "selected":"my-vps"}
-            ],
-            "rules": [
-                {"name":"国内网站直连", "action":"direct", "match":{"domain_suffix":["baidu.com"]}},
-                {"name":"视频下载自动选择", "action":"proxy", "node":"自动出口", "match":{"domain_suffix":["youtube.com","googlevideo.com"]}, "requirements":{"class":"bulk","udp_mode":"stream-dgram","udp_min_packet":1200}},
-                {"name":"浏览器 QUIC 可靠载包", "action":"proxy", "node":"自动出口", "match":{"all":[{"network":["udp"],"port":[443]},{"domain_suffix":WEB_DOMAINS}]}, "requirements":{"udp_mode":"stream-dgram","udp_min_packet":1200}},
-                {"name":"网页与视频自动选择", "action":"proxy", "node":"自动出口", "match":{"domain_suffix":WEB_DOMAINS}},
-                {"name":"代码接口固定出口", "action":"proxy", "node":"固定 VPS", "match":{"domain_suffix":["api.github.com"]}},
-                {"name":"代码托管固定出口", "action":"proxy", "node":"固定 VPS", "match":{"domain_suffix":["github.com","githubusercontent.com"]}, "requirements":{"class":"bulk"}}
-            ],
-            "url_test": {"url":"https://www.gstatic.com/generate_204", "interval_secs":180, "tolerance_ms":50},
-            "routing": {"profile": "bypass-cn"},
-            "dns": {"listen":"127.0.0.1:1053", "direct_resolver":"223.5.5.5:53", "proxy_resolver":"1.1.1.1:53",
-                "fake_ip":true, "cache_capacity":0, "fake_ip_store":if index == 2 { "/etc/passgo/fakeip.db" } else { "fakeip.db" },
-                "real_ip_suffixes":["lan","local"]}
-        });
-        if index != 0 {
-            raw["tun"] = serde_json::json!({"name":"passgo0", "ipv4":"172.19.0.1/30", "ipv6":"fdfe:dcba:9876::1/126", "mtu":1500, "dns_hijack":true});
-        }
-        if index == 2 {
-            raw["control"] = "/var/run/passgo/control.sock".into();
-        }
-        if let Some(secret) = secret {
-            let root = format!("{}/subscription/{secret}", base(server, settings)?);
-            raw["subscription"] =
-                serde_json::json!({"url":format!("{root}/nodes.yaml{pin}"), "interval_hours":24});
-            raw["profile_source"] = serde_json::json!({"url":format!("{root}/{name}{pin}")});
-        }
-        let mut config: ClientConfig = serde_json::from_value(raw)?;
-        config.routing.load(Path::new("."))?;
-        config.routing.prepare(&config.rules, config.dns.as_ref())?;
-        config.validate()?;
-        config.validate_runtime(index != 0)?;
-        let yaml = passgo_core::config::document::encode(&config)?;
-        let notes = "# PassGo 通用模板：局域网及大陆直连；其他目标代理；各协议按业务表现自动选择。\n# 自动出口组用于网页和视频；固定 VPS 组用于代码托管，按需调整规则或组成员。\n# UDP/443 使用可靠载包以承载 1200 B QUIC 首包；可靠重传可能增加延迟。\n# 小包弱网业务可显式设置 requirements.repair=true，启用 Folio/H3 自适应纠错。\n# 规则可指定节点或命名组及固定协议；默认策略只影响未被显式规则固定的新连接。\n# 已包含节点认证信息；请私下保存配置与订阅链接。\n# DNS/节点引导使用独立数值解析器；不产生空闲测速流量。\n# H2 为可靠载包；普通 H3 原生载荷按路径协商；Mosaic 支持原生分片，实际业务上限见连接页。\n";
-        profiles.insert(name.to_string(), format!("{notes}{yaml}"));
-    }
-    Ok(profiles)
-}
+pub(super) use template::{Settings as TemplateSettings, templates};
 pub(super) fn refresh(profile: &Path, server: &mut ServerConfig) -> Result<()> {
     let Some(published) = &server.subscription else {
         return Ok(());
@@ -247,6 +149,7 @@ fn show(manager: &Manager) -> Result<()> {
 }
 async fn execute(manager: &Manager, action: Action) -> Result<()> {
     match action {
+        Action::Defaults(options) => defaults(manager, *options),
         Action::Show => show(manager),
         Action::Export { template } => {
             let profile = manager.active()?.ok_or("先完成配置")?;
@@ -323,13 +226,37 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
         }
     }
 }
+fn defaults(manager: &Manager, options: template::Options) -> Result<()> {
+    let active = manager.active()?.ok_or("先完成配置")?;
+    let mut settings = connection::read(&active)?.ok_or("缺少连接设置")?;
+    if !options.changed() {
+        println!("{}", serde_json::to_string_pretty(&settings.template)?);
+        return Ok(());
+    }
+    options.apply(&mut settings.template)?;
+    if manager.config.join("draft").exists() {
+        return Err("先保存或放弃已有草稿".into());
+    }
+    if !confirm(
+        "SAVE",
+        "保存客户端默认参数，刷新已启用的订阅并重启本服务；设备身份和订阅链接保持。",
+    )? {
+        return Ok(());
+    }
+    let draft = manager.draft(false)?;
+    connection::write(&draft, &settings)?;
+    manager.save()?;
+    manager.start(false)?;
+    println!("客户端默认参数已保存；已启用的订阅已刷新，现有客户端须预览后手动应用。");
+    Ok(())
+}
 pub async fn run(manager: &Manager, action: Option<Action>) -> Result<()> {
     if let Some(action) = action {
         return execute(manager, action).await;
     }
     loop {
         println!(
-            "\n订阅与客户端\n 1. 生成 / 更新订阅链接\n 2. 查看 / 复制订阅链接\n 3. 更换订阅访问密钥（旧链接失效）\n 4. 停用订阅\n 5. 导出桌面模板\n 6. 导出移动端模板\n 7. 导出 OpenWrt 模板\n 8. 查看连接资料与设备令牌\n 0. 返回首页"
+            "\n订阅与客户端\n 1. 生成 / 更新订阅链接\n 2. 查看 / 复制订阅链接\n 3. 更换订阅访问密钥（旧链接失效）\n 4. 停用订阅\n 5. 导出桌面模板\n 6. 导出移动端模板\n 7. 导出 OpenWrt 模板\n 8. 查看连接资料与设备令牌\n 9. 客户端默认参数\n 0. 返回首页"
         );
         let action = match prompt("选择: ")?.as_str() {
             "0" => return Ok(()),
@@ -350,8 +277,53 @@ pub async fn run(manager: &Manager, action: Option<Action>) -> Result<()> {
                 connection::show(manager, true)?;
                 continue;
             }
+            "9" => {
+                let active = manager.active()?.ok_or("先完成配置")?;
+                let settings = connection::read(&active)?.ok_or("缺少连接设置")?;
+                println!(
+                    "现有参数：{}",
+                    serde_json::to_string_pretty(&settings.template)?
+                );
+                let resolver = |label: &str| -> Result<Option<std::net::SocketAddr>> {
+                    let value = prompt(label)?;
+                    Ok(if value.is_empty() {
+                        None
+                    } else {
+                        Some(value.parse()?)
+                    })
+                };
+                let bootstrap_dns = resolver("节点引导 DNS（IP:端口，留空保留）: ")?;
+                let direct_dns = resolver("直连 DNS（IP:端口，留空保留）: ")?;
+                let proxy_dns = resolver("代理 DNS（IP:端口，留空保留）: ")?;
+                let test_url = prompt("测速 HTTP(S) 地址（留空保留）: ")?;
+                let rate = prompt("客户端上传上限（字节/秒；0 不限；留空保留）: ")?;
+                let buffer = prompt("共享缓冲预算（字节；0 自动；留空保留）: ")?;
+                let window = prompt("每流窗口上界（字节；0 自动；留空保留）: ")?;
+                Action::Defaults(Box::new(template::Options {
+                    bootstrap_dns,
+                    direct_dns,
+                    proxy_dns,
+                    test_url: (!test_url.is_empty()).then_some(test_url),
+                    upload_limit: if rate.is_empty() {
+                        None
+                    } else {
+                        Some(rate.parse()?)
+                    },
+                    buffer_bytes: if buffer.is_empty() {
+                        None
+                    } else {
+                        Some(buffer.parse()?)
+                    },
+                    window_bytes: if window.is_empty() {
+                        None
+                    } else {
+                        Some(window.parse()?)
+                    },
+                    ..Default::default()
+                }))
+            }
             _ => {
-                println!("请选择 0-8");
+                println!("请选择 0-9");
                 continue;
             }
         };

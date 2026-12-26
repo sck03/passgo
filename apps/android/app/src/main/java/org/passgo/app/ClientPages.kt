@@ -211,6 +211,16 @@ internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map
             send("select", mapOf("protocol" to it, "strategy" to "manual"))
         }
         Text(state?.optString("selection_policy").orEmpty(), style = MaterialTheme.typography.bodySmall)
+        var notes by rememberSaveable {mutableStateOf(false)}
+        TextButton(onClick={notes=!notes}) {Text(if(notes) "收起协议说明" else "协议能力说明")}
+        if(notes) {
+            val catalog=state?.optJSONArray("protocol_catalog")
+            for(index in 0 until (catalog?.length() ?: 0)) {
+                val protocol=catalog!!.getJSONObject(index)
+                Text(protocol.getString("label"),style=MaterialTheme.typography.titleSmall)
+                Text(protocol.getString("description"),style=MaterialTheme.typography.bodySmall)
+            }
+        }
     }
 }
 
@@ -241,9 +251,11 @@ internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit:
             trailingContent = { TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "详情") } })
         if (expanded) {
             Text("到节点 ${flow.optString("node_family")} · 到目标 ${flow.optString("target_family")}")
-            if (!flow.isNull("node_port")) Text("入口端口 ${flow.optInt("node_port")} · 下行端口 ${flow.optInt("download_port")}")
+            if (!flow.isNull("node_port")) Text("入口端口 ${flow.opt("node_port")} · 下行端口 ${if (flow.isNull("download_port")) "未知" else flow.opt("download_port")}")
             if (!flow.isNull("negotiated_window")) Text("协商窗口上界 ${flow.optLong("negotiated_window")} B（按进展增长）")
             if (flow.optString("download_carrier").isNotEmpty()) Text("下行承载 ${flow.optString("download_carrier")}")
+            if (flow.optString("download_family").isNotEmpty()) Text("下行到节点 ${flow.optString("download_family")}")
+            flow.optJSONObject("download_quality")?.let {q->Text("下行 QUIC RTT ${q.opt("rtt_ms")} ms · 累计丢失/发送 ${q.opt("lost_packets")}/${q.opt("sent_packets")} · 载荷 MTU ${q.opt("datagram_mtu")} B")}
             if (flow.optString("profile").isNotEmpty()) Text("交付配置 ${flow.optString("profile")}")
             Text(Diagnostics.selection(flow.optString("selection_reason"), state?.optJSONObject("selection_reasons")))
             if (!flow.isNull("negotiated_payload")) Text("${flow.optString("mode")} 协商载荷 ${flow.optInt("negotiated_payload")} B")

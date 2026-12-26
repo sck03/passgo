@@ -6,7 +6,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'platforms/openwrt/resources'
-BOOT = '''async ({common, editor, source, name, titles}) => {
+BOOT = '''async ({common, editor, checksSource, source, name, titles}) => {
   const base = {extend: x => x};
   const E = (tag, attrs = {}, children = []) => {
     const node = document.createElement(tag);
@@ -77,7 +77,7 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
       if (a.type==='explain')return {version:1,explanation:{rule:'办公域名',host:a.host,action:'proxy',trace:[{path:'/rules/1',result:'yes'}]}};
     }
     if (method==='status')return {core,gateway};
-    if (method==='flow_page')return {...core,flows_total:core.flows.length,flows_after:args.after?Number(args.after):null,flows_next:null};
+    if (method==='flow_page')return {...core,flows_total:core.flows.length,flows_after:arg?.after?Number(arg.after):null,flows_next:null};
     if (method==='core_diagnostics')return {...core,backpressure:{},resources:{...core.resources,remote:{node:nodes[0],carrier:'h3',age_ms:50,capacity:{global_used:3,global_limit:64,device_used:3,device_limit:null}}}};
     if (method==='dashboard')return {core,gateway,process:{identity:'123:1',rss_bytes:22*1024*1024,cpu_ticks:10,system_ticks:100,cpu_count:4}};
     if (method==='summary')return {core:{...core,resources:undefined,subscription_configured:undefined},gateway};
@@ -86,9 +86,10 @@ BOOT = '''async ({common, editor, source, name, titles}) => {
   const ui = {addNotification:(_, msg) => {throw new Error(msg.textContent);}};
   const pg = new Function('rpc','ui','baseclass','E',common)(rpc,ui,base,E);
   const form = new Function('baseclass','pg','E',editor)(base,pg,E);
+  const checks = new Function('baseclass','pg','E',checksSource)(base,pg,E);
   const dom = {content:(root,items) => root.replaceChildren(...items)};
   const L={url:(...parts)=>'/cgi-bin/luci/'+parts.join('/')};
-  const view = new Function('view','poll','pg','E','ui','dom','editor','network','L',source)(base,{add(){}},pg,E,ui,dom,form,network,L);
+  const view = new Function('view','poll','pg','E','ui','dom','editor','network','L','checks',source)(base,{add(){}},pg,E,ui,dom,form,network,L,checks);
   const menu=E('nav',{},Object.entries(titles).map(([key,label])=>E('span',{'aria-current':key===name},label)));
   document.body.replaceChildren(menu,view.render(await view.load()));
   window.draft=view.draft;
@@ -264,6 +265,7 @@ def main():
                 page.evaluate('theme=>document.documentElement.dataset.theme=theme', theme)
                 page.evaluate(BOOT, dict(name=name,titles=views,common=(ASSETS/'passgo.js').read_text(encoding='utf-8'),
                     editor=(ASSETS/'passgo_editor.js').read_text(encoding='utf-8'),
+                    checksSource=(ASSETS/'passgo_checks.js').read_text(encoding='utf-8'),
                     source=(ASSETS/'view/passgo'/f'{name}.js').read_text(encoding='utf-8')))
                 page.wait_for_function('document.querySelector("#passgo-ui-styles").sheet !== null')
                 tabs = page.get_by_role('tab')

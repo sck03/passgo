@@ -5,6 +5,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.lifecycle.ViewModel
@@ -15,6 +16,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -156,7 +158,11 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                             Text(label, Modifier.weight(1f))
                             Switch(values[key] == "true", onCheckedChange = { values[key] = it.toString() }, enabled = enabled && !busy,
                                 modifier = Modifier.semantics { contentDescription = label })
+                        } else if ((f.optJSONArray("choices")?.length() ?: 0) > 0) {
+                            val choices=f.getJSONArray("choices")
+                            Choice(label,values[key].orEmpty(),List(choices.length()){choices.getString(it)},enabled && !busy) {values[key]=it}
                         } else OutlinedTextField(value = values[key] ?: "", onValueChange = { if (it.length <= 8192) values[key] = it },
+                            keyboardOptions=KeyboardOptions(keyboardType=if(f.optString("input")=="number") KeyboardType.Number else KeyboardType.Text),
                             visualTransformation = if (f.optString("input") == "password") PasswordVisualTransformation() else VisualTransformation.None,
                             label = { Text(label) }, isError=errorField==key, supportingText={if(errorField==key) Text("请按字段约束修正；配置未提交")}, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(),
                             singleLine = f.optString("input") != "lines", maxLines = if (f.optString("input") == "lines") 5 else 1)

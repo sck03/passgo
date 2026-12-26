@@ -193,10 +193,28 @@ async fn default_identity_expands_beyond_peer_credit_and_pages_all_flows() {
         .await
         .snapshot
         .unwrap();
-    assert_eq!(page.flows.len(), 40 - passgo_control::FLOW_PAGE_SIZE);
-    assert_eq!(page.flows_total, 40);
-    assert!(page.flows_next.is_none());
-    assert!(page.flows.iter().all(|f| !first_ids.contains(&f.id)));
+    let mut seen = first_ids;
+    let mut page = page;
+    loop {
+        assert!(!page.flows.is_empty());
+        assert!(page.flows.len() <= passgo_control::FLOW_PAGE_SIZE);
+        assert_eq!(page.flows_total, 40);
+        for flow in &page.flows {
+            assert!(seen.insert(flow.id), "pages must not repeat an active flow");
+        }
+        assert!(seen.len() <= 40);
+        let Some(after) = page.flows_next else { break };
+        page = client
+            .command(Command::FlowPage {
+                expected_instance: snapshot.instance.clone(),
+                expected_generation: snapshot.generation,
+                after: Some(after),
+            })
+            .await
+            .snapshot
+            .unwrap();
+    }
+    assert_eq!(seen.len(), 40);
     assert_eq!(
         snapshot.resources.connections_used, 2,
         "forty businesses expand past negotiated H2 stream credit"

@@ -232,6 +232,7 @@ async fn configure(manager: &Manager) -> Result<()> {
     connection::write(
         &draft,
         &connection::Settings {
+            template: Default::default(),
             host: host.clone(),
             server_name: host,
             private_ca: cert.is_none(),
@@ -371,6 +372,9 @@ async fn certificate(manager: &Manager) -> Result<()> {
     connection::write(
         &draft,
         &connection::Settings {
+            template: connection::read(&profile)?
+                .map(|settings| settings.template)
+                .unwrap_or_default(),
             host: host.clone(),
             server_name: host,
             private_ca,

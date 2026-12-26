@@ -59,6 +59,13 @@ impl<'a> Setup<'a> {
         let log = self.log.map(|mut log| {
             log.carrier = Some(carrier);
             log.stage = stage;
+            let trial = self.dial_by != self.finish_by;
+            let deadline = if stage == "capabilities" || !trial {
+                crate::dial::OPEN_TIMEOUT
+            } else {
+                CARRIER_TRIAL
+            };
+            log.setup_budget = Some((deadline.as_millis() as u64, trial));
             log
         });
         self.client.event_context(

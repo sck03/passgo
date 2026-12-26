@@ -13,7 +13,12 @@ use tokio_util::sync::CancellationToken;
 async fn tun_oversize_keeps_the_original_native_association() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let fixture = support::Fixture::new(false).await;
-        for protocol in Protocol::ALL {
+        // Mosaic's fragmented business ceiling exceeds an unfragmented TUN
+        // packet. Its large-message boundary is tested by the Mosaic fixture.
+        for protocol in Protocol::ALL
+            .into_iter()
+            .filter(|p| !p.descriptor().fragmented_udp())
+        {
             let client = fixture.client(protocol, Carrier::H3);
             let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let address = target.local_addr().unwrap();
@@ -35,7 +40,8 @@ async fn tun_oversize_keeps_the_original_native_association() {
             target.send_to(&buffer[..n], original_peer).await.unwrap();
             assert_eq!(&port.output.recv().await.unwrap()[28..], b"first");
             let flow = client.snapshot().flows[0].id;
-            port.input.send(packet(&[42; 1001])).await.unwrap();
+            let limit = client.snapshot().flows[0].negotiated_payload.unwrap();
+            port.input.send(packet(&vec![42; limit + 1])).await.unwrap();
             port.input.send(packet(b"last")).await.unwrap();
             let (n, peer) = target.recv_from(&mut buffer).await.unwrap();
             assert_eq!(peer, original_peer);

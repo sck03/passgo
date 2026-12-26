@@ -14,6 +14,23 @@ pub struct Descriptor {
     pub bounded_age: bool,
 }
 impl Descriptor {
+    pub fn description(&self) -> &'static str {
+        match self.id {
+            Protocol::Anchor => "TCP 可在同一服务实例续接；UDP 不重放未知交付。原生数据报要求 H3。",
+            Protocol::Quota => "按业务类别与信用转发；支持本地排队期限。原生数据报要求 H3。",
+            Protocol::Folio => "可靠转发或 H3 补页修复；拥塞时减少可选冗余。UDP 到期不重放。",
+            Protocol::Weave => "同一目标分离上下行请求，可用不同承载；原生 UDP 使用主路径。",
+            Protocol::Mosaic => "H3 支持原生分片和滑动编码；TCP 可可靠补洞，UDP 到期不重放。",
+        }
+    }
+    pub fn profiles(&self) -> &'static [&'static str] {
+        match self.id {
+            Protocol::Folio => &["plain", "page-repair"],
+            Protocol::Mosaic => &["plain", "sliding-code"],
+            Protocol::Weave => &["split-download", "native-primary"],
+            _ => &["plain"],
+        }
+    }
     pub fn directional(&self) -> bool {
         self.id == Protocol::Weave
     }

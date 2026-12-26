@@ -68,6 +68,15 @@ pub(super) fn describe(f: &FlowView) -> String {
     if !f.download_carrier.is_empty() {
         report.push_str(&format!("\n下行承载 {}", f.download_carrier));
     }
+    if !f.download_family.is_empty() {
+        report.push_str(&format!("\n下行到节点 {}", f.download_family));
+    }
+    if let Some(quality) = &f.download_quality {
+        report.push_str(&format!(
+            "\n下行 QUIC RTT {} ms · 累计丢失/发送 {}/{} · 载荷 MTU {} B",
+            quality.rtt_ms, quality.lost_packets, quality.sent_packets, quality.datagram_mtu
+        ));
+    }
     if !f.profile.is_empty() {
         report.push_str(&format!("\n交付配置 {}", f.profile));
     }

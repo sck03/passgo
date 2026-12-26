@@ -149,6 +149,7 @@ fn certificate_timer_owns_only_its_two_units_and_fresh_renewal_is_idle() {
     connection::write(
         &profile,
         &connection::Settings {
+            template: Default::default(),
             host: "localhost.invalid".into(),
             server_name: "localhost.invalid".into(),
             private_ca: false,
@@ -196,6 +197,7 @@ fn client_export_contains_public_inline_trust_and_preserves_device_secrets() {
     connection::write(
         &profile,
         &connection::Settings {
+            template: Default::default(),
             host: "localhost".into(),
             server_name: "localhost".into(),
             private_ca: true,
@@ -231,6 +233,7 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
     connection::write(
         &profile,
         &connection::Settings {
+            template: Default::default(),
             host: "192.0.2.1".into(),
             server_name: "localhost".into(),
             private_ca: true,
@@ -365,7 +368,10 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
                 Some("/var/run/passgo/control.sock")
             );
         }
-        assert!(config.nodes[0].bootstrap_resolver.is_some());
+        assert!(
+            config.nodes[0].bootstrap_resolver.is_none(),
+            "numeric nodes need no bootstrap DNS"
+        );
     }
     // Public roots alone reject this certificate; a correct explicit pin validates it.
     assert!(
@@ -376,6 +382,73 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         .is_err()
     );
     check_source_certificate_for_test(&profile, &settings);
+}
+
+#[test]
+fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candidates() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let profile = fixture.profile();
+    let mut server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
+    let mut settings = connection::Settings {
+        template: Default::default(),
+        host: "192.0.2.1".into(),
+        server_name: "localhost".into(),
+        private_ca: true,
+        issued_at: 0,
+        acme: None,
+    };
+    let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
+    let mut previous = subscription::templates(&server, &settings, None, &token).unwrap();
+    for name in passgo_core::subscription::TEMPLATES.into_iter().take(3) {
+        let mut config = passgo_core::config::document::decode(previous[name].as_bytes()).unwrap();
+        config.upload_bytes_per_second = 12345;
+        previous.insert(
+            name.into(),
+            passgo_core::config::document::encode(&config).unwrap(),
+        );
+    }
+    server.subscription = Some(passgo_core::subscription::Published {
+        device_id: server.devices[0].id.clone(),
+        token_sha256: "11".repeat(32),
+        profiles: previous,
+    });
+    let generated = subscription::templates(&server, &settings, None, &token).unwrap();
+    assert_eq!(
+        passgo_core::config::document::decode(generated["desktop.yaml"].as_bytes())
+            .unwrap()
+            .upload_bytes_per_second,
+        12345
+    );
+    subscription::template::Options {
+        upload_limit: Some(0),
+        buffer_bytes: Some(8 * 1024 * 1024),
+        window_bytes: Some(128 * 1024),
+        prefer: Some("h2".into()),
+        ..Default::default()
+    }
+    .apply(&mut settings.template)
+    .unwrap();
+    let generated = subscription::templates(&server, &settings, None, &token).unwrap();
+    let config =
+        passgo_core::config::document::decode(generated["desktop.yaml"].as_bytes()).unwrap();
+    assert_eq!(config.upload_bytes_per_second, 0);
+    assert_eq!(config.resources.buffer_bytes, 8 * 1024 * 1024);
+    assert_eq!(config.carriers[0], passgo_transport::Carrier::H2);
+    assert_eq!(config.protocols, server.protocols);
+    let original = files::read(&profile.join("server.toml"), 1024 * 1024).unwrap();
+    assert!(
+        subscription::template::Options {
+            buffer_bytes: Some(1),
+            ..Default::default()
+        }
+        .apply(&mut settings.template)
+        .is_err()
+    );
+    assert_eq!(
+        files::read(&profile.join("server.toml"), 1024 * 1024).unwrap(),
+        original
+    );
 }
 fn check_source_certificate_for_test(profile: &Path, settings: &connection::Settings) {
     let pem = files::read(&profile.join("server.pem"), 16384).unwrap();

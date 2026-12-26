@@ -21,7 +21,7 @@ pub const VERSION: u16 = 2;
 /// Snapshot summary only. The measurement cache and individual results are independent.
 pub const URL_TEST_VIEW_LIMIT: usize = 6;
 /// Leave space for recent events, escaped node names and diagnostics in a 64 KiB response.
-pub const FLOW_PAGE_SIZE: usize = 24;
+pub const FLOW_PAGE_SIZE: usize = 16;
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct FakeIpView {
     pub capacity: usize,
@@ -60,6 +60,10 @@ pub struct FlowView {
     pub profile: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub download_carrier: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub download_family: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_quality: Option<PathQualityView>,
     #[serde(default)]
     pub negotiated_window: Option<usize>,
     #[serde(default)]

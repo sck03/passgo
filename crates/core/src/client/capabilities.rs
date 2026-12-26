@@ -40,11 +40,14 @@ impl Client {
     ) {
         // A reused capability response keeps its original authentication sample time.
         let weak = Arc::downgrade(conn);
+        let key =
+            super::connections::PoolKey::at_endpoint(state, node, conn.carrier, conn.peer.port());
         let sampled = self
             .pool
             .lock()
             .await
-            .values()
+            .get(&key)
+            .into_iter()
             .flatten()
             .find(|(c, ..)| c.ptr_eq(&weak))
             .map(|(_, _, at, _)| *at);

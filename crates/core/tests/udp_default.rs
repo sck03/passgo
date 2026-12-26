@@ -80,7 +80,10 @@ async fn explicit_native_only_is_not_relaxed_by_a_reliable_default() {
             .await
             .unwrap();
         assert_eq!(client.snapshot().flows[0].mode, "native-dgram");
-        assert_eq!(client.snapshot().flows[0].negotiated_payload, Some(1000));
+        assert_eq!(
+            client.snapshot().flows[0].negotiated_payload,
+            Some(flow.packet_limit())
+        );
         flow.close().await;
     }
     fixture.server.shutdown().await;

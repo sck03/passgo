@@ -9,6 +9,10 @@ pub struct ProtocolView {
     pub resume: bool,
     pub repair: bool,
     pub bounded_age: bool,
+    pub directional: bool,
+    pub fragmented_udp: bool,
+    pub profiles: Vec<String>,
+    pub description: String,
 }
 pub type ProtocolCatalog = Arc<Vec<ProtocolView>>;
 pub fn protocol_catalog() -> ProtocolCatalog {
@@ -22,6 +26,14 @@ pub fn protocol_catalog() -> ProtocolCatalog {
                     resume: descriptor.resume,
                     repair: descriptor.repair,
                     bounded_age: descriptor.bounded_age,
+                    description: descriptor.description().into(),
+                    directional: descriptor.directional(),
+                    fragmented_udp: descriptor.fragmented_udp(),
+                    profiles: descriptor
+                        .profiles()
+                        .iter()
+                        .map(|profile| (*profile).into())
+                        .collect(),
                 })
                 .collect(),
         )

@@ -65,25 +65,30 @@ impl Client {
         let creation = {
             let mut pending = self.connecting.lock().await;
             pending.retain(|_, lock| lock.strong_count() > 0);
-            if let Some(lock) = pending.get(key).and_then(Weak::upgrade) {
+            let creation_key = key.at_port(0);
+            if let Some(lock) = pending.get(&creation_key).and_then(Weak::upgrade) {
                 lock
             } else {
                 let lock = Arc::new(Mutex::new(()));
-                pending.insert(key.into(), Arc::downgrade(&lock));
+                pending.insert(creation_key, Arc::downgrade(&lock));
                 lock
             }
         };
         let _creating = setup.wait("pool-wait", creation.lock()).await?;
         let cached = {
             let mut pool = self.pool.lock().await;
-            pool.retain(|_, entries| {
-                entries.retain(|(c, ..)| c.strong_count() > 0);
-                !entries.is_empty()
-            });
-            let lookup = match node.port_strategy {
-                crate::config::PortStrategy::Ordered => node.endpoint_ports(key.port),
-                crate::config::PortStrategy::Random => vec![key.port],
-            };
+            // Randomization chooses a new dial, not a reason to ignore a live
+            // fallback transport. Only inspect this node's bounded port group.
+            let lookup = node.endpoint_ports(if key.port == 0 { node.port } else { key.port });
+            for port in &lookup {
+                let cache_key = key.at_port(*port);
+                if let Some(entries) = pool.get_mut(&cache_key) {
+                    entries.retain(|(c, ..)| c.strong_count() > 0);
+                    if entries.is_empty() {
+                        pool.remove(&cache_key);
+                    }
+                }
+            }
             let mut candidates: Vec<_> = lookup
                 .iter()
                 .flat_map(|port| pool.get(&key.at_port(*port)))
@@ -95,13 +100,14 @@ impl Client {
                 })
                 .collect();
             candidates.sort_by_key(|(connection, ..)| {
-                (
-                    lookup
-                        .iter()
-                        .position(|port| *port == connection.peer.port())
-                        .unwrap_or(usize::MAX),
-                    connection.active_streams(),
-                )
+                let port = lookup
+                    .iter()
+                    .position(|port| *port == connection.peer.port())
+                    .unwrap_or(usize::MAX);
+                match node.port_strategy {
+                    crate::config::PortStrategy::Ordered => (port, connection.active_streams()),
+                    crate::config::PortStrategy::Random => (connection.active_streams(), port),
+                }
             });
             candidates
         };

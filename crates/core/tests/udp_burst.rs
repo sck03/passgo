@@ -28,12 +28,15 @@ async fn negotiated_native_receive_buffer_drops_oversize_without_truncation_or_t
             .await
             .unwrap();
         let limit = flow.packet_limit();
-        assert!(limit <= 1000);
+        assert!((1..=16000).contains(&limit));
         let id = flow.flow_id();
         flow.send(Bytes::from_static(b"seed")).await.unwrap();
         tokio::time::timeout(Duration::from_secs(4), async {
             let (_, remote) = peer.recv_from(&mut [0; 8]).await.unwrap();
-            for size in [limit + 1, 16_000, 65_000] {
+            for size in [limit + 1, 16_000, 65_000]
+                .into_iter()
+                .filter(|size| *size > limit)
+            {
                 peer.send_to(&vec![42; size], remote).await.unwrap();
                 tokio::time::sleep(Duration::from_millis(10)).await;
                 let valid = vec![7; limit];

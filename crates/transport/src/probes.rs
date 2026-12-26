@@ -133,9 +133,10 @@ async fn unauthenticated_probes_are_uniform_and_never_reach_core() {
             Err(Error::Tls)
         ));
         assert_eq!(verified.load(Ordering::Relaxed), 0);
-        let connection = ClientConnection::connect_observed(address, "localhost", tls, observe)
-            .await
-            .expect("loopback probe");
+        let mut connection =
+            ClientConnection::connect_observed(address, "localhost", tls.clone(), observe)
+                .await
+                .expect("loopback probe");
         assert_eq!(verified.load(Ordering::Relaxed), 1);
         let mut cases = vec![
             ("/", None, None, false),
@@ -146,7 +147,15 @@ async fn unauthenticated_probes_are_uniform_and_never_reach_core() {
         for protocol in Protocol::ALL {
             cases.push(("/passgo", Some(wrong.as_str()), Some(protocol), false));
         }
-        for (path, token, protocol, duplicate) in cases {
+        for (index, (path, token, protocol, duplicate)) in cases.into_iter().enumerate() {
+            // Eight denials close an unauthenticated connection. Its eighth
+            // response must arrive; further cases use a fresh transport.
+            if index != 0 && index % 8 == 0 {
+                connection =
+                    ClientConnection::connect_observed(address, "localhost", tls.clone(), observe)
+                        .await
+                        .expect("fresh loopback probe");
+            }
             let result = tokio::time::timeout(
                 Duration::from_secs(3),
                 probe(&connection, path, token, protocol, duplicate),

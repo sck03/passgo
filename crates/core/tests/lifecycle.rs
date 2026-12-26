@@ -16,7 +16,7 @@ use tokio::{
 };
 
 #[tokio::test]
-async fn quic_sized_udp_selects_reliable_delivery_before_business_open() {
+async fn quic_sized_udp_requires_a_delivery_that_meets_the_actual_path_capacity() {
     let fixture = support::Fixture::new(false).await;
     for protocol in Protocol::ALL {
         let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -29,7 +29,12 @@ async fn quic_sized_udp_selects_reliable_delivery_before_business_open() {
             )
             .await
             .unwrap();
-        assert_eq!(client.snapshot().flows[0].mode, "stream-dgram");
+        let view = client.snapshot().flows[0].clone();
+        assert!(matches!(
+            view.mode.as_str(),
+            "stream-dgram" | "native-dgram"
+        ));
+        assert!(tunnel.packet_limit() >= 1200);
         let payload = Bytes::from(vec![0x5a; 1200]);
         tunnel.send(payload.clone()).await.unwrap();
         let mut packet = [0; 16001];
@@ -47,15 +52,33 @@ async fn quic_sized_udp_selects_reliable_delivery_before_business_open() {
             payload
         );
         tunnel.close().await;
-        assert!(
-            client
-                .open_udp(
-                    Target::new(address.ip().to_string(), address.port()).unwrap(),
-                    FlowOptions::udp(true).packet_size(1200)
-                )
-                .await
-                .is_err()
-        );
+        let native = client
+            .open_udp(
+                Target::new(address.ip().to_string(), address.port()).unwrap(),
+                FlowOptions::udp(true).packet_size(1200),
+            )
+            .await;
+        if let Ok(mut native) = native {
+            assert_eq!(client.snapshot().flows[0].mode, "native-dgram");
+            assert!(native.packet_limit() >= 1200);
+            native.send(payload.clone()).await.unwrap();
+            let (n, peer) =
+                tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut packet))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&packet[..n], &payload);
+            socket.send_to(&packet[..n], peer).await.unwrap();
+            assert_eq!(native.recv().await.unwrap(), payload);
+            native.close().await;
+        } else {
+            assert!(matches!(
+                native,
+                Err(Error::Protocol(
+                    Reject::ModeUnavailable | Reject::Capability | Reject::TooLarge
+                ))
+            ));
+        }
         assert!(
             tokio::time::timeout(Duration::from_millis(50), socket.recv_from(&mut packet))
                 .await

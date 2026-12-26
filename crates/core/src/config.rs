@@ -210,9 +210,8 @@ fn rate() -> u64 {
 fn udp_idle_secs() -> u64 {
     120
 }
-fn check_common(path: &str, rate: u64, protocols: &[Protocol]) -> Result<()> {
+fn check_common(path: &str, protocols: &[Protocol]) -> Result<()> {
     validation::path(path)?;
-    let _ = rate;
     if protocols.is_empty() || protocols.len() > Protocol::ALL.len() {
         return Err(Error::Config("invalid path/rate/protocol list"));
     }
@@ -243,7 +242,7 @@ impl ServerConfig {
                 "PGR updates require a rule cache and interval of 6..8760 hours",
             ));
         }
-        check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
+        check_common(&self.path, &self.protocols)?;
         if self.listen.is_empty()
             || self.listen.len() > 64
             || self.devices.len() > 16
@@ -310,7 +309,7 @@ impl ClientConfig {
                 .any(|group| group.strategy == Strategy::UrlTest)
     }
     pub fn validate(&self) -> Result<()> {
-        check_common(&self.path, self.upload_bytes_per_second, &self.protocols)?;
+        check_common(&self.path, &self.protocols)?;
         self.resources.validate()?;
         if self.default_udp_mode == Some(passgo_protocol::Mode::Stream) {
             return Err(Error::Config(

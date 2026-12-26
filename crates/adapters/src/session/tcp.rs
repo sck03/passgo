@@ -84,7 +84,13 @@ impl TcpState {
             confirmed_tx: 0,
             pages: BTreeMap::new(),
             next_page: 0,
-            repairs: Repairs::new(Kind::Tcp, super::native_payload(link.stream.native_limit())),
+            // Incoming datagrams are bounded by the authenticated transport and
+            // record contract, not this endpoint's current transmit-path MTU.
+            // PMTU discovery and asymmetric paths can enlarge peer symbols.
+            repairs: Repairs::new(
+                Kind::Tcp,
+                super::NATIVE_PACKET.min(link.n.max_record.saturating_sub(128)),
+            ),
             adaptive: AdaptiveRepair::default(),
             pending_fin: None,
             buffer: link.budget.buffer(),
@@ -273,6 +279,22 @@ impl TcpState {
                     return self.mosaic_input(f, event.native, link).await;
                 }
                 if link.n.repair && ["SYMBOL", "PARITY", "SEAL", "FILL"].contains(&f.op.as_str()) {
+                    if f.op == "SYMBOL"
+                        && checked_add(f.uint(2)?, f.data(4)?.len())? > self.rx_limit
+                    {
+                        return Err(Error::Limit.into());
+                    }
+                    if f.op == "SEAL" {
+                        let end = f.get(2)?.a()?.iter().try_fold(f.uint(1)?, |at, length| {
+                            checked_add(
+                                at,
+                                usize::try_from(length.u()?).map_err(|_| Error::TooLarge)?,
+                            )
+                        })?;
+                        if end > self.rx_limit {
+                            return Err(Error::Limit.into());
+                        }
+                    }
                     let effects =
                         self.repairs
                             .input(&f, event.native, std::time::Instant::now())?;
@@ -445,6 +467,7 @@ impl TcpState {
                 }
             }
             let granted = checked_add(self.rx.written, self.window.current())?.max(self.rx_limit);
+            self.repairs.grow_tcp_window(self.window.current());
             self.commit_pending = false;
             self.rx_limit = granted;
             return self

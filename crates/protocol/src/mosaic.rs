@@ -250,6 +250,15 @@ impl Receiver {
     pub fn set_credit(&mut self, credit: u64) {
         self.credit = credit;
     }
+    /// Reliable progress is independent of optional coding storage. Recording
+    /// it allocates nothing and keeps TCP holes visible under memory pressure.
+    pub fn announce(&mut self, end: u64) -> Result<()> {
+        if self.kind != Kind::Tcp || end < self.announced || end > self.credit {
+            return Err(Error::Offset);
+        }
+        self.announced = end;
+        Ok(())
+    }
     pub fn discard_repair(&mut self) {
         self.coding.clear();
         self.repair_at = None;
@@ -375,11 +384,7 @@ impl Receiver {
                 code.rows[row] = Some(bytes);
             }
             "MAP" if self.kind == Kind::Tcp => {
-                let end = frame.uint(0)?;
-                if end < self.announced || end > self.credit {
-                    return Err(Error::Offset);
-                }
-                self.announced = end;
+                self.announce(frame.uint(0)?)?;
             }
             _ => return Err(Error::Protocol),
         }
