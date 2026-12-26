@@ -227,9 +227,9 @@ private struct ProxiesView: View {
                 }
             }
             DisclosureGroup("协议能力说明") {
-                ForEach(ControlContract.protocols,id:\.key) {protocol in
-                    Text(protocol.label).font(.headline)
-                    Text(protocol.description).font(.footnote).foregroundStyle(.secondary)
+                ForEach(ControlContract.protocols,id:\.key) {descriptor in
+                    Text(descriptor.label).font(.headline)
+                    Text(descriptor.description).font(.footnote).foregroundStyle(.secondary)
                 }
             }
         }
