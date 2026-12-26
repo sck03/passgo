@@ -35,6 +35,8 @@ pub struct Options {
     pub port_strategy: Option<String>,
     #[arg(long, value_parser=["h2","h3"])]
     pub prefer: Option<String>,
+    #[arg(long, value_parser=["cubic","bbr","new-reno"])]
+    pub congestion: Option<String>,
 }
 impl Options {
     pub fn changed(&self) -> bool {
@@ -47,8 +49,11 @@ impl Options {
             || self.window_bytes.is_some()
             || self.port_strategy.is_some()
             || self.prefer.is_some()
+            || self.congestion.is_some()
     }
-    pub(in crate::server_admin) fn apply(self, settings: &mut Settings) -> Result<()> {
+    pub(in crate::server_admin) fn apply(self, destination: &mut Settings) -> Result<()> {
+        let mut candidate = destination.clone();
+        let settings = &mut candidate;
         if let Some(value) = self.bootstrap_dns {
             settings.bootstrap_dns = value;
         }
@@ -84,7 +89,17 @@ impl Options {
                 _ => return Err("承载顺序无效".into()),
             };
         }
-        settings.validate()
+        if let Some(value) = self.congestion {
+            settings.resources.congestion = match value.as_str() {
+                "cubic" => passgo_transport::Congestion::Cubic,
+                "bbr" => passgo_transport::Congestion::Bbr,
+                "new-reno" => passgo_transport::Congestion::NewReno,
+                _ => return Err("H3 拥塞控制无效".into()),
+            };
+        }
+        settings.validate()?;
+        *destination = candidate;
+        Ok(())
     }
 }
 

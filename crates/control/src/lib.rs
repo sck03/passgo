@@ -91,6 +91,8 @@ pub struct FlowView {
 #[derive(Clone, Serialize, Deserialize, Default)]
 pub struct DatagramView {
     pub sent: u64,
+    /// Matched records/native frames; Mosaic may include fragments and repair symbols.
+    /// This is not the number of business packets delivered to the application.
     pub received: u64,
     #[serde(default)]
     pub inactive_dropped: Option<u64>,

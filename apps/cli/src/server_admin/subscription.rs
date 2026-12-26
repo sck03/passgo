@@ -299,7 +299,9 @@ pub async fn run(manager: &Manager, action: Option<Action>) -> Result<()> {
                 let rate = prompt("客户端上传上限（字节/秒；0 不限；留空保留）: ")?;
                 let buffer = prompt("共享缓冲预算（字节；0 自动；留空保留）: ")?;
                 let window = prompt("每流窗口上界（字节；0 自动；留空保留）: ")?;
+                let congestion = prompt("H3 拥塞控制（cubic / bbr / new-reno；留空保留）: ")?;
                 Action::Defaults(Box::new(template::Options {
+                    congestion: (!congestion.is_empty()).then_some(congestion),
                     bootstrap_dns,
                     direct_dns,
                     proxy_dns,

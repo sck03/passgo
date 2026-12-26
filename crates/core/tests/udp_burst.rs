@@ -162,7 +162,14 @@ async fn a_stopped_udp_consumer_stays_bounded_and_the_association_can_close() {
                     .as_ref()
                     .unwrap();
                 if observed.application_dropped == 57 {
-                    assert_eq!(observed.received, 64);
+                    // Mosaic counts physical fragments/repair symbols here;
+                    // 57 dropped plus seven unique queued business packets is
+                    // the exact application boundary. Raw receipt is not delivery.
+                    if protocol == Protocol::Mosaic {
+                        assert!(observed.received >= 64);
+                    } else {
+                        assert_eq!(observed.received, 64);
+                    }
                     assert_eq!(observed.queue_dropped, 0);
                     break;
                 }

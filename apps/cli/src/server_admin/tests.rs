@@ -425,6 +425,7 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
         buffer_bytes: Some(8 * 1024 * 1024),
         window_bytes: Some(128 * 1024),
         prefer: Some("h2".into()),
+        congestion: Some("bbr".into()),
         ..Default::default()
     }
     .apply(&mut settings.template)
@@ -436,7 +437,12 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
     assert_eq!(config.resources.buffer_bytes, 8 * 1024 * 1024);
     assert_eq!(config.carriers[0], passgo_transport::Carrier::H2);
     assert_eq!(config.protocols, server.protocols);
+    assert_eq!(
+        config.resources.congestion,
+        passgo_transport::Congestion::Bbr
+    );
     let original = files::read(&profile.join("server.toml"), 1024 * 1024).unwrap();
+    let original_resources = settings.template.resources.clone();
     assert!(
         subscription::template::Options {
             buffer_bytes: Some(1),
@@ -449,6 +455,16 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
         files::read(&profile.join("server.toml"), 1024 * 1024).unwrap(),
         original
     );
+    assert!(settings.template.resources == original_resources);
+    assert!(
+        subscription::template::Options {
+            congestion: Some("bbr3".into()),
+            ..Default::default()
+        }
+        .apply(&mut settings.template)
+        .is_err()
+    );
+    assert!(settings.template.resources == original_resources);
 }
 fn check_source_certificate_for_test(profile: &Path, settings: &connection::Settings) {
     let pem = files::read(&profile.join("server.pem"), 16384).unwrap();
