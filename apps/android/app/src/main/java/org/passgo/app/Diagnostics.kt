@@ -28,7 +28,7 @@ internal object Diagnostics {
             val c = r.optJSONObject("capacity") ?: return@let null
             val global = c.optInt("global_limit").takeIf { n -> n > 0 }?.toString() ?: "未设置"
             val device = c.optInt("device_limit").takeIf { n -> n > 0 }?.toString() ?: "未设置"
-            "\n远端 ${r.optString("node")} / ${r.optString("carrier")}，业务 ${c.opt("global_used")} 条（配额 $global），当前身份 ${c.opt("device_used")} 条（配额 $device），缓冲预留 ${traffic(c,"buffer_used")} / ${traffic(c,"buffer_limit")}（${r.opt("age_ms")} ms 前采样）"
+            "\n远端 ${r.optString("node")} / ${r.optString("carrier")}，业务 ${c.opt("global_used")} 条（配额 $global），当前身份 ${c.opt("device_used")} 条（配额 $device），缓冲预留 ${traffic(c,"buffer_used")} / ${traffic(c,"buffer_limit")}，其中承载 ${traffic(c,"connection_buffer_used")}（${r.opt("age_ms")} ms 前采样）"
         } ?: "\n远端容量尚未采样") +
         "\n" + it.optString("limits", "") + "\n缓冲池：" + (it.optJSONObject("memory")?.let { m -> "缓存 ${traffic(m,"cached_bytes")} / ${traffic(m,"cache_limit_bytes")}；使用中 ${traffic(m,"in_use_bytes")}；缓存保留 ${if(m.isNull("retention_suppressed")) "未知" else if(m.optBoolean("retention_suppressed")) "暂缓" else "允许"}（独立于 RSS）" } ?: "未知") + "\n" + (it.optJSONObject("capabilities")?.let { c -> c.keys().asSequence().sorted().joinToString("\n") { key -> c.optString(key) } } ?: "能力说明未知") + "\n本机 UDP 入口丢弃：" + (it.optJSONObject("udp_ingress")?.let { d ->
             "${d.optLong("packets")} 包 / ${d.optLong("bytes")} B；队列满 ${d.optLong("queue_full")}，队列关闭 ${d.optLong("queue_closed")}，关联缓冲不足 ${d.optLong("flow_limit")}，DNS 名额 ${d.optLong("dns_limit")}；包入口拒绝 ${d.optJSONObject("packet_rejections") ?: "无"}" } ?: "未知")

@@ -89,20 +89,20 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private func readPackets(_ core: Core) {
         packetFlow.readPackets { packets, _ in
             guard self.current() === core else { return }
-            for packet in packets where core.input(packet) == -1 {
+            if core.input(packets) == -1 {
                 self.fail(core, ProfileStore.failure("核心包入口已关闭")); return
             }
             self.readPackets(core)
         }
     }
     private func writePackets(_ core: Core) {
-        var buffer = [UInt8](repeating: 0, count: 9000)
+        var buffer = [UInt8](repeating: 0, count: 65536)
         do {
             while current() === core {
-                let packet = try core.output(into: &buffer)
-                if let first = packet.first {
-                    let family = NSNumber(value: first >> 4 == 6 ? AF_INET6 : AF_INET)
-                    guard packetFlow.writePackets([packet], withProtocols: [family]) else { throw ProfileStore.failure("系统包出口失败") }
+                let packets = try core.output(into: &buffer)
+                if !packets.isEmpty {
+                    let families=packets.map {NSNumber(value: $0.first! >> 4 == 6 ? AF_INET6 : AF_INET)}
+                    guard packetFlow.writePackets(packets, withProtocols: families) else { throw ProfileStore.failure("系统包出口失败") }
                 }
             }
         } catch { fail(core, error) }

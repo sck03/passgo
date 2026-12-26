@@ -7,8 +7,8 @@ pub(super) struct TcpQuality {
     started: Option<Instant>,
     first_reply: bool,
     last_progress: Option<Instant>,
-    delivered: u64,
-    sampled: u64,
+    delivered: [u64; 2],
+    sampled: [u64; 2],
     sampled_at: Option<Instant>,
     live_sample: bool,
     budget_wait: u64,
@@ -31,6 +31,7 @@ impl TcpQuality {
             self.sampled_wait = self.budget_wait;
             self.total_wait = self.budget_wait;
             self.started = Some(now);
+            self.live_sample = false;
         }
     }
     pub fn input(&mut self, input: &Input, now: Instant) -> Option<Sample> {
@@ -54,8 +55,12 @@ impl TcpQuality {
     ) -> Option<Sample> {
         self.budget_wait = budget_wait;
         // Only acknowledged uploads or actual application writes are useful bytes.
-        let delivered = uploaded.max(downloaded);
-        if delivered > self.delivered {
+        let delivered = [uploaded, downloaded];
+        if delivered
+            .iter()
+            .zip(self.delivered)
+            .any(|(next, old)| *next > old)
+        {
             self.started.get_or_insert(now);
             self.delivered = delivered;
             self.last_progress = Some(now);
@@ -67,7 +72,7 @@ impl TcpQuality {
                 .saturating_sub(Duration::from_micros(
                     budget_wait.saturating_sub(self.sampled_wait),
                 ));
-            let bytes = delivered.saturating_sub(self.sampled);
+            let bytes = self.pending_bytes();
             if bytes >= 65536 && elapsed >= Duration::from_secs(1) {
                 self.sampled = delivered;
                 self.sampled_at = Some(now);
@@ -85,15 +90,60 @@ impl TcpQuality {
             .saturating_sub(Duration::from_micros(
                 self.budget_wait.saturating_sub(self.total_wait),
             ));
-        let bytes = self.delivered.saturating_sub(self.sampled);
+        let bytes = self.pending_bytes();
         (!self.live_sample && bytes >= 65536 && elapsed >= Duration::from_millis(100))
             .then(|| Sample::Goodput(bytes as f64 / elapsed.as_secs_f64()))
+    }
+    fn pending_bytes(&self) -> u64 {
+        self.delivered
+            .iter()
+            .zip(self.sampled)
+            .map(|(current, baseline)| current.saturating_sub(baseline))
+            .max()
+            .unwrap_or(0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn alternating_directions_keep_progress_below_the_previous_direction_total() {
+        let now = Instant::now();
+        let mut quality = TcpQuality::default();
+        quality.input(&Input::Data(bytes::Bytes::from_static(b"request")), now);
+        for (seconds, uploaded, downloaded) in [
+            (2, 131072, 0),
+            (3, 131072, 65536),
+            (4, 131072, 131072),
+            (5, 196608, 131072),
+        ] {
+            assert!(matches!(
+                quality.progress(uploaded, downloaded, now + Duration::from_secs(seconds), 0),
+                Some(Sample::Goodput(rate)) if rate == 65536.0
+            ));
+        }
+    }
+    #[test]
+    fn a_new_drained_burst_can_finish_with_its_own_sample() {
+        let now = Instant::now();
+        let data = Input::Data(bytes::Bytes::from_static(b"request"));
+        let mut quality = TcpQuality::default();
+        quality.input(&data, now);
+        quality.input(&Input::Written(1), now);
+        assert!(
+            quality
+                .progress(65536, 0, now + Duration::from_secs(1), 0)
+                .is_some()
+        );
+        quality.begin(&data, true, now + Duration::from_secs(5));
+        assert!(
+            quality
+                .progress(65536, 65536, now + Duration::from_millis(5250), 0)
+                .is_none()
+        );
+        assert!(matches!(quality.goodput(), Some(Sample::Goodput(rate)) if rate == 262144.0));
+    }
     #[test]
     fn a_live_bulk_flow_produces_distinct_write_progress_windows_without_idle_samples() {
         let now = Instant::now();

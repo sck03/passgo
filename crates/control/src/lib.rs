@@ -241,6 +241,8 @@ pub struct FlowCapacity {
     pub global_used: usize,
     pub buffer_used: usize,
     pub buffer_limit: usize,
+    #[serde(default)]
+    pub connection_buffer_used: usize,
     pub pending_limit: usize,
     pub pending_used: usize,
     /// None means no extra quota for this authenticated identity.
@@ -260,6 +262,7 @@ impl FlowCapacity {
             && (self.global_limit == 0 || self.global_used <= self.global_limit)
             && self.buffer_limit <= 128 * 1024 * 1024
             && self.buffer_used <= self.buffer_limit
+            && self.connection_buffer_used <= self.buffer_used
             && self.pending_limit <= 64
             && self.pending_used <= self.pending_limit
             && self.device_limit.is_none_or(|n| {

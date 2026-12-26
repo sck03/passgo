@@ -1,0 +1,93 @@
+package org.passgo.app
+
+import androidx.compose.runtime.*
+import kotlinx.coroutines.*
+import org.json.JSONObject
+
+/** Confirmed UI state and request coordination. Drafts remain owned by the page. */
+internal class ClientController(private val control: CoreControl, private val scope: CoroutineScope) {
+    var state by mutableStateOf<JSONObject?>(null); private set
+    var fresh by mutableStateOf(false); private set
+    var error by mutableStateOf("")
+    var pending by mutableStateOf(false); private set
+    var reading by mutableStateOf(false); private set
+    var measuring by mutableStateOf(false); private set
+    private val revision = ControlRevision()
+    fun disconnected() { state=null;fresh=false;revision.advance() }
+    private fun publish(next: JSONObject) {
+        val previous = state
+        if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("backpressure") && previous.has("backpressure"))
+            next.put("backpressure", previous.getJSONObject("backpressure"))
+        if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("last_probe") && previous.has("last_probe"))
+            next.put("last_probe", previous.getJSONObject("last_probe"))
+        if (previous == null || previous.optString("instance") != next.optString("instance") ||
+            next.optLong("sequence") >= previous.optLong("sequence")) {
+            state = next
+            fresh = true
+            revision.advance()
+        }
+    }
+    fun send(type: String, values: Map<String, Any> = emptyMap(), confirmed: () -> Unit = {}) {
+        if (!fresh) { error="核心状态未知待核对；保留当前表单，请先只读刷新"; return }
+        val kind = Native.controlKind(type.toByteArray())
+        val probe = kind == 2
+        val read = kind == 1
+        if (if (read) reading else if (probe) measuring || pending else pending) return
+        if (read) reading = true else if (probe) measuring = true else {
+            pending = true
+            revision.advance()
+        }
+        val instance = state?.optString("instance") ?: ""
+        val generation = state?.optLong("generation") ?: 0
+        val ticket = revision.capture(TunnelService.handle)
+        scope.launch {
+            try {
+                val command = JSONObject().put("type", type).put("expected_instance", instance).put("expected_generation", generation)
+                values.forEach { (key, value) -> command.put(key, value) }
+                val next = control.request(command)
+                if (ticket.handle != TunnelService.handle || state?.optString("instance") != instance) return@launch
+                if (probe && (pending || state?.optLong("generation") != generation || next.optLong("generation") != generation || state?.optLong("network_generation") != next.optLong("network_generation"))) return@launch
+                publish(next)
+                confirmed()
+                error = ""
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (revision.isCurrent(ticket, TunnelService.handle)) {
+                    error = e.message ?: "操作未确认，请核对当前状态"
+                    fresh = false
+                    revision.advance()
+                    val refresh = revision.capture(ticket.handle)
+                    try {
+                        val snapshot = control.request(JSONObject().put("type", "snapshot"))
+                        if (revision.isCurrent(refresh, TunnelService.handle)) publish(snapshot)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Keep the original failure and require a fresh snapshot.
+                    }
+                }
+            } finally { if (read) reading = false else if (probe) measuring = false else pending = false }
+        }
+    }
+    suspend fun refresh(full: Boolean, manual: Boolean = false) {
+        if (reading || pending || TunnelService.handle <= 0) return
+        val ticket = revision.capture(TunnelService.handle)
+        reading = true
+        try {
+            val next = control.poll(if (fresh) state else null, full)
+            if (revision.isCurrent(ticket, TunnelService.handle) && next != null) {
+                publish(next)
+                if (manual) error = ""
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            if (revision.isCurrent(ticket, TunnelService.handle)) {
+                fresh = false
+                revision.advance()
+                if (manual) error = "只读核对失败，草稿保留"
+            }
+        } finally { reading = false }
+    }
+}

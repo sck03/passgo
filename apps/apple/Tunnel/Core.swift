@@ -20,13 +20,35 @@ final class Core {
         else { throw ProfileStore.failure("无效的平台设置") }
         return settings
     }
-    func input(_ data: Data) -> Int {
-        data.withUnsafeBytes { pg_input(id, $0.bindMemory(to: UInt8.self).baseAddress, data.count) }
+    func input(_ packets: [Data]) -> Int {
+        var batch=Data();batch.reserveCapacity(65536)
+        var count=0
+        func flush() -> Bool {
+            let consumed=batch.withUnsafeBytes {pg_input_batch(id,$0.bindMemory(to:UInt8.self).baseAddress,batch.count)}
+            return consumed==batch.count
+        }
+        for packet in packets {
+            guard !packet.isEmpty,packet.count<=9000 else {return -1}
+            if count==16 || batch.count+packet.count+2>65536 {
+                guard flush() else {return -1}
+                batch.removeAll(keepingCapacity:true);count=0
+            }
+            batch.append(UInt8(packet.count>>8));batch.append(UInt8(packet.count&255));batch.append(packet);count+=1
+        }
+        return batch.isEmpty || flush() ? 0 : -1
     }
-    func output(into buffer: inout [UInt8]) throws -> Data {
-        let n = buffer.withUnsafeMutableBufferPointer { pg_output(id, $0.baseAddress, $0.count) }
+    func output(into buffer: inout [UInt8]) throws -> [Data] {
+        let n = buffer.withUnsafeMutableBufferPointer { pg_output_batch(id, $0.baseAddress, $0.count) }
         guard n >= 0 else { throw ProfileStore.failure("包通道已关闭") }
-        return Data(buffer.prefix(n))
+        var packets:[Data]=[];packets.reserveCapacity(16)
+        var offset=0
+        while offset<n {
+            guard offset+2<=n,packets.count<16 else {throw ProfileStore.failure("包批次不完整")}
+            let size=Int(buffer[offset])<<8 | Int(buffer[offset+1]);offset+=2
+            guard size>0,size<=9000,offset+size<=n else {throw ProfileStore.failure("包批次无效")}
+            packets.append(Data(buffer[offset..<offset+size]));offset+=size
+        }
+        return packets
     }
     func command(_ request: Data) -> Data? {
         guard request.count <= 65536 else { return nil }

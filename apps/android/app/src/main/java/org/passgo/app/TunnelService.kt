@@ -4,10 +4,6 @@ import android.app.*
 import android.content.Intent
 import android.net.*
 import android.os.*
-import android.system.ErrnoException
-import android.system.Os
-import android.system.OsConstants
-import android.system.StructPollfd
 import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
@@ -101,30 +97,13 @@ class TunnelService : VpnService() {
                         .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build(), callback)
                 monitoring = true
                 val descriptor = tunnel!!.fileDescriptor
-                val inputPoll = arrayOf(StructPollfd().apply { fd = descriptor; events = OsConstants.POLLIN.toShort() })
-                val outputPoll = arrayOf(StructPollfd().apply { fd = descriptor; events = OsConstants.POLLOUT.toShort() })
-                fun retry(error: ErrnoException) = error.errno == OsConstants.EAGAIN || error.errno == OsConstants.EINTR
                 val mtu = settings.getInt("mtu")
                 packets.execute {
-                    try { val data = ByteArray(mtu + 1); while (handle == id) {
-                        if (Os.poll(inputPoll, 250) == 0) continue
-                        val n = try { Os.read(descriptor, data, 0, data.size) }
-                            catch (error: ErrnoException) { if (retry(error)) continue else throw error }
-                        if (n <= 0) break
-                        if (n <= mtu && Native.input(id, data, n) == -1) break
-                    } } catch (_: Exception) {} finally { stopCore(id) }
+                    try { PacketPump.input(descriptor,id,mtu) {handle==id} }
+                    catch (_:Exception) {} finally {stopCore(id)}
                 }
                 packets.execute {
-                    try { val data = ByteArray(mtu); while (handle == id) {
-                        val size = Native.output(id, data)
-                        check(size >= 0)
-                        if (size == 0) continue
-                        while (handle == id) {
-                            if (Os.poll(outputPoll, 250) == 0) continue
-                            try { check(Os.write(descriptor, data, 0, size) == size); break }
-                            catch (error: ErrnoException) { if (!retry(error)) throw error }
-                        }
-                    } }
+                    try { PacketPump.output(descriptor,id) {handle==id} }
                     catch (_: Exception) { stopCore(id) }
                 }
                 main.post { if (generation.get() == request && owner === this) state.value = "运行中" }

@@ -13,6 +13,7 @@ pub enum Work {
 pub struct Reply {
     pub operation: bool,
     pub measurement: bool,
+    pub passive: bool,
     pub result: Result<Response, String>,
 }
 pub enum Event {
@@ -90,7 +91,8 @@ pub fn start(
                     busy[Kind::Read as usize] = true;
                     let endpoint = endpoint.clone();
                     let command = pending_read.take().or_else(|| flow_page.clone()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
-                    jobs.spawn(async move { (Kind::Read, revision, request(&endpoint, command).await) });
+                    let passive = passive_read(&command);
+                    jobs.spawn(async move { (Kind::Read, revision, passive, request(&endpoint, command).await) });
                 }
                 let work = tokio::select! {
                     work = rx.recv() => match work { Some(work) => work, None => break },
@@ -99,7 +101,7 @@ pub fn start(
                         continue;
                     }
                     result = jobs.join_next(), if !jobs.is_empty() => {
-                        if let Some(Ok((kind, observed, result))) = result {
+                        if let Some(Ok((kind, observed, passive, result))) = result {
                             busy[kind as usize] = false;
                             if kind==Kind::Read && pending_read.is_some() {refresh=true;}
                             if kind == Kind::Operation {
@@ -127,13 +129,13 @@ pub fn start(
                                         }
                                     }
                                 } else { idle_stamp = None; flow_page = None; }
-                                publish(window, &tx, result, kind);
+                                publish(window, &tx, result, kind, passive);
                             } else { refresh = true; }
                         } else {
                             jobs.abort_all();
                             while jobs.join_next().await.is_some() {}
                             for kind in [Kind::Operation, Kind::Measurement] {
-                                if busy[kind as usize] { publish(window, &tx, Err("控制任务中断，请核对状态".into()), kind); }
+                                if busy[kind as usize] { publish(window, &tx, Err("控制任务中断，请核对状态".into()), kind, false); }
                             }
                             busy = [false; 3];
                             refresh = true;
@@ -152,10 +154,10 @@ pub fn start(
                     }
                     Work::Wake => { idle_stamp = None; refresh = visibility.load(std::sync::atomic::Ordering::Acquire); continue; }
                     Work::Launch(path) => {
-                        if busy[Kind::Operation as usize] { publish(window, &tx, Err("控制任务繁忙".into()), Kind::Operation); continue; }
+                        if busy[Kind::Operation as usize] { publish(window, &tx, Err("控制任务繁忙".into()), Kind::Operation, false); continue; }
                         busy[Kind::Operation as usize] = true;
                         let endpoint = endpoint.clone();
-                        jobs.spawn(async move { (Kind::Operation, revision, launch(&endpoint, &path).await) });
+                        jobs.spawn(async move { (Kind::Operation, revision, false, launch(&endpoint, &path).await) });
                         continue;
                     }
                     Work::Control(command) => {
@@ -165,12 +167,13 @@ pub fn start(
                 };
                 if busy[kind as usize] {
                     if kind == Kind::Read { if matches!(command,Command::Diagnostics {..}|Command::FlowPage {..}) {pending_read=Some(command);} refresh = true; }
-                    else { publish(window, &tx, Err("控制任务繁忙".into()), kind); }
+                    else { publish(window, &tx, Err("控制任务繁忙".into()), kind, false); }
                     continue;
                 }
                 busy[kind as usize] = true;
                 let endpoint = endpoint.clone();
-                jobs.spawn(async move { (kind, revision, request(&endpoint, command).await) });
+                let passive = passive_read(&command);
+                jobs.spawn(async move { (kind, revision, passive, request(&endpoint, command).await) });
             }
         });
     });
@@ -219,13 +222,26 @@ async fn request(endpoint: &str, command: Command) -> Result<Response, String> {
     }
     Ok(response)
 }
-fn publish(window: usize, tx: &outbox::Sender, result: Result<Response, String>, kind: Kind) {
+fn passive_read(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Snapshot | Command::Health | Command::Watch { .. }
+    )
+}
+fn publish(
+    window: usize,
+    tx: &outbox::Sender,
+    result: Result<Response, String>,
+    kind: Kind,
+    passive: bool,
+) {
     notify(
         window,
         tx,
         Event::Core(Box::new(Reply {
             operation: kind == Kind::Operation,
             measurement: kind == Kind::Measurement,
+            passive,
             result,
         })),
     );

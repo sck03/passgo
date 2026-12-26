@@ -28,121 +28,50 @@ class MainActivity : ComponentActivity() {
         setContent { MaterialTheme(colorScheme = if (isSystemInDarkTheme()) darkColorScheme() else lightColorScheme()) { App() } }
     }
     @Composable private fun App() {
-        var state by remember { mutableStateOf<JSONObject?>(null) }
-        var fresh by remember { mutableStateOf(false) }
-        var error by remember { mutableStateOf("") }
+        val scope = rememberCoroutineScope()
+        val controller = remember(scope) { ClientController(CoreControl(), scope) }
+        val state = controller.state
+        val fresh = controller.fresh
+        val error = controller.error
         var credentials by remember { mutableStateOf("") }
         var uploadLimit by rememberSaveable { mutableStateOf("") }
         var limitBase by rememberSaveable { mutableStateOf("") }
         fun limitRevision() = state?.let { "${it.optString("instance")}:${it.optLong("generation")}" }.orEmpty()
-        var pending by remember { mutableStateOf(false) }
-        var reading by remember { mutableStateOf(false) }
+        val pending = controller.pending
+        val reading = controller.reading
         var savingSecrets by remember { mutableStateOf(false) }
-        var measuring by remember { mutableStateOf(false) }
+        val measuring = controller.measuring
         var testNode by rememberSaveable { mutableStateOf("") }
         var testProtocol by rememberSaveable { mutableStateOf("") }
         var connectionFilter by rememberSaveable { mutableStateOf("") }
         val service by TunnelService.state.collectAsStateWithLifecycle()
-        val scope = rememberCoroutineScope()
         val owner = LocalLifecycleOwner.current
         val store = remember { ProfileStore(applicationContext) }
-        val control = remember { CoreControl() }
-        val revision = remember { ControlRevision() }
-        fun publish(next: JSONObject) {
-            val previous = state
-            if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("backpressure") && previous.has("backpressure"))
-                next.put("backpressure", previous.getJSONObject("backpressure"))
-            if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("last_probe") && previous.has("last_probe"))
-                next.put("last_probe", previous.getJSONObject("last_probe"))
-            if (previous == null || previous.optString("instance") != next.optString("instance") ||
-                next.optLong("sequence") >= previous.optLong("sequence")) {
-                state = next
-                fresh = true
-                revision.advance()
-            }
-        }
         fun send(type: String, values: Map<String, Any> = emptyMap()) {
-            if (!fresh) { error="核心状态未知待核对；保留当前表单，请先只读刷新"; return }
-            if (type == "upload_limit" && limitBase != limitRevision()) { error = "核心版本已变化，请核对上限草稿"; return }
-            val submittedLimit = uploadLimit
-            val probe = type == "test_node"
-            val read = type == "flow_page"
-            if (if (read) reading else if (probe) measuring || pending else pending) return
-            if (read) reading = true else if (probe) measuring = true else {
-                pending = true
-                revision.advance()
+            if (type == "upload_limit" && limitBase != limitRevision()) {
+                controller.error = "核心版本已变化，请核对上限草稿"; return
             }
-            val instance = state?.optString("instance") ?: ""
-            val generation = state?.optLong("generation") ?: 0
-            val ticket = revision.capture(TunnelService.handle)
-            scope.launch {
-                try {
-                    val command = JSONObject().put("type", type).put("expected_instance", instance).put("expected_generation", generation)
-                    values.forEach { (key, value) -> command.put(key, value) }
-                    val next = control.request(command)
-                    if (ticket.handle != TunnelService.handle || state?.optString("instance") != instance) return@launch
-                    if (probe && (pending || state?.optLong("generation") != generation || next.optLong("generation") != generation || state?.optLong("network_generation") != next.optLong("network_generation"))) return@launch
-                    publish(next)
-                    if (type == "upload_limit" && uploadLimit == submittedLimit) {
-                        uploadLimit = ""
-                        limitBase = ""
-                    }
-                    error = ""
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (revision.isCurrent(ticket, TunnelService.handle)) {
-                        error = e.message ?: "操作未确认，请核对当前状态"
-                        fresh = false
-                        revision.advance()
-                        val refresh = revision.capture(ticket.handle)
-                        try {
-                            val snapshot = control.request(JSONObject().put("type", "snapshot"))
-                            if (revision.isCurrent(refresh, TunnelService.handle)) publish(snapshot)
-                        } catch (cancelled: CancellationException) {
-                            throw cancelled
-                        } catch (_: Exception) {
-                            // Keep the original failure and require a fresh snapshot.
-                        }
-                    }
-                } finally { if (read) reading = false else if (probe) measuring = false else pending = false }
+            val submitted = uploadLimit
+            controller.send(type, values) {
+                if (type == "upload_limit" && uploadLimit == submitted) { uploadLimit="";limitBase="" }
             }
         }
-        suspend fun refresh(full: Boolean, manual: Boolean = false) {
-            if (reading || pending || TunnelService.handle <= 0) return
-            val ticket = revision.capture(TunnelService.handle)
-            reading = true
-            try {
-                val next = control.poll(if (fresh) state else null, full)
-                if (revision.isCurrent(ticket, TunnelService.handle) && next != null) {
-                    publish(next)
-                    if (manual) error = ""
-                }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                if (revision.isCurrent(ticket, TunnelService.handle)) {
-                    fresh = false
-                    revision.advance()
-                    if (manual) error = "只读核对失败，草稿保留"
-                }
-            } finally { reading = false }
-        }
+        suspend fun refresh(full: Boolean, manual: Boolean = false) = controller.refresh(full, manual)
         LaunchedEffect(owner) {
             owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 var ticks = 0
                 while (isActive) {
-                    if (pending) { delay(1000); continue }
+                    if (controller.pending) { delay(1000); continue }
                     if (TunnelService.handle > 0) {
                         refresh(ticks++ % 5 == 0)
-                    } else if (state != null) { state = null; fresh=false; revision.advance() }
+                    } else if (controller.state != null) { controller.disconnected() }
                     delay(1000)
                 }
             }
         }
         val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
             if (it.resultCode == RESULT_OK) startForegroundService(Intent(this, TunnelService::class.java))
-            else error = "VPN 授权未通过"
+            else controller.error = "VPN 授权未通过"
         }
         val writable = fresh && !pending && state != null
         val editable = TunnelService.handle == 0L && service != "正在连接" && service != "正在断开"
@@ -192,8 +121,8 @@ class MainActivity : ComponentActivity() {
                             try {
                                 withContext(Dispatchers.IO) { store.saveSecrets(submitted) }
                                 if (submitted == credentials) credentials = ""
-                                error = "凭据已保存"
-                            } catch (e: CancellationException) { throw e } catch (_: Exception) { error = "凭据保存失败，请核对格式" } finally { savingSecrets = false }
+                                controller.error = "凭据已保存"
+                            } catch (e: CancellationException) { throw e } catch (_: Exception) { controller.error = "凭据保存失败，请核对格式" } finally { savingSecrets = false }
                         }
                     }, enabled = editable && !savingSecrets && credentials.isNotBlank()) { Text("保存凭据") } }
                 }

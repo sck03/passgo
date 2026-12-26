@@ -3,7 +3,9 @@ use crate::config::Strategy;
 use passgo_protocol::Protocol;
 use passgo_transport::Carrier;
 use std::{
+    borrow::Borrow,
     collections::HashMap,
+    hash::Hash,
     sync::{Arc, Weak},
     time::{Duration, Instant},
 };
@@ -119,12 +121,30 @@ impl Health {
         }
     }
 }
-#[derive(Default)]
-pub struct Selector {
-    health: HashMap<String, Health>,
-    choices: HashMap<String, (String, Instant)>,
+pub trait SelectorKey: Clone + Eq + Hash + Borrow<Self::Lookup> {
+    type Lookup: ?Sized + Eq + Hash;
+    fn owned(key: &Self::Lookup) -> Self;
 }
-impl Selector {
+impl SelectorKey for String {
+    type Lookup = str;
+    fn owned(key: &str) -> Self {
+        key.to_owned()
+    }
+}
+pub struct ScopedSelector<K: SelectorKey> {
+    health: HashMap<K, Health>,
+    choices: HashMap<K, (K, Instant)>,
+}
+impl<K: SelectorKey> Default for ScopedSelector<K> {
+    fn default() -> Self {
+        Self {
+            health: HashMap::new(),
+            choices: HashMap::new(),
+        }
+    }
+}
+pub type Selector = ScopedSelector<String>;
+impl<K: SelectorKey> ScopedSelector<K> {
     /// Aggregate only: keys may contain private addresses and must never enter a snapshot.
     pub(crate) fn cooldowns(&self, layer: &str, now: Instant) -> passgo_control::CooldownView {
         let mut view = passgo_control::CooldownView {
@@ -147,42 +167,42 @@ impl Selector {
         view
     }
 
-    pub(crate) fn current(&self, scope: &str) -> Option<&str> {
-        self.choices.get(scope).map(|(key, _)| key.as_str())
+    pub(crate) fn current(&self, scope: &K::Lookup) -> Option<&K::Lookup> {
+        self.choices.get(scope).map(|(key, _)| key.borrow())
     }
     /// Only a real OPEN in this observation window can vouch for a fallback.
     /// An in-flight reservation, cached capabilities or an old choice cannot.
-    pub(crate) fn unproven_with_fallback(&self, trial: &str, fallback: &str, now: Instant) -> bool {
+    pub(crate) fn unproven_with_fallback(
+        &self,
+        trial: &K::Lookup,
+        fallback: &K::Lookup,
+        now: Instant,
+    ) -> bool {
         self.health.get(trial).is_none_or(|h| h.open.len(now) == 0)
             && self
                 .health
                 .get(fallback)
                 .is_some_and(|h| h.failures == 0 && h.until.is_none() && h.open.len(now) != 0)
     }
-    fn entry(&mut self, key: String, now: Instant) -> &mut Health {
+    fn entry(&mut self, key: K, now: Instant) -> &mut Health {
         if self.health.len() >= LIMIT
-            && !self.health.contains_key(&key)
+            && !self.health.contains_key(key.borrow())
             && let Some(oldest) = self
                 .health
                 .iter()
                 .min_by_key(|(_, h)| h.touched)
                 .map(|(k, _)| k.clone())
         {
-            self.health.remove(&oldest);
+            self.health.remove(oldest.borrow());
         }
         let h = self.health.entry(key).or_default();
         h.touched = Some(now);
         h
     }
-    pub fn order(&self, keys: &[String], strategy: Strategy, now: Instant) -> Vec<String> {
-        let mut candidates: Vec<_> = keys.iter().map(|k| (k.clone(), ())).collect();
-        self.rank("", &mut candidates, strategy, Objective::Open, now);
-        candidates.into_iter().map(|(k, _)| k).collect()
-    }
     pub(crate) fn rank<T>(
         &self,
-        scope: &str,
-        candidates: &mut Vec<(String, T)>,
+        scope: &K::Lookup,
+        candidates: &mut Vec<(K, T)>,
         strategy: Strategy,
         goal: Objective,
         now: Instant,
@@ -194,8 +214,8 @@ impl Selector {
     }
     pub(crate) fn rank_paths(
         &self,
-        scope: &str,
-        candidates: &mut Vec<(String, Path)>,
+        scope: &K::Lookup,
+        candidates: &mut Vec<(K, Path)>,
         strategy: Strategy,
         goal: Objective,
         first_carrier: Carrier,
@@ -215,7 +235,7 @@ impl Selector {
     }
     fn filter_candidates<T>(
         &self,
-        candidates: &mut Vec<(String, T)>,
+        candidates: &mut Vec<(K, T)>,
         strategy: Strategy,
         now: Instant,
     ) -> Option<&'static str> {
@@ -225,15 +245,15 @@ impl Selector {
         }
         candidates.retain(|(k, _)| {
             self.health
-                .get(k)
+                .get(k.borrow())
                 .is_none_or(|h| h.until.is_none_or(|t| t <= now))
         });
         (strategy != Strategy::Auto || candidates.len() < 2).then_some("ELIGIBLE_ORDER")
     }
     fn rank_eligible<T>(
         &self,
-        scope: &str,
-        candidates: &mut [(String, T)],
+        scope: &K::Lookup,
+        candidates: &mut [(K, T)],
         goal: Objective,
         now: Instant,
         path: fn(&T) -> Option<Path>,
@@ -249,7 +269,7 @@ impl Selector {
     }
     fn prefer_responsive_tcp<T>(
         &self,
-        candidates: &mut [(String, T)],
+        candidates: &mut [(K, T)],
         goal: Objective,
         now: Instant,
         path: fn(&T) -> Option<Path>,
@@ -263,7 +283,7 @@ impl Selector {
             .map(|(key, item)| {
                 let rate = self
                     .health
-                    .get(key)
+                    .get(key.borrow())
                     .and_then(|h| h.goodput.score(false, now));
                 (path(item), rate)
             })
@@ -293,12 +313,16 @@ impl Selector {
     }
     fn rank_auto<T>(
         &self,
-        scope: &str,
-        candidates: &mut [(String, T)],
+        scope: &K::Lookup,
+        candidates: &mut [(K, T)],
         goal: Objective,
         now: Instant,
     ) -> &'static str {
-        let score = |key: &String, goal| self.health.get(key).and_then(|h| h.score(goal, now));
+        let score = |key: &K, goal| {
+            self.health
+                .get(key.borrow())
+                .and_then(|h| h.score(goal, now))
+        };
         let goal = if candidates.iter().all(|(key, _)| score(key, goal).is_some()) {
             goal
         } else {
@@ -308,7 +332,7 @@ impl Selector {
             // Bootstrap using new application flows only, before any target OPEN.
             // Stable ordering preserves configured order among equally unknown paths.
             candidates.sort_by_key(|(key, _)| {
-                self.health.get(key).map_or(0, |h| {
+                self.health.get(key.borrow()).map_or(0, |h| {
                     h.open.len(now)
                         + h.opening
                             .iter()
@@ -325,10 +349,10 @@ impl Selector {
             };
             costs.insert(key.clone(), cost);
         }
-        candidates.sort_by(|a, b| costs[&a.0].total_cmp(&costs[&b.0]));
+        candidates.sort_by(|a, b| costs[a.0.borrow()].total_cmp(&costs[b.0.borrow()]));
         if let Some(current) = self.current(scope)
-            && let Some(i) = candidates.iter().position(|(k, _)| k == current)
-            && !goal.improves(costs[&candidates[0].0], costs[current])
+            && let Some(i) = candidates.iter().position(|(k, _)| k.borrow() == current)
+            && !goal.improves(costs[candidates[0].0.borrow()], costs[current])
         {
             candidates[..=i].rotate_right(1);
             return "STABILITY_HOLD";
@@ -340,17 +364,20 @@ impl Selector {
             Objective::DatagramCoverage => "UDP_SEQUENCE_COVERAGE",
         }
     }
-    pub fn success(&mut self, key: String, elapsed: Duration, now: Instant) {
-        self.success_in("", key, elapsed, now);
-    }
-    pub(crate) fn opening(&mut self, key: &str, now: Instant) -> Opening {
-        let health = self.entry(key.into(), now);
+    pub(crate) fn opening(&mut self, key: &K::Lookup, now: Instant) -> Opening {
+        let health = self.entry(K::owned(key), now);
         health.opening.retain(|pending| pending.strong_count() != 0);
         let hold = Arc::new(());
         health.opening.push(Arc::downgrade(&hold));
         Opening { _hold: hold }
     }
-    pub(crate) fn success_in(&mut self, scope: &str, key: String, elapsed: Duration, now: Instant) {
+    pub(crate) fn success_in(
+        &mut self,
+        scope: &K::Lookup,
+        key: K,
+        elapsed: Duration,
+        now: Instant,
+    ) {
         let h = self.entry(key.clone(), now);
         // An OPEN already in flight when a cooldown began cannot clear the new failure.
         if h.until.is_some() {
@@ -371,12 +398,12 @@ impl Selector {
                     .min_by_key(|(_, (_, at))| *at)
                     .map(|(s, _)| s.clone())
             {
-                self.choices.remove(&oldest);
+                self.choices.remove(oldest.borrow());
             }
-            self.choices.insert(scope.into(), (key, now));
+            self.choices.insert(K::owned(scope), (key, now));
         }
     }
-    pub(crate) fn observe(&mut self, key: &str, sample: Sample) {
+    pub(crate) fn observe(&mut self, key: &K::Lookup, sample: Sample) {
         // A late/detached flow cannot recreate state discarded on a network/config change.
         let Some(h) = self.health.get_mut(key) else {
             return;
@@ -388,7 +415,7 @@ impl Selector {
             Sample::DatagramCoverage(ratio) => h.coverage.push(ratio, now),
         }
     }
-    pub fn failure(&mut self, key: String, now: Instant) {
+    pub fn failure(&mut self, key: K, now: Instant) {
         let h = self.entry(key, now);
         h.failures = h.failures.saturating_add(1);
         h.first_confirmation = None;
@@ -402,7 +429,7 @@ impl Selector {
         }
     }
     /// Reserve at most one fresh capabilities request per cooling member per second.
-    pub(crate) fn probe(&mut self, key: &str, now: Instant) -> Option<Probe> {
+    pub(crate) fn probe(&mut self, key: &K::Lookup, now: Instant) -> Option<Probe> {
         let Some(h) = self.health.get_mut(key) else {
             return Some(Probe(None));
         };
@@ -422,7 +449,7 @@ impl Selector {
         Some(Probe(Some(reservation)))
     }
     /// Two authenticated, uncached capability reads from separate demands, a second apart.
-    pub(crate) fn confirmed(&mut self, key: &str, ticket: &Probe, now: Instant) -> bool {
+    pub(crate) fn confirmed(&mut self, key: &K::Lookup, ticket: &Probe, now: Instant) -> bool {
         let Some(h) = self.health.get_mut(key) else {
             return !ticket.fresh();
         };
@@ -451,8 +478,18 @@ impl Selector {
         self.health.clear();
         self.choices.clear();
     }
-    pub(crate) fn path_reachable(&mut self, key: &str) {
+    pub(crate) fn path_reachable(&mut self, key: &K::Lookup) {
         self.health.remove(key);
+    }
+}
+impl Selector {
+    pub fn order(&self, keys: &[String], strategy: Strategy, now: Instant) -> Vec<String> {
+        let mut candidates: Vec<_> = keys.iter().map(|k| (k.clone(), ())).collect();
+        self.rank("", &mut candidates, strategy, Objective::Open, now);
+        candidates.into_iter().map(|(k, _)| k).collect()
+    }
+    pub fn success(&mut self, key: String, elapsed: Duration, now: Instant) {
+        self.success_in("", key, elapsed, now);
     }
 }
 

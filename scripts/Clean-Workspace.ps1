@@ -50,12 +50,20 @@ $relativeTargets = @(
     'apps/android/app/build', 'apps/android/build', 'apps/android/.gradle',
     'apps/android/app/src/main/jniLibs', 'apps/apple/build'
 )
+# Cross-platform release intermediates are reproducible. Keep the executable,
+# build identity and packaged SDK assets at each target's release root.
+foreach ($triple in @('aarch64-unknown-linux-musl', 'aarch64-unknown-linux-gnu',
+                     'x86_64-unknown-linux-musl', 'x86_64-pc-windows-gnu')) {
+    foreach ($leaf in @('deps', 'build', 'incremental', '.fingerprint', 'examples')) {
+        $relativeTargets += "target/$triple/release/$leaf"
+    }
+}
 # Restrict cleanup to reproducible build outputs (plus explicitly requested
 # verified package pruning). Never consume a caller-supplied target path.
 if ($BuildOnly) {
     $relativeTargets = @($relativeTargets | Where-Object { $_ -like 'target/*' })
 }
-$emptyDatabases = @('.local/state/fakeip.db', '.local/state/advanced-fakeip.db')
+$emptyDatabases = @('.local/state/fakeip.db', '.local/state/advanced-fakeip.db', '.local/private/test-vps-setup/state/fakeip.db')
 if ($PruneTestArtifacts -and !$BuildOnly) {
     # Disposable review tools and duplicated CI downloads; preserve raw failure
     # evidence, product logs, configurations and all nonempty persistent stores.

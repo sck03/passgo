@@ -20,8 +20,8 @@ final class Core {
                 "mtu":1280, "dns4":"10.0.0.2", "dns6":"fd00::2"]
     }
     func stop() { stopped = true }
-    func input(_ packet: Data) -> Int { 0 }
-    func output(into buffer: inout [UInt8]) throws -> Data { Thread.sleep(forTimeInterval: 0.01); return Data() }
+    func input(_ packets: [Data]) -> Int { 0 }
+    func output(into buffer: inout [UInt8]) throws -> [Data] { Thread.sleep(forTimeInterval: 0.01); return [] }
     func changed() {}
     func memoryPressure(_ level:UInt8) { pressureLock.lock();recordedPressure.append(level);pressureLock.unlock();pressureReceived.signal() }
     func command(_ data: Data) -> Data? { data }

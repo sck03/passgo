@@ -31,11 +31,30 @@ fn response(status: StatusCode) -> Response<ReplyBody> {
 struct ForwardBody {
     body: Incoming,
     _driver: Abort,
+    failed: bool,
+    remaining: Option<u64>,
+    completed: bool,
 }
-struct Abort(tokio::task::AbortHandle);
+struct Abort(Option<tokio::task::AbortHandle>);
+impl Abort {
+    fn disarm(&mut self) {
+        self.0.take();
+    }
+}
 impl Drop for Abort {
     fn drop(&mut self) {
-        self.0.abort();
+        if let Some(task) = &self.0 {
+            task.abort();
+        }
+    }
+}
+impl Drop for ForwardBody {
+    fn drop(&mut self) {
+        // Completing HTTP framing does not complete FIN/FIN_ACK on the proxy
+        // protocol. Keep its existing owner alive for bounded graceful drain.
+        if !self.failed && (self.completed || self.body.is_end_stream()) {
+            self._driver.disarm();
+        }
     }
 }
 impl Body for ForwardBody {
@@ -45,7 +64,21 @@ impl Body for ForwardBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Bytes>, hyper::Error>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        let result = Pin::new(&mut self.body).poll_frame(cx);
+        if matches!(result, Poll::Ready(Some(Err(_)))) {
+            self.failed = true;
+        }
+        if matches!(result, Poll::Ready(None)) {
+            self.completed = true;
+        }
+        if let Poll::Ready(Some(Ok(frame))) = &result
+            && let Some(data) = frame.data_ref()
+            && let Some(remaining) = self.remaining.as_mut()
+        {
+            *remaining = remaining.saturating_sub(data.len() as u64);
+            self.completed = *remaining == 0;
+        }
+        result
     }
     fn is_end_stream(&self) -> bool {
         self.body.is_end_stream()
@@ -157,8 +190,8 @@ async fn forward(
         },
     );
     let (app, pipe) = tokio::io::duplex(16384);
-    let transfer = tokio::spawn(tunnel.forward_io(Box::new(pipe)));
-    let abort_transfer = Abort(transfer.abort_handle());
+    let mut transfer = tokio::spawn(tunnel.forward_io(Box::new(pipe)));
+    let abort_transfer = Abort(Some(transfer.abort_handle()));
     let (app, writes) = progress::ProgressIo::new(app);
     let Ok((mut sender, connection)) = hyper::client::conn::http1::Builder::new()
         .max_buf_size(32768)
@@ -168,13 +201,14 @@ async fn forward(
         transfer.abort();
         return response(StatusCode::BAD_GATEWAY);
     };
-    let driver = Abort(
+    let driver = Abort(Some(
         tokio::spawn(async move {
             let _guard = abort_transfer;
             let _ = connection.await;
+            let _ = tokio::time::timeout(Duration::from_secs(3), &mut transfer).await;
         })
         .abort_handle(),
-    );
+    ));
     match progress::response(
         sender.send_request(request),
         writes,
@@ -185,11 +219,15 @@ async fn forward(
         Ok(Ok(mut reply)) => {
             strip_hop_headers(reply.headers_mut());
             let (parts, body) = reply.into_parts();
+            let remaining = body.size_hint().exact();
             Response::from_parts(
                 parts,
                 ForwardBody {
                     body,
                     _driver: driver,
+                    failed: false,
+                    remaining,
+                    completed: remaining == Some(0),
                 }
                 .boxed(),
             )

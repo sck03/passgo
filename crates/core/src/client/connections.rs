@@ -18,11 +18,11 @@ pub(super) enum ConnectionMode<'a> {
     Avoid(&'a [Arc<ClientConnection>]),
 }
 struct Prepared {
-    scope: String,
+    scope: selection::Key,
     reason: String,
     conn: Arc<ClientConnection>,
     caps: Capabilities,
-    node: Node,
+    node: selection::NodeRef,
     protocol: Protocol,
     token: String,
     stream: passgo_transport::Stream,
@@ -70,7 +70,7 @@ impl FlowOptions {
 impl Context {
     pub(super) async fn observe(&self, carrier: Carrier, sample: Sample) {
         let scope = &self.selection_scope;
-        let node = format!("{scope}/{}", self.node.name);
+        let node = scope.node(self.node.index);
         self.client
             .selector
             .lock()
@@ -123,7 +123,7 @@ impl Client {
         let config = &state.config;
         let authority = authority(&node);
         let link = self.negotiate(stream, p, target, &options).await?;
-        let node_key = format!("{scope}/{}", node.name);
+        let node_key = scope.node(node.index);
         let elapsed = started.elapsed();
         let now = Instant::now();
         let mut selector = self.selector.lock().await;
@@ -203,11 +203,29 @@ impl Client {
             node_filter.and_then(|name| config.proxy_groups.iter().find(|g| g.name == name));
         let node_strategy = group.map_or(config.node_strategy, |g| g.strategy);
         let selection = group
-            .map(|g| format!("group/{}", g.name))
+            .map(|g| {
+                (
+                    2,
+                    config
+                        .proxy_groups
+                        .iter()
+                        .position(|n| std::ptr::eq(n, g))
+                        .expect("group") as u8,
+                )
+            })
             .unwrap_or_else(|| {
-                node_filter.map_or_else(|| "default".into(), |name| format!("node/{name}"))
+                node_filter.map_or((0, 0), |name| {
+                    (
+                        1,
+                        config
+                            .nodes
+                            .iter()
+                            .position(|n| n.name == name)
+                            .map_or(u8::MAX, |i| i as u8),
+                    )
+                })
             });
-        let scope = format!("{}/{}", flow_scope(state, options), selection);
+        let scope = selection::Key::new(state, options, selection);
         let goal = options.objective();
         let members = group.map_or_else(|| config.nodes.iter().collect(), |g| g.members(config));
         let mut nodes: Vec<_> = members
@@ -220,7 +238,18 @@ impl Client {
                 },
             )
             .filter(|n| group.is_some() || node_filter.is_none_or(|name| name == n.name))
-            .map(|n| (format!("{scope}/{}", n.name), n))
+            .map(|n| {
+                (
+                    scope.node(
+                        config
+                            .nodes
+                            .iter()
+                            .position(|v| std::ptr::eq(v, n))
+                            .expect("node") as u8,
+                    ),
+                    n,
+                )
+            })
             .collect();
         let mut node_reason = self.node_selector.lock().await.rank(
             &scope,
@@ -483,7 +512,7 @@ impl Client {
                             scope: scope.clone(),
                             conn,
                             caps,
-                            node: node.clone(),
+                            node: selection::NodeRef::new(state.config.clone(), node),
                             protocol: p,
                             token,
                             stream,
@@ -520,24 +549,8 @@ impl Client {
         Err(last)
     }
 }
-fn flow_scope(state: &ClientState, o: &FlowOptions) -> String {
-    format!(
-        "{}/{}/{:?}/{:?}/{:?}/{}/{}/{}/{}/{:?}/{}",
-        state.path_generation,
-        state.network_generation,
-        state.config.family,
-        o.kind,
-        o.modes,
-        o.repair,
-        o.require_repair,
-        o.queue_ms,
-        o.require_resume,
-        o.class,
-        o.min_packet
-    )
-}
-fn candidate_key(node_key: &str, p: Protocol, carrier: Carrier) -> String {
-    format!("{node_key}/{p:?}/{carrier:?}")
+fn candidate_key(node_key: &selection::Key, p: Protocol, carrier: Carrier) -> selection::Key {
+    node_key.path(p, carrier)
 }
 #[cfg(test)]
 mod tests;

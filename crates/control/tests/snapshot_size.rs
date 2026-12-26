@@ -34,6 +34,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                     global_used: 256,
                     buffer_used: 128 * 1024 * 1024,
                     buffer_limit: 128 * 1024 * 1024,
+                    connection_buffer_used: 128 * 1024 * 1024,
                     pending_limit: 64,
                     pending_used: 64,
                     device_limit: Some(256),

@@ -18,6 +18,7 @@ use tokio::sync::Notify;
 struct Counts {
     used: usize,
     bytes: usize,
+    connection_bytes: usize,
     opening: usize,
     tcp: usize,
     udp: usize,
@@ -83,7 +84,10 @@ pub(crate) struct ConnectionReservation {
 }
 impl Drop for ConnectionReservation {
     fn drop(&mut self) {
-        self.pool.state.lock().expect("resource state").total.bytes -= self.bytes;
+        let mut state = self.pool.state.lock().expect("resource state");
+        state.total.bytes -= self.bytes;
+        state.total.connection_bytes -= self.bytes;
+        drop(state);
         self.pool.changed.notify_waiters();
     }
 }
@@ -181,12 +185,26 @@ impl Pool {
                 0
             };
         let mut state = self.state.lock().expect("resource state");
+        // A burst of authenticated idle transports must leave room for one
+        // largest supported flow. The same pool continues to own all storage.
+        let headroom = reservation(Kind::Udp, None, true, false).max(reservation(
+            Kind::Tcp,
+            None,
+            true,
+            false,
+        ));
         if bytes > self.buffer_limit.saturating_sub(state.total.bytes)
+            || bytes
+                > self
+                    .buffer_limit
+                    .saturating_sub(headroom)
+                    .saturating_sub(state.total.connection_bytes)
             || self.first_ready(&state).is_some()
         {
             return None;
         }
         state.total.bytes += bytes;
+        state.total.connection_bytes += bytes;
         Some(ConnectionReservation {
             pool: self.clone(),
             bytes,
@@ -318,6 +336,7 @@ impl Pool {
             global_used: s.total.used,
             buffer_limit: self.buffer_limit,
             buffer_used: s.total.bytes,
+            connection_buffer_used: s.total.connection_bytes,
             pending_limit: self.pending_limit,
             pending_used: s.waiting.len(),
             device_limit: key.and_then(|k| self.quota(k)),
@@ -421,13 +440,12 @@ mod tests {
     use super::*;
     #[tokio::test]
     async fn connection_storage_shares_the_flow_budget_without_consuming_flow_or_device_counts() {
-        let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 1024 * 1024);
+        let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 2 * 1024 * 1024);
         let h2 = pool
             .try_connection(passgo_transport::Carrier::H2)
             .expect("H2 reservation");
         assert_eq!(pool.view(None).global_used, 0);
         assert_eq!(pool.view(None).buffer_used, 384 * 1024);
-        assert!(pool.try_connection(passgo_transport::Carrier::H3).is_none());
         let flow = pool
             .acquire_reserved_with("device".into(), Kind::Tcp, 640 * 1024, || {})
             .await
@@ -440,6 +458,26 @@ mod tests {
             .expect("released storage");
         drop(h3);
         assert_eq!(pool.view(None).buffer_used, 0);
+    }
+    #[tokio::test]
+    async fn idle_connection_reservations_leave_room_for_a_repair_flow() {
+        for carrier in [passgo_transport::Carrier::H2, passgo_transport::Carrier::H3] {
+            let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 4 * 1024 * 1024);
+            let mut connections = Vec::new();
+            while let Some(connection) = pool.try_connection(carrier) {
+                connections.push(connection);
+            }
+            assert!(!connections.is_empty());
+            let bytes = reservation(Kind::Udp, None, true, false);
+            let flow = pool
+                .acquire_reserved_with("device".into(), Kind::Udp, bytes, || {})
+                .await
+                .expect("forwarding headroom");
+            drop(flow);
+            drop(connections);
+            assert_eq!(pool.view(None).connection_buffer_used, 0);
+            assert_eq!(pool.view(None).buffer_used, 0);
+        }
     }
     #[tokio::test]
     async fn buffer_reservations_bound_memory_without_an_identity_or_flow_ceiling() {

@@ -7,6 +7,7 @@ mod ingress;
 pub use ingress::{IngressDrop, UdpAssociations, UdpInbox};
 mod quality;
 mod rules;
+mod selection;
 mod snapshot;
 mod subscription;
 mod telemetry;
@@ -73,8 +74,8 @@ pub struct Client {
     pool_epoch: AtomicU64,
     connecting: Mutex<HashMap<connections::PoolKey, Weak<Mutex<()>>>>,
     connection_count: Arc<std::sync::atomic::AtomicUsize>,
-    selector: Mutex<Selector>,
-    node_selector: Mutex<Selector>,
+    selector: Mutex<crate::selector::ScopedSelector<selection::Key>>,
+    node_selector: Mutex<crate::selector::ScopedSelector<selection::Key>>,
     address_selector: Arc<Mutex<Selector>>,
     control_lock: Mutex<()>,
     control_slots: Arc<Semaphore>,
@@ -100,11 +101,11 @@ pub struct Client {
 #[derive(Clone)]
 pub(super) struct Context {
     pub client: Arc<Client>,
-    pub node: Node,
+    pub node: selection::NodeRef,
     pub options: FlowOptions,
     pub protocol: Protocol,
     pub instance: String,
-    selection_scope: String,
+    selection_scope: selection::Key,
     pub authority: String,
     pub path: String,
     state: ClientState,
@@ -263,8 +264,8 @@ impl Client {
             pool_epoch: AtomicU64::new(0),
             connecting: Mutex::new(HashMap::new()),
             connection_count: Default::default(),
-            selector: Mutex::new(Selector::default()),
-            node_selector: Mutex::new(Selector::default()),
+            selector: Mutex::new(Default::default()),
+            node_selector: Mutex::new(Default::default()),
             address_selector: Arc::new(Mutex::new(Selector::default())),
             control_lock: Mutex::new(()),
             control_slots: Arc::new(Semaphore::new(CONTROL_SLOTS)),

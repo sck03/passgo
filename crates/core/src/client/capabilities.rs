@@ -11,21 +11,24 @@ pub(super) struct Observation {
 }
 impl Client {
     pub(super) fn cooldown_snapshot(&self) -> Vec<passgo_control::CooldownView> {
-        [
-            ("protocol", &self.selector),
-            ("node", &self.node_selector),
-            ("address", self.address_selector.as_ref()),
+        fn view<K: crate::selector::SelectorKey>(
+            layer: &str,
+            selector: &Mutex<crate::selector::ScopedSelector<K>>,
+        ) -> passgo_control::CooldownView {
+            match selector.try_lock() {
+                Ok(selector) => selector.cooldowns(layer, Instant::now()),
+                Err(_) => passgo_control::CooldownView {
+                    layer: layer.into(),
+                    reason: "BUSY_UNKNOWN".into(),
+                    ..Default::default()
+                },
+            }
+        }
+        vec![
+            view("protocol", &self.selector),
+            view("node", &self.node_selector),
+            view("address", &self.address_selector),
         ]
-        .into_iter()
-        .map(|(layer, selector)| match selector.try_lock() {
-            Ok(selector) => selector.cooldowns(layer, Instant::now()),
-            Err(_) => passgo_control::CooldownView {
-                layer: layer.into(),
-                reason: "BUSY_UNKNOWN".into(),
-                ..Default::default()
-            },
-        })
-        .collect()
     }
 
     pub(super) async fn observe_capabilities(

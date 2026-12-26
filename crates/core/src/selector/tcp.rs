@@ -1,12 +1,14 @@
-use super::{Carrier, Instant, Path, Selector};
+#[cfg(test)]
+use super::Selector;
+use super::{Carrier, Instant, Path, ScopedSelector, SelectorKey};
 
-impl Selector {
+impl<K: SelectorKey> ScopedSelector<K> {
     /// Compare the protocols on the configured first carrier before spending
     /// application flows on an unmeasured alternative. Always retain the tail
     /// for pre-OPEN fallback. The input may already have been ranked once.
     pub(super) fn bootstrap_tcp(
         &self,
-        paths: &mut [(String, Path)],
+        paths: &mut [(K, Path)],
         first: Carrier,
         now: Instant,
     ) -> usize {
@@ -17,7 +19,7 @@ impl Selector {
             if *carrier == first
                 || self
                     .health
-                    .get(key)
+                    .get(key.borrow())
                     .is_some_and(|h| h.open.len(now) != 0 || h.goodput.score(false, now).is_some())
             {
                 continue;
@@ -29,7 +31,7 @@ impl Selector {
             // alternate; the tail remains available for pre-OPEN fallback.
             let defer = paths.iter().any(|(primary, (_, c))| {
                 *c == first
-                    && self.health.get(primary).is_none_or(|h| {
+                    && self.health.get(primary.borrow()).is_none_or(|h| {
                         h.failures == 0
                             && h.until.is_none()
                             && h.goodput.score(false, now).is_none_or(|rate| rate >= floor)

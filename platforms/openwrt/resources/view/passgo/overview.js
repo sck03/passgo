@@ -108,7 +108,7 @@ return view.extend({
                 ['本机缓冲预留',r?pg.bytes(r.flow_buffer_used)+' / '+pg.bytes(r.flow_buffer_limit):'未知'],
                 ['UDP 入口丢弃',udp?'关联缓冲不足 '+udp.flow_limit+' 包，队列满 '+udp.queue_full+' 包，队列关闭 '+udp.queue_closed+' 包，DNS 忙 '+udp.dns_limit+' 包':'未知'],
                 ['等待连接 / 底层承载',c.resources?[c.resources.pending_used+' / '+c.resources.pending_limit,c.resources.connections_used+' 条（含建立中）；单条复用 '+(c.resources.streams_per_connection ?? '协商额度')].join('；'):'未知'],
-                ['远端容量采样',cap?remote.node+' / '+remote.carrier+'，业务 '+quota(cap.global_used,cap.global_limit)+'，当前身份 '+quota(cap.device_used,cap.device_limit ?? 0)+'，缓冲预留 '+pg.bytes(cap.buffer_used)+' / '+pg.bytes(cap.buffer_limit)+'（'+remote.age_ms+' ms 前采样）':'尚未采样'],
+                ['远端容量采样',cap?remote.node+' / '+remote.carrier+'，业务 '+quota(cap.global_used,cap.global_limit)+'，当前身份 '+quota(cap.device_used,cap.device_limit ?? 0)+'，缓冲预留 '+pg.bytes(cap.buffer_used)+' / '+pg.bytes(cap.buffer_limit)+'，其中承载 '+pg.bytes(cap.connection_buffer_used)+'（'+remote.age_ms+' ms 前采样）':'尚未采样'],
                 ['实现范围',c.resources?.capabilities?Object.values(c.resources.capabilities).join('\n'):'未知']
             ]));
         }

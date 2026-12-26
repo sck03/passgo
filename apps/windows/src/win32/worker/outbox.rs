@@ -20,7 +20,7 @@ pub fn channel() -> (Sender, Receiver) {
     (Sender(state.clone()), Receiver(state))
 }
 fn read(event: &Event) -> bool {
-    matches!(event, Event::Core(reply) if !reply.operation && !reply.measurement)
+    matches!(event, Event::Core(reply) if reply.passive)
 }
 impl Sender {
     pub fn retry_wake(&self) {
@@ -94,8 +94,26 @@ mod tests {
         Event::Core(Box::new(Reply {
             operation,
             measurement: false,
+            passive: !operation,
             result: Err(reason.into()),
         }))
+    }
+    #[test]
+    fn explicit_diagnostics_survive_later_polling_and_keep_the_queue_bounded() {
+        let (tx, rx) = channel();
+        let mut diagnostic = core(false, "diagnostic");
+        if let Event::Core(reply) = &mut diagnostic {
+            reply.passive = false;
+        }
+        tx.send(diagnostic);
+        for _ in 0..1000 {
+            tx.send(core(false, "poll"));
+        }
+        assert_eq!(tx.0.lock().expect("outbox fixture").events.len(), 2);
+        assert!(
+            matches!(rx.try_recv().expect("diagnostic receipt"), Event::Core(reply) if !reply.passive)
+        );
+        assert!(matches!(rx.try_recv().expect("poll"), Event::Core(reply) if reply.passive));
     }
     #[test]
     fn stalled_ui_coalesces_reads_and_preserves_receipts_without_blocking() {

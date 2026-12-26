@@ -6,8 +6,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 pub(super) struct Plan<'a> {
     pub node: &'a Node,
-    pub key: String,
-    pub paths: Vec<(String, (Protocol, Carrier))>,
+    pub key: selection::Key,
+    pub paths: Vec<(selection::Key, (Protocol, Carrier))>,
     pub reason: &'static str,
 }
 
@@ -194,7 +194,7 @@ impl Client {
     pub(super) async fn rank_nodes_by_url<'a>(
         &self,
         state: &ClientState,
-        scope: &str,
+        scope: &selection::Key,
         plans: Vec<Plan<'a>>,
         test_paths: bool,
     ) -> Result<Vec<Plan<'a>>> {
@@ -214,7 +214,7 @@ impl Client {
         let selector = self.node_selector.lock().await;
         rank(
             &mut scores,
-            |p| Some(p.key.as_str()) == selector.current(scope),
+            |p| Some(&p.key) == selector.current(scope),
             Duration::from_millis(config.tolerance_ms),
         );
         Ok(scores.into_iter().map(|(_, plan)| plan).collect())
@@ -258,7 +258,7 @@ impl Client {
         let selector = self.selector.lock().await;
         rank(
             &mut scored,
-            |p| Some(p.0.as_str()) == selector.current(&plan.key),
+            |p| Some(&p.0) == selector.current(&plan.key),
             Duration::from_millis(config.tolerance_ms),
         );
         let first = scored.first().map(|entry| entry.0);

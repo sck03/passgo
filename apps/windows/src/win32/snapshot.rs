@@ -66,7 +66,18 @@ impl App {
             let own_change = reply.operation && self.forms.complete(confirmed);
             match reply.result {
                 Ok(response) if response.error.is_none() && response.snapshot.is_some() => {
-                    let s = response.snapshot.expect("checked snapshot");
+                    let mut s = response.snapshot.expect("checked snapshot");
+                    let same_diagnostics = self.snapshot.as_ref().is_some_and(|old| {
+                        old.instance == s.instance
+                            && old.generation == s.generation
+                            && old.network_generation == s.network_generation
+                    });
+                    if same_diagnostics && s.backpressure.is_none() {
+                        s.backpressure = self
+                            .snapshot
+                            .as_ref()
+                            .and_then(|old| old.backpressure.clone());
+                    }
                     self.set(
                         SYSTEM_PROXY,
                         match s.system_proxy {
@@ -241,7 +252,7 @@ impl App {
                         .is_none_or(|old| old.instance != s.instance);
                     if self.page == Page::Report
                         && self.report_diagnostics
-                        && s.backpressure.is_some()
+                        && (s.backpressure.is_some() || !same_diagnostics)
                     {
                         self.set(REPORT, &diagnostics::describe(&s).replace('\n', "\r\n"));
                     }
@@ -317,6 +328,9 @@ impl App {
                         return;
                     }
                     self.snapshot = None;
+                    if self.report_diagnostics {
+                        self.set(REPORT, "核心状态未知，诊断采样已失效；请只读核对。");
+                    }
                     self.set(NETWORK_LABEL, "网络与带宽");
                     chart_dirty = self.traffic.reset();
                     self.set(STATE_SUMMARY, "尚未取得核心快照");

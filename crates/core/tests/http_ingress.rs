@@ -33,6 +33,64 @@ async fn headers(socket: &mut TcpStream) -> Vec<u8> {
         assert!(bytes.len() < 32768);
     }
 }
+#[tokio::test]
+async fn completed_http_bodies_drain_protocol_shutdown_without_server_failures() {
+    for carrier in [Carrier::H2, Carrier::H3] {
+        for protocol in Protocol::ALL {
+            let f = support::Fixture::new(false).await;
+            let mut events = f.server.server.subscribe_event_log();
+            let client = f.client(protocol, carrier);
+            let (proxy, cancel, task) = ingress(client.clone()).await;
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = target.local_addr().unwrap();
+            let peer = tokio::spawn(async move {
+                let (mut socket, _) = target.accept().await.unwrap();
+                headers(&mut socket).await;
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello",
+                    )
+                    .await
+                    .unwrap();
+                let mut tail = Vec::new();
+                socket.read_to_end(&mut tail).await.unwrap();
+                assert!(tail.is_empty());
+                socket.shutdown().await.unwrap();
+            });
+            let mut app = TcpStream::connect(proxy).await.unwrap();
+            app.write_all(
+                format!(
+                    "GET http://{address}/ HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut body = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), app.read_to_end(&mut body))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(body.ends_with(b"hello"));
+            peer.await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while client.snapshot().flows_total != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let event = tokio::time::timeout(Duration::from_millis(150), events.recv()).await;
+            assert!(
+                event.is_err(),
+                "{protocol:?}/{carrier:?}: unexpected server failure"
+            );
+            cancel.cancel();
+            task.await.unwrap().unwrap();
+            f.server.shutdown().await;
+        }
+    }
+}
 
 #[tokio::test]
 async fn http_upload_progress_outlives_the_response_header_idle_limit() {

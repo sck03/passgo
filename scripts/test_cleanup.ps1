@@ -53,6 +53,8 @@ Put 'dist/ci/000000000000/linux-x86_64/passgo' 'last working Linux build'
 Put 'dist/ci/000000000000/linux-release-acceptance/target/release/passgo' 'historical binary'
 Put 'target/x86_64-unknown-linux-gnu/release/passgo' 'obsolete local Linux build'
 Put 'target/x86_64-unknown-linux-musl/debug/deps/fixture-cache' 'rebuildable cross test cache'
+Put 'target/aarch64-unknown-linux-musl/release/deps/fixture-cache' 'rebuildable ARM release cache'
+Put 'target/aarch64-unknown-linux-musl/release/passgo' 'current ARM executable'
 Put $evidence 'failure evidence'
 Put '.local/state/fakeip.journal' 'persistent'
 Put '.local/private/client.toml' 'private'
@@ -92,6 +94,8 @@ Require (!(Test-Path -LiteralPath (Join-Path $fixture $old))) 'Old package was n
 Require (!(Test-Path -LiteralPath (Join-Path $fixture $oldDated))) 'Old dated package was not removed after current package validation.'
 Require (!(Test-Path -LiteralPath (Join-Path $fixture 'vendor/netstack-smoltcp-0.2.5/target/debug/deps/cache'))) 'Vendored compilation cache was not removed.'
 Require (!(Test-Path -LiteralPath (Join-Path $fixture 'target/x86_64-unknown-linux-musl/debug/deps/fixture-cache'))) 'Cross test cache was not removed.'
+Require (!(Test-Path -LiteralPath (Join-Path $fixture 'target/aarch64-unknown-linux-musl/release/deps/fixture-cache'))) 'ARM release cache was not removed.'
+Require (Test-Path -LiteralPath (Join-Path $fixture 'target/aarch64-unknown-linux-musl/release/passgo')) 'Current ARM executable was removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture 'vendor/netstack-smoltcp-0.2.5/src/lib.rs')) 'Vendored source was removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/linux-x86_64/passgo')) 'A platform without a verified replacement was removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/linux-release-acceptance/target/release/passgo')) 'An unreplaced historical executable was removed.'
@@ -100,6 +104,7 @@ foreach ($kept in @($current, (Join-Path $fixture $evidence), (Join-Path $fixtur
     Require (Test-Path -LiteralPath $kept) 'Cleanup removed a protected file.'
 }
 Put '.local/state/fakeip.db' ''
+Put '.local/private/test-vps-setup/state/fakeip.db' ''
 Put '.local/state/advanced-fakeip.db' 'live mappings'
 Put '.local/logs/ci-job-123.log' 'duplicate remote CI log'
 Put '.local/logs/runtime/owned.log' 'product log'
@@ -108,7 +113,7 @@ Put '.local/tools/browsers/review-cache' 'rebuildable browser'
 & $cleaner -KeepTools -PruneTestArtifacts | Out-Null
 Require (Test-Path -LiteralPath (Join-Path $fixture '.local/state/fakeip.db')) 'Test artifact preview deleted a database.'
 & $cleaner -Apply -KeepTools -PruneTestArtifacts | Out-Null
-foreach ($removed in @('.local/state/fakeip.db', '.local/logs/ci-job-123.log', '.local/tools/browsers/review-cache')) {
+foreach ($removed in @('.local/state/fakeip.db', '.local/private/test-vps-setup/state/fakeip.db', '.local/logs/ci-job-123.log', '.local/tools/browsers/review-cache')) {
     Require (!(Test-Path -LiteralPath (Join-Path $fixture $removed))) 'Disposable test artifact was retained.'
 }
 foreach ($kept in @('.local/state/advanced-fakeip.db', '.local/logs/runtime/owned.log', '.local/reports/failure.log', '.local/private/client.toml', '.local/tools/keep')) {
