@@ -650,6 +650,7 @@ async fn client_capacity_timeout_logs_pressure_without_expanding_control_events(
 
 #[cfg(target_os = "linux")]
 #[tokio::test]
+#[ignore = "mandatory CI test runs alone in an owned network namespace with deterministic ICMP"]
 async fn refused_udp_targets_end_with_the_original_error_without_anchor_recovery() {
     // Linux reports the real peer's ICMP refusal through the connected UDP socket.
     // A released ephemeral port can become the client's QUIC endpoint, consuming

@@ -64,6 +64,9 @@ jobs:
       - run: cargo clippy --locked -p passgo --no-default-features --all-targets -- -D warnings
       - run: cargo test --locked -p passgo --no-default-features
       - run: cargo test --locked --workspace
+      - name: Verify UDP refusal without host ICMP throttling or parallel port consumers
+        if: runner.os == 'Linux'
+        run: python scripts/test_udp_refusal.py
       - name: Check actual nft plans and route output in a disposable Linux network namespace
         if: runner.os == 'Linux'
         run: |
