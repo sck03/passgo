@@ -1,12 +1,12 @@
 [workspace]
-members = ["crates/protocol", "crates/transport", "crates/runtime", "crates/adapters", "crates/core", "crates/control", "crates/net", "crates/network-watch", "crates/rules", "crates/platform", "crates/socket", "crates/system-proxy", "apps/cli", "apps/windows"]
+members = ["crates/protocol", "crates/transport", "crates/runtime", "crates/adapters", "crates/core", "crates/control", "crates/net", "crates/network-watch", "crates/rules", "crates/platform", "crates/socket", "crates/system-proxy", "apps/cli", "apps/desktop"]
 exclude = ["vendor/h3-0.0.9", "vendor/h3-datagram-0.0.3", "vendor/netstack-smoltcp-0.2.5"]
 resolver = "2"
 
 [workspace.package]
 version = "0.2.0"
 edition = "2024"
-rust-version = "1.98"
+rust-version = "1.101"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]

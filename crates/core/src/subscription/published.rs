@@ -6,7 +6,14 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use subtle::ConstantTimeEq;
 
-pub const TEMPLATES: [&str; 4] = ["desktop.yaml", "mobile.yaml", "openwrt.yaml", "nodes.yaml"];
+pub const TEMPLATES: [&str; 6] = [
+    "desktop.yaml",
+    "mobile.yaml",
+    "openwrt.yaml",
+    "nodes.yaml",
+    "desktop-linux.yaml",
+    "desktop-macos.yaml",
+];
 pub const MAX_PROFILE: usize = 16 * 1024;
 
 #[derive(Clone, Deserialize, Serialize)]

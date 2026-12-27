@@ -14,15 +14,15 @@ jobs:
           fetch-depth: 0
       - name: Identify source version and date
         run: python scripts/build_version.py --github
-      - name: Type-check native Swift sources against both SDKs before building Rust
+      - name: Type-check native iOS sources before building Rust
         run: bash scripts/check_apple_sources.sh
-      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: dtolnay/rust-toolchain@stable
       - run: brew install xcodegen
       - name: Check native UI driver under the system Bash before compiling
         run: bash scripts/test_apple_ui_shell.sh
       - run: bash scripts/test_apple_lifecycle.sh
       - run: bash scripts/build-apple.sh
-      - name: Exercise compiled iOS and macOS navigation and version layout
+      - name: Exercise compiled iOS navigation and version layout
         run: bash scripts/test_apple_ui.sh
       - uses: actions/upload-artifact@v7.0.2
         with:

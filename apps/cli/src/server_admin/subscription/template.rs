@@ -220,11 +220,16 @@ pub(in crate::server_admin) fn templates(
             "url_test":{"url":settings.template.test_url,"interval_secs":180,"tolerance_ms":50},"routing":{"profile":"bypass-cn"},
             "dns":{"listen":"127.0.0.1:1053","direct_resolver":settings.template.direct_dns,"proxy_resolver":settings.template.proxy_dns,"fake_ip":true,"cache_capacity":0,"fake_ip_store":if index==2 {"/etc/passgo/fakeip.db"} else {"fakeip.db"},"real_ip_suffixes":["lan","local"]}
         });
-        if index != 0 {
+        let managed = matches!(index, 1 | 2);
+        if managed {
             raw["tun"] = serde_json::json!({"name":"passgo0","ipv4":"172.19.0.1/30","ipv6":"fdfe:dcba:9876::1/126","mtu":1500,"dns_hijack":true});
         }
         if index == 2 {
             raw["control"] = "/var/run/passgo/control.sock".into();
+        } else if index == 0 {
+            raw["control"] = r"\\.\pipe\passgo".into();
+        } else if index >= 4 {
+            raw["control"] = "/tmp/passgo-desktop/control.sock".into();
         }
         if let Some(secret) = secret {
             let root = format!("{}/subscription/{secret}", base(server, settings)?);
@@ -236,7 +241,7 @@ pub(in crate::server_admin) fn templates(
         config.routing.load(Path::new("."))?;
         config.routing.prepare(&config.rules, config.dns.as_ref())?;
         config.validate()?;
-        config.validate_runtime(index != 0)?;
+        config.validate_runtime(managed)?;
         let notes = "# PassGo 通用模板：局域网及大陆直连；其他目标代理；仅使用服务端已启用的协议。\n# 固定 VPS 固定出口节点，协议仍由核心按新业务选择；代码接口与下载分开处理。\n# 默认可靠 UDP；浏览器 UDP/443 规则承载 1200 B Initial，可靠重传可能增加延迟。\n# Folio page-repair 与 Mosaic sliding-code 需要 H3；Mosaic 可分片，实际上限以协商为准。\n# Weave 分离上下行请求，原生 UDP 使用主路径；额外请求也占共享资源。\n# 缓冲/窗口 0 表示自动；上传 0 表示不设置固定限速，已明确的上限会保留。\n# DNS、测速地址与端口顺序可在服务端客户端默认参数中调整，不产生空闲测速。\n# 已包含节点认证信息；请私下保存配置与订阅链接。\n";
         profiles.insert(
             (*name).into(),

@@ -36,18 +36,18 @@ python3 - <<'PY'
 import json, os
 with open(os.environ['PASSGO_UI_SHELL_REPORT'], encoding='utf-8') as source:
     commands = [json.loads(line) for line in source]
-assert len(commands) == 2
+assert len(commands) == 1
 with open(os.environ['PASSGO_UI_BOOT_REPORT'], encoding='utf-8') as source:
     boot = [json.loads(line) for line in source]
 assert boot == [['simctl', 'boot', 'fixture-device'], ['simctl', 'bootstatus', 'fixture-device', '-b'], ['open', '-a', 'Simulator', '--args', '-CurrentDeviceUDID', 'fixture-device']]
 for index, command in enumerate(commands):
-    assert command[command.index('-scheme')+1] == ['PassGo-iOS', 'PassGo-macOS'][index]
+    assert command[command.index('-scheme')+1] == 'PassGo-iOS'
     assert command[-1] == 'test'
-    assert ('CODE_SIGN_ENTITLEMENTS=' in command) == (index == 1)
+    assert 'CODE_SIGN_ENTITLEMENTS=' not in command
     assert any(arg.startswith('PASSGO_LABEL=0.') and ' (' in arg for arg in command)
     assert command[command.index('-parallel-testing-enabled')+1] == 'NO'
     assert command[command.index('-maximum-concurrent-test-simulator-destinations')+1] == '1'
-print('Native UI shell arguments passed; iOS rights preserved, macOS UI-only signing explicit')
+print('Native iOS UI shell arguments passed; tunnel rights preserved')
 PY
 rm -f "$ui_check/arguments.jsonl" "$ui_check/boot.jsonl"
 PASSGO_UI_FIXTURE_STATE=Booted PATH="$ui_check:$PATH" bash scripts/test_apple_ui.sh

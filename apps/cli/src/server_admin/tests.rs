@@ -246,7 +246,7 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
     let settings = connection::read(&profile).unwrap().unwrap();
     let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
     let templates = subscription::templates(&server, &settings, None, &token).unwrap();
-    assert_eq!(templates.len(), 4);
+    assert_eq!(templates.len(), passgo_core::subscription::TEMPLATES.len());
     for name in passgo_core::subscription::TEMPLATES {
         let yaml = &templates[name];
         assert!(!yaml.contains("PRIVATE KEY"));
@@ -353,14 +353,28 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         passgo_core::client::Client::with_credentials(runtime, std::sync::Arc::new(|_| None))
             .unwrap();
         assert!(database.is_file());
-        config.validate_runtime(name != "desktop.yaml").unwrap();
+        config
+            .validate_runtime(matches!(name, "mobile.yaml" | "openwrt.yaml"))
+            .unwrap();
         assert_eq!(
             config.routing.profile,
             passgo_core::route::Profile::BypassCn
         );
         assert_eq!(config.protocols, server.protocols);
         assert_eq!(config.path, server.path);
-        assert_eq!(config.tun.is_some(), name != "desktop.yaml");
+        assert_eq!(
+            config.tun.is_some(),
+            matches!(name, "mobile.yaml" | "openwrt.yaml")
+        );
+        if name == "desktop.yaml" {
+            assert_eq!(config.control.as_deref(), Some(r"\\.\pipe\passgo"));
+        }
+        if matches!(name, "desktop-linux.yaml" | "desktop-macos.yaml") {
+            assert_eq!(
+                config.control.as_deref(),
+                Some("/tmp/passgo-desktop/control.sock")
+            );
+        }
         if name == "openwrt.yaml" {
             assert_eq!(config.dns.as_ref().unwrap().listen.port(), 1053);
             assert_eq!(

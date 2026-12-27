@@ -1,0 +1,18 @@
+[package]
+name = "passgo-desktop"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+[dependencies]
+passgo-control.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+gpui-kit = "=1.1.0"
+png = "0.18"
+quircs = "0.10"
+[lints.clippy]
+unwrap_used = "warn"
+[lints.rust]
+unsafe_code = "forbid"

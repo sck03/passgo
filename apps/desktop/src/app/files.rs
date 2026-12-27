@@ -1,0 +1,313 @@
+use super::*;
+
+impl Desktop {
+    pub fn file(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.file_pending {
+            return;
+        }
+        if self.path.as_os_str().is_empty() {
+            self.notice = "请先选择本地配置路径".into();
+            cx.notify();
+            return;
+        }
+        if matches!(action, Action::Rule { .. })
+            && (self.rule.is_some() || !self.rule_drafts.is_empty())
+        {
+            self.notice = "请先保存或丢弃当前规则草稿".into();
+            cx.notify();
+            return;
+        }
+        if matches!(action, Action::PutRule { .. }) && !self.rule_drafts.is_empty() {
+            self.notice = "请先点击更新草稿字段，再保存规则".into();
+            cx.notify();
+            return;
+        }
+        let output = match &action {
+            Action::Save {
+                output: Some(path), ..
+            } => Some(PathBuf::from(path)),
+            _ => None,
+        };
+        let saving_rule = matches!(
+            action,
+            Action::PutRule { .. } | Action::MoveRule { .. } | Action::RemoveRule { .. }
+        );
+        let operation = !matches!(
+            action,
+            Action::Inspect {}
+                | Action::Verify { .. }
+                | Action::InspectPage { .. }
+                | Action::History {}
+                | Action::Restore {
+                    expected_revision: None,
+                    ..
+                }
+                | Action::ExportChunk { .. }
+                | Action::Rules { .. }
+                | Action::Rule { .. }
+                | Action::Draft { .. }
+                | Action::Explain { .. }
+                | Action::ReadDraft {}
+                | Action::ReadRuleDraft {}
+        );
+        if operation && self.file_uncertain {
+            self.notice = "文件写入结果未知，请先只读核对；不会自动重复保存".into();
+            cx.notify();
+            return;
+        }
+        self.file_ticket = self.file_ticket.wrapping_add(1);
+        self.submitted_epoch = self.draft_epoch;
+        match self
+            .controller
+            .send(Work::Profile(self.path.clone(), action, self.file_ticket))
+        {
+            Ok(()) => {
+                self.file_pending = true;
+                self.file_operation = operation;
+                self.result_output = output;
+                self.saving_rule = saving_rule;
+            }
+            Err(error) => self.notice = error,
+        }
+        cx.notify();
+    }
+
+    pub fn choose(&mut self, scan: bool, cx: &mut Context<Self>) {
+        if self.file_pending
+            || (!scan && (!self.drafts.is_empty() || self.rule.is_some() || self.review.is_some()))
+        {
+            self.notice = "请先保存或明确丢弃当前草稿，再选择其他文件".into();
+            cx.notify();
+            return;
+        }
+        let result = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                if scan {
+                    "选择PNG订阅二维码"
+                } else {
+                    "选择YAML/TOML配置"
+                }
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = result.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    if scan {
+                        if view.controller.send(Work::Scan(path)).is_ok() {
+                            view.file_pending = true;
+                        }
+                    } else {
+                        view.load_path(path, cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn save_fields(&mut self, cx: &mut Context<Self>) {
+        if self.file_pending || self.file_uncertain {
+            return;
+        }
+        if self
+            .fields
+            .values()
+            .any(|field| field.value(cx).len() > 8192)
+        {
+            self.notice = "字段超过8192字节，未提交；请缩短后重新预览".into();
+            cx.notify();
+            return;
+        }
+        if let Some(profile) = &self.profile {
+            let revision = profile.revision.clone();
+            let values = self.drafts.clone();
+            let remove = profile::removal_sections(&profile.fields, &values);
+            self.next_commit = Some(Action::Save {
+                revision: revision.clone(),
+                values: values.clone(),
+                output: self.save_output.take(),
+                confirm_remove: remove.clone(),
+            });
+            self.file(
+                Action::Preview {
+                    revision,
+                    values,
+                    confirm_remove: remove,
+                },
+                cx,
+            );
+        }
+    }
+
+    pub fn confirm(&mut self, cx: &mut Context<Self>) {
+        if self.file_pending {
+            return;
+        }
+        if self.review_epoch != self.draft_epoch {
+            self.notice = "预览后草稿已变化，请重新预览".into();
+            self.cancel_review(cx);
+            return;
+        }
+        if let Some(review) = self.review.take() {
+            self.file(review.action, cx);
+        }
+    }
+
+    pub fn cancel_review(&mut self, cx: &mut Context<Self>) {
+        if let Some(review) = self.review.take()
+            && let Some(upload) = review.upload
+        {
+            self.file(Action::AbortImport { upload }, cx);
+        }
+        cx.notify();
+    }
+
+    pub fn load_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.file_pending
+            || !self.drafts.is_empty()
+            || self.rule.is_some()
+            || self.review.is_some()
+        {
+            self.notice = "请先保存或明确丢弃当前草稿，再读取文件".into();
+            cx.notify();
+            return;
+        }
+        self.cancel_review(cx);
+        self.path = path.clone();
+        self.pending_path = Some(path);
+        self.profile = None;
+        self.fields.clear();
+        self.field_subscriptions.clear();
+        self.history = None;
+        self.export = None;
+        self.file_uncertain = false;
+        self.file(Action::Inspect {}, cx);
+    }
+
+    pub fn discard_drafts(&mut self, cx: &mut Context<Self>) {
+        if self.file_pending {
+            return;
+        }
+        self.cancel_review(cx);
+        self.drafts.clear();
+        self.fields.clear();
+        self.field_subscriptions.clear();
+        self.rule = None;
+        self.rule_drafts.clear();
+        self.rule_fields.clear();
+        self.rule_subscriptions.clear();
+        self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.next_commit = None;
+        self.notice = "当前未保存草稿已丢弃".into();
+        cx.notify();
+    }
+
+    pub fn save_as(&mut self, cx: &mut Context<Self>) {
+        if self.file_pending || self.file_uncertain || self.profile.is_none() {
+            return;
+        }
+        let source = self.path.clone();
+        let epoch = self.draft_epoch;
+        let result = cx.prompt_for_new_path(
+            source.parent().unwrap_or_else(|| std::path::Path::new(".")),
+            Some("profile.yaml"),
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = result.await {
+                let _ = this.update(cx, |view, cx| {
+                    if view.path != source || view.draft_epoch != epoch || view.file_pending {
+                        return;
+                    }
+                    view.save_output = Some(path.to_string_lossy().into_owned());
+                    view.save_fields(cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn backup(&mut self, cx: &mut Context<Self>) {
+        if self.file_pending || self.path.as_os_str().is_empty() {
+            return;
+        }
+        let source = self.path.clone();
+        let epoch = self.draft_epoch;
+        let result = cx.prompt_for_new_path(
+            source.parent().unwrap_or_else(|| std::path::Path::new(".")),
+            Some("passgo-private-backup.yaml"),
+        );
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = result.await {
+                let _ = this.update(cx, |view, cx| {
+                    if view.path != source || view.draft_epoch != epoch || view.file_pending {
+                        return;
+                    }
+                    view.file_ticket = view.file_ticket.wrapping_add(1);
+                    view.submitted_epoch = view.draft_epoch;
+                    match view
+                        .controller
+                        .send(Work::Backup(source, path, view.file_ticket))
+                    {
+                        Ok(()) => {
+                            view.file_pending = true;
+                            view.file_operation = false;
+                        }
+                        Err(e) => view.notice = e,
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub fn review_action(
+        &mut self,
+        title: &str,
+        text: &str,
+        action: Action,
+        cx: &mut Context<Self>,
+    ) {
+        if self.file_pending || self.file_uncertain {
+            return;
+        }
+        self.review_epoch = self.draft_epoch;
+        self.review = Some(Review {
+            title: title.into(),
+            text: text.into(),
+            action,
+            upload: None,
+        });
+        cx.notify();
+    }
+
+    pub fn restore(&mut self, revision: String, cx: &mut Context<Self>) {
+        if self.file_pending
+            || self.file_uncertain
+            || !self.drafts.is_empty()
+            || self.rule.is_some()
+        {
+            return;
+        }
+        if let Some(profile) = &self.profile {
+            self.next_commit = Some(Action::Restore {
+                revision: revision.clone(),
+                expected_revision: Some(profile.revision.clone()),
+            });
+            self.file(
+                Action::Restore {
+                    revision,
+                    expected_revision: None,
+                },
+                cx,
+            );
+        }
+    }
+}

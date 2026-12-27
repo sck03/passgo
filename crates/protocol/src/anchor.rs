@@ -129,34 +129,6 @@ impl ReplayBuffer {
     }
 }
 
-#[cfg(test)]
-mod sender_tests {
-    use super::*;
-    #[test]
-    fn unretained_credit_sender_keeps_offsets_and_fin_without_allocating_replay() {
-        let mut sender = ReplayBuffer::new(65536);
-        for index in 0..8 {
-            assert_eq!(sender.append_unretained(16384), Ok(index * 16384));
-            assert_eq!(sender.available(), 65536);
-            assert_eq!(sender.bytes.capacity(), 0);
-        }
-        assert_eq!(sender.replay(0), Err(Error::Offset));
-        let offset = sender.finish();
-        assert_eq!(sender.append_unretained(1), Err(Error::Offset));
-        sender
-            .acknowledge(offset, true)
-            .expect("final actual write acknowledgement");
-        assert!(sender.fin_acked);
-        let mut retained = ReplayBuffer::new(8);
-        retained.append(b"keep").expect("retained bytes");
-        assert_eq!(retained.append_unretained(1), Err(Error::Offset));
-        assert_eq!(
-            retained.replay(0).expect("preserved replay"),
-            Bytes::from_static(b"keep")
-        );
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Attached,
@@ -255,5 +227,33 @@ impl ReplayWindow {
                 true
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod sender_tests {
+    use super::*;
+    #[test]
+    fn unretained_credit_sender_keeps_offsets_and_fin_without_allocating_replay() {
+        let mut sender = ReplayBuffer::new(65536);
+        for index in 0..8 {
+            assert_eq!(sender.append_unretained(16384), Ok(index * 16384));
+            assert_eq!(sender.available(), 65536);
+            assert_eq!(sender.bytes.capacity(), 0);
+        }
+        assert_eq!(sender.replay(0), Err(Error::Offset));
+        let offset = sender.finish();
+        assert_eq!(sender.append_unretained(1), Err(Error::Offset));
+        sender
+            .acknowledge(offset, true)
+            .expect("final actual write acknowledgement");
+        assert!(sender.fin_acked);
+        let mut retained = ReplayBuffer::new(8);
+        retained.append(b"keep").expect("retained bytes");
+        assert_eq!(retained.append_unretained(1), Err(Error::Offset));
+        assert_eq!(
+            retained.replay(0).expect("preserved replay"),
+            Bytes::from_static(b"keep")
+        );
     }
 }

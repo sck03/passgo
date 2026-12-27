@@ -17,12 +17,8 @@ private struct ContentView: View {
     @State private var tools = ToolSelection()
     private let titles = ["仪表盘", "代理", "配置", "工具"]
     private let symbols = ["gauge", "network", "doc.text", "wrench.and.screwdriver"]
-    #if os(iOS)
     @Environment(\.horizontalSizeClass) private var sizeClass
     private var wide: Bool { sizeClass == .regular }
-    #else
-    private var wide: Bool { true }
-    #endif
     @ViewBuilder private func page(_ index: Int) -> some View {
         switch index {
         case 0: DashboardView(model: model, openConnections: { showConnections = true })

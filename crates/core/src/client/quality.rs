@@ -91,8 +91,11 @@ impl TcpQuality {
                 self.budget_wait.saturating_sub(self.total_wait),
             ));
         let bytes = self.pending_bytes();
-        (!self.live_sample && bytes >= 65536 && elapsed >= Duration::from_millis(100))
-            .then(|| Sample::Goodput(bytes as f64 / elapsed.as_secs_f64()))
+        if !self.live_sample && bytes >= 65536 && elapsed >= Duration::from_millis(100) {
+            Some(Sample::Goodput(bytes as f64 / elapsed.as_secs_f64()))
+        } else {
+            None
+        }
     }
     fn pending_bytes(&self) -> u64 {
         self.delivered

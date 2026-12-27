@@ -92,8 +92,28 @@ pub async fn request_peer(
 }
 #[cfg(unix)]
 pub async fn serve(path: &str, handler: Handler) -> io::Result<()> {
+    serve_bound(path, handler, None).await
+}
+/// Report listener preparation without issuing a dummy control operation.
+#[cfg(any(unix, windows))]
+pub async fn serve_with_ready(
+    path: &str,
+    handler: Handler,
+    ready: tokio::sync::oneshot::Sender<()>,
+) -> io::Result<()> {
+    serve_bound(path, handler, Some(ready)).await
+}
+#[cfg(unix)]
+async fn serve_bound(
+    path: &str,
+    handler: Handler,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> io::Result<()> {
     let path = std::path::Path::new(path);
     let (listener, _owner) = unix::bind(path).await?;
+    if let Some(ready) = ready {
+        let _ = ready.send(());
+    }
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     let mut tasks = tokio::task::JoinSet::new();
     loop {
@@ -107,8 +127,19 @@ async fn connect(path: &str) -> io::Result<tokio::net::UnixStream> {
 
 #[cfg(windows)]
 pub async fn serve(path: &str, handler: Handler) -> io::Result<()> {
+    serve_bound(path, handler, None).await
+}
+#[cfg(windows)]
+async fn serve_bound(
+    path: &str,
+    handler: Handler,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+) -> io::Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(16));
     let mut pipe = secure_pipe(path, true)?;
+    if let Some(ready) = ready {
+        let _ = ready.send(());
+    }
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},connected=pipe.connect()=>{connected?;let next=secure_pipe(path,false)?;let io=std::mem::replace(&mut pipe,next);let Ok(permit)=slots.clone().try_acquire_owned()else{continue};let h=handler.clone();tasks.spawn(async move{let _permit=permit;let _=serve_io(io,h).await;});}}

@@ -2,11 +2,7 @@ import SwiftUI
 import AVFoundation
 import Vision
 import ImageIO
-#if os(iOS)
 import UIKit
-#else
-import AppKit
-#endif
 
 enum QrImage {
     static func read(_ url: URL) throws -> String {
@@ -72,7 +68,6 @@ final class CameraScanner: NSObject, ObservableObject, AVCaptureMetadataOutputOb
         DispatchQueue.main.async { self.found(text) }
     }
 }
-#if os(iOS)
 private final class PreviewHost: UIView {
     override class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
     var preview: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
@@ -82,19 +77,6 @@ private struct CameraPreview: UIViewRepresentable {
     func makeUIView(context: Context) -> PreviewHost { let v = PreviewHost(); v.preview.session = session; v.preview.videoGravity = .resizeAspectFill; return v }
     func updateUIView(_ view: PreviewHost, context: Context) {}
 }
-#else
-private final class PreviewHost: NSView {
-    let preview = AVCaptureVideoPreviewLayer()
-    override init(frame frameRect: NSRect) { super.init(frame: frameRect); wantsLayer = true; layer = preview }
-    required init?(coder: NSCoder) { nil }
-    override func layout() { super.layout(); preview.frame = bounds }
-}
-private struct CameraPreview: NSViewRepresentable {
-    let session: AVCaptureSession
-    func makeNSView(context: Context) -> PreviewHost { let v = PreviewHost(); v.preview.session = session; v.preview.videoGravity = .resizeAspectFill; return v }
-    func updateNSView(_ view: PreviewHost, context: Context) {}
-}
-#endif
 struct QrScanner: View {
     @StateObject private var camera = CameraScanner()
     @Environment(\.scenePhase) private var phase

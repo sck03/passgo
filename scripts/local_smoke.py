@@ -3,7 +3,7 @@ All fixtures are under the project. No system proxy, routing or DNS changes.
 """
 import argparse, hashlib, json, os, socket, struct, subprocess, threading, time, uuid
 from pathlib import Path
-from win32_smoke import verify as verify_native_ui
+from gpui_smoke import verify as verify_native_ui
 from process_metrics import sample
 
 ROOT=Path(__file__).resolve().parents[1]
@@ -19,7 +19,10 @@ def exact(s,n):
         if not chunk:raise RuntimeError('unexpected EOF')
         data+=chunk
     return data
-def main(visible_ui=False):
+def main(visible_ui=False, debug=False):
+    global EXE, GUI
+    if debug:
+        EXE, GUI = ROOT/'target/debug/passgo.exe', ROOT/'target/debug/passgo-desktop.exe'
     folder=ROOT/'.local/smoke'/uuid.uuid4().hex[:12];folder.mkdir(parents=True)
     endpoint=r'\\.\pipe\passgo-test-'+folder.name
     env=os.environ.copy();env['TEMP']=str(ROOT/'.local/tmp');env['TMP']=env['TEMP']
@@ -127,7 +130,7 @@ token_env="PASSGO_TEST_TOKEN"
         report={'passed':True,'checks':['SOCKS5/TCP echo','local IPC owner access','GUI process exits while original TCP remains','configuration generation and new-flow-only selection','shared live upload limit without resetting charged bytes','network change preserves established TCP','persistent family/protocol/rate/adaptive settings survive daemon restart','stop/start'],'project_local_fixtures':True}
         report['resources']=metrics
         report['network_monitor_active']=before['network_monitor_active']
-        report['native_ui']=['five pages','four-item sidebar and nested connections','theme switch','node/protocol refusal preserves drafts; explicit page reset preserves unrelated drafts','unrelated drafts survive refusal and configuration changes','stale draft generation is rejected before persistence','fresh upload draft is confirmed','three confirmed outbound modes']
+        report['native_ui']=visual
         if visual:report['visible_ui']=visual
         (folder/'report.json').write_text(json.dumps(report,indent=2));print(json.dumps(report))
     finally:
@@ -140,4 +143,6 @@ token_env="PASSGO_TEST_TOKEN"
 if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--visible-ui',action='store_true',help='run pixel checks on an isolated interactive Windows desktop')
-    main(parser.parse_args().visible_ui)
+    parser.add_argument('--debug',action='store_true',help='verify the current development binaries')
+    args = parser.parse_args()
+    main(args.visible_ui, args.debug)

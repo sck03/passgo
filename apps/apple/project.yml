@@ -3,7 +3,6 @@ options:
   bundleIdPrefix: org.passgo
   deploymentTarget:
     iOS: "16.0"
-    macOS: "13.0"
 settings:
   base:
     SWIFT_VERSION: "5.0"
@@ -94,38 +93,12 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.passgo.PassGo-iOS.Tunnel
-  PassGo-macOS:
-    entitlements:
-      properties:
-        com.apple.security.device.camera: true
-    templates: [App]
-    platform: macOS
-    info:
-      properties:
-        PassGoTunnelIdentifier: org.passgo.PassGo-macOS.Tunnel
-    dependencies:
-      - target: Tunnel-macOS
-  Tunnel-macOS:
-    templates: [Tunnel]
-    platform: macOS
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: org.passgo.PassGo-macOS.Tunnel
   UI-iOS:
     type: bundle.ui-testing
     platform: iOS
     sources: [UITests]
     dependencies:
       - target: PassGo-iOS
-    settings:
-      base:
-        GENERATE_INFOPLIST_FILE: YES
-  UI-macOS:
-    type: bundle.ui-testing
-    platform: macOS
-    sources: [UITests]
-    dependencies:
-      - target: PassGo-macOS
     settings:
       base:
         GENERATE_INFOPLIST_FILE: YES
@@ -136,9 +109,3 @@ schemes:
         PassGo-iOS: all
     test:
       targets: [UI-iOS]
-  PassGo-macOS:
-    build:
-      targets:
-        PassGo-macOS: all
-    test:
-      targets: [UI-macOS]

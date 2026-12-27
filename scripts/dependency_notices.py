@@ -21,7 +21,7 @@ def main():
              'Generated from `Cargo.lock` and offline `cargo metadata`. Includes platform-specific, build and test dependencies; it is not a claim that every package is linked into every binary.', '',
              f'Cargo.lock SHA-256: `{lock_hash}`.', '',
              'Upstream license identifiers are copied from package manifests. Available top-level license/copyright/notice files are retained verbatim under `licenses/third-party/`. Review the actual target and packaged files before distribution. Wintun is not bundled; its separate distribution terms apply when supplied by a user or installer.', '',
-             'Local patches and retained upstream sources are described in [vendor/PATCHES.md](vendor/PATCHES.md). Runtime OS libraries, fonts and icons are not relicensed by these Rust manifest identifiers. Current builds use system Win32 controls; no .NET, WebView2 or Windows App SDK package is included by this workspace.', '',
+             'Local patches and retained upstream sources are described in [vendor/PATCHES.md](vendor/PATCHES.md). Runtime OS libraries and fonts are not relicensed by these Rust manifest identifiers. Desktop builds use Rust/GPUI; no .NET or WebView2 package is included by this workspace.', '',
              '| Package | Version | Manifest license | Retained notices |',
              '|---|---|---|---|']
     missing = []

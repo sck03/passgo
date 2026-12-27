@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, path::Path};
 #[derive(Clone, Copy, ValueEnum)]
 pub enum Template {
     Desktop,
+    DesktopLinux,
+    DesktopMacos,
     Mobile,
     Openwrt,
     Nodes,
@@ -23,6 +25,8 @@ impl Template {
             Self::Mobile => 1,
             Self::Openwrt => 2,
             Self::Nodes => 3,
+            Self::DesktopLinux => 4,
+            Self::DesktopMacos => 5,
         }]
     }
 }
@@ -124,10 +128,12 @@ fn show(manager: &Manager) -> Result<()> {
     );
     println!("私有订阅链接（仅交给自己的设备）：");
     for (label, name) in [
-        "桌面完整配置",
+        "Windows 桌面完整配置",
         "Android / Apple 全隧道",
         "OpenWrt 完整配置",
         "仅节点更新",
+        "Linux 桌面完整配置",
+        "macOS 桌面完整配置",
     ]
     .iter()
     .zip(TEMPLATES)

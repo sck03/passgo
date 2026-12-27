@@ -3,7 +3,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SURFACES = {
-    'Windows': ROOT / 'apps/windows/src',
+    'Desktop (Windows/macOS/Linux)': ROOT / 'apps/desktop/src',
     'Android': ROOT / 'apps/android/app/src/main/java',
     'Apple': ROOT / 'apps/apple/App',
     'LuCI': ROOT / 'platforms/openwrt/resources',

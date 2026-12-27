@@ -1,0 +1,28 @@
+name: Build GPUI macOS desktop
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 scripts/build_version.py --github
+      - run: bash scripts/build-desktop-macos.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: desktop-${{ matrix.os }}-${{ env.PASSGO_ARTIFACT }}
+          path: dist/macos
+          if-no-files-found: error
+          retention-days: 7
