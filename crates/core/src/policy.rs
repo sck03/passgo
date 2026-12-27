@@ -8,8 +8,9 @@ use std::{
 use tokio::sync::{Semaphore, watch};
 mod io;
 mod pgr;
-pub use io::{EgressTcp, EgressUdp};
+pub use io::EgressTcp;
 pub use passgo_rules::country::Country;
+pub use passgo_runtime::io::Datagram as EgressUdp;
 
 pub trait Countries: Send + Sync {
     fn country(&self, ip: IpAddr) -> Country;
@@ -258,11 +259,7 @@ impl Policy {
             let socket = tokio::net::UdpSocket::bind(bind).await?;
             if socket.connect(addr).await.is_ok() {
                 self.check(addr.ip())?;
-                return Ok(EgressUdp {
-                    socket,
-                    policy: self.clone(),
-                    peer: addr,
-                });
+                return Ok(EgressUdp::new(socket, self.clone(), addr));
             }
         }
         Err(Reject::Dial.into())

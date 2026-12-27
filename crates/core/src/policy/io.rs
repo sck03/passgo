@@ -9,7 +9,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::{TcpStream, UdpSocket},
+    net::TcpStream,
 };
 
 fn check(policy: &Policy, peer: SocketAddr) -> io::Result<()> {
@@ -61,45 +61,5 @@ impl AsyncWrite for EgressTcp {
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket).poll_shutdown(cx)
-    }
-}
-
-pub struct EgressUdp {
-    pub(super) socket: UdpSocket,
-    pub(super) policy: Arc<Policy>,
-    pub(super) peer: SocketAddr,
-}
-impl EgressUdp {
-    pub fn peer_addr(&self) -> io::Result<SocketAddr> {
-        Ok(self.peer)
-    }
-    pub async fn recv(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        self.socket.recv(buffer).await
-    }
-    pub async fn send(&self, buffer: &[u8]) -> io::Result<usize> {
-        std::future::poll_fn(|cx| {
-            check(&self.policy, self.peer)?;
-            self.socket.poll_send(cx, buffer)
-        })
-        .await
-    }
-}
-impl passgo_runtime::io::DatagramIo for EgressUdp {
-    fn peer_addr(&self) -> io::Result<SocketAddr> {
-        EgressUdp::peer_addr(self)
-    }
-    fn poll_recv(&self, cx: &mut Context<'_>, buffer: &mut [u8]) -> Poll<io::Result<usize>> {
-        let mut read = ReadBuf::new(buffer);
-        match self.socket.poll_recv(cx, &mut read) {
-            Poll::Ready(Ok(())) => Poll::Ready(Ok(read.filled().len())),
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        }
-    }
-    fn poll_send(&self, cx: &mut Context<'_>, buffer: &[u8]) -> Poll<io::Result<usize>> {
-        if let Err(error) = check(&self.policy, self.peer) {
-            return Poll::Ready(Err(error));
-        }
-        self.socket.poll_send(cx, buffer)
     }
 }

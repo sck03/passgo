@@ -687,7 +687,8 @@ async fn refused_udp_targets_end_with_the_original_error_without_anchor_recovery
                 }
             }
             let socket = reserved.expect("a non-ephemeral loopback port must be available");
-            let target = Target::new("127.0.0.1", socket.local_addr().unwrap().port()).unwrap();
+            let target_port = socket.local_addr().unwrap().port();
+            let target = Target::new("127.0.0.1", target_port).unwrap();
             let client = f.client(protocol, carrier);
             let mut flow = client
                 .open_udp(target, FlowOptions::udp(false))
@@ -700,7 +701,10 @@ async fn refused_udp_targets_end_with_the_original_error_without_anchor_recovery
             let error = tokio::time::timeout(Duration::from_secs(4), flow.recv())
                 .await
                 .unwrap_or_else(|_| {
-                    panic!("{protocol:?}/{carrier:?}: missing connected UDP refusal")
+                    let snapshot = client.snapshot();
+                    let recent: Vec<_> = snapshot.events.iter().map(|e| e.reason.as_str()).collect();
+                    let server = events.try_recv().ok().map(|e| e.reason);
+                    panic!("{protocol:?}/{carrier:?}: missing connected UDP refusal; client={recent:?}, server={server:?}, traffic={}/{}",snapshot.application_upload_bytes,snapshot.application_download_bytes)
                 })
                 .unwrap_err();
             assert!(

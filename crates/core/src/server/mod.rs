@@ -455,9 +455,7 @@ impl Server {
                         io: Box::new(socket),
                     }))
                 }
-                Kind::Udp => self.policy.udp(&target).await.map(|socket| {
-                    flows::Socket::Udp(passgo_runtime::io::Datagram::new(Box::new(socket)))
-                }),
+                Kind::Udp => self.policy.udp(&target).await.map(flows::Socket::Udp),
             }
         };
         // A reset/EOF during DNS or dial owns cancellation, not an eventual
