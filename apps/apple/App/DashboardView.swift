@@ -39,6 +39,9 @@ struct DashboardView: View {
                     Button(model.active ? "断开" : "连接") { Task { await model.toggle() } }
                         .buttonStyle(.borderedProminent).disabled(model.busy && !model.active)
                 }
+                Text("客户端版本：" + (Bundle.main.object(forInfoDictionaryKey: "PassGoBuildLabel") as? String ?? "未知"))
+                    .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                    .accessibilityIdentifier("build-version")
                 if model.connected && !model.confirmed { Button("只读核对") { Task { await model.command("snapshot") } } }
                 if modes.contains(mode.wrappedValue) {
                     Picker("出站模式", selection: mode) {
@@ -62,9 +65,6 @@ struct DashboardView: View {
                 if let fake = model.snapshot["fake_ip"] as? [String: Any] {
                     LabeledContent("FakeIP", value: "\(fake["used"] ?? "未知") / \(fake["capacity"] ?? "未知") · \(fake["state"] ?? "未知")")
                 }
-                LabeledContent("客户端版本", value: Bundle.main.object(forInfoDictionaryKey: "PassGoBuildLabel") as? String ?? "未知")
-                    .font(.footnote).textSelection(.enabled)
-                    .accessibilityIdentifier("build-version")
             }
             if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
         }.formStyle(.grouped)
