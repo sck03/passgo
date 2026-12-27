@@ -112,7 +112,7 @@ return baseclass.extend({
                 if(options.nodes && /^nodes\./.test(f.key)){
                     if(Number(f.key.split('.')[1])!==selected || /\.(remove|move_to)$/.test(f.key))return;
                 }
-                var advanced=options.nodes && ['bootstrap_resolver','server_name','token_env','ca_file','ca_pem'].includes(f.key.split('.').at(-1));
+                var advanced=options.advancedSections?.includes(f.section) || options.nodes && ['bootstrap_resolver','server_name','token_env','ca_file','ca_pem'].includes(f.key.split('.').at(-1));
                 var groupName=advanced?f.group+' · 高级设置':f.group;
                 if(!groups.has(groupName)){
                     var title=f.group==='DNS 例外'?'Fake-IP 设置':f.group;
@@ -153,7 +153,7 @@ return baseclass.extend({
                 if(f.key==='dns.fake_ip_store')label='保存 Fake-IP 缓存';
                 if(f.key==='dns.cache_capacity')label='DNS 缓存';
                 if(options.nodes)label=hints['nodes.'+f.key.split('.').at(-1)] || label;
-                var help=hints[f.key] || (options.nodes && ['ca_pem','ca_file','token_env'].includes(f.key.split('.').at(-1))?'高级配置；一般通过订阅自动设置。':null);
+                var help=hints[f.key] || f.hint || (options.nodes && ['ca_pem','ca_file','token_env'].includes(f.key.split('.').at(-1))?'高级配置；一般通过订阅自动设置。':null);
                 var row=pg.setting(label,control,help), group=groups.get(groupName);
                 group.items.push({row:row,key:f.key});
                 group.panel.appendChild(row);

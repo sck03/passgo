@@ -25,6 +25,8 @@ return view.extend({
             credentials.appendChild(pg.setting(node.name+' · 认证令牌',input,node.credential_configured?'已配置，填写新值可更换。':'未配置；从 VPS 连接资料复制认证令牌。'));
         });
         if(!secretRows.length)credentials.appendChild(E('p',{'class':'pg-status-note'},(readiness.nodes || []).length?'认证信息已包含在配置中；编辑节点可更换。':'完整订阅会自动设置节点认证信息。'));
+        var assignedSections=['inbound','dns','nodes','proxy_groups','tun','url_test','transport','resources','subscription','profile_source','updates'];
+        function extraSection(section){return !assignedSections.includes(section);}
         function form(groups,options){return initial?.profile?editor.render(initial,groups,options):E('p',{'class':'pg-empty'},'配置暂不可读取，请使用订阅导入或配置文件修复。');}
         var subscriptionStatus=E('div');
         var dnsEditor;
@@ -130,16 +132,18 @@ return view.extend({
             pg.section('节点管理','订阅节点自动显示在列表中，按需编辑或添加。',()=>[form(s=>s==='nodes',{nodes:true,credentials:readiness.nodes}),E('h3',{},'认证信息'),credentials,
                 secretRows.length?E('div',{'class':'pg-actions'},[pg.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]):'',credentialStatus],'nodes'),
             pg.section('节点组','创建和编辑命名组；成员只引用现有节点，修改经核心预览后保存。',()=>form(s=>s==='proxy_groups'),'groups'),
-            pg.section('DNS 设置',null,()=>[dnsEditor=form(s=>['inbound','dns'].includes(s),{cacheRows:{
+            pg.section('DNS 设置',null,()=>[dnsEditor=form(s=>s==='dns',{cacheRows:{
                 'DNS':()=>[pg.setting('清理 DNS 缓存',pg.button('清理',clearDns,'cbi-button cbi-button-neutral'),
                     '无需停止核心。仅清除 DNS 解析结果，保留 Fake-IP 映射。DNS 缓存关闭时没有解析记录可清理。')],
                 'DNS 例外':()=>[E('details',{'class':'pg-fold'},[E('summary',{},'高级操作'),
                     pg.setting('重置 Fake-IP 映射',pg.button('重置',resetFakeIp,'cbi-button cbi-button-remove'),
                         '仅在停止核心后使用。删除持久映射，终端需要重新解析域名。')])]
             }})],'dns'),
-            pg.section('TUN 设置','接管接口和设备范围请在网络设置中配置。',()=>form(s=>['tun','url_test'].includes(s)),'tun'),
-            ...(initial?.profile?.fields.some(f=>!['inbound','dns','nodes','proxy_groups','tun','url_test','subscription','profile_source','updates'].includes(f.section))?
-                [pg.section('其他设置','新增配置节仍由核心解释和校验。',()=>form(s=>!['inbound','dns','nodes','proxy_groups','tun','url_test','subscription','profile_source','updates'].includes(s)),'other')]:[]),
+            pg.section('入站与 TUN','混合代理使用本机回环监听；接管接口和设备范围请在网络设置中配置。',()=>form(s=>['inbound','tun'].includes(s)),'tun'),
+            pg.section('传输与资源','拥塞控制影响本端 H3 发送，UDP 模式按实际能力协商。资源预算默认自动，受控预留与实际内存不同；高级预算和按需测速可展开调整。',
+                ()=>form(s=>['transport','resources','url_test'].includes(s),{advancedSections:['resources','url_test']}),'transport'),
+            ...(initial?.profile?.fields.some(f=>extraSection(f.section))?
+                [pg.section('其他设置','新增配置节仍由核心解释和校验。',()=>form(extraSection),'other')]:[]),
             pg.section('配置文件',null,function(){readRaw().catch(function(error){status.textContent=error.message;});return [pg.setting('上传配置',upload),status,pg.field('配置内容',raw,'BEGIN CERTIFICATE 是用于验证服务器的公开证书，服务器私钥不应出现在客户端配置中。'),E('div',{'class':'pg-actions'},[
                 pg.button('保存配置',saveRaw,'cbi-button cbi-button-save pg-primary'),pg.button('重新加载',readRaw,'cbi-button cbi-button-reset'),pg.button('导出配置',exportRaw,'cbi-button cbi-button-neutral')
             ])];},'file')

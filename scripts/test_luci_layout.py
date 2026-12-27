@@ -44,12 +44,15 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles}) => {
     ['DNS','dns.cache_capacity','缓存容量','512'],['DNS','dns.fake_ip','启用 Fake-IP','true'],
     ['DNS','dns.fake_ip_store','保存 Fake-IP 缓存',''],['DNS','dns.fake_ip_range','Fake-IP IPv4 范围','198.18.0.0/15'],
     ['TUN','tun.enabled','启用 TUN','true'],['节点订阅','subscription.url','节点订阅 HTTPS 地址','https://example.invalid/nodes'],
+    ['承载控制','transport.congestion','H3 拥塞控制','cubic'],['UDP 传递','transport.udp_mode','默认 UDP 传递','stream-dgram'],
+    ['资源预算','resources.buffer_bytes','共享缓冲预算','0'],['URLTest','url_test.interval_secs','按需样本有效期','180'],
     ['资源限制','resources.flows','业务连接上限','32'],['资源限制','resources.streams','单条承载复用业务数','0'],
     ['在线配置来源','profile_source.url','完整配置 HTTPS 地址','https://example.invalid/profile'],['规则数据集','updates.interval_hours','自动更新间隔','24'],
     ['规则数据集','updates.sites_url','自定义域名数据集 HTTPS 地址',''],
     ['规则数据集','updates.ip_url','自定义 IP 数据集 HTTPS 地址',''],
     ['规则数据集','updates.verify_sha256','外部摘要核验','false']]
     .map(([group,key,label,value])=>({group,key,label,value,section:key.split('.')[0],sensitive:false,removable:key.endsWith('.enabled'),boolean:['tun.enabled','updates.verify_sha256','dns.fake_ip'].includes(key)}));
+  Object.assign(fields.find(f=>f.key==='transport.congestion'),{choices:['cubic','bbr','new-reno'],hint:'仅影响本端新建 H3 发送；不是 BBRv3。'});
   const rpc = {declare: ({method}) => async (arg) => {
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
@@ -172,6 +175,21 @@ def exercise(page, name, index):
         assert page.get_by_role('combobox',name='Fake-IP 范围选择',exact=True).is_visible()
     if name == 'profiles' and index == 6:
         assert page.get_by_label('配置文件内容').input_value()
+    if name == 'profiles' and index == 4:
+        assert page.get_by_label('混合监听', exact=True).is_visible()
+        assert not page.get_by_label('按需样本有效期', exact=True).is_visible()
+    if name == 'profiles' and index == 5:
+        congestion = page.get_by_role('combobox', name='H3 拥塞控制', exact=True)
+        assert congestion.is_visible() and congestion.locator('option').count() == 3
+        assert page.get_by_text('仅影响本端新建 H3 发送；不是 BBRv3。', exact=True).is_visible()
+        assert not page.get_by_label('共享缓冲预算', exact=True).is_visible()
+        assert not page.get_by_label('按需样本有效期', exact=True).is_visible()
+        page.get_by_text('资源预算', exact=True).click()
+        assert page.get_by_label('共享缓冲预算', exact=True).is_visible()
+        congestion.select_option('bbr')
+        page.get_by_role('tab', name='DNS 设置', exact=True).click()
+        page.get_by_role('tab', name='传输与资源', exact=True).click()
+        assert congestion.input_value() == 'bbr'
     if name == 'maintenance' and index == 1:
         source = page.get_by_label('数据集更新来源', exact=True)
         assert source.input_value() == 'official'
@@ -301,7 +319,7 @@ def main():
                 assert not errors, errors
         assert 'passgo.css' in loaded and loaded <= {path.name for path in assets.values()}
         browser.close()
-    print('LuCI Chromium: 8 views, 19 sections, 17 tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
+    print(f'LuCI Chromium: {len(views)} views, {sum(counts.values())} sections, {sum(n for n in counts.values() if n > 1)} tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
 
 
 if __name__ == '__main__':
