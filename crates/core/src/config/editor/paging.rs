@@ -90,6 +90,7 @@ fn page_ref(view: &View, offset: usize) -> Result<View> {
         count += 1;
     }
     let view = View {
+        control: view.control.clone(),
         revision: view.revision.clone(),
         nodes: view.nodes.clone(),
         fields: view.fields[offset..offset + count].to_vec(),

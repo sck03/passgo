@@ -11,6 +11,35 @@ import os
 from process_metrics import sample
 
 
+def window_geometry(hwnd):
+    """Check the visible native frame in physical pixels, including the titlebar."""
+    user = C.WinDLL('user32', use_last_error=True)
+    user.SetThreadDpiAwarenessContext.argtypes = [W.HANDLE]
+    user.SetThreadDpiAwarenessContext.restype = W.HANDLE
+    user.MonitorFromWindow.argtypes = [W.HWND, W.DWORD]
+    user.MonitorFromWindow.restype = W.HANDLE
+    user.GetDpiForWindow.argtypes = [W.HWND]
+    user.GetMonitorInfoW.argtypes = [W.HANDLE, C.c_void_p]
+    class Monitor(C.Structure):
+        _fields_ = [('size', W.DWORD), ('monitor', W.RECT), ('work', W.RECT), ('flags', W.DWORD)]
+    dwm = C.WinDLL('dwmapi')
+    dwm.DwmGetWindowAttribute.argtypes = [W.HWND, W.DWORD, C.c_void_p, W.DWORD]
+    previous = user.SetThreadDpiAwarenessContext(W.HANDLE(-4))
+    try:
+        frame, monitor = W.RECT(), Monitor()
+        monitor.size = C.sizeof(monitor)
+        assert user.GetMonitorInfoW(user.MonitorFromWindow(hwnd, 2), C.byref(monitor)), 'No monitor work area'
+        assert dwm.DwmGetWindowAttribute(hwnd, 9, C.byref(frame), C.sizeof(frame)) == 0, 'No visible native frame'
+        work = monitor.work
+        assert work.left <= frame.left < frame.right <= work.right, 'Window exceeds work area width'
+        assert work.top <= frame.top < frame.bottom <= work.bottom, 'Window overlaps work area edge or taskbar'
+        rect = lambda value: [value.left, value.top, value.right, value.bottom]
+        return {'frame': rect(frame), 'work_area': rect(work), 'dpi': user.GetDpiForWindow(hwnd)}
+    finally:
+        if previous:
+            user.SetThreadDpiAwarenessContext(previous)
+
+
 def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
     user = C.WinDLL('user32', use_last_error=True)
     callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
@@ -44,6 +73,7 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
         assert hwnd is not None, 'GPUI window did not become ready'
         result = C.c_size_t()
         assert user.SendMessageTimeoutW(hwnd, 0, 0, 0, 2, 2000, C.byref(result)), 'GPUI window is unresponsive'
+        geometry = window_geometry(hwnd)
         if traffic_burst:
             traffic_burst()
         metrics = sample(proc.pid)
@@ -56,7 +86,7 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
         assert after['instance'] == before['instance'] and after['running'], 'UI closure changed the daemon'
         if traffic_burst:
             traffic_burst()
-        return {'gpui_window': True, 'responsive': True, 'clean_close': True, 'daemon_preserved': True, 'ui_resources': metrics, 'canvas_pixels': 'checked separately'}
+        return {'gpui_window': True, 'responsive': True, 'clean_close': True, 'daemon_preserved': True, 'geometry': geometry, 'ui_resources': metrics, 'canvas_pixels': 'checked separately'}
     finally:
         if proc.poll() is None:
             proc.terminate()

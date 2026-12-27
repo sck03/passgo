@@ -9,7 +9,7 @@ impl Desktop {
             self.profile.as_ref().map(|p| {
                 p.fields
                     .iter()
-                    .filter(|f| self.visible_section(&f.section))
+                    .filter(|f| self.visible_field(f))
                     .cloned()
                     .collect()
             })
@@ -138,8 +138,30 @@ impl Desktop {
             "transport" => matches!(section, "transport" | "resources" | "url_test"),
             "tun" => matches!(section, "tun" | "inbound"),
             "subscription" => matches!(section, "subscription" | "profile_source" | "updates"),
+            "other" => !matches!(
+                section,
+                "nodes"
+                    | "proxy_groups"
+                    | "dns"
+                    | "tun"
+                    | "inbound"
+                    | "transport"
+                    | "resources"
+                    | "url_test"
+                    | "subscription"
+                    | "profile_source"
+                    | "updates"
+            ),
             _ => section == self.section,
         }
+    }
+
+    pub fn visible_field(&self, field: &profile::Field) -> bool {
+        self.visible_section(&field.section)
+            && (field.section != "nodes"
+                || field
+                    .key
+                    .starts_with(&format!("nodes.{}.", self.profile_node)))
     }
 
     pub fn edit_rule(

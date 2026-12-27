@@ -38,6 +38,7 @@ pub fn exchange(
                 }
                 let next = next.profile.ok_or_else(invalid)?;
                 if next.revision != view.revision
+                    || next.control != view.control
                     || next.total != total
                     || next.offset != view.fields.len()
                     || next.fields.is_empty()
@@ -120,6 +121,7 @@ mod tests {
     use super::*;
     fn view() -> View {
         View {
+            control: None,
             revision: "same".into(),
             fields: vec![Field {
                 key: "a".into(),
@@ -162,6 +164,32 @@ mod tests {
         );
         assert_eq!(requests, 2);
         assert!(response.err().expect("conflict").contains("保存已确认"));
+    }
+    #[test]
+    fn rejects_control_endpoint_changes_between_profile_pages() {
+        let mut requests = 0;
+        let result = exchange(Action::Inspect {}, |action| {
+            requests += 1;
+            let mut page = view();
+            page.control = Some(
+                if requests == 1 {
+                    "endpoint-a"
+                } else {
+                    "endpoint-b"
+                }
+                .into(),
+            );
+            if requests == 2 {
+                assert!(matches!(action, Action::InspectPage { offset: 1, .. }));
+                page.offset = 1;
+            }
+            Ok(Response {
+                profile: Some(page),
+                ..Response::empty()
+            })
+        });
+        assert!(result.is_err());
+        assert_eq!(requests, 2);
     }
     #[test]
     fn rejects_backup_content_that_does_not_match_its_digest() {

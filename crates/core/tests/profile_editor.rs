@@ -1143,6 +1143,11 @@ fn structured_nodes_urltest_first_profile_and_history_restore_are_transactional(
 fn large_lists_pages_sparse_save_and_chunked_backup_round_trip() {
     let (_dir, path) = fixture();
     let mut config = ClientConfig::load(&path).unwrap();
+    config.control = Some(if cfg!(windows) {
+        r"\\.\pipe\passgo-editor-pages".into()
+    } else {
+        path.with_extension("sock").to_string_lossy().into_owned()
+    });
     let label = "a".repeat(60);
     config.dns.as_mut().unwrap().real_ip_domains = (0..400)
         .map(|i| format!("{i}.{label}.{label}.{label}.invalid"))
@@ -1152,8 +1157,10 @@ fn large_lists_pages_sparse_save_and_chunked_backup_round_trip() {
         passgo_control::profile::transfer::exchange(action, |a| Ok(call(&path, a))).unwrap()
     };
     let first = inspect(&path);
+    assert_eq!(first.control, config.control);
     assert!(first.total > first.fields.len());
     let view = complete(Action::Inspect {}).profile.unwrap();
+    assert_eq!(view.control, config.control);
     assert_eq!(view.total, view.fields.len());
     assert!(
         view.fields
@@ -1170,6 +1177,7 @@ fn large_lists_pages_sparse_save_and_chunked_backup_round_trip() {
     });
     assert!(saved.error.is_none());
     let current = saved.profile.unwrap();
+    assert_eq!(current.control, config.control);
     assert_ne!(current.revision, view.revision);
     let loaded = ClientConfig::load(&path).unwrap();
     assert_eq!(

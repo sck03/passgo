@@ -67,6 +67,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             ("tun", "入站与TUN"),
             ("transport", "传输与资源"),
             ("subscription", "来源与更新"),
+            ("other", "其他"),
         ]
         .map(|(key, label)| {
             Button::new(id("section", key))
@@ -84,7 +85,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .map(|p| {
             p.fields
                 .iter()
-                .filter(|f| view.visible_section(&f.section))
+                .filter(|f| view.visible_field(f))
                 .cloned()
                 .collect()
         })
@@ -179,17 +180,11 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                         view.file_pending
                             || view.path.as_os_str().is_empty()
                             || !view.drafts.is_empty()
-                            || view.rule.is_some(),
+                            || view.rule.is_some()
+                            || !view.rule_drafts.is_empty()
+                            || view.review.is_some(),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let url = this.input_url.read(cx).value().to_string();
-                        let path = this.path.with_extension("candidate.yaml");
-                        match this.controller.send(Work::Download(url, path)) {
-                            Ok(()) => this.file_pending = true,
-                            Err(error) => this.notice = error,
-                        }
-                        cx.notify();
-                    })),
+                    .on_click(cx.listener(|this, _, _, cx| this.download(cx))),
             )
             .child(gpui_kit::component::input::Textarea::new(&view.input_raw))
             .child(
@@ -218,6 +213,10 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .gap_4()
         .child(file)
         .child(tabs)
+        .when(view.section == "nodes", |body| body.child(h_flex().flex_wrap().gap_2().children(view.profile.as_ref().into_iter().flat_map(|p| p.nodes.iter().enumerate().map(|(index, node)| (index, node.name.clone())).chain(std::iter::once((p.nodes.len(), "添加节点".into())))).map(|(index, label)| {
+            Button::new(id("profile-node", index)).label(label).selected(view.profile_node == index)
+                .on_click(cx.listener(move |this, _, _, cx| { this.profile_node = index; cx.notify(); }))
+        }))))
         .child(card(
             view.dark,
             "配置字段",
@@ -226,13 +225,6 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .child(
             h_flex()
                 .gap_2()
-                .child(
-                    Button::new("save-fields")
-                        .primary()
-                        .label("预览并保存")
-                        .disabled(view.file_pending || view.profile.is_none())
-                        .on_click(cx.listener(|this, _, _, cx| this.save_fields(cx))),
-                )
                 .child(
                     Button::new("verify-file")
                         .label("只读检查")
@@ -248,12 +240,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                             }
                         })),
                 )
-                .child(
-                    Button::new("discard-drafts")
-                        .label("丢弃未保存草稿")
-                        .disabled(view.file_pending)
-                        .on_click(cx.listener(|this, _, _, cx| this.discard_drafts(cx))),
-                ),
+                ,
         )
         .child(source)
         .child(Button::new("private-backup").label("导出私密备份（包含认证信息）").disabled(view.file_pending || view.path.as_os_str().is_empty()).on_click(cx.listener(|this, _, _, cx| this.backup(cx))))

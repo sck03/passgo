@@ -1,6 +1,34 @@
 use super::*;
 
 impl Desktop {
+    pub fn download(&mut self, cx: &mut Context<Self>) {
+        if self.file_pending
+            || self.path.as_os_str().is_empty()
+            || !self.drafts.is_empty()
+            || self.rule.is_some()
+            || !self.rule_drafts.is_empty()
+            || self.review.is_some()
+        {
+            return;
+        }
+        self.file_ticket = self.file_ticket.wrapping_add(1);
+        let context = controller::FileContext {
+            path: self.path.clone(),
+            ticket: self.file_ticket,
+            epoch: self.draft_epoch,
+        };
+        let url = self.input_url.read(cx).value().to_string();
+        let path = self.path.with_extension("candidate.yaml");
+        match self.controller.send(Work::Download(url, path, context)) {
+            Ok(()) => {
+                self.file_pending = true;
+                self.file_operation = false;
+            }
+            Err(error) => self.notice = error,
+        }
+        cx.notify();
+    }
+
     pub fn file(&mut self, action: Action, cx: &mut Context<Self>) {
         if self.file_pending {
             return;
@@ -57,6 +85,7 @@ impl Desktop {
         }
         self.file_ticket = self.file_ticket.wrapping_add(1);
         self.submitted_epoch = self.draft_epoch;
+        self.replace_profile = operation || self.drafts.is_empty();
         match self
             .controller
             .send(Work::Profile(self.path.clone(), action, self.file_ticket))
@@ -67,7 +96,10 @@ impl Desktop {
                 self.result_output = output;
                 self.saving_rule = saving_rule;
             }
-            Err(error) => self.notice = error,
+            Err(error) => {
+                self.next_commit = None;
+                self.notice = error;
+            }
         }
         cx.notify();
     }
@@ -80,6 +112,8 @@ impl Desktop {
             cx.notify();
             return;
         }
+        let source = self.path.clone();
+        let epoch = self.draft_epoch;
         let result = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -98,9 +132,19 @@ impl Desktop {
                 && let Some(path) = paths.into_iter().next()
             {
                 let _ = this.update(cx, |view, cx| {
+                    if view.path != source || view.draft_epoch != epoch || view.file_pending {
+                        return;
+                    }
                     if scan {
-                        if view.controller.send(Work::Scan(path)).is_ok() {
+                        view.file_ticket = view.file_ticket.wrapping_add(1);
+                        let context = controller::FileContext {
+                            path: view.path.clone(),
+                            ticket: view.file_ticket,
+                            epoch: view.draft_epoch,
+                        };
+                        if view.controller.send(Work::Scan(path, context)).is_ok() {
                             view.file_pending = true;
+                            view.file_operation = false;
                         }
                     } else {
                         view.load_path(path, cx);
@@ -174,6 +218,7 @@ impl Desktop {
             || !self.drafts.is_empty()
             || self.rule.is_some()
             || self.review.is_some()
+            || !self.rule_drafts.is_empty()
         {
             self.notice = "请先保存或明确丢弃当前草稿，再读取文件".into();
             cx.notify();
@@ -187,6 +232,8 @@ impl Desktop {
         self.field_subscriptions.clear();
         self.history = None;
         self.export = None;
+        self.rule_page = None;
+        self.profile_node = 0;
         self.file_uncertain = false;
         self.file(Action::Inspect {}, cx);
     }

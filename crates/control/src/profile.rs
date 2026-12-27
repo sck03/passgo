@@ -204,6 +204,9 @@ pub struct Node {
 }
 #[derive(Clone, Deserialize, Serialize)]
 pub struct View {
+    /// Explicit offline inspection only; used to verify a daemon's launch endpoint.
+    #[serde(default)]
+    pub control: Option<String>,
     pub revision: String,
     pub fields: Vec<Field>,
     pub nodes: Vec<Node>,

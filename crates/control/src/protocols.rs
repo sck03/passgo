@@ -2,7 +2,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, LazyLock};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProtocolView {
     pub key: String,
     pub label: String,

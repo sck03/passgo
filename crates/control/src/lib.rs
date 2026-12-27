@@ -22,13 +22,13 @@ pub const VERSION: u16 = 2;
 pub const URL_TEST_VIEW_LIMIT: usize = 6;
 /// Leave space for recent events, escaped node names and diagnostics in a 64 KiB response.
 pub const FLOW_PAGE_SIZE: usize = 16;
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct FakeIpView {
     pub capacity: usize,
     pub used: Option<usize>,
     pub state: String,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ProbeSampleView {
     #[serde(default)]
     pub source: String,
@@ -40,7 +40,7 @@ pub struct ProbeSampleView {
     pub fresh: bool,
     pub reason: String,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct UrlTestView {
     pub interval_secs: u64,
     pub tolerance_ms: u64,
@@ -50,7 +50,7 @@ pub struct UrlTestView {
 }
 /// Shared by local snapshots; encoded as the same JSON object as an owned map.
 pub type SharedLabels = std::sync::Arc<std::collections::BTreeMap<String, String>>;
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct FlowView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_port: Option<u16>,
@@ -88,7 +88,7 @@ pub struct FlowView {
     #[serde(default)]
     pub network_generation: u64,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct DatagramView {
     pub sent: u64,
     /// Matched records/native frames; Mosaic may include fragments and repair symbols.
@@ -102,7 +102,7 @@ pub struct DatagramView {
     pub send_wait_micros: u64,
     pub application_dropped: u64,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct EventView {
     pub id: u64,
     pub flow_id: Option<u64>,
@@ -151,7 +151,7 @@ impl EventView {
         }
     }
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct PathQualityView {
     pub rtt_ms: u64,
     pub sent_packets: u64,
@@ -159,7 +159,7 @@ pub struct PathQualityView {
     pub datagram_mtu: u16,
 }
 pub const PATH_QUALITY_VIEW_LIMIT: usize = 4;
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct PathView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_port: Option<u16>,
@@ -182,7 +182,7 @@ pub struct PathView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quality: Option<PathQualityView>,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct BackpressureView {
     /// Display timestamp of an explicit diagnostic observation, never a timeout clock.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -204,7 +204,7 @@ pub struct BackpressureView {
     #[serde(default)]
     pub tcp_pending_peak_bytes: u64,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct BudgetView {
     pub encoded_data_bytes: u64,
     pub control_bytes: u64,
@@ -216,7 +216,7 @@ pub struct BudgetView {
     pub pending_jobs: usize,
     pub wan_bytes: Option<u64>,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct CooldownView {
     pub layer: String,
     pub reason: String,
@@ -224,7 +224,7 @@ pub struct CooldownView {
     pub awaiting_confirmation_scopes: usize,
     pub max_retry_after_ms: u64,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct IngressView {
     pub packets: u64,
     pub bytes: u64,
@@ -235,7 +235,7 @@ pub struct IngressView {
     #[serde(default)]
     pub packet_rejections: std::collections::BTreeMap<String, u64>,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct ResourceView {
     #[serde(default)]
     pub pending_used: usize,
@@ -263,7 +263,7 @@ pub struct ResourceView {
     pub commands_used: usize,
     pub commands_limit: usize,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct FlowCapacity {
     pub global_limit: usize,
     pub global_used: usize,
@@ -309,14 +309,14 @@ impl FlowCapacity {
                 == Some(self.device_used)
     }
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct RemoteResourceView {
     pub node: String,
     pub carrier: String,
     pub age_ms: u64,
     pub capacity: FlowCapacity,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct MemoryView {
     /// Pool statistics are independent of RSS/PSS and kernel/TLS allocations.
     pub cached_bytes: Option<u64>,
@@ -325,14 +325,14 @@ pub struct MemoryView {
     /// Retention is suppressed while stopped or after a platform signal, independently of OS free memory.
     pub retention_suppressed: Option<bool>,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct NodeGroupView {
     pub name: String,
     pub strategy: String,
     pub member_indices: Vec<u8>,
     pub selected_index: Option<u8>,
 }
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Snapshot {
     /// Local process identity; permits a launcher to confirm its own daemon.
     #[serde(default)]

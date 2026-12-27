@@ -1,42 +1,60 @@
 use super::*;
-use crate::{app::Desktop, controller::Work};
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
-    let text = view
-        .logs
-        .as_ref()
-        .and_then(|logs| logs["text"].as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| {
-            view.snapshot
-                .as_ref()
-                .map(|s| {
-                    s.events
-                        .iter()
-                        .rev()
-                        .take(64)
-                        .map(|event| format!("{} · {}", event.id, event.reason))
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .unwrap_or_else(|| "尚无核心事件".into())
-        });
+    let visible = view.logs.visible();
+    let copy = visible.clone();
+    let count = visible.len();
     v_flex()
-        .gap_4()
+        .gap_3()
         .child(
-            Button::new("read-logs")
-                .label("读取本机运行日志")
-                .disabled(view.file_pending)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.controller.send(Work::Logs).is_ok() {
-                        this.file_pending = true;
-                    }
-                    cx.notify();
-                })),
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new("read-logs")
+                        .label("读取本机运行日志")
+                        .disabled(view.file_pending)
+                        .on_click(cx.listener(|this, _, _, cx| this.read_logs(cx))),
+                )
+                .child(
+                    Button::new("copy-logs")
+                        .label("复制筛选结果")
+                        .disabled(count == 0)
+                        .on_click(move |_, _, cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                copy.iter()
+                                    .map(|line| line.as_ref())
+                                    .collect::<Vec<_>>()
+                                    .join("\n"),
+                            ))
+                        }),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .child(format!("{count} 行 · 最多保留最近 2048 行")),
+                ),
         )
-        .child(card(
-            view.dark,
-            "最近核心事件 / 本机日志",
-            div().text_sm().whitespace_normal().child(text),
-        ))
+        .child(Input::new(&view.input_log_filter))
+        .child(
+            uniform_list(
+                "log-lines",
+                count,
+                cx.processor(move |_, range: std::ops::Range<usize>, _, _| {
+                    range
+                        .map(|index| {
+                            div()
+                                .id(index)
+                                .h_8()
+                                .px_2()
+                                .text_sm()
+                                .text_ellipsis()
+                                .child(visible[index].clone())
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .h(px(360.))
+            .w_full(),
+        )
         .into_any_element()
 }

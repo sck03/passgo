@@ -30,6 +30,14 @@ pub struct Desktop {
     pub dark: bool,
     pub follow_system: bool,
     pub collapsed: bool,
+    pub zoom: f32,
+    pub content_width: f32,
+    pub selected_node: Option<String>,
+    pub selected_flow: Option<u64>,
+    pub profile_node: usize,
+    pub diagnostics_open: bool,
+    pub logs: crate::logs::Logs,
+    pub scrolls: [ScrollHandle; 7],
     pub notice: String,
     pub pending: bool,
     pub measuring: bool,
@@ -46,7 +54,6 @@ pub struct Desktop {
     pub rule: Option<profile::rules::Draft>,
     pub rule_page: Option<profile::rules::Page>,
     pub rule_kind: profile::rules::Kind,
-    pub logs: Option<serde_json::Value>,
     pending_url: Option<String>,
     pending_path: Option<PathBuf>,
     pub review: Option<Review>,
@@ -55,6 +62,7 @@ pub struct Desktop {
     pub file_pending: bool,
     pub file_uncertain: bool,
     file_operation: bool,
+    replace_profile: bool,
     review_epoch: u64,
     pub history: Option<serde_json::Value>,
     pub export: Option<String>,
@@ -68,7 +76,10 @@ pub struct Desktop {
     pub input_raw: Entity<TextareaState>,
     pub input_endpoint: Entity<InputState>,
     pub input_limit: Entity<InputState>,
+    limit_dirty: bool,
+    pending_limit: Option<String>,
     pub input_filter: Entity<InputState>,
+    pub input_log_filter: Entity<InputState>,
     _events: Task<()>,
     _subscriptions: Vec<Subscription>,
     field_subscriptions: Vec<Subscription>,
@@ -110,12 +121,23 @@ impl Desktop {
         let input_endpoint = input(window, cx, &endpoint, "本机控制地址", 4096);
         let input_limit = input(window, cx, "0", "上传字节/秒，0不固定限速", 32);
         let input_filter = input(window, cx, "", "筛选节点、协议与原因", 256);
+        let input_log_filter = input(window, cx, "", "筛选日志级别与原因", 256);
         let mut subscriptions =
             vec![
                 cx.subscribe_in(&input_filter, window, |_, _, _: &InputEvent, _, cx| {
                     cx.notify()
                 }),
             ];
+        subscriptions.push(cx.subscribe_in(
+            &input_log_filter,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.logs.set_filter(input.read(cx).value().as_ref());
+                    cx.notify();
+                }
+            },
+        ));
         let raw = input_raw.clone();
         subscriptions.push(cx.subscribe_in(
             &input_raw,
@@ -127,6 +149,28 @@ impl Desktop {
                         this.notice = "完整配置最多1 MiB，超长内容已清除".into();
                     }
                     this.draft_epoch = this.draft_epoch.wrapping_add(1);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &input_url,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.draft_epoch = this.draft_epoch.wrapping_add(1);
+                    cx.notify();
+                }
+            },
+        ));
+        subscriptions.push(cx.subscribe_in(
+            &input_limit,
+            window,
+            |this, input, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.limit_dirty = this.snapshot.as_ref().is_none_or(|s| {
+                        input.read(cx).value().as_ref() != s.upload_bytes_per_second.to_string()
+                    });
                     cx.notify();
                 }
             },
@@ -153,6 +197,14 @@ impl Desktop {
                 crate::ui::theme(this.dark, cx);
                 cx.notify();
             }
+        }));
+        subscriptions.push(cx.observe_window_display(window, |_, window, cx| {
+            crate::layout::fit(window, cx);
+            cx.notify();
+        }));
+        subscriptions.push(cx.observe_window_bounds(window, |_, window, cx| {
+            crate::layout::fit(window, cx);
+            cx.notify();
         }));
         let events_task = cx.spawn(async move |this, cx| {
             loop {
@@ -183,6 +235,14 @@ impl Desktop {
             ),
             follow_system: true,
             collapsed: false,
+            zoom: 1.,
+            content_width: 800.,
+            selected_node: None,
+            selected_flow: None,
+            profile_node: 0,
+            diagnostics_open: false,
+            logs: Default::default(),
+            scrolls: std::array::from_fn(|_| ScrollHandle::new()),
             notice: "正在连接独立核心…".into(),
             pending: false,
             measuring: false,
@@ -199,7 +259,6 @@ impl Desktop {
             rule: None,
             rule_page: None,
             rule_kind: profile::rules::Kind::Route,
-            logs: None,
             pending_url: None,
             pending_path: None,
             review: None,
@@ -208,6 +267,7 @@ impl Desktop {
             file_pending: false,
             file_uncertain: false,
             file_operation: false,
+            replace_profile: true,
             review_epoch: 0,
             history: None,
             export: None,
@@ -221,7 +281,10 @@ impl Desktop {
             input_raw,
             input_endpoint,
             input_limit,
+            limit_dirty: false,
+            pending_limit: None,
             input_filter,
+            input_log_filter,
             _events: events_task,
             _subscriptions: subscriptions,
             field_subscriptions: Vec::new(),
@@ -229,24 +292,13 @@ impl Desktop {
         }
     }
 }
-fn projection(snapshot: &Snapshot) -> String {
-    format!(
-        "{}:{}:{}:{}:{}:{}:{}:{}:{}:{}:{}",
-        snapshot.instance,
-        snapshot.generation,
-        snapshot.network_generation,
-        snapshot.running,
-        snapshot.outbound_mode,
-        snapshot.application_upload_bytes,
-        snapshot.application_download_bytes,
-        snapshot.flows_total,
-        snapshot.sequence,
-        snapshot.rule_update_status,
-        snapshot.subscription_update_status
-    )
-}
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(limit) = self.pending_limit.take().filter(|_| !self.limit_dirty) {
+            self.input_limit
+                .update(cx, |input, cx| input.set_value(limit, window, cx));
+            self.limit_dirty = false;
+        }
         if let Some(url) = self.pending_url.take() {
             self.input_url
                 .update(cx, |input, cx| input.set_value(url, window, cx));

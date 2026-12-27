@@ -137,26 +137,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         body = body
             .child(card(view.dark, "结构化条件", tree))
             .child(card(view.dark, "属性", properties))
-            .child(edit)
-            .child(
-                Button::new("put-rule")
-                    .primary()
-                    .label("保存规则")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(rule) = &this.rule {
-                            this.file(
-                                Action::PutRule {
-                                    revision: rule.revision.clone(),
-                                    kind: rule.kind,
-                                    index: rule.index,
-                                    document: rule.document.clone(),
-                                    output: None,
-                                },
-                                cx,
-                            );
-                        }
-                    })),
-            );
+            .child(edit);
     }
     if let Some(page) = &view.rule_page {
         body = body.child(
@@ -254,11 +235,5 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 ),
         );
     }
-    body = body.child(
-        Button::new("discard-rule")
-            .label("丢弃规则草稿")
-            .disabled(view.file_pending)
-            .on_click(cx.listener(|this, _, _, cx| this.discard_drafts(cx))),
-    );
     body.into_any_element()
 }

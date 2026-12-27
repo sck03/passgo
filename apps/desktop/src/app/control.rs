@@ -20,7 +20,15 @@ impl Desktop {
     }
 
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
+        }
         self.page = page;
+        self.controller.flow_visible.store(
+            page == Page::Connections,
+            std::sync::atomic::Ordering::Release,
+        );
+        let _ = self.controller.send(Work::Wake);
         match page {
             Page::Profiles if self.profile.is_none() => self.file(Action::Inspect {}, cx),
             Page::Rules => self.file(
@@ -30,15 +38,31 @@ impl Desktop {
                 },
                 cx,
             ),
-            Page::Logs if self.controller.send(Work::Logs).is_ok() => {
-                self.file_pending = true;
-            }
+            Page::Logs => self.read_logs(cx),
             _ => {}
         }
         cx.notify();
     }
 
+    pub fn read_logs(&mut self, cx: &mut Context<Self>) {
+        if self.file_pending {
+            return;
+        }
+        self.file_ticket = self.file_ticket.wrapping_add(1);
+        match self.controller.send(Work::Logs(self.file_ticket)) {
+            Ok(()) => {
+                self.file_pending = true;
+                self.file_operation = false;
+            }
+            Err(error) => self.notice = error,
+        }
+        cx.notify();
+    }
+
     pub fn connect(&mut self, cx: &mut Context<Self>) {
+        if self.pending || self.uncertain {
+            return;
+        }
         if let Some(s) = &self.snapshot {
             let command = if s.running {
                 Command::Stop {
@@ -86,6 +110,10 @@ impl Desktop {
         }
         let (controller, events) = controller::start(endpoint.clone());
         self.controller = controller;
+        self.controller.flow_visible.store(
+            self.page == Page::Connections,
+            std::sync::atomic::Ordering::Release,
+        );
         self.endpoint = endpoint;
         self.snapshot = None;
         self.uncertain = false;

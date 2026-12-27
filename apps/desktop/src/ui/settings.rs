@@ -87,6 +87,7 @@ pub(super) fn render(
             view.dark,
             "外观",
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .child(
                     Button::new("system-theme")
@@ -116,6 +117,23 @@ pub(super) fn render(
                             cx.notify();
                         })),
                 ),
+        ))
+        .child(card(
+            view.dark,
+            "界面缩放",
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .children([0.8f32, 1., 1.2, 1.4].map(|zoom| {
+                    Button::new(id("zoom", (zoom * 100.).round()))
+                        .label(format!("{}%", (zoom * 100.).round()))
+                        .selected(view.zoom == zoom)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.zoom = zoom;
+                            window.set_rem_size(px(14. * zoom));
+                            cx.notify();
+                        }))
+                })),
         ))
         .child(card(
             view.dark,
@@ -150,6 +168,16 @@ pub(super) fn render(
                         }),
                 )
                 .child(controls)
+                .child(div().text_sm().child(s.map_or(
+                    "已生效上传限额：未知".into(),
+                    |s| {
+                        if s.upload_bytes_per_second == 0 {
+                            "已生效上传限额：不固定限速".into()
+                        } else {
+                            format!("已生效上传限额：{} B/s", s.upload_bytes_per_second)
+                        }
+                    },
+                )))
                 .child(Input::new(&view.input_limit))
                 .child(
                     Button::new("upload-limit")
@@ -185,8 +213,6 @@ pub(super) fn render(
                     ("auto", "自动"),
                     ("ipv4-only", "仅IPv4"),
                     ("ipv6-only", "仅IPv6"),
-                    ("prefer-ipv4", "优先IPv4"),
-                    ("prefer-ipv6", "优先IPv6"),
                 ]
                 .map(|(family, label)| {
                     dashboard::action(
@@ -203,6 +229,42 @@ pub(super) fn render(
                     .selected(s.is_some_and(|s| s.node_family == family))
                 }),
             ),
+        ))
+        .child(card(
+            view.dark,
+            "诊断详情",
+            v_flex()
+                .gap_3()
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("show-diagnostics")
+                                .label(if view.diagnostics_open {
+                                    "收起详情"
+                                } else {
+                                    "展开上次观测"
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.diagnostics_open = !this.diagnostics_open;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(dashboard::action(
+                            view,
+                            "sample-diagnostics",
+                            "主动采样",
+                            dashboard::expected(view, |s| Command::Diagnostics {
+                                expected_instance: s.instance.clone(),
+                                expected_generation: s.generation,
+                            }),
+                            cx,
+                        )),
+                )
+                .when(view.diagnostics_open, |body| {
+                    body.child(super::diagnostics::render(view))
+                }),
         ))
         .into_any_element()
 }

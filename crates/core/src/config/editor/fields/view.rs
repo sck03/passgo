@@ -117,6 +117,7 @@ pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -
     super::nodes::append_fields(config, &mut fields);
     super::super::groups::fields(config, &mut fields);
     Ok(View {
+        control: config.control.clone(),
         offset: 0,
         total: fields.len(),
         revision,

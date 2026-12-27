@@ -4,6 +4,10 @@ impl Desktop {
     pub(super) fn accept(&mut self, event: Event) -> bool {
         match event {
             Event::Overflow => {
+                self.file_uncertain |= self.file_pending && self.file_operation;
+                self.file_pending = false;
+                self.file_ticket = self.file_ticket.wrapping_add(1);
+                self.next_commit = None;
                 self.pending = false;
                 self.measuring = false;
                 self.uncertain = true;
@@ -19,6 +23,30 @@ impl Desktop {
                 }
                 match reply.result {
                     Ok(response) if response.error.is_none() => {
+                        if let Some(health) = response.health
+                            && let Some(next) = self.snapshot.as_mut()
+                            && health.instance == next.instance
+                            && health.generation == next.generation
+                            && health.network_generation == next.network_generation
+                            && health.sequence == next.sequence
+                            && health.running == next.running
+                        {
+                            let mut changed = false;
+                            if let Some(bytes) = health.application_upload_bytes {
+                                changed |= next.application_upload_bytes != bytes;
+                                next.application_upload_bytes = bytes;
+                            }
+                            if let Some(bytes) = health.application_download_bytes {
+                                changed |= next.application_download_bytes != bytes;
+                                next.application_download_bytes = bytes;
+                            }
+                            if let Some(count) = health.active_flows {
+                                changed |= next.flows_total != count;
+                                next.flows_total = count;
+                            }
+                            changed |= self.traffic.update(Instant::now(), next, true);
+                            return changed;
+                        }
                         if let Some(mut next) = response.snapshot {
                             if self.snapshot.as_ref().is_some_and(|old| {
                                 old.instance == next.instance && old.sequence > next.sequence
@@ -41,11 +69,21 @@ impl Desktop {
                                     .and_then(|old| old.backpressure.clone());
                             }
                             let sample_changed = self.traffic.update(Instant::now(), &next, same);
+                            if !same {
+                                self.selected_flow = None;
+                            }
                             let changed = sample_changed
-                                || self
-                                    .snapshot
-                                    .as_ref()
-                                    .is_none_or(|old| projection(old) != projection(&next));
+                                || self.snapshot.as_ref().is_none_or(|old| old != &next);
+                            if !self.limit_dirty {
+                                self.pending_limit = Some(next.upload_bytes_per_second.to_string());
+                            }
+                            if self
+                                .snapshot
+                                .as_ref()
+                                .is_none_or(|old| old.events != next.events)
+                            {
+                                self.logs.set_events(&next.events);
+                            }
                             self.snapshot = Some(next);
                             self.uncertain = false;
                             if self.notice == "正在连接独立核心…"
@@ -89,9 +127,17 @@ impl Desktop {
                     }
                 }
             }
-            Event::Download(result) => {
+            Event::Download(context, result) => {
+                if !context.current(&self.path, self.file_ticket) {
+                    return false;
+                }
                 self.file_pending = false;
                 match result {
+                    Ok(_) if context.epoch != self.draft_epoch => {
+                        self.notice =
+                            "候选已下载，但期间有新输入；当前文件和草稿已保留，可手动选择候选"
+                                .into();
+                    }
                     Ok(path) => {
                         self.pending_path = Some(path.clone());
                         self.path = path;
@@ -100,13 +146,21 @@ impl Desktop {
                         self.field_subscriptions.clear();
                         self.history = None;
                         self.export = None;
+                        self.rule_page = None;
                         self.notice = "候选文件已下载，尚未应用".into();
                     }
                     Err(error) => self.notice = error,
                 }
             }
-            Event::Scan(url) => {
+            Event::Scan(context, url) => {
+                if !context.current(&self.path, self.file_ticket) {
+                    return false;
+                }
                 self.file_pending = false;
+                if context.epoch != self.draft_epoch {
+                    self.notice = "识别期间有新输入，原有来源与草稿已保留".into();
+                    return true;
+                }
                 self.notice = if url.is_some() {
                     "二维码已识别，可在来源编辑器核对后下载"
                 } else {
@@ -123,7 +177,9 @@ impl Desktop {
                 match *result {
                     Ok(response) if response.error.is_none() => {
                         if response.outcome == "saved" {
-                            if let Some(path) = self.result_output.take() {
+                            if let Some(path) = self.result_output.take()
+                                && self.draft_epoch == self.submitted_epoch
+                            {
                                 self.path = path.clone();
                                 self.pending_path = Some(path);
                             }
@@ -141,7 +197,7 @@ impl Desktop {
                         );
                         self.notice = response.notice.clone();
                         if let Some(view) = response.profile {
-                            if self.draft_epoch == self.submitted_epoch {
+                            if self.draft_epoch == self.submitted_epoch && self.replace_profile {
                                 self.profile = Some(view);
                                 self.fields.clear();
                                 self.field_subscriptions.clear();
@@ -151,8 +207,8 @@ impl Desktop {
                             }
                         }
                         if let Some(rule) = response.rule {
-                            self.rule = Some(rule);
                             if self.draft_epoch == self.submitted_epoch {
+                                self.rule = Some(rule);
                                 self.rule_fields.clear();
                                 self.rule_subscriptions.clear();
                                 self.rule_drafts.clear();
@@ -226,18 +282,27 @@ impl Desktop {
                         }
                     }
                     Ok(response) => {
+                        self.next_commit = None;
+                        self.result_output = None;
                         self.notice = response.error.unwrap_or_else(|| "配置回执未确认".into())
                     }
                     Err(error) => {
+                        self.next_commit = None;
+                        self.result_output = None;
                         self.file_uncertain |= self.file_operation;
                         self.notice = error;
                     }
                 }
             }
-            Event::Logs(result) => {
+            Event::Logs(ticket, result) => {
+                if ticket != self.file_ticket {
+                    return false;
+                }
                 self.file_pending = false;
                 match result {
-                    Ok(logs) => self.logs = Some(logs),
+                    Ok(logs) => {
+                        self.logs.set_text(logs["text"].as_str().unwrap_or(""));
+                    }
                     Err(error) => self.notice = error,
                 }
             }

@@ -6,14 +6,14 @@ use reads::periodic as passive_read;
 
 pub enum Work {
     Backup(std::path::PathBuf, std::path::PathBuf, u64),
-    Download(String, std::path::PathBuf),
-    Scan(std::path::PathBuf),
+    Download(String, std::path::PathBuf, FileContext),
+    Scan(std::path::PathBuf, FileContext),
     Control(Command),
     Launch(String),
     Wake,
     Profile(std::path::PathBuf, passgo_control::profile::Action, u64),
     Import(std::path::PathBuf, String, u64),
-    Logs,
+    Logs(u64),
 }
 pub struct Reply {
     pub operation: bool,
@@ -24,22 +24,22 @@ pub struct Reply {
 pub enum Event {
     Overflow,
     Core(Box<Reply>),
-    Download(Result<std::path::PathBuf, String>),
-    Scan(Option<String>),
+    Download(FileContext, Result<std::path::PathBuf, String>),
+    Scan(FileContext, Option<String>),
     Profile(
         std::path::PathBuf,
         Box<Result<passgo_control::profile::Response, String>>,
         u64,
     ),
-    Logs(Result<serde_json::Value, String>),
+    Logs(u64, Result<serde_json::Value, String>),
 }
 enum FileWork {
     Backup(std::path::PathBuf, std::path::PathBuf, u64),
-    Download(String, std::path::PathBuf),
-    Scan(std::path::PathBuf),
+    Download(String, std::path::PathBuf, FileContext),
+    Scan(std::path::PathBuf, FileContext),
     Profile(std::path::PathBuf, passgo_control::profile::Action, u64),
     Import(std::path::PathBuf, String, u64),
-    Logs,
+    Logs(u64),
 }
 struct StopFiles(std::sync::Arc<std::sync::atomic::AtomicBool>);
 impl Drop for StopFiles {
@@ -56,6 +56,18 @@ enum Kind {
 pub struct Handle {
     pub commands: tokio::sync::mpsc::Sender<Work>,
     pub visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub flow_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+#[derive(Clone)]
+pub struct FileContext {
+    pub path: std::path::PathBuf,
+    pub ticket: u64,
+    pub epoch: u64,
+}
+impl FileContext {
+    pub fn current(&self, path: &std::path::Path, ticket: u64) -> bool {
+        self.path == path && self.ticket == ticket
+    }
 }
 impl Handle {
     pub fn send(&self, work: Work) -> Result<(), String> {
@@ -68,15 +80,39 @@ pub fn start(endpoint: String) -> (Handle, outbox::Receiver) {
     let (commands, rx) = tokio::sync::mpsc::channel(8);
     let (tx, events) = outbox::channel();
     let visible = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-    run(endpoint, rx, tx, visible.clone());
-    (Handle { commands, visible }, events)
+    let flow_visible = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    run_with_page(endpoint, rx, tx, visible.clone(), flow_visible.clone());
+    (
+        Handle {
+            commands,
+            visible,
+            flow_visible,
+        },
+        events,
+    )
 }
 
+#[cfg(test)]
 pub fn run(
+    endpoint: String,
+    rx: tokio::sync::mpsc::Receiver<Work>,
+    tx: outbox::Sender,
+    visibility: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    run_with_page(
+        endpoint,
+        rx,
+        tx,
+        visibility,
+        std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    );
+}
+fn run_with_page(
     endpoint: String,
     mut rx: tokio::sync::mpsc::Receiver<Work>,
     tx: outbox::Sender,
     visibility: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    flow_visible: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
     let stopped = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (files, pending_files) = mpsc::sync_channel::<FileWork>(1);
@@ -99,10 +135,11 @@ pub fn run(
                     )),
                     ticket,
                 ),
-                FileWork::Download(url, path) => {
-                    Event::Download(crate::profile::download(&url, &path, &file_stop).map(|_| path))
-                }
-                FileWork::Scan(path) => Event::Scan(crate::profile::scan(&path)),
+                FileWork::Download(url, path, context) => Event::Download(
+                    context,
+                    crate::profile::download(&url, &path, &file_stop).map(|_| path),
+                ),
+                FileWork::Scan(path, context) => Event::Scan(context, crate::profile::scan(&path)),
                 FileWork::Profile(path, action, ticket) => Event::Profile(
                     path.clone(),
                     Box::new(crate::profile::exchange(
@@ -123,7 +160,7 @@ pub fn run(
                     )),
                     ticket,
                 ),
-                FileWork::Logs => Event::Logs(crate::profile::logs(&file_stop)),
+                FileWork::Logs(ticket) => Event::Logs(ticket, crate::profile::logs(&file_stop)),
             };
             notify(&file_tx, event);
         }
@@ -154,8 +191,9 @@ pub fn run(
                     refresh = false;
                     busy[Kind::Read as usize] = true;
                     let endpoint = endpoint.clone();
-                    let command = pending_reads.next().or_else(|| flow_page.clone()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
-                    let passive = passive_read(&command);
+                    let explicit = pending_reads.next();
+                    let passive = explicit.is_none();
+                    let command = explicit.or_else(|| flow_visible.load(std::sync::atomic::Ordering::Acquire).then(|| flow_page.clone()).flatten()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
                     jobs.spawn(async move { (Kind::Read, revision, passive, request(&endpoint, command).await) });
                 }
                 let work = tokio::select! {
@@ -180,12 +218,13 @@ pub fn run(
                                     if let Some(health) = &response.health && passive {
                                         let stamp = (health.instance.clone(), health.generation, health.network_generation, health.sequence, health.running);
                                         if idle_stamp.as_ref() != Some(&stamp) { idle_stamp = None; refresh = true; }
+                                        else { publish(&tx, result, kind, true); }
                                         continue;
                                     }
                                     if let Some(snapshot) = &response.snapshot {
-                                        flow_page = snapshot.flows_after.map(|after| Command::FlowPage { expected_instance: snapshot.instance.clone(), expected_generation: snapshot.generation, after: Some(after) });
+                                        flow_page = Some(Command::FlowPage { expected_instance: snapshot.instance.clone(), expected_generation: snapshot.generation, after: snapshot.flows_after });
                                         last_full = std::time::Instant::now();
-                                        idle_stamp = (snapshot.resources.flows_used == 0).then(|| (snapshot.instance.clone(), snapshot.generation, snapshot.network_generation, snapshot.sequence, snapshot.running));
+                                        idle_stamp = Some((snapshot.instance.clone(), snapshot.generation, snapshot.network_generation, snapshot.sequence, snapshot.running));
                                     } else {
                                         idle_stamp = None; flow_page = None;
                                         if matches!(response.error.as_deref(), Some("INSTANCE_CONFLICT" | "CONFLICT")) {
@@ -212,18 +251,18 @@ pub fn run(
                 };
                 let (command, kind) = match work {
                     Work::Backup(path, output, ticket) => { if files.try_send(FileWork::Backup(path.clone(), output, ticket)).is_err() { notify(&tx, Event::Profile(path, Box::new(Err("文件任务繁忙，本次未执行".into())), ticket)); } continue; },
-                    Work::Download(url, path) => {
-                        if files.try_send(FileWork::Download(url, path)).is_err() { notify(&tx, Event::Download(Err("文件任务繁忙".into()))); }
+                    Work::Download(url, path, context) => {
+                        if files.try_send(FileWork::Download(url, path, context.clone())).is_err() { notify(&tx, Event::Download(context, Err("文件任务繁忙".into()))); }
                         continue;
                     }
-                    Work::Scan(path) => {
-                        if files.try_send(FileWork::Scan(path)).is_err() { notify(&tx, Event::Scan(None)); }
+                    Work::Scan(path, context) => {
+                        if files.try_send(FileWork::Scan(path, context.clone())).is_err() { notify(&tx, Event::Scan(context, None)); }
                         continue;
                     }
                     Work::Wake => { idle_stamp = None; refresh = visibility.load(std::sync::atomic::Ordering::Acquire); continue; }
                     Work::Profile(path,action,ticket)=>{if files.try_send(FileWork::Profile(path.clone(),action,ticket)).is_err(){notify(&tx,Event::Profile(path,Box::new(Err("文件任务繁忙，本次未执行".into())),ticket));}continue;}
                     Work::Import(path,text,ticket)=>{if files.try_send(FileWork::Import(path.clone(),text,ticket)).is_err(){notify(&tx,Event::Profile(path,Box::new(Err("文件任务繁忙，本次未执行".into())),ticket));}continue;}
-                    Work::Logs=>{if files.try_send(FileWork::Logs).is_err(){notify(&tx,Event::Logs(Err("文件任务繁忙，本次未执行".into())));}continue;}
+                    Work::Logs(ticket)=>{if files.try_send(FileWork::Logs(ticket)).is_err(){notify(&tx,Event::Logs(ticket,Err("文件任务繁忙，本次未执行".into())));}continue;}
                     Work::Launch(path) => {
                         if busy[Kind::Operation as usize] { publish(&tx, Err("控制任务繁忙".into()), Kind::Operation, false); continue; }
                         busy[Kind::Operation as usize] = true;
@@ -253,6 +292,24 @@ pub fn run(
     });
 }
 async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
+    let source = std::path::PathBuf::from(path);
+    let inspected = tokio::task::spawn_blocking(move || {
+        crate::profile::exchange(
+            &mut None,
+            &source,
+            passgo_control::profile::Action::Inspect {},
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+    })
+    .await
+    .map_err(|_| "无法检查所选配置")??;
+    let configured = inspected
+        .profile
+        .as_ref()
+        .and_then(|view| view.control.as_deref());
+    if inspected.error.is_some() || configured != Some(endpoint) {
+        return Err("所选配置的控制地址与界面不一致，请先核对设置；核心未启动".into());
+    }
     let mut child = crate::process::command()?
         .args(["client", "--config", path, "--reload"])
         .stdin(std::process::Stdio::null())
@@ -330,6 +387,18 @@ fn notify(tx: &outbox::Sender, event: Event) {
 mod tests {
     use super::*;
     use std::sync::{Arc, atomic::AtomicBool};
+    #[test]
+    fn file_receipts_require_the_original_path_and_current_ticket() {
+        let source = std::path::PathBuf::from("original.yaml");
+        let receipt = FileContext {
+            path: source.clone(),
+            ticket: 7,
+            epoch: 3,
+        };
+        assert!(receipt.current(&source, 7));
+        assert!(!receipt.current(&source, 8));
+        assert!(!receipt.current(std::path::Path::new("candidate.yaml"), 7));
+    }
     fn endpoint(tag: &str) -> String {
         #[cfg(windows)]
         {

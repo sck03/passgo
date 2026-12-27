@@ -5,6 +5,8 @@ mod app;
 mod controller;
 mod dashboard;
 mod editor;
+mod layout;
+mod logs;
 mod palette;
 mod process;
 mod profile;
@@ -40,18 +42,19 @@ fn main() {
             })
             .detach();
             ui::theme(false, cx);
+            let area = cx
+                .primary_display()
+                .map(|display| display.visible_bounds())
+                .unwrap_or_else(|| Bounds::new(point(px(0.), px(0.)), size(px(1120.), px(800.))));
+            let (bounds, minimum) = layout::initial(area);
             gpui_kit::open_window(
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
                         title: Some("PassGo".into()),
                         ..Default::default()
                     }),
-                    window_min_size: Some(size(px(800.), px(560.))),
-                    window_bounds: Some(WindowBounds::centered(
-                        None,
-                        size(px(1080.), px(700.)),
-                        cx,
-                    )),
+                    window_min_size: Some(minimum),
+                    window_bounds: Some(bounds),
                     ..Default::default()
                 },
                 cx,

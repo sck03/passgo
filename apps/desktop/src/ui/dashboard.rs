@@ -78,8 +78,11 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     );
     let hero = card(
         view.dark,
-        "PassGo",
+        "运行状态",
         h_flex()
+            .when(view.content_width < 680., |row| {
+                row.flex_col().items_start()
+            })
             .justify_between()
             .items_center()
             .gap_6()
@@ -188,14 +191,14 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             )
             .into_any_element()
     };
-    let nodes = s.map(|s| s.nodes.clone()).unwrap_or_default();
+    let nodes = s.map(|s| s.nodes.iter()).into_iter().flatten();
     let node_cards = h_flex()
         .flex_wrap()
         .gap_2()
-        .children(nodes.into_iter().take(8).map(|name| {
+        .children(nodes.take(4).map(|name| {
             action(
                 view,
-                id("node", &name),
+                id("node", name),
                 name.clone(),
                 expected(view, |s| Command::SelectNode {
                     expected_instance: s.instance.clone(),
@@ -204,6 +207,9 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     strategy: "manual".into(),
                 }),
                 cx,
+            )
+            .selected(
+                s.is_some_and(|s| s.node_strategy == "manual" && s.nodes.first() == Some(name)),
             )
         }));
     let diagnostic = v_flex()
@@ -244,6 +250,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             view.dark,
             "实时应用流量",
             h_flex()
+                .when(view.content_width < 680., |row| row.flex_col())
                 .items_start()
                 .gap_4()
                 .child(div().flex_1().min_w_0().child(chart))
@@ -251,6 +258,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         ))
         .child(
             h_flex()
+                .when(view.content_width < 680., |row| row.flex_col())
                 .items_start()
                 .gap_4()
                 .child(card(view.dark, "节点选择", node_cards).flex_1().min_w_0())
