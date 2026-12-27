@@ -68,6 +68,11 @@ if ($PruneTestArtifacts -and !$BuildOnly) {
     # Disposable review tools and duplicated CI downloads; preserve raw failure
     # evidence, product logs, configurations and all nonempty persistent stores.
     $relativeTargets += '.local/tools/browsers', '.local/tools/pdf-python', '.local/tools/pdf-review'
+    # The completed desktop replaces this probe. Retain the signed FXC binary,
+    # its DLL and source metadata; only verified download archives are disposable.
+    $relativeTargets += '.local/tools/gpui-probe',
+        '.local/tools/windows-sdk-fxc/microsoft.windows.sdk.cpp.nupkg',
+        '.local/tools/windows-sdk-fxc/sdk.nupkg'
     $logs = SafeTarget '.local/logs'
     if ($logs) {
         $relativeTargets += @(Get-ChildItem -LiteralPath $logs -File -Filter 'ci-job-*.log' |

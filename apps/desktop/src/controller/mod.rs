@@ -337,11 +337,18 @@ mod tests {
         }
         #[cfg(unix)]
         {
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tmp");
-            std::fs::create_dir_all(&root).expect("test endpoint directory");
-            root.join(format!("gp-{}-{tag}.sock", std::process::id()))
-                .to_string_lossy()
-                .into_owned()
+            use std::os::unix::fs::DirBuilderExt;
+            let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tmp");
+            std::fs::create_dir_all(&base).expect("test parent directory");
+            let root = base
+                .canonicalize()
+                .expect("test parent path")
+                .join(format!("gp-{}-{tag}", std::process::id()));
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&root)
+                .expect("private test endpoint directory");
+            root.join("control.sock").to_string_lossy().into_owned()
         }
     }
     #[test]
