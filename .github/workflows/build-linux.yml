@@ -19,7 +19,7 @@ jobs:
         run: python scripts/build_version.py --github
       - uses: dtolnay/rust-toolchain@stable
       - name: Install GPUI native libraries
-        run: sudo apt-get -qq update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
+        run: sudo apt-get -qq update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
       - run: bash scripts/build-linux.sh
       - name: Verify release dual-stack matrix and sustained business
         if: inputs.verify

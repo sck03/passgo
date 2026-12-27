@@ -30,7 +30,7 @@ jobs:
           components: rustfmt, clippy
       - name: Install GPUI Linux build libraries
         if: runner.os == 'Linux'
-        run: sudo apt-get -qq update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
+        run: sudo apt-get -qq update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libfontconfig1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libvulkan-dev
       - run: cargo fmt --all -- --check
       - run: python scripts/protocol_vectors.py --check
       - run: python scripts/check_publish.py
