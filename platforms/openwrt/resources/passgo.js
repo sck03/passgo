@@ -259,7 +259,7 @@ return baseclass.extend({
         if(!Number.isFinite(value) || value<0)return '状态未知';
         var units=['B','KiB','MiB','GiB','TiB','PiB'],i=0;
         while(value>=1024 && i<units.length-1){value/=1024;i++;}
-        return (i?Number(value.toFixed(2)):value)+' '+units[i];
+        return Number(value.toFixed(i?1:0))+' '+units[i];
     },
     table: function(rows) {
         return E('table',{'class':'pg-data pg-facts'},rows.map(function(row){

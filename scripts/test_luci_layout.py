@@ -150,7 +150,12 @@ def exercise(page, name, index):
         page.get_by_label('LAN 接口选择', exact=True).select_option('manual')
         assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == ['br-lan']
     if name == 'overview':
-        assert page.locator('.pg-dashboard-metrics > div').count() == 8
+        assert page.locator('.pg-traffic-card').count() == 3
+        assert page.get_by_text('新连接策略', exact=True).is_visible()
+        assert not button('开始检查').is_visible()
+        page.get_by_text('连通性检查', exact=True).click()
+        assert button('开始检查').is_visible()
+        page.get_by_text('连通性检查', exact=True).click()
         assert not page.get_by_text('核心实际配置', exact=True).is_visible()
         page.get_by_text('诊断信息', exact=True).click()
         button('读取资源详情').click()

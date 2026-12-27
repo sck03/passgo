@@ -234,6 +234,17 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
   assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'累计上传'),'0 B');assert.equal(cell(known,'累计下载'),'0 B');assert.equal(cell(known,'活动连接'),'0');
   assert.equal(pg.bytes(1572864),'1.5 MiB');assert.equal(pg.bytes(null),'状态未知');
+  assert.equal(pg.bytes(87.439345304),'87 B','sub-KiB rates must not expose floating-point tails');
+  assert.equal(pg.bytes(1539.182),'1.5 KiB');assert.equal(pg.bytes(2047),'2 KiB');
+  let lifecycle={core:{...current,running:true,network_generation:1},gateway:{phase:'active'}};
+  const lifecyclePg={...pg,dashboard:async()=>lifecycle,status:async()=>lifecycle,call:async name=>{
+    assert.ok(['start','stop'].includes(name));lifecycle={core:{...lifecycle.core,running:name==='start'},gateway:{phase:name==='start'?'active':'stopped'}};return {};
+  }};
+  const lifecyclePage=loadOverview(view,{add(){}},lifecyclePg,E,checks).render({...lifecycle,strategy:lifecycle.core});
+  const startService=walk(lifecyclePage,n=>n.tagName==='BUTTON' && n.textContent==='启动');
+  assert.equal(startService.disabled,true);
+  await click(lifecyclePage,'停止并恢复网络');assert.equal(startService.disabled,false,'confirmed stop must re-enable start');
+  await click(lifecyclePage,'启动');assert.equal(startService.disabled,true,'confirmed start must disable repeated start');
   let releaseProof,live={core:{...current,network_generation:1},gateway:{phase:'active',configured:true}},mismatch=false;
   let verification='verified',kernelDirect;
   const diagPg={...pg,dashboard:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:verification,kernel_direct:kernelDirect};await new Promise(ok=>releaseProof=ok);return r;}};
