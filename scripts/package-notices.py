@@ -13,10 +13,10 @@ for name in ('LICENSE-MIT', 'LICENSE-APACHE'):
     shutil.copy2(root / name, destination / name)
 
 # Desktop assets and GPUI dependencies are additional to the core's retained
-# notices. Resolve the actual build host offline after Cargo has built it.
+# notices. Resolve the actual build host from the locked dependency graph.
 if list(destination.glob('passgo-desktop*')) or (destination / 'PassGo.app').exists():
     host = next(line.split(': ', 1)[1] for line in subprocess.check_output(['rustc', '-vV'], text=True, encoding='utf-8').splitlines() if line.startswith('host: '))
-    graph = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--offline', '--filter-platform', host, '--format-version', '1'], cwd=root, text=True, encoding='utf-8'))
+    graph = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--filter-platform', host, '--format-version', '1'], cwd=root, text=True, encoding='utf-8'))
     packages = {p['id']: p for p in graph['packages']}
     nodes = {n['id']: n for n in graph['resolve']['nodes']}
     pending = [p['id'] for p in packages.values() if p['name'] == 'passgo-desktop']
