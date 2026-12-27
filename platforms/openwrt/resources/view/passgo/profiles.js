@@ -141,7 +141,7 @@ return view.extend({
             }})],'dns'),
             pg.section('入站与 TUN','混合代理使用本机回环监听；接管接口和设备范围请在网络设置中配置。',()=>form(s=>['inbound','tun'].includes(s)),'tun'),
             pg.section('传输与资源','拥塞控制影响本端 H3 发送，UDP 模式按实际能力协商。资源预算默认自动，受控预留与实际内存不同；高级预算和按需测速可展开调整。',
-                ()=>form(s=>['transport','resources','url_test'].includes(s),{advancedSections:['resources','url_test']}),'transport'),
+                ()=>form(s=>['transport','resources','url_test'].includes(s),{sectionOrder:['transport','resources','url_test'],advancedSections:['resources','url_test']}),'transport'),
             ...(initial?.profile?.fields.some(f=>extraSection(f.section))?
                 [pg.section('其他设置','新增配置节仍由核心解释和校验。',()=>form(extraSection),'other')]:[]),
             pg.section('配置文件',null,function(){readRaw().catch(function(error){status.textContent=error.message;});return [pg.setting('上传配置',upload),status,pg.field('配置内容',raw,'BEGIN CERTIFICATE 是用于验证服务器的公开证书，服务器私钥不应出现在客户端配置中。'),E('div',{'class':'pg-actions'},[

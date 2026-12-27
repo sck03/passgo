@@ -106,7 +106,13 @@ return baseclass.extend({
         function draw(next){
             profile=next;message.textContent='';inputs={};output.replaceChildren();
             nodes();
-            var groups=new Map();sections=[];displayFields(profile.fields || []).forEach(function(f){
+            var groups=new Map();sections=[];
+            var fields=displayFields(profile.fields || []);
+            if(options.sectionOrder){
+                var rank=new Map(options.sectionOrder.map((section,index)=>[section,index]));
+                fields.sort((a,b)=>(rank.get(a.section) ?? rank.size)-(rank.get(b.section) ?? rank.size));
+            }
+            fields.forEach(function(f){
                 if(visibleSection && !visibleSection(f.section))return;
                 if(f.key==='tun.wintun_dll')return;
                 if(options.nodes && /^nodes\./.test(f.key)){

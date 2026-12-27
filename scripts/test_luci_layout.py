@@ -179,6 +179,7 @@ def exercise(page, name, index):
         assert page.get_by_label('混合监听', exact=True).is_visible()
         assert not page.get_by_label('按需样本有效期', exact=True).is_visible()
     if name == 'profiles' and index == 5:
+        assert page.locator('.pg-section:visible .pg-fold > summary').all_text_contents() == ['承载控制','UDP 传递','资源预算','资源限制','URLTest']
         congestion = page.get_by_role('combobox', name='H3 拥塞控制', exact=True)
         assert congestion.is_visible() and congestion.locator('option').count() == 3
         assert page.get_by_text('仅影响本端新建 H3 发送；不是 BBRv3。', exact=True).is_visible()
