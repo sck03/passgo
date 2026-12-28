@@ -33,6 +33,8 @@ impl Client {
         self.clear_connections().await;
         self.clear_health().await;
         *self.dns_cache.lock().expect("DNS cache") = Default::default();
+        self.budget
+            .set_adaptive(next.config.adaptive_upload, next.network_generation);
         *self.state.write().expect("state lock") = next;
         old.cancel();
         self.event(None, "NETWORK_CHANGED");

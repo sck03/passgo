@@ -60,7 +60,7 @@ impl PacketRunner {
         }
         let sockets = client.clone();
         let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
-            .reserve_tcp_buffers(move |bytes| sockets.reserve_tun_tcp(bytes))
+            .reserve_tcp_buffers(move |handoff| sockets.reserve_tun_tcp(mtu, handoff))
             .enable_tcp(true)
             .enable_udp(true)
             .enable_icmp(false)
@@ -68,8 +68,6 @@ impl PacketRunner {
             .stack_buffer_size(64)
             .tcp_buffer_size(64)
             .udp_buffer_size(64)
-            .tcp_recv_buffer_size(65536)
-            .tcp_send_buffer_size(65536)
             .build()?;
         let (mut stack_tx, mut stack_rx) = stack.split();
         let mut tasks = tokio::task::JoinSet::<io::Result<()>>::new();

@@ -153,6 +153,7 @@ impl Client {
                 stream,
                 n: next,
                 budget: self.budget.clone(),
+                network_generation: state.network_generation,
                 budget_wait_micros: Default::default(),
             },
             f.uint(2)?,

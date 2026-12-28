@@ -51,6 +51,7 @@ pub fn theme(dark: bool, cx: &mut App) {
         theme.colors.sidebar_accent_foreground = rgb(p.accent).into();
         theme.colors.muted_foreground = rgb(p.muted).into();
         theme.colors.input = rgb(p.surface).into();
+        theme.colors.ring = rgb(p.accent).into();
         theme.colors.table = rgb(p.surface).into();
     });
 }
@@ -88,8 +89,10 @@ impl Page {
     pub fn icon(self) -> IconName {
         match self {
             Self::Overview => IconName::LayoutDashboard,
-            Self::Proxies | Self::Connections => IconName::Globe,
-            Self::Profiles | Self::Rules => IconName::Folder,
+            Self::Proxies => IconName::Globe,
+            Self::Connections => IconName::Network,
+            Self::Profiles => IconName::Folder,
+            Self::Rules => IconName::BookOpen,
             Self::Logs => IconName::FileText,
             Self::Settings => IconName::Settings,
         }
@@ -100,7 +103,9 @@ pub fn card(dark: bool, title: impl Into<SharedString>, body: impl IntoElement) 
     v_flex()
         .min_w_0()
         .w_full()
-        .p_4()
+        .flex_shrink_0()
+        .px_4()
+        .py_3()
         .gap_3()
         .bg(rgb(p.surface))
         .border_1()

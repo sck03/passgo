@@ -19,7 +19,7 @@ def exact(s,n):
         if not chunk:raise RuntimeError('unexpected EOF')
         data+=chunk
     return data
-def main(visible_ui=False, debug=False):
+def main(visible_ui=False, debug=False, caption_mouse=False):
     global EXE, GUI
     if debug:
         EXE, GUI = ROOT/'target/debug/passgo.exe', ROOT/'target/debug/passgo-desktop.exe'
@@ -93,7 +93,7 @@ token_env="PASSGO_TEST_TOKEN"
             def traffic_burst():
                 stream.sendall(payload)
                 assert exact(stream, len(payload)) == payload
-            visual=verify_native_ui(GUI, ROOT, env, endpoint, control, traffic_burst if visible_ui else None)
+            visual=verify_native_ui(GUI, ROOT, env, endpoint, control, traffic_burst if visible_ui else None, mouse=caption_mouse)
             metrics['load_before']=sample(processes[1].pid);load_started=time.monotonic()
             round_trips=[]
             for _ in range(32):
@@ -144,5 +144,6 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--visible-ui',action='store_true',help='run pixel checks on an isolated interactive Windows desktop')
     parser.add_argument('--debug',action='store_true',help='verify the current development binaries')
+    parser.add_argument('--caption-mouse',action='store_true',help='click window controls using real input on an isolated Windows desktop')
     args = parser.parse_args()
-    main(args.visible_ui, args.debug)
+    main(args.visible_ui, args.debug, args.caption_mouse)

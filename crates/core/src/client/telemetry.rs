@@ -374,7 +374,7 @@ impl FlowGuard {
                 .download_connection(link.n.mode == passgo_protocol::Mode::NativeDgram);
         }
     }
-    pub fn finish(&mut self, result: &Result<()>) {
+    pub fn finish<T>(&mut self, result: &Result<T>) {
         self.reason = Some(result.as_ref().map_or_else(
             |error| match error {
                 Error::Io(_)

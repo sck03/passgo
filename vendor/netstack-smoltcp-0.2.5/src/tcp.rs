@@ -59,7 +59,7 @@ struct TcpSocketCreation {
 
 type SharedNotify = Arc<Notify>;
 type SharedControl = Arc<SpinMutex<TcpSocketControl>>;
-pub(crate) type ReserveBuffers = Box<dyn Fn(usize) -> Option<Box<dyn Send + Sync>> + Send>;
+pub(crate) type ReserveBuffers = Box<dyn Fn(usize) -> Option<(usize, Box<dyn Send + Sync>)> + Send>;
 const HANDOFF_QUEUE: usize = 64;
 // Stream handoff buffers are independent of the advertised TCP window.
 const STREAM_BUFFER_BYTES: usize = 16 * 1024;
@@ -105,11 +105,6 @@ impl TcpListenerRunner {
         tcp_send_buffer_size: u32,
         reserve_tcp: Option<ReserveBuffers>,
     ) -> std::io::Result<()> {
-        let rx = tcp_recv_buffer_size as usize;
-        let tx = tcp_send_buffer_size as usize;
-        let reserved = rx.saturating_add(tx)
-            .saturating_add(rx.min(STREAM_BUFFER_BYTES))
-            .saturating_add(tx.min(STREAM_BUFFER_BYTES));
         // Duplicate SYNs feed the existing socket without a second charge.
         let mut sweep_at = HANDOFF_QUEUE;
         let mut live: HashMap<(SocketAddr, SocketAddr), Weak<SpinMutex<TcpSocketControl>>> = HashMap::new();
@@ -161,18 +156,18 @@ impl TcpListenerRunner {
                         sweep_at = (live.len() * 2).max(HANDOFF_QUEUE);
                     }
                 }
-                let reservation = match &reserve_tcp {
-                    Some(reserve) => match reserve(reserved) {
-                        Some(guard) => Some(guard),
+                let (rx, tx, reservation) = match &reserve_tcp {
+                    Some(reserve) => match reserve(STREAM_BUFFER_BYTES) {
+                        Some((window, guard)) => (window, window, Some(guard)),
                         None => continue,
                     },
                     // Standalone users without an external budget retain the original bound.
                     None if live.len() >= HANDOFF_QUEUE => continue,
-                    None => None,
+                    None => (tcp_recv_buffer_size as usize, tcp_send_buffer_size as usize, None),
                 };
                 let mut socket = TcpSocket::new(
-                    TcpSocketBuffer::new(vec![0u8; tcp_recv_buffer_size as usize]),
-                    TcpSocketBuffer::new(vec![0u8; tcp_send_buffer_size as usize]),
+                    TcpSocketBuffer::new(vec![0u8; rx]),
+                    TcpSocketBuffer::new(vec![0u8; tx]),
                 );
                 socket.set_keep_alive(None);
                 // FIXME: It should follow system's setting. 7200 is Linux's default.
@@ -189,9 +184,9 @@ impl TcpListenerRunner {
 
                 let control = Arc::new(SpinMutex::new(TcpSocketControl {
                     _reservation: reservation,
-                    send_buffer: RingBuffer::new(vec![0u8; (tcp_send_buffer_size as usize).min(STREAM_BUFFER_BYTES)]),
+                    send_buffer: RingBuffer::new(vec![0u8; tx.min(STREAM_BUFFER_BYTES)]),
                     send_waker: None,
-                    recv_buffer: RingBuffer::new(vec![0u8; (tcp_recv_buffer_size as usize).min(STREAM_BUFFER_BYTES)]),
+                    recv_buffer: RingBuffer::new(vec![0u8; rx.min(STREAM_BUFFER_BYTES)]),
                     recv_waker: None,
                     recv_state: TcpSocketState::Normal,
                     send_state: TcpSocketState::Normal,

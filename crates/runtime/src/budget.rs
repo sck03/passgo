@@ -167,6 +167,7 @@ pub struct Budget {
     sender: OnceLock<mpsc::Sender<Job>>,
     bulk_rate: Arc<AtomicU64>,
     adaptive: Mutex<adaptive::Controller>,
+    adaptive_network: AtomicU64,
 }
 impl Budget {
     pub fn new(rate: u64) -> Arc<Self> {
@@ -181,12 +182,12 @@ impl Budget {
             sender: OnceLock::new(),
             bulk_rate: Arc::new(AtomicU64::new(rate)),
             adaptive: Mutex::new(adaptive::Controller::default()),
+            adaptive_network: AtomicU64::new(0),
         })
     }
     pub fn set_rate(&self, rate: u64) {
         self.rate.store(rate, Ordering::Relaxed);
-        self.update_bulk_rate();
-        self.changed.notify_one();
+        self.publish_bulk_rate(self.adaptive.lock().expect("adaptive budget").permille);
     }
     pub fn bind_resources(&self, resources: Arc<crate::resources::Pool>) {
         self.resources
@@ -218,37 +219,42 @@ impl Budget {
     pub fn under_memory_pressure(&self) -> bool {
         self.memory.retention_suppressed()
     }
-    pub fn set_adaptive(&self, enabled: bool) {
-        self.adaptive
-            .lock()
-            .expect("adaptive budget")
-            .enable(enabled);
-        self.update_bulk_rate();
-        self.changed.notify_one();
+    /// Generation zero disables sampling. Serialize resets and rate publication
+    /// with observations, including completions of old, still draining streams.
+    pub fn set_adaptive(&self, enabled: bool, generation: u64) {
+        let network = if enabled { generation } else { 0 };
+        let mut controller = self.adaptive.lock().expect("adaptive budget");
+        if self.adaptive_network.swap(network, Ordering::AcqRel) != network {
+            *controller = adaptive::Controller::default();
+            controller.enable(network != 0);
+            self.publish_bulk_rate(controller.permille);
+        }
     }
     pub fn bulk_bytes_per_second(&self) -> u64 {
         self.bulk_rate.load(Ordering::Relaxed)
     }
-    fn update_bulk_rate(&self) {
-        let factor = self.adaptive.lock().expect("adaptive budget").permille;
+    fn publish_bulk_rate(&self, factor: u64) {
         self.bulk_rate.store(
             bulk_limit(self.rate.load(Ordering::Relaxed), factor),
             Ordering::Relaxed,
         );
+        self.changed.notify_one();
     }
     pub fn observe_path(
         &self,
+        generation: u64,
         elapsed: Duration,
-        path: Option<passgo_protocol::folio::PathSample>,
+        sample: impl FnOnce() -> Option<passgo_protocol::folio::PathSample>,
     ) {
-        let changed = self.adaptive.lock().expect("adaptive budget").observe_path(
-            elapsed,
-            path,
-            std::time::Instant::now(),
-        );
-        if changed {
-            self.update_bulk_rate();
-            self.changed.notify_one();
+        if generation == 0 || self.adaptive_network.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let Some(path) = sample() else { return };
+        let mut controller = self.adaptive.lock().expect("adaptive budget");
+        if self.adaptive_network.load(Ordering::Relaxed) == generation
+            && controller.observe_path(elapsed, Some(path), std::time::Instant::now())
+        {
+            self.publish_bulk_rate(controller.permille);
         }
     }
     fn sender(&self) -> &mpsc::Sender<Job> {
@@ -417,10 +423,27 @@ mod tests {
         assert_eq!(start.elapsed(), Duration::from_millis(500));
         assert_eq!(budget.charged.load(Ordering::Relaxed), 2048);
     }
+    #[test]
+    fn network_change_clears_backoff_and_skips_stale_or_disabled_samples() {
+        let budget = Budget::new(10_000);
+        let unexpected = || panic!("sampled an inactive path");
+        budget.observe_path(1, Duration::ZERO, unexpected);
+        budget.set_adaptive(true, 1);
+        budget.adaptive.lock().expect("controller").permille = 400;
+        budget.set_rate(10_000);
+        budget.set_adaptive(true, 1);
+        assert_eq!(budget.bulk_bytes_per_second(), 4000);
+        budget.set_adaptive(true, 2);
+        budget.observe_path(1, Duration::ZERO, unexpected);
+        budget.observe_path(2, Duration::ZERO, || None);
+        assert_eq!(budget.bulk_bytes_per_second(), 10_000);
+        budget.set_adaptive(false, 2);
+        budget.observe_path(2, Duration::ZERO, unexpected);
+    }
     #[tokio::test(start_paused = true)]
     async fn bulk_backoff_keeps_control_service_and_shared_total_budget() {
         let budget = Budget::new(1024);
-        budget.set_adaptive(true);
+        budget.set_adaptive(true, 1);
         {
             let mut c = budget.adaptive.lock().expect("controller");
             c.permille = 100;

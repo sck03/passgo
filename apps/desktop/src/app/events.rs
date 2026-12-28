@@ -10,14 +10,18 @@ impl Desktop {
                 self.next_commit = None;
                 self.pending = false;
                 self.measuring = false;
+                self.submitted_limit = None;
                 self.uncertain = true;
                 self.notice = "回执积压，结果须只读核对；草稿保留".into();
                 let _ = self.controller.send(Work::Control(Command::Snapshot));
             }
             Event::Core(reply) => {
-                if reply.operation {
+                let confirmed_limit = if reply.operation {
                     self.pending = false;
-                }
+                    self.submitted_limit.take()
+                } else {
+                    None
+                };
                 if reply.measurement {
                     self.measuring = false;
                 }
@@ -63,6 +67,10 @@ impl Desktop {
                                 return true;
                             }
                             if same && next.backpressure.is_none() {
+                                next.resources.remote = self
+                                    .snapshot
+                                    .as_ref()
+                                    .and_then(|old| old.resources.remote.clone());
                                 next.backpressure = self
                                     .snapshot
                                     .as_ref()
@@ -74,6 +82,15 @@ impl Desktop {
                             }
                             let changed = sample_changed
                                 || self.snapshot.as_ref().is_none_or(|old| old != &next);
+                            if confirmed_limit == Some(next.upload_bytes_per_second)
+                                && self
+                                    .limit_base
+                                    .as_ref()
+                                    .is_some_and(|(instance, _)| *instance == next.instance)
+                            {
+                                self.limit_dirty = false;
+                                self.limit_base = None;
+                            }
                             if !self.limit_dirty {
                                 self.pending_limit = Some(next.upload_bytes_per_second.to_string());
                             }

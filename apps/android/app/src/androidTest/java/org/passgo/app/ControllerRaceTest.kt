@@ -39,6 +39,33 @@ class ControllerRaceTest {
         scope.cancel()
     }
 
+    @Test fun diagnosticsSurviveOrdinaryReadsOnlyWithinTheSameNetwork() = runBlocking {
+        fun ordinary() = snapshot().put("resources", JSONObject())
+        fun diagnostic() = ordinary().apply {
+            put("backpressure", JSONObject().put("sampled_at", "fixture"))
+            getJSONObject("resources").put("remote", JSONObject().put("node", "loopback"))
+        }
+        var result = diagnostic()
+        val transport = object : ControlTransport {
+            override suspend fun request(command: JSONObject) = result
+            override suspend fun poll(current: JSONObject?, full: Boolean) = result
+        }
+        val controller = ClientController(transport, this, { 7L }, { 1 })
+        controller.refresh(true)
+        result = ordinary()
+        controller.refresh(true)
+        assertEquals("loopback", controller.state!!.getJSONObject("resources").getJSONObject("remote").getString("node"))
+        result = ordinary().put("backpressure", JSONObject())
+        controller.refresh(true)
+        assertTrue(controller.state!!.getJSONObject("resources").isNull("remote"))
+        result = diagnostic()
+        controller.refresh(true)
+        result = ordinary().put("network_generation", 2)
+        controller.refresh(true)
+        assertTrue(controller.state!!.isNull("backpressure"))
+        assertTrue(controller.state!!.getJSONObject("resources").isNull("remote"))
+    }
+
     @Test fun oldReadCannotInvalidateMutationFailureReconciliation() { race(true) }
     @Test fun displayDuringMutationDoesNotAcknowledgeTheMutation() { race(false) }
 }

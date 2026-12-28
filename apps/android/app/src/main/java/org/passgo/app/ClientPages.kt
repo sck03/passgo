@@ -58,15 +58,15 @@ private fun ClientNavigation(tab: ClientTab, wide: Boolean, select: (ClientTab) 
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-internal fun ClientScaffold(content: LazyListScope.(ClientPage, () -> Unit) -> Unit) {
+internal fun ClientScaffold(connectionsOpen: Boolean, showConnections: (Boolean) -> Unit,
+    content: LazyListScope.(ClientPage, () -> Unit) -> Unit) {
     var tab by rememberSaveable { mutableStateOf(ClientTab.HOME) }
     var tool by rememberSaveable { mutableStateOf(ClientPage.NETWORK) }
-    var connectionsOpen by rememberSaveable { mutableStateOf(false) }
     val page = if (connectionsOpen) ClientPage.CONNECTIONS else tab.page ?: tool
     val config = LocalConfiguration.current
     val wide = config.screenWidthDp >= 600 && config.screenHeightDp >= 480
     val stateHolder = rememberSaveableStateHolder()
-    BackHandler(connectionsOpen) { connectionsOpen = false }
+    BackHandler(connectionsOpen) { showConnections(false) }
     Scaffold(
         topBar = {
             TopAppBar(title = { Text(when (page) {
@@ -74,7 +74,7 @@ internal fun ClientScaffold(content: LazyListScope.(ClientPage, () -> Unit) -> U
                 ClientPage.CONNECTIONS -> page.title
                 else -> tab.title
             }) }, navigationIcon = {
-                if (connectionsOpen) IconButton(onClick = { connectionsOpen = false }) {
+                if (connectionsOpen) IconButton(onClick = { showConnections(false) }) {
                     Icon(Icons.AutoMirrored.Filled.ArrowBack, "返回")
                 }
             })
@@ -92,7 +92,7 @@ internal fun ClientScaffold(content: LazyListScope.(ClientPage, () -> Unit) -> U
                         shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.surface) {
                         LazyColumn(Modifier.fillMaxSize(), state = rememberLazyListState(),
                             contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
-                            content(page) { connectionsOpen = true }
+                            content(page) { showConnections(true) }
                         }
                     }
                 }

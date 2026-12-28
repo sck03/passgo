@@ -23,7 +23,7 @@ use crate::{
     session::{self, Link, Negotiated},
     *,
 };
-pub use flows::TcpTunnel;
+pub use flows::{TcpTunnel, TcpWindows};
 use passgo_control::{Command, FlowView, Response, Snapshot};
 use passgo_protocol::{
     Error as Reject, Kind, Protocol, Target,
@@ -239,7 +239,7 @@ impl Client {
         };
         let (sequence, _) = watch::channel(1);
         let budget = Budget::new(config.upload_bytes_per_second);
-        budget.set_adaptive(config.adaptive_upload);
+        budget.set_adaptive(config.adaptive_upload, 1);
         let process_identity = config_needs_process(&config);
         let slots = crate::resources::Pool::client(&config.resources);
         budget.bind_resources(slots.clone());
@@ -449,7 +449,12 @@ impl Client {
                     crate::dns::direct::connect_udp(&target, state.config.dns.as_ref()).await?;
                 log.stage = "forward";
                 let guard = self.track_direct(permit, "udp", socket.peer_addr()?, &state, *log);
-                Ok(UdpTunnel::direct(socket, guard, options.class))
+                Ok(UdpTunnel::direct(
+                    socket,
+                    guard,
+                    options.class,
+                    options.window_bytes,
+                ))
             }
             admission::Path::Proxy(node, protocol) => {
                 let ready = self

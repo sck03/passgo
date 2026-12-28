@@ -39,7 +39,9 @@ impl Client {
                 backpressure.resident_bytes = passgo_socket::memory::resident_bytes();
             }
             let state = self.state();
-            if state.generation != snapshot.generation {
+            if state.generation != snapshot.generation
+                || state.network_generation != snapshot.network_generation
+            {
                 return Response::error("CONFLICT");
             }
             snapshot.resources.remote = self.remote_resources(&state);
@@ -440,7 +442,8 @@ impl Client {
             old.cancel.cancel();
         }
         self.budget.set_rate(next.config.upload_bytes_per_second);
-        self.budget.set_adaptive(next.config.adaptive_upload);
+        self.budget
+            .set_adaptive(next.config.adaptive_upload, next.network_generation);
         self.budget.set_memory_active(next.running);
         *self.state.write().expect("state lock") = next;
         self.event(

@@ -377,6 +377,7 @@ async fn native_response_before_open_ok_is_quarantined_until_control_validation(
                     protocol,
                     &Target::new("localhost", 1).unwrap(),
                     &FlowOptions::udp(true),
+                    1,
                 )
                 .await
         });
@@ -390,6 +391,7 @@ async fn native_response_before_open_ok_is_quarantined_until_control_validation(
             stream: remote,
             n: negotiated,
             budget: Budget::new(100_000_000),
+            network_generation: 0,
             budget_wait_micros: Default::default(),
         };
         let payload = bytes::Bytes::from_static(b"response overtakes reliable OPEN_OK");

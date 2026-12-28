@@ -277,6 +277,18 @@ impl Pool {
         })
     }
     #[cfg(any(feature = "client", test))]
+    /// Split idle storage between both directions. Keep headroom for a burst
+    /// of new flows, then reduce the share as concurrency and pressure rise.
+    /// This is an estimate only. Admission rechecks the exact charge atomically.
+    pub fn direction_share(&self, ingress: bool) -> usize {
+        let s = self.state.lock().expect("resource state");
+        let mut free = self.buffer_limit.saturating_sub(s.total.bytes);
+        if ingress {
+            free = free.min((self.buffer_limit / 2).saturating_sub(s.ingress_bytes));
+        }
+        free / 2 / (64 + s.total.used)
+    }
+    #[cfg(any(feature = "client", test))]
     pub fn try_ingress(self: &Arc<Self>, bytes: usize) -> Option<IngressReservation> {
         let mut s = self.state.lock().expect("resource state");
         if bytes > self.buffer_limit / 2 - s.ingress_bytes
@@ -473,11 +485,13 @@ impl Drop for Permit {
     }
 }
 
+/// Task, socket and control metadata, independent of payload capacity.
+pub const FLOW_METADATA: usize = 64 * 1024;
+
 /// Reserve controlled per-flow buffer capacity before DNS or socket allocation.
 /// This accounts for bounded queues/windows and repair storage, not process RSS
 /// or shared TLS/QUIC/kernel buffers. A minimum reservation also bounds tasks.
 pub fn reservation(kind: Kind, protocol: Option<Protocol>, repair: bool, native: bool) -> usize {
-    const METADATA: usize = 64 * 1024;
     let buffers = match kind {
         // Quota counts credit without retaining a copy for replay.
         Kind::Tcp
@@ -497,7 +511,7 @@ pub fn reservation(kind: Kind, protocol: Option<Protocol>, repair: bool, native:
     };
     let repair = repair && matches!(protocol, None | Some(Protocol::Folio | Protocol::Mosaic));
     buffers
-        + METADATA
+        + FLOW_METADATA
         + if repair { 2 * 128 * 1024 + WINDOW } else { 0 }
         + if matches!(protocol, None | Some(Protocol::Weave)) {
             2 * WINDOW + 32768

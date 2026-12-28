@@ -15,7 +15,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 fn client() -> Arc<Client> {
-    let config: ClientConfig = toml::from_str(
+    configured_client(0, 0)
+}
+fn configured_client(budget: usize, limit: usize) -> Arc<Client> {
+    let mut config: ClientConfig = toml::from_str(
         r#"
 listen=["127.0.0.1:0"]
 [[nodes]]
@@ -36,7 +39,26 @@ fake_ip=true
 "#,
     )
     .unwrap();
+    config.resources.buffer_bytes = budget;
+    config.resources.window_bytes = limit;
     Client::with_credentials(config, Arc::new(|_| Some("01".repeat(32)))).unwrap()
+}
+#[test]
+fn tun_windows_follow_memory_pressure_and_explicit_limits() {
+    let small = configured_client(4 << 20, 0);
+    let large = configured_client(64 << 20, 0);
+    let limited = configured_client(64 << 20, 8192);
+    let reserve = |client: &Client| client.reserve_tun_tcp(1500, 16384).unwrap();
+    let (first, guard) = reserve(&small);
+    assert_eq!(
+        small.snapshot().resources.flow_buffer_used,
+        2 * (first + first.min(16384))
+    );
+    assert!(reserve(&small).0 < first);
+    assert!(reserve(&large).0 > first);
+    assert_eq!(reserve(&limited).0, 8192);
+    drop(guard);
+    assert_eq!(small.snapshot().resources.flow_buffer_used, 0);
 }
 async fn receive(port: &mut PacketPort) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(3), port.output.recv())
@@ -225,8 +247,8 @@ async fn virtual_tcp_sockets_charge_bytes_and_release_on_cancellation() {
     }
     let resources = client.snapshot().resources;
     assert_eq!(resources.flows_used, 65);
-    // Two 64 KiB windows, two 16 KiB handoff buffers, and direct TCP storage.
-    assert_eq!(resources.flow_buffer_used, 65 * (160 + 96) * 1024);
+    assert!(resources.flow_buffer_used >= 65 * (96 * 1024 + 4 * 1500));
+    assert!(resources.flow_buffer_used <= resources.flow_buffer_limit);
     cancel.cancel();
     task.await.unwrap().unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {

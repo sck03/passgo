@@ -51,6 +51,7 @@ fn main() {
                 WindowOptions {
                     titlebar: Some(TitlebarOptions {
                         title: Some("PassGo".into()),
+                        appears_transparent: cfg!(windows),
                         ..Default::default()
                     }),
                     window_min_size: Some(minimum),

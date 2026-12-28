@@ -5,28 +5,35 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
     let width = window.viewport_size().width.as_f32() / view.zoom;
     let compact = width < 1000. || view.collapsed;
     let drawer = width < 640.;
-    let rail = if compact { 64. } else { 200. };
+    let rail = if compact { 64. } else { 184. };
     view.content_width = width - if drawer { 0. } else { rail } - 32.;
     let navigation = v_flex()
-        .w(px(rail))
+        .w(px(rail * view.zoom))
         .h_full()
         .flex_shrink_0()
         .p_2()
         .gap_2()
         .bg(rgb(p.rail))
-        .child(
-            div()
-                .h_10()
-                .px_2()
-                .font_semibold()
-                .child(if compact { "PG" } else { "PassGo" }),
-        )
+        .when(!cfg!(windows), |nav| {
+            nav.child(div().h_10().px_2().font_semibold().child(if compact {
+                "PG"
+            } else {
+                "PassGo"
+            }))
+        })
         .children(Page::ALL.map(|page| {
             Button::new(id("page", page as usize))
                 .ghost()
                 .icon(page.icon())
                 .w_full()
                 .selected(view.page == page)
+                .when(view.page == page, |button| {
+                    button
+                        .bg(rgb(p.nav))
+                        .border_l_2()
+                        .border_color(rgb(p.accent))
+                        .font_semibold()
+                })
                 .when(!compact, |button| button.label(page.label()))
                 .tooltip(page.label())
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
@@ -141,8 +148,10 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                 })
                 .child(view.notice.clone()),
         );
-    h_flex()
-        .size_full()
+    let body = h_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
         .overflow_hidden()
         .bg(rgb(p.background))
         .text_color(rgb(p.ink))
@@ -162,11 +171,16 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                         .gap_2()
                         .border_b_1()
                         .border_color(rgb(p.border))
-                        .when(!drawer, |header| {
+                        .when(width >= 1000., |header| {
                             header.child(
                                 Button::new("toggle-navigation")
                                     .ghost()
-                                    .label(if compact { "展开" } else { "收起" })
+                                    .icon(IconName::PanelLeft)
+                                    .tooltip(if compact {
+                                        "展开导航"
+                                    } else {
+                                        "收起导航"
+                                    })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.collapsed = !this.collapsed;
                                         cx.notify();
@@ -224,6 +238,77 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                         .child(div().h_4().flex_shrink_0()),
                 )
                 .child(footer),
+        );
+    let root = v_flex()
+        .size_full()
+        .bg(rgb(p.surface))
+        .text_color(rgb(p.ink));
+    #[cfg(windows)]
+    let root = root.when(!window.is_fullscreen(), |root| {
+        root.child(caption(window, p))
+    });
+    root.child(body).into_any_element()
+}
+
+// GPUI's Windows zoom_window only maximizes. Keep the native toggle hit
+// area free of click handlers so both press and release reach the platform.
+#[cfg(windows)]
+fn caption(window: &Window, p: crate::palette::Palette) -> Div {
+    let maximized = window.is_maximized();
+    let control = |id: &'static str, icon, hint: &'static str| {
+        Button::new(id)
+            .ghost()
+            .icon(icon)
+            .tooltip(hint)
+            .w(px(46.))
+            .h(px(34.))
+    };
+    h_flex()
+        .h(px(36.))
+        .flex_shrink_0()
+        .bg(rgb(p.rail))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .px_4()
+                .window_control_area(WindowControlArea::Drag)
+                .text_size(px(13.))
+                .font_semibold()
+                .child("PassGo"),
         )
-        .into_any_element()
+        .child(
+            control("window-min", IconName::WindowMinimize, "最小化")
+                .on_click(|_, w, _| w.minimize_window()),
+        )
+        .child(
+            div()
+                .id("window-zoom")
+                .flex()
+                .items_center()
+                .justify_center()
+                .w(px(46.))
+                .h_full()
+                .hover(move |style| style.bg(rgb(p.nav)))
+                .window_control_area(WindowControlArea::Max)
+                .child(
+                    Icon::new(if maximized {
+                        IconName::WindowRestore
+                    } else {
+                        IconName::WindowMaximize
+                    })
+                    .size(px(14.)),
+                ),
+        )
+        .child(
+            control(
+                "window-close",
+                IconName::WindowClose,
+                "关闭窗口，保留后台核心",
+            )
+            .on_click(|_, w, _| w.remove_window()),
+        )
 }

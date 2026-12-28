@@ -56,6 +56,56 @@ async fn measurement_never_overrides_a_conditional_direct_or_rejection() {
 }
 
 #[tokio::test]
+async fn direct_udp_reuses_a_small_window_and_releases_its_reservation() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let fixture = support::Fixture::new(false).await;
+        let mut config = fixture.config(Protocol::Quota, Carrier::H2);
+        config.resources.window_bytes = 4096;
+        config.resources.buffer_bytes = 4 * 1024 * 1024;
+        config.rules = vec![toml::from_str("name='direct'\naction='direct'").unwrap()];
+        let token = fixture.token.clone();
+        let client =
+            Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+        let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+        let mut tunnel = client
+            .open_udp(target, FlowOptions::udp(false))
+            .await
+            .unwrap();
+        assert_eq!(tunnel.packet_limit(), 4096);
+        assert!(matches!(
+            tunnel.send(Bytes::from(vec![0; 4097])).await,
+            Err(passgo_core::Error::Protocol(
+                passgo_protocol::Error::TooLarge
+            ))
+        ));
+        let mut buffer = [0; 4097];
+        for index in 0..32 {
+            let packet = Bytes::from(vec![index; 4096]);
+            tunnel.send(packet.clone()).await.unwrap();
+            let (n, from) = peer.recv_from(&mut buffer).await.unwrap();
+            assert_eq!(&buffer[..n], packet.as_ref());
+            if index == 0 {
+                peer.send_to(&buffer, from).await.unwrap();
+            }
+            peer.send_to(&buffer[..n], from).await.unwrap();
+            assert_eq!(tunnel.recv().await.unwrap(), packet);
+        }
+        tunnel.close().await;
+        let after = client.snapshot();
+        assert_eq!(after.resources.flows_used, 0);
+        assert_eq!(after.resources.flow_buffer_used, 0);
+        assert_eq!(after.resources.udp_ingress.packets, 1);
+        assert_eq!(after.resources.udp_ingress.bytes, 4097);
+        assert_eq!(after.application_upload_bytes, 32 * 4096);
+        assert_eq!(after.application_download_bytes, 32 * 4096);
+        fixture.server.shutdown().await;
+    })
+    .await
+    .expect("direct UDP deadline");
+}
+
+#[tokio::test]
 async fn direct_udp_idle_reclaims_flow_and_sender_without_replay() {
     let f = support::Fixture::new(false).await;
     let mut config = f.config(Protocol::Quota, Carrier::H2);

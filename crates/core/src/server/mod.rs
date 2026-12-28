@@ -95,6 +95,11 @@ fn device(d: &config::Device) -> Result<Arc<DeviceState>> {
     }))
 }
 impl Server {
+    /// Local process counters, never included in remote capability responses.
+    pub fn backpressure(&self) -> passgo_control::BackpressureView {
+        self.budget.backpressure()
+    }
+
     pub async fn start(config: ServerConfig) -> Result<RunningServer> {
         config.validate()?;
         let policy = Policy::new(config.egress.clone())?;
@@ -503,6 +508,7 @@ impl Server {
             stream: request.stream,
             n,
             budget: self.budget.clone(),
+            network_generation: 0,
             budget_wait_micros: Default::default(),
         };
         // Authorization and target allocation are complete. Arm the inbox

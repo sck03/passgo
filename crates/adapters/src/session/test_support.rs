@@ -97,6 +97,7 @@ pub async fn harness_on(
             stream,
             n,
             budget: Budget::new(100_000_000),
+            network_generation: 0,
             budget_wait_micros: Default::default(),
         },
         remote,

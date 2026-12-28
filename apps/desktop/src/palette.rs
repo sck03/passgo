@@ -17,35 +17,35 @@ pub struct Palette {
 pub fn colors(dark: bool) -> Palette {
     if dark {
         Palette {
-            background: 0x1b1c1b,
-            surface: 0x242523,
-            rail: 0x20211e,
-            ink: 0xf0eee8,
-            muted: 0xb5b7ae,
-            border: 0x393b36,
-            accent: 0x94b2d7,
+            background: 0x111820,
+            surface: 0x1a2431,
+            rail: 0x151e2a,
+            ink: 0xf1f5fa,
+            muted: 0xc1cede,
+            border: 0x697e94,
+            accent: 0xa6ceff,
             on_accent: 0x182636,
-            nav: 0x313e4e,
+            nav: 0x243e60,
             positive: 0x88ccab,
             attention: 0xdbb479,
             upload: 0xd6a078,
-            chart_fill: 0x2b3746,
+            chart_fill: 0x213852,
         }
     } else {
         Palette {
-            background: 0xf6f4f0,
-            surface: 0xfcfbf8,
-            rail: 0xf0ede6,
-            ink: 0x252624,
-            muted: 0x626661,
-            border: 0xdedcd6,
-            accent: 0x396497,
+            background: 0xf3f5f9,
+            surface: 0xffffff,
+            rail: 0xe9eef5,
+            ink: 0x142338,
+            muted: 0x455568,
+            border: 0x7b899b,
+            accent: 0x15549b,
             on_accent: 0xf8fafc,
-            nav: 0xe2e9f1,
+            nav: 0xd3e5ff,
             positive: 0x23714c,
             attention: 0x936027,
             upload: 0xa35d38,
-            chart_fill: 0xe0e8f1,
+            chart_fill: 0xe2eeff,
         }
     }
 }
@@ -85,7 +85,8 @@ mod tests {
             assert!(contrast(p.accent, p.nav) >= 4.5);
             assert!(contrast(p.on_accent, p.accent) >= 4.5);
             assert!(contrast(p.upload, p.surface) >= 3.0);
-            assert_ne!(p.border, p.surface);
+            assert!(contrast(p.border, p.surface) >= 3.0);
+            assert!(contrast(p.accent, p.rail) >= 3.0);
         }
     }
 }

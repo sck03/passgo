@@ -47,7 +47,7 @@ internal class CoreControl : ControlTransport {
     }
 
     override suspend fun poll(current: JSONObject?, full: Boolean): JSONObject? {
-        if (current == null || full || current.optJSONObject("resources")?.optInt("flows_used", 0) != 0) {
+        if (current == null || full) {
             val command = JSONObject().put("type", "snapshot")
             if (current != null && !current.isNull("flows_after")) command.put("type", "flow_page")
                 .put("after", current.getLong("flows_after")).put("expected_instance", current.getString("instance"))
@@ -58,6 +58,19 @@ internal class CoreControl : ControlTransport {
         val changed = listOf("instance", "generation", "network_generation", "sequence", "running").any {
             health.opt(it) != current.opt(it)
         }
-        return if (changed) request(JSONObject().put("type", "snapshot")) else null
+        if (changed) return request(JSONObject().put("type", "snapshot"))
+        // Copy just the top-level map when counters change. Never mutate
+        // a published snapshot or reparse its nested connection pages.
+        var update: JSONObject? = null
+        fun count(source: String, key: String = source) {
+            val value = health.opt(source) as? Number ?: return
+            if (value.toLong() == current.optLong(key, -1)) return
+            if (update == null) update = JSONObject(current, current.keys().asSequence().toList().toTypedArray())
+            update?.put(key, value)
+        }
+        count("active_flows", "flows_total")
+        count("application_upload_bytes")
+        count("application_download_bytes")
+        return update
     }
 }

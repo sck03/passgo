@@ -44,6 +44,9 @@ internal fun Dashboard(state: JSONObject?, service: String, active: Boolean, fre
             Text("活动连接 · ${state?.opt("flows_total") ?: "未知"}")
         }
         HorizontalDivider()
+        SectionTitle("当前出站")
+        Text("首选节点 · " + (state?.optJSONArray("nodes")?.optString(0)?.takeIf { it.isNotBlank() } ?: "未配置"))
+        Text("节点策略 · " + Diagnostics.label(state?.optString("node_strategy", "待核对") ?: "待核对"))
         SectionTitle("配置状态")
         Text("本机文件 · ${if (saved) "已保存" else "尚未导入"}")
         Text("配置版本 · ${if (fresh) state?.opt("generation") ?: "未确认" else "未确认"}")

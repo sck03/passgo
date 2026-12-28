@@ -76,12 +76,13 @@ import NetworkExtension
         } catch { self.error = "连接失败：请检查配置、签名和 VPN 授权" }
     }
     private var lastSnapshot = Date.distantPast
-    func poll() async {
-        let used = (snapshot["resources"] as? [String: Any])?["flows_used"] as? Int ?? 0
-        if confirmed, let after = snapshot["flows_after"] as? NSNumber {
+    func poll(connections: Bool, first: Bool) async {
+        if connections && !first && confirmed, let after = snapshot["flows_after"] as? NSNumber {
             await command("flow_page", values: ["after":after])
         } else {
-            await command(!confirmed || snapshot.isEmpty || used > 0 || Date().timeIntervalSince(lastSnapshot) >= 5 ? "snapshot" : "health")
+            let full = first || connections || !confirmed || snapshot.isEmpty ||
+                snapshot["flows_after"] is NSNumber || Date().timeIntervalSince(lastSnapshot) >= 5
+            await command(full ? "snapshot" : "health")
         }
     }
     func command(_ type: String, values: [String: Any] = [:]) async {
@@ -122,7 +123,19 @@ import NetworkExtension
                     guard let a = health[$0] as? NSObject, let b = snapshot[$0] as? NSObject else { return false }
                     return a == b
                 }
-                if !unchanged { readingRevision = nil; await self.command("snapshot") }
+                if !unchanged {
+                    readingRevision = nil
+                    await self.command("snapshot")
+                } else if type == "health" {
+                    var update: [String:Any] = [:]
+                    for field in ["active_flows", "application_upload_bytes", "application_download_bytes"] {
+                        let key = field == "active_flows" ? "flows_total" : field
+                        if let value = health[field] as? NSNumber, value != (snapshot[key] as? NSNumber) {
+                            update[key] = value
+                        }
+                    }
+                    if !update.isEmpty { snapshot.merge(update) { _, new in new } }
+                }
                 return
             }
 
@@ -141,6 +154,11 @@ import NetworkExtension
                 probe = "未测量（配置或网络已变化）"
             } else if next["backpressure"] == nil {
                 next["backpressure"] = snapshot["backpressure"]
+                if var resources = next["resources"] as? [String:Any],
+                   let old = snapshot["resources"] as? [String:Any], let remote = old["remote"] {
+                    resources["remote"] = remote
+                    next["resources"] = resources
+                }
             }
             snapshot = next
             if type == "upload_limit" && limitDraft == submittedLimit { limitDraft = ""; limitBase = nil }

@@ -155,6 +155,7 @@ async fn attach(
         stream,
         n: n.clone(),
         budget,
+        network_generation: 0,
         budget_wait_micros: Default::default(),
     };
     link.stream.activate_datagrams();

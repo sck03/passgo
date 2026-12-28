@@ -2,7 +2,7 @@
 'require baseclass';
 'require passgo as pg';
 
-// Only contact these services on an explicit click. Never execute provider scripts.
+// Check from the visible browser on demand or while the panel is open. Never execute provider scripts.
 var providers=[
     ['DNSPod','https://ip.ddnspod.com/',text=>[text]],
     ['IPIP.NET','https://myip.ipip.net/',function(text){
@@ -62,7 +62,54 @@ function visit(site,signal){
 }
 return baseclass.extend({
     create:function(){
-        var active=null,hidden=false,finished=false;
+        var active=null,hidden=false,expanded=false,automatic=true,settle=0;
+        var addressSchedule={due:0,interval:300000},siteSchedule={due:0,interval:60000};
+        function schedule(state,group){
+            var success=group.some(c=>c.result && !c.result.error);
+            state.failures=success?0:Math.min(3,(state.failures || 0)+1);
+            if(success)state.last={at:performance.now(),time:new Date().toLocaleTimeString()};
+            state.due=performance.now()+state.interval*(2**state.failures)*(1+Math.random()*0.1);
+        }
+        function summarize(){
+            function count(group){return group.filter(c=>c.result?.ms).length+'/2';}
+            function last(state){
+                return state.last?state.last.time+(performance.now()-state.last.at>=2*state.interval?'（已过期）':''):'尚无';
+            }
+            var next='国内 '+count(web.slice(0,2))+' · 国外 '+count(web.slice(2))+' · 网站上次成功 '+last(siteSchedule)+
+                (hidden?' · IP 查询暂停':' · IP 上次成功 '+last(addressSchedule));
+            if(summary.textContent!==next)summary.textContent=next;
+        }
+        function cancel(){
+            var job=active;active=null;
+            if(job){
+                job.forEach(controller=>controller.abort());
+                cards.forEach(c=>{if(!c.result)c.put('idle','—','已暂停');});
+                summary.textContent='检测已暂停';
+            }
+            checkButton.disabled=false;
+        }
+        function detach(){
+            expanded=false;
+            document.removeEventListener('visibilitychange',tick);
+            cancel();
+        }
+        function tick(){
+            if(element.isConnected===false){detach();return;}
+            if(!expanded || document.hidden){if(document.hidden)cancel();return;}
+            if(active)return;
+            if(siteSchedule.last || addressSchedule.last)summarize();
+            if(!automatic || performance.now()<settle)return;
+            var now=performance.now();
+            if(now>=siteSchedule.due || (!hidden && now>=addressSchedule.due))
+                return run(!hidden && now>=addressSchedule.due,now>=siteSchedule.due);
+        }
+        function toggle(event){
+            expanded=event.currentTarget.open;
+            if(!expanded){detach();return;}
+            document.addEventListener('visibilitychange',tick);
+            settle=0;
+            return tick();
+        }
         var summary=E('span',{'class':'pg-count',role:'status'},'尚未检查');
         function card(item,index,group){
             var value=E('strong',{},'—'),detail=E('small',{},'待检查');
@@ -84,17 +131,19 @@ return baseclass.extend({
             });
         }
         function invalidate(){
-            if(!active && !finished)return;
-            if(active)active.forEach(controller=>controller.abort());
-            active=null;finished=false;
+            cancel();
+            settle=performance.now()+1500;
+            for(var state of [addressSchedule,siteSchedule]){state.due=0;state.failures=0;state.last=null;}
             cards.forEach(c=>{c.result=null;c.put('idle','—','待检查');});
             summary.textContent='运行状态已变化，请重新检查';
         }
-        async function run(){
-            if(active)return;
+        async function run(includeIp=true,includeWeb=true){
+            if(active || document.hidden || element.isConnected===false)return;
+            includeIp=includeIp && !hidden;
+            checkButton.disabled=true;
             var job=active=new Set();
-            finished=false;summary.textContent='检查中…';
-            cards.forEach(c=>{c.result=null;c.put('pending','…','等待检查');});
+            summary.textContent='检查中…';
+            (includeIp?ips:[]).concat(includeWeb?web:[]).forEach(c=>{c.result=null;c.put('pending','…','等待检查');});
             async function measure(c,check){
                 if(active!==job)return;
                 var controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),8000);
@@ -115,16 +164,26 @@ return baseclass.extend({
                 await measure(group[start],check);
                 await measure(group[start+2],check);
             }
-            await Promise.all([pair(ips,lookup,0),pair(ips,lookup,1),pair(web,visit,0),pair(web,visit,1)]);
+            var tasks=[];
+            if(includeIp)tasks.push(pair(ips,lookup,0),pair(ips,lookup,1));
+            if(includeWeb)tasks.push(pair(web,visit,0),pair(web,visit,1));
+            await Promise.all(tasks);
             if(active!==job)return;
-            active=null;finished=true;
-            function count(group){return group.filter(c=>c.result?.ms).length+'/2';}
-            summary.textContent='国内 '+count(web.slice(0,2))+' · 国外 '+count(web.slice(2))+' · '+new Date().toLocaleTimeString();
+            active=null;checkButton.disabled=false;
+            if(includeIp)schedule(addressSchedule,ips);
+            if(includeWeb)schedule(siteSchedule,web);
+            summarize();
             checkButton.textContent='重新检查';
         }
         var checkButton=pg.button('开始检查',run,'pg-action pg-refresh pg-primary',()=>!active);
         var privacy=pg.button('隐藏 IP',function(){
-            hidden=!hidden;privacy.textContent=hidden?'显示 IP':'隐藏 IP';display();
+            cancel();hidden=!hidden;addressSchedule.due=0;privacy.textContent=hidden?'显示 IP':'隐藏 IP';display();
+            if(siteSchedule.last || addressSchedule.last)summarize();
+        },'pg-action');
+        var auto=pg.button('暂停自动刷新',function(){
+            automatic=!automatic;
+            auto.textContent=automatic?'暂停自动刷新':'开启自动刷新';
+            if(automatic)tick();else cancel();
         },'pg-action');
         function group(name,items,tools){
             return E('div',{'class':'pg-check-group'},[
@@ -132,10 +191,11 @@ return baseclass.extend({
                 E('div',{'class':'pg-check-grid'},items.map(c=>c.node))
             ]);
         }
-        return {invalidate:invalidate,element:E('div',{'class':'pg-checks'},[
+        var element=E('div',{'class':'pg-checks'},[
             E('div',{'class':'pg-check-panels'},[group('IP 地址',ips,privacy),group('访问检查',web,checkButton)]),
-            E('div',{'class':'pg-check-head'},[E('span',{},'检查来源 · 当前浏览器'),summary]),
-            E('p',{'class':'pg-help'},'点击后查询出口 IP 并计时加载网站图标。结果取决于本机网关和代理，不能代表旁路由自身或视频播放质量。')
-        ])};
+            E('div',{'class':'pg-check-head'},[E('span',{},'检查来源 · 当前浏览器'),summary,auto]),
+            E('p',{'class':'pg-help'},'展开时自动检测。网站图标约每分钟、出口 IP 约每 5 分钟刷新。隐藏 IP 暂停地址查询，收起或切至后台暂停检测。结果仅反映本浏览器的访问情况。')
+        ]);
+        return {invalidate:invalidate,toggle:toggle,tick:tick,element:element};
     }
 });

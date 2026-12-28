@@ -65,20 +65,22 @@ pub(super) fn render(
             view,
             "update-rules",
             "更新规则",
-            dashboard::expected(view, |s| Command::UpdateRules {
-                expected_instance: s.instance.clone(),
-                expected_generation: s.generation,
-            }),
+            s.filter(|s| !s.rule_update_running)
+                .map(|s| Command::UpdateRules {
+                    expected_instance: s.instance.clone(),
+                    expected_generation: s.generation,
+                }),
             cx,
         ))
         .child(dashboard::action(
             view,
             "update-subscription",
             "更新节点订阅",
-            dashboard::expected(view, |s| Command::UpdateSubscription {
-                expected_instance: s.instance.clone(),
-                expected_generation: s.generation,
-            }),
+            s.filter(|s| s.subscription_configured && !s.subscription_update_running)
+                .map(|s| Command::UpdateSubscription {
+                    expected_instance: s.instance.clone(),
+                    expected_generation: s.generation,
+                }),
             cx,
         ));
     v_flex()
@@ -168,6 +170,23 @@ pub(super) fn render(
                         }),
                 )
                 .child(controls)
+                .children(s.map(|s| {
+                    div().text_sm().child(format!(
+                        "规则更新 {}  ·  节点订阅 {}",
+                        if s.rule_update_running {
+                            "更新中"
+                        } else {
+                            &s.rule_update_status
+                        },
+                        if !s.subscription_configured {
+                            "未配置"
+                        } else if s.subscription_update_running {
+                            "更新中"
+                        } else {
+                            &s.subscription_update_status
+                        }
+                    ))
+                }))
                 .child(div().text_sm().child(s.map_or(
                     "已生效上传限额：未知".into(),
                     |s| {
@@ -179,10 +198,28 @@ pub(super) fn render(
                     },
                 )))
                 .child(Input::new(&view.input_limit))
+                .when(view.stale_limit(), |body| {
+                    body.child(
+                        div()
+                            .text_color(rgb(p.attention))
+                            .child("实例或配置已变化。请核对后重新编辑，或恢复当前值。"),
+                    )
+                    .child(
+                        Button::new("discard-limit")
+                            .label("恢复当前值")
+                            .disabled(s.is_none() || view.pending)
+                            .on_click(cx.listener(|this, _, _, cx| this.discard_limit(cx))),
+                    )
+                })
                 .child(
                     Button::new("upload-limit")
                         .label("应用上传限额")
-                        .disabled(view.pending || view.snapshot.is_none())
+                        .disabled(
+                            view.pending
+                                || view.uncertain
+                                || view.stale_limit()
+                                || view.snapshot.is_none(),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             match this.input_limit.read(cx).value().parse::<u64>() {
                                 Ok(bytes) => {

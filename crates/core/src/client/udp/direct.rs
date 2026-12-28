@@ -1,16 +1,20 @@
 //! Direct UDP socket ownership, payload bounds and idle lifetime.
 use super::*;
+use crate::client::IngressDrop;
 
 impl UdpTunnel {
     pub(in crate::client) fn direct(
         socket: tokio::net::UdpSocket,
         guard: FlowGuard,
         class: passgo_protocol::quota::Class,
+        window: usize,
     ) -> Self {
         let id = guard.id;
-        let (tx, mut queue) = mpsc::channel::<Queued>(8);
-        let (incoming, rx) = mpsc::channel(8);
-        let out_bytes = Arc::new(tokio::sync::Semaphore::new(65536));
+        let max_packet = window.min(crate::session::STREAM_PACKET);
+        let slots = queue_slots(window, max_packet);
+        let (tx, mut queue) = mpsc::channel::<Queued>(slots);
+        let (incoming, rx) = mpsc::channel(reply_slots(slots));
+        let out_bytes = Arc::new(tokio::sync::Semaphore::new(window));
         let close_queue = CloseQueue(out_bytes.clone());
         let counters = guard.counters.clone();
         let total = guard.client.traffic.clone();
@@ -35,11 +39,18 @@ impl UdpTunnel {
                                     return Err(Reject::TooLarge.into());
                                 }
                             }
-                            received = socket.recv(&mut buffer[..crate::session::STREAM_PACKET+1]) => {
+                            received = socket.recv(&mut buffer[..max_packet+1]) => {
                                 let n = match received {
-                                    Ok(n) if n <= crate::session::STREAM_PACKET => n,
-                                    Ok(_) => { guard.client.record_ingress_drop(crate::client::IngressDrop::UdpPayload, buffer.len()); return Ok(Some(false)); },
-                                    Err(error) if crate::datagram::message_too_large(&error) => { guard.client.record_ingress_drop(crate::client::IngressDrop::UdpPayload, buffer.len()); return Ok(Some(false)); },
+                                    Ok(n) if n <= max_packet => n,
+                                    Ok(n) => {
+                                        guard.client.record_ingress_drop(IngressDrop::UdpPayload, n);
+                                        return Ok(Some(false));
+                                    },
+                                    Err(error) if crate::datagram::message_too_large(&error) => {
+                                        // The OS only confirms the datagram exceeded the receive slice.
+                                        guard.client.record_ingress_drop(IngressDrop::UdpPayload, max_packet + 1);
+                                        return Ok(Some(false));
+                                    },
                                     Err(error) => return Err(error.into()),
                                 };
                                 if incoming.capacity() > 1 {
@@ -73,8 +84,8 @@ impl UdpTunnel {
             tx,
             rx,
             task: Some(task),
-            max_packet: crate::session::STREAM_PACKET,
-            current_limit: Arc::new(AtomicUsize::new(crate::session::STREAM_PACKET)),
+            max_packet,
+            current_limit: Arc::new(AtomicUsize::new(max_packet)),
         }
     }
 }

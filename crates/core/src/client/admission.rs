@@ -94,8 +94,15 @@ impl Client {
         log.stage = "capacity";
         let bytes = match path {
             // Direct TCP uses two copy buffers. Direct UDP can carry full-size packets.
-            Path::Direct if kind == Kind::Tcp => 64 * 1024 + 2 * 16384,
-            Path::Direct => crate::resources::reservation(kind, None, false, false),
+            Path::Direct if kind == Kind::Tcp => crate::resources::FLOW_METADATA + 2 * 16384,
+            Path::Direct => {
+                let (window, bytes) = super::udp::direct_capacity(
+                    self.slots.direction_share(false),
+                    options.window_bytes,
+                );
+                options.window_bytes = window;
+                bytes
+            }
             Path::Proxy(_, pin) => {
                 let protocol = pin.or_else(|| {
                     (config.protocols.len() == 1

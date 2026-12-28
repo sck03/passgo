@@ -1,6 +1,6 @@
 use super::*;
 use passgo_control::{Command, FlowView};
-fn detail(flow: &FlowView) -> Div {
+fn detail(flow: &FlowView, reason: &str) -> Div {
     let mut lines = vec![
         format!("{} · {} / {}", flow.node, flow.protocol, flow.carrier),
         format!(
@@ -36,7 +36,7 @@ fn detail(flow: &FlowView) -> Div {
             crate::dashboard::quantity(flow.application_upload_bytes as f64),
             crate::dashboard::quantity(flow.application_download_bytes as f64)
         ),
-        format!("选路原因：{}", flow.selection_reason),
+        format!("选路原因：{reason}"),
     ];
     if let Some(q) = &flow.download_quality {
         lines.push(format!(
@@ -116,7 +116,11 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             format!("连接 #{}", flow.id),
             v_flex()
                 .gap_3()
-                .child(detail(flow))
+                .child(detail(
+                    flow,
+                    s.and_then(|s| s.selection_reasons.get(&flow.selection_reason))
+                        .unwrap_or(&flow.selection_reason),
+                ))
                 .child(dashboard::action(
                     view,
                     "close-selected-flow",

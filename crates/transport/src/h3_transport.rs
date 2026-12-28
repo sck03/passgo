@@ -3,7 +3,10 @@ use crate::{
     *,
 };
 use bytes::Buf;
-use futures_util::future::poll_fn;
+use futures_util::{
+    future::poll_fn,
+    stream::{FuturesUnordered, StreamExt},
+};
 use h3::ConnectionState;
 use passgo_protocol::wire::Decoder;
 mod setup;
@@ -13,33 +16,22 @@ mod tests;
 
 pub(crate) const DATAGRAM_SEND_BUFFER: usize = 256 * 1024;
 
-fn transport_config() -> Arc<quinn::TransportConfig> {
-    static CONFIG: std::sync::OnceLock<Arc<quinn::TransportConfig>> = std::sync::OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            let mut t = quinn::TransportConfig::default();
-            t.max_concurrent_bidi_streams(32u32.into())
-                .max_concurrent_uni_streams(8u32.into())
-                .stream_receive_window(65536u32.into())
-                .receive_window((2 * 1024 * 1024u32).into())
-                .send_window(2 * 1024 * 1024)
-                .datagram_receive_buffer_size(Some(256 * 1024))
-                .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
-                // Request ownership bounds live sessions. A silent but live TCP stream
-                // must not be cut off by QUIC's default idle timer or require keepalives.
-                .max_idle_timeout(None)
-                .keep_alive_interval(None);
-            Arc::new(t)
-        })
-        .clone()
-}
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_REQUESTS: u32 = 32;
+
 fn configured_transport(parameters: Parameters) -> Arc<quinn::TransportConfig> {
+    static CONFIG: std::sync::OnceLock<Arc<quinn::TransportConfig>> = std::sync::OnceLock::new();
     if parameters == Parameters::default() {
-        return transport_config();
+        CONFIG.get_or_init(|| build_transport(parameters)).clone()
+    } else {
+        build_transport(parameters)
     }
+}
+
+fn build_transport(parameters: Parameters) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config
-        .max_concurrent_bidi_streams(32u32.into())
+        .max_concurrent_bidi_streams(MAX_REQUESTS.into())
         .max_concurrent_uni_streams(8u32.into())
         .stream_receive_window(parameters.window.into())
         .receive_window(parameters.connection_window().into())
@@ -274,38 +266,7 @@ pub async fn serve(
     while tasks.join_next().await.is_some() {}
     Ok(())
 }
-async fn respond<S: h3::quic::SendStream<Bytes>>(
-    admission: &crate::admission::Admission,
-    stream: &mut h3::server::RequestStream<S, Bytes>,
-    response: http::Response<()>,
-    body: Option<Bytes>,
-    finish: bool,
-) -> Result<bool> {
-    let result = admission
-        .wait(tokio::time::timeout(Duration::from_secs(5), async {
-            stream
-                .send_response(response)
-                .await
-                .map_err(|_| Error::Closed)?;
-            if let Some(body) = body {
-                stream.send_data(body).await.map_err(|_| Error::Closed)?;
-            }
-            if finish {
-                stream.finish().await.map_err(|_| Error::Closed)?;
-            }
-            Ok::<_, Error>(())
-        }))
-        .await;
-    match result {
-        Ok(Ok(Ok(()))) => Ok(true),
-        result => {
-            // Authentication removes the connection admission timer, not the
-            // per-request write bound. A stalled response must not block accept.
-            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
-            result.map(|_| false)
-        }
-    }
-}
+mod requests;
 async fn handle(
     incoming: quinn::Incoming,
     gateway: Gateway,
@@ -330,156 +291,58 @@ async fn handle(
         .map_err(|_| Error::Http)?;
     let routes = channel::routes();
     let _tasks = Tasks(vec![channel::datagram_router(conn.clone(), routes.clone())]);
+    let mut resolving = FuturesUnordered::new();
+    let mut replies = FuturesUnordered::new();
     loop {
-        let resolver = tokio::select! { biased;
+        // Keep authentication, revocation and idle expiry connection-scoped.
+        // No detached task can outlive its admission or queued incoming slot.
+        let resolved = tokio::select! {
             _ = life.idle(), if admission.authenticated() => {
                 conn.close(0u32.into(), b"no active requests");
                 return Ok(());
-            },
-            result = admission.wait(driver.accept()) => result?.map_err(|_| Error::Closed)?,
-        };
-        let Some(resolver) = resolver else {
-            break;
-        };
-        let (request, mut stream) = admission
-            .wait(tokio::time::timeout(
-                Duration::from_secs(5),
-                resolver.resolve_request(),
-            ))
-            .await?
-            .map_err(|_| Error::Timeout)?
-            .map_err(|_| Error::Http)?;
-        if request.method() == http::Method::GET
-            && let Some(body) = gateway
-                .download
-                .as_ref()
-                .and_then(|download| download(request.uri().path_and_query()?.as_str()))
-            && body.len() <= 16 * 1024
-        {
-            match tokio::time::timeout(Duration::from_secs(5), stream.recv_data()).await {
-                Ok(Ok(None)) => {}
-                _ => return Err(Error::Http),
             }
-            let response = crate::download_response(body.len());
-            respond(&admission, &mut stream, response, Some(body), true).await?;
-            continue;
-        }
-        let authorized = match admission.authorize(&gateway, request.headers(), Carrier::H3) {
-            Ok(identity) => identity,
-            Err(Error::Busy) => {
-                respond(
-                    &admission,
-                    &mut stream,
-                    http::Response::builder()
-                        .status(429)
-                        .body(())
-                        .expect("constant response"),
-                    None,
-                    true,
-                )
-                .await?;
+            result = admission.wait(std::future::pending::<()>()) => return result,
+            Some(result) = replies.next(), if !replies.is_empty() => {
+                result?;
                 continue;
             }
-            Err(error) => return Err(error),
-        };
-        let Some(identity) = authorized else {
-            let response = http::Response::builder()
-                .status(401)
-                .body(())
-                .expect("constant response");
-            respond(&admission, &mut stream, response, None, true).await?;
-            if admission.exhausted() {
-                // A QUIC FIN is queued, not yet acknowledged. Announce the
-                // boundary and retain the driver until peer close or the
-                // bounded admission/shutdown deadline, without keepalives.
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    admission.wait(async {
-                        let _ = driver.shutdown(0).await;
-                        conn.closed().await;
-                    }),
-                )
-                .await;
-                return Ok(());
-            }
-            continue;
-        };
-        if request.method() == http::Method::GET && request.uri().path() == "/capabilities" {
-            // Observe the request FIN before dropping its receive half. Otherwise
-            // QUIC STOP_SENDING can race the client's finish() on a fast response.
-            match tokio::time::timeout(Duration::from_secs(5), stream.recv_data()).await {
-                Ok(Ok(None)) => {}
-                _ => return Err(Error::Http),
-            }
-            respond(
-                &admission,
-                &mut stream,
-                http::Response::new(()),
-                Some((gateway.capabilities)(&identity)),
-                true,
-            )
-            .await?;
-            continue;
-        }
-        let p = request
-            .extensions()
-            .get::<h3::ext::Protocol>()
-            .and_then(|p| Protocol::from_http(p.as_str()));
-        let Some(protocol) = p.filter(|_| {
-            request.method() == http::Method::CONNECT && request.uri().path() == gateway.path
-        }) else {
-            let response = http::Response::builder()
-                .status(404)
-                .body(())
-                .expect("constant response");
-            respond(&admission, &mut stream, response, None, true).await?;
-            continue;
-        };
-        let Ok(slot) = gateway.incoming.try_reserve() else {
-            let response = http::Response::builder()
-                .status(429)
-                .body(())
-                .expect("constant response");
-            respond(&admission, &mut stream, response, None, true).await?;
-            continue;
-        };
-        let trace = match crate::trace::read(request.headers()) {
-            Ok(trace) => trace,
-            Err(_) => {
-                respond(
-                    &admission,
-                    &mut stream,
-                    http::Response::builder()
-                        .status(400)
-                        .body(())
-                        .expect("constant response"),
-                    None,
-                    true,
-                )
-                .await?;
+            Some(result) = resolving.next(), if !resolving.is_empty() => result,
+            result = driver.accept(), if resolving.len() + replies.len() < MAX_REQUESTS as usize => {
+                let Some(resolver) = result.map_err(|_| Error::Closed)? else { break };
+                resolving.push(tokio::time::timeout(REQUEST_TIMEOUT, resolver.resolve_request()));
                 continue;
             }
         };
-        if !respond(
-            &admission,
-            &mut stream,
-            http::Response::new(()),
-            None,
-            false,
-        )
-        .await?
-        {
+        let Ok(Ok((request, stream))) = resolved else {
+            // Header errors or timeouts affect only their stream. Connection
+            // errors are observed by the driver on the next poll.
             continue;
-        }
-        let native = driver.settings().enable_datagram();
-        let mut stream = bridge!(stream, conn.clone(), routes.clone(), native, peer);
-        stream.activity = Some(life.request());
-        stream.trace = trace;
-        slot.send(Incoming {
-            identity,
-            protocol,
+        };
+        let reply = requests::prepare(request, &gateway, &mut admission)?;
+        let response = requests::respond(
             stream,
-        });
+            reply,
+            &conn,
+            &routes,
+            driver.settings().enable_datagram(),
+            peer,
+            life.request(),
+        );
+        if admission.exhausted() {
+            // No further requests are admitted. Give the final 401 time to
+            // reach the peer before releasing connection ownership.
+            admission.wait(response).await??;
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                admission.wait(async {
+                    let _ = driver.shutdown(0).await;
+                    conn.closed().await;
+                }),
+            )
+            .await;
+            break;
+        }
+        replies.push(response);
     }
     Ok(())
 }

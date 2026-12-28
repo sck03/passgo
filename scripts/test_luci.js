@@ -165,7 +165,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   }
   gate.update(pendingGate);assert.equal(gateButton.disabled,false);
   await gateButton.attrs.click({currentTarget:gateButton});assert.equal(submittedId,pendingGate.activation);assert.equal(gateButton.disabled,true);
-  global.document={hidden:false};
+  global.document=Object.assign(new EventTarget(),{hidden:false});
   const checkModule=new Function('baseclass','pg','E','fetch','Image','setTimeout','clearTimeout',fs.readFileSync('platforms/openwrt/resources/passgo_checks.js','utf8'));
   const external=[];
   const checks=checkModule(view,pg,E,(url)=>{external.push(url);throw Error('blocked');},class {},setTimeout,clearTimeout);
@@ -245,6 +245,47 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(startService.disabled,true);
   await click(lifecyclePage,'停止并恢复网络');assert.equal(startService.disabled,false,'confirmed stop must re-enable start');
   await click(lifecyclePage,'启动');assert.equal(startService.disabled,true,'confirmed start must disable repeated start');
+  {
+    let state={...current,running:true,network_generation:1},lost=false,release,starts=0;
+    const api={...pg,status:async()=>({core:state}),dashboard:async()=>{
+      if(lost)throw Error('offline');return {core:state};
+    },call:async name=>{assert.equal(name,'start');starts++;await new Promise(r=>release=r);}};
+    const pane=loadOverview(view,poll,api,E,checks).render({core:state,strategy:state});
+    const btn=label=>walk(pane,n=>n.textContent===label && n.tagName==='BUTTON');
+    lost=true;await poll.tick();assert.ok(btn('规则分流').disabled);
+    assert.ok(btn('启动').disabled && btn('停止并恢复网络').disabled && !btn('刷新状态').disabled);
+    lost=false;await poll.tick();assert.ok(!btn('规则分流').disabled);
+    state={...state,generation:state.generation+1};await poll.tick();assert.ok(!btn('规则分流').disabled);
+    state={...state,running:false};await poll.tick();
+    const pending=click(pane,'启动');await Promise.resolve();await poll.tick();
+    assert.ok(btn('启动').disabled && btn('停止并恢复网络').disabled);
+    await click(pane,'启动');assert.equal(starts,1);release();await pending;
+  }
+  {
+    let ip=0,web=0;
+    class ProbeImage {set src(url){web++;queueMicrotask(()=>this.onload());}}
+    const clock=global.performance;
+    let now=1;
+    global.performance={now:()=>now};
+    try {
+      const pane=checkModule(view,pg,E,async()=>{ip++;throw Error('fixture');},ProbeImage,setTimeout,clearTimeout).create();
+      const toggle=open=>pane.toggle({currentTarget:{open}});
+      await pane.tick();assert.equal(ip+web,0);
+      document.hidden=true;await toggle(true);assert.equal(ip+web,0);
+      document.hidden=false;await pane.tick();assert.deepEqual([ip,web],[4,4]);
+      await pane.tick();assert.equal(ip+web,8);
+      await click(pane.element,'隐藏 IP');await click(pane.element,'重新检查');
+      assert.deepEqual([ip,web],[4,8]);
+      await click(pane.element,'暂停自动刷新');
+      now+=120000;await pane.tick();
+      assert.ok(walk(pane.element,n=>n.textContent.includes('已过期')));
+      pane.invalidate();await toggle(true);assert.equal(ip+web,12);
+      await toggle(false);await click(pane.element,'开启自动刷新');await pane.tick();assert.equal(ip+web,12);
+      pane.element.isConnected=false;await toggle(true);
+      document.dispatchEvent(new Event('visibilitychange'));
+      assert.equal(ip+web,12,'detached panels must never send requests');
+    } finally {global.performance=clock;}
+  }
   let releaseProof,live={core:{...current,network_generation:1},gateway:{phase:'active',configured:true}},mismatch=false;
   let verification='verified',kernelDirect;
   const diagPg={...pg,dashboard:async()=>live,call:async()=>{const r={phase:'active',file_check:{...live.core,saved_file_matches:!mismatch},network_verification:verification,kernel_direct:kernelDirect};await new Promise(ok=>releaseProof=ok);return r;}};
@@ -254,10 +295,15 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const resources={flows_used:43,flows_limit:0,flow_buffer_used:1048576,flow_buffer_limit:33554432,
     remote:{carrier:'H3',node:'fixture',age_ms:20,capacity:{global_used:45,global_limit:0,device_used:43,device_limit:null,buffer_used:2097152,buffer_limit:67108864}}};
   const capacityCore={...live.core,flows_total:43,resources};
-  const capacityPg={...pg,status:async()=>({core:capacityCore}),mutate:async()=>capacityCore};
-  const capacityView=loadOverview(view,{add:()=>{}},capacityPg,E,checks);
+  let releaseResources;
+  const capacityPoll={add:fn=>capacityPoll.tick=fn};
+  const capacityPg={...pg,dashboard:async()=>({...live,core:capacityCore}),status:async()=>({core:capacityCore}),mutate:()=>new Promise(resolve=>releaseResources=resolve)};
+  const capacityView=loadOverview(view,capacityPoll,capacityPg,E,checks);
   const capacityPage=capacityView.render({...live,core:capacityCore});
-  await click(capacityPage,'读取资源详情');
+  const pendingResources=click(capacityPage,'读取资源详情');
+  await Promise.resolve();await Promise.resolve();
+  await capacityPoll.tick();
+  releaseResources(capacityCore);await pendingResources;
   assert.equal(cell(capacityPage,'活动连接'),'43');
   assert.match(cell(capacityPage,'业务 / 测量 / 控制名额'),/43 条（配额 未设置）/);
   assert.match(cell(capacityPage,'本机缓冲预留'),/32.*MiB/);

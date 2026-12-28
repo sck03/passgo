@@ -77,6 +77,8 @@ pub struct Desktop {
     pub input_endpoint: Entity<InputState>,
     pub input_limit: Entity<InputState>,
     limit_dirty: bool,
+    limit_base: Option<(String, u64)>,
+    submitted_limit: Option<u64>,
     pending_limit: Option<String>,
     pub input_filter: Entity<InputState>,
     pub input_log_filter: Entity<InputState>,
@@ -168,6 +170,11 @@ impl Desktop {
             window,
             |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.submitted_limit = None;
+                    this.limit_base = this
+                        .snapshot
+                        .as_ref()
+                        .map(|s| (s.instance.clone(), s.generation));
                     this.limit_dirty = this.snapshot.as_ref().is_none_or(|s| {
                         input.read(cx).value().as_ref() != s.upload_bytes_per_second.to_string()
                     });
@@ -202,29 +209,9 @@ impl Desktop {
             crate::layout::fit(window, cx);
             cx.notify();
         }));
-        subscriptions.push(cx.observe_window_bounds(window, |_, window, cx| {
-            crate::layout::fit(window, cx);
-            cx.notify();
-        }));
-        let events_task = cx.spawn(async move |this, cx| {
-            loop {
-                events.wait().await;
-                let mut batch = Vec::with_capacity(8);
-                while let Ok(event) = events.try_recv() {
-                    batch.push(event);
-                }
-                let Some(this) = this.upgrade() else { break };
-                this.update(cx, |view, cx| {
-                    let mut changed = false;
-                    for event in batch {
-                        changed |= view.accept(event);
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-            }
-        });
+        // A restore can report the maximized viewport for one event. Only
+        // constrain geometry on display changes, never during native resizing.
+        let events_task = Self::listen(events, cx);
         Self {
             controller,
             snapshot: None,
@@ -282,6 +269,8 @@ impl Desktop {
             input_endpoint,
             input_limit,
             limit_dirty: false,
+            limit_base: None,
+            submitted_limit: None,
             pending_limit: None,
             input_filter,
             input_log_filter,
@@ -290,6 +279,43 @@ impl Desktop {
             field_subscriptions: Vec::new(),
             rule_subscriptions: Vec::new(),
         }
+    }
+}
+impl Desktop {
+    fn listen(events: controller::outbox::Receiver, cx: &mut Context<Self>) -> Task<()> {
+        cx.spawn(async move |this, cx| {
+            loop {
+                events.wait().await;
+                let mut batch = Vec::with_capacity(8);
+                while let Ok(event) = events.try_recv() {
+                    batch.push(event);
+                }
+                let Some(this) = this.upgrade() else { break };
+                this.update(cx, |view, cx| {
+                    let mut changed = false;
+                    for event in batch {
+                        changed |= view.accept(event);
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                });
+            }
+        })
+    }
+    pub fn stale_limit(&self) -> bool {
+        self.limit_dirty
+            && !matches!((&self.limit_base, &self.snapshot),
+            (Some((instance, generation)), Some(s)) if *instance == s.instance && *generation == s.generation)
+    }
+    pub fn discard_limit(&mut self, cx: &mut Context<Self>) {
+        self.pending_limit = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.upload_bytes_per_second.to_string());
+        self.limit_dirty = false;
+        self.limit_base = None;
+        cx.notify();
     }
 }
 impl Render for Desktop {

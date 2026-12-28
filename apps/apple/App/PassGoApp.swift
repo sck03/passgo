@@ -57,9 +57,11 @@ private struct ContentView: View {
         .frame(minWidth: 320, minHeight: 440)
         .tint(.indigo)
         .task { await model.load() }
-        .task(id: scene) {
+        .task(id: scene == .active ? (showConnections ? 2 : 1) : 0) {
+            var first = true
             while !Task.isCancelled && scene == .active {
-                await model.poll()
+                await model.poll(connections: showConnections, first: first)
+                first = false
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
         }
@@ -224,6 +226,8 @@ private struct ToolsView: View {
                 }
             }
             LabeledContent("共享上限", value: trafficText(model.snapshot, "upload_bytes_per_second", rate: true))
+            LabeledContent("大流有效上限", value: trafficText(model.snapshot, "bulk_bytes_per_second", rate: true))
+            LabeledContent("网络监视", value: (model.snapshot["network_monitor_active"] as? Bool).map { $0 ? "运行中" : "未启用" } ?? "未知")
             LabeledContent("已计预算", value: trafficText(model.snapshot, "upload_bytes"))
             TextField("新共享上限 B/s", text: Binding(get: { model.limitDraft }, set: model.editLimit))
             if model.limitConflict { Button("版本已变化，放弃草稿") { model.editLimit("") } }
@@ -379,7 +383,7 @@ private extension ToolsView {
                 Text("提交与预算计费不代表 WAN 字节或对端交付。").font(.caption)
             }
         }
-        Button("读取背压累计") {Task {await model.command("diagnostics")}}.disabled(!model.confirmed || model.busy)
+        Button("读取背压和远端容量") {Task {await model.command("diagnostics")}}.disabled(!model.confirmed || model.busy)
         if let pressure=model.snapshot["backpressure"] as? [String:Any] {
             Text("背压采样时间：\(pressure["sampled_at"] ?? "未知")").font(.caption).foregroundStyle(.secondary)
             Text("进程驻留内存：\(trafficText(pressure,"resident_bytes"))（独立于受控预留）").font(.caption)
@@ -397,8 +401,10 @@ private extension ToolsView {
                 Text("等待连接 \(r["pending_used"] ?? "未知")/\(r["pending_limit"] ?? "未知")；底层承载 \(r["connections_used"] ?? "未知") 条（含建立中），单条复用 \((r["streams_per_connection"] as? Int).map { "\($0) 条业务" } ?? "协商额度")")
                 if let remote = r["remote"] as? [String:Any], let c = remote["capacity"] as? [String:Any] {
                     let global = c["global_limit"] as? Int ?? 0
+                    let pressure = model.snapshot["backpressure"] as? [String:Any]
+                    Text("上次诊断 · \(pressure?["sampled_at"] ?? "未知")").font(.caption)
                     Text("远端 \(remote["node"] ?? "未知") / \(remote["carrier"] ?? "未知")，业务 \(c["global_used"] ?? "未知") 条（配额 \(global > 0 ? String(global) : "未设置")），当前身份 \(c["device_used"] ?? "未知") 条（配额 \((c["device_limit"] as? Int).map(String.init) ?? "未设置")）")
-                    Text("缓冲预留 \(trafficText(c,"buffer_used")) / \(trafficText(c,"buffer_limit"))，其中承载 \(trafficText(c,"connection_buffer_used"))（\(remote["age_ms"] ?? "未知") ms 前采样）")
+                    Text("缓冲预留 \(trafficText(c,"buffer_used")) / \(trafficText(c,"buffer_limit"))，其中承载 \(trafficText(c,"connection_buffer_used"))（读取时样本年龄 \(remote["age_ms"] ?? "未知") ms，非实时）")
                 } else { Text("远端容量尚未采样") }
                 if let memory=r["memory"] as? [String:Any] {
                     Text("缓冲缓存 \(trafficText(memory,"cached_bytes")) / \(trafficText(memory,"cache_limit_bytes"))；使用中 \(trafficText(memory,"in_use_bytes"))（独立于 RSS）")

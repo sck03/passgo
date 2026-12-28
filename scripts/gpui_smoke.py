@@ -1,6 +1,6 @@
 """Validate the real GPUI window and independent daemon; run on an isolated desktop.
 
-Canvas input and theme pixels are checked separately with Anode. This smoke keeps
+Opt in to real caption clicks only on an isolated desktop. This smoke keeps
 the original live TCP stream open across UI closure and never changes host networking.
 """
 import ctypes as C
@@ -40,7 +40,61 @@ def window_geometry(hwnd):
             user.SetThreadDpiAwarenessContext(previous)
 
 
-def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
+def exercise_caption(user, hwnd, pid):
+    """Exercise the GPUI caption with real pointer input on an isolated desktop."""
+    user.WindowFromPoint.argtypes = [W.POINT]
+    user.WindowFromPoint.restype = W.HWND
+    user.GetForegroundWindow.restype = W.HWND
+    user.IsZoomed.argtypes = user.IsIconic.argtypes = [W.HWND]
+    user.ShowWindow.argtypes = [W.HWND, C.c_int]
+    user.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
+
+    def wait_for(condition, operation):
+        deadline = time.monotonic() + 4
+        while not condition():
+            if time.monotonic() >= deadline:
+                raise AssertionError(f'Caption action failed: {operation}')
+            time.sleep(.05)
+        time.sleep(.25)  # Allow the native window animation to settle.
+
+    def click(right):
+        frame, owner = W.RECT(), W.DWORD()
+        if not user.GetWindowRect(hwnd, C.byref(frame)):
+            raise RuntimeError('Missing GPUI frame')
+        scale = user.GetDpiForWindow(hwnd) / 96
+        x, y = frame.right - round(right * scale), frame.top + round(18 * scale)
+        user.GetWindowThreadProcessId(hwnd, C.byref(owner))
+        if owner.value != pid or user.GetForegroundWindow() != hwnd or user.WindowFromPoint(W.POINT(x, y)) != hwnd:
+            raise RuntimeError('Refusing input outside the isolated GPUI test window')
+        if not user.SetCursorPos(x, y):
+            raise RuntimeError('Cannot position test pointer')
+        time.sleep(.08)
+        pos = W.POINT()
+        if not user.GetCursorPos(C.byref(pos)) or (pos.x, pos.y) != (x, y) or user.WindowFromPoint(pos) != hwnd:
+            raise RuntimeError('Caption target changed')
+        user.mouse_event(2, 0, 0, 0, 0)
+        user.mouse_event(4, 0, 0, 0, 0)
+
+    previous = user.SetThreadDpiAwarenessContext(W.HANDLE(-4))
+    try:
+        wait_for(lambda: user.GetForegroundWindow() == hwnd, 'focus')
+        original = window_geometry(hwnd)
+        click(69)
+        wait_for(lambda: user.IsZoomed(hwnd), 'maximize')
+        click(69)
+        wait_for(lambda: not user.IsZoomed(hwnd), 'restore')
+        assert window_geometry(hwnd) == original, 'Restore changed the original frame'
+        click(115)
+        wait_for(lambda: user.IsIconic(hwnd), 'minimize')
+        user.ShowWindow(hwnd, 9)  # SW_RESTORE
+        wait_for(lambda: not user.IsIconic(hwnd), 'unminimize')
+        click(23)
+    finally:
+        if previous:
+            user.SetThreadDpiAwarenessContext(previous)
+
+
+def verify(gui, cwd, env, endpoint, control, traffic_burst=None, *, mouse=False):
     user = C.WinDLL('user32', use_last_error=True)
     callback = C.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
     user.EnumWindows.argtypes = [callback, W.LPARAM]
@@ -79,14 +133,17 @@ def verify(gui, cwd, env, endpoint, control, traffic_burst=None):
         metrics = sample(proc.pid)
         # Optional bounded review interval, only for a human/Anode canvas check.
         time.sleep(min(60, max(0, int(os.environ.get('PASSGO_UI_REVIEW_SECONDS', '0')))))
-        assert user.PostMessageW(hwnd, 0x10, 0, 0), 'UI close request failed'
+        if mouse:
+            exercise_caption(user, hwnd, proc.pid)
+        else:
+            assert user.PostMessageW(hwnd, 0x10, 0, 0), 'UI close request failed'
         proc.wait(timeout=10)
         assert proc.returncode == 0, 'GPUI did not close cleanly'
         after = control('status')
         assert after['instance'] == before['instance'] and after['running'], 'UI closure changed the daemon'
         if traffic_burst:
             traffic_burst()
-        return {'gpui_window': True, 'responsive': True, 'clean_close': True, 'daemon_preserved': True, 'geometry': geometry, 'ui_resources': metrics, 'canvas_pixels': 'checked separately'}
+        return {'gpui_window': True, 'responsive': True, 'clean_close': True, 'caption_clicks': mouse, 'daemon_preserved': True, 'geometry': geometry, 'ui_resources': metrics, 'canvas_pixels': 'checked separately'}
     finally:
         if proc.poll() is None:
             proc.terminate()

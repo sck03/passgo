@@ -27,12 +27,14 @@ fn metric(dark: bool, label: &'static str, value: String, total: Option<String>)
         .min_w_0()
         .gap_2()
         .child(div().text_sm().text_color(rgb(p.muted)).child(label))
-        .child(div().text_2xl().font_semibold().child(value))
+        .child(div().text_xl().font_semibold().child(value))
         .children(total.map(|total| div().text_sm().text_color(rgb(p.muted)).child(total)))
 }
 pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let p = crate::palette::colors(view.dark);
     let s = view.snapshot.as_ref();
+    let setup = s.is_none() && view.path.as_os_str().is_empty();
+    let narrow = view.content_width < 620.;
     let running = s.is_some_and(|s| s.running);
     let status = if s.is_none() {
         "尚未连接核心"
@@ -41,7 +43,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     } else {
         "核心已停止"
     };
-    let modes = h_flex().gap_1().children(
+    let modes = h_flex().flex_wrap().gap_1().children(
         [("rule", "规则"), ("global", "全局"), ("direct", "直连")].map(|(value, label)| {
             action(
                 view,
@@ -80,12 +82,10 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         view.dark,
         "运行状态",
         h_flex()
-            .when(view.content_width < 680., |row| {
-                row.flex_col().items_start()
-            })
+            .when(narrow, |row| row.flex_col().items_start())
             .justify_between()
-            .items_center()
-            .gap_6()
+            .when(!narrow, |row| row.items_center())
+            .gap_3()
             .child(
                 v_flex()
                     .gap_2()
@@ -113,7 +113,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             )
             .child(
                 v_flex().gap_3().child(modes).child(
-                    h_flex().gap_2().child(system).child(
+                    h_flex().flex_wrap().gap_2().child(system).child(
                         Button::new("connect")
                             .primary()
                             .icon(if running {
@@ -121,25 +121,33 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                             } else {
                                 IconName::Play
                             })
-                            .label(if running {
+                            .label(if setup {
+                                "选择配置"
+                            } else if running {
                                 "停止核心"
                             } else {
                                 "启动核心"
                             })
                             .disabled(view.pending || view.uncertain)
-                            .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if setup {
+                                    this.choose(false, cx);
+                                } else {
+                                    this.connect(cx);
+                                }
+                            })),
                     ),
                 ),
             ),
     );
     let rate = view.traffic.samples.back();
-    let metrics = v_flex()
-        .w(px(180.))
-        .flex_shrink_0()
-        .gap_5()
-        .pl_4()
-        .border_l_1()
-        .border_color(rgb(p.border))
+    let metrics = h_flex()
+        .w_full()
+        .gap_4()
+        .justify_between()
+        .when(view.content_width < 350., |row| {
+            row.flex_col().items_start()
+        })
         .child(metric(
             view.dark,
             "下载速度",
@@ -159,18 +167,9 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .copied()
         .enumerate()
         .collect::<Vec<_>>();
-    let chart = if samples.len() < 2 {
+    let chart = (samples.len() >= 2).then(|| {
         div()
-            .h(px(210.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(rgb(p.muted))
-            .child("等待有效业务采样")
-            .into_any_element()
-    } else {
-        div()
-            .h(px(210.))
+            .h(px(if narrow { 118. } else { 148. }))
             .w_full()
             .child(
                 AreaChart::new(samples)
@@ -190,9 +189,9 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     .y_tick_format(quantity),
             )
             .into_any_element()
-    };
+    });
     let nodes = s.map(|s| s.nodes.iter()).into_iter().flatten();
-    let node_cards = h_flex()
+    let choices = h_flex()
         .flex_wrap()
         .gap_2()
         .children(nodes.take(4).map(|name| {
@@ -208,11 +207,43 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 }),
                 cx,
             )
+            .max_w_full()
+            .min_w_0()
+            .tooltip(name.clone())
             .selected(
                 s.is_some_and(|s| s.node_strategy == "manual" && s.nodes.first() == Some(name)),
             )
         }));
+    let empty = s.is_none_or(|s| s.nodes.is_empty());
+    let node_cards = v_flex()
+        .flex_1()
+        .gap_3()
+        .justify_between()
+        .when_else(
+            empty,
+            |body| {
+                body.child(div().text_sm().text_color(rgb(p.muted)).child(if setup {
+                    "导入配置后可在这里选择节点"
+                } else {
+                    "连接核心后可选择节点"
+                }))
+            },
+            |body| body.child(choices),
+        )
+        .child(
+            Button::new("all-nodes")
+                .label(if empty {
+                    "配置与订阅"
+                } else {
+                    "管理全部节点"
+                })
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.navigate(if empty { Page::Profiles } else { Page::Proxies }, cx)
+                })),
+        );
     let diagnostic = v_flex()
+        .flex_1()
+        .justify_between()
         .gap_3()
         .child(div().text_sm().child(s.map_or_else(
             || "连接核心后可读取资源与路径详情".into(),
@@ -233,36 +264,41 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 )
             },
         )))
-        .child(action(
-            view,
-            "diagnostic",
-            "读取诊断",
-            expected(view, |s| Command::Diagnostics {
-                expected_instance: s.instance.clone(),
-                expected_generation: s.generation,
-            }),
-            cx,
-        ));
+        .child(
+            Button::new("diagnostic")
+                .label("运行诊断")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.diagnostics_open = true;
+                    if let Some(command) = expected(this, |s| Command::Diagnostics {
+                        expected_instance: s.instance.clone(),
+                        expected_generation: s.generation,
+                    }) {
+                        this.control(command, cx);
+                    }
+                    this.navigate(Page::Settings, cx);
+                    this.scrolls[Page::Settings as usize].scroll_to_bottom();
+                })),
+        );
+    let panel = |card: Div| card.when(!narrow, |item| item.flex_1().min_w_0());
     v_flex()
-        .gap_4()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .flex_shrink_0()
         .child(hero)
+        .child(
+            h_flex()
+                .w_full()
+                .items_stretch()
+                .gap_3()
+                .when(narrow, |row| row.flex_col())
+                .child(panel(card(view.dark, "节点选择", node_cards)))
+                .child(panel(card(view.dark, "运行信息", diagnostic))),
+        )
         .child(card(
             view.dark,
             "实时应用流量",
-            h_flex()
-                .when(view.content_width < 680., |row| row.flex_col())
-                .items_start()
-                .gap_4()
-                .child(div().flex_1().min_w_0().child(chart))
-                .child(metrics),
+            v_flex().gap_2().child(metrics).children(chart),
         ))
-        .child(
-            h_flex()
-                .when(view.content_width < 680., |row| row.flex_col())
-                .items_start()
-                .gap_4()
-                .child(card(view.dark, "节点选择", node_cards).flex_1().min_w_0())
-                .child(card(view.dark, "运行信息", diagnostic).flex_1().min_w_0()),
-        )
         .into_any_element()
 }

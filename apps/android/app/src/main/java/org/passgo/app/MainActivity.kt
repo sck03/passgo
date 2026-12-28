@@ -44,6 +44,7 @@ class MainActivity : ComponentActivity() {
         var testProtocol by rememberSaveable { mutableStateOf("") }
         var connectionFilter by rememberSaveable { mutableStateOf("") }
         val service by TunnelService.state.collectAsStateWithLifecycle()
+        var connectionsOpen by rememberSaveable { mutableStateOf(false) }
         val owner = LocalLifecycleOwner.current
         val store = remember { ProfileStore(applicationContext) }
         fun send(type: String, values: Map<String, Any> = emptyMap()) {
@@ -56,13 +57,13 @@ class MainActivity : ComponentActivity() {
             }
         }
         suspend fun refresh(full: Boolean, manual: Boolean = false) = controller.refresh(full, manual)
-        LaunchedEffect(owner) {
+        LaunchedEffect(owner, connectionsOpen) {
             owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
                 var ticks = 0
                 while (isActive) {
                     if (controller.pending) { delay(1000); continue }
                     if (TunnelService.handle > 0) {
-                        refresh(ticks++ % 5 == 0)
+                        controller.refresh(ticks++ % 5 == 0 || connectionsOpen, connections = connectionsOpen)
                     } else if (controller.state != null) { controller.disconnected() }
                     delay(1000)
                 }
@@ -83,7 +84,7 @@ class MainActivity : ComponentActivity() {
                 if (request != null) permission.launch(request) else startForegroundService(intent)
             }
         }
-        ClientScaffold { page, openConnections ->
+        ClientScaffold(connectionsOpen, { connectionsOpen = it }) { page, openConnections ->
             if (!fresh && TunnelService.handle > 0) item(key = "reconcile") {
                 Text("核心状态未知待核对；保留上次确认的数据与草稿。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 TextButton(onClick = { scope.launch { refresh(true, true) } }, enabled = !reading && !pending) { Text("只读核对") }
@@ -129,7 +130,7 @@ class MainActivity : ComponentActivity() {
                     item { SectionTitle("网络与带宽") }
                     item { Choice("中国大陆流量",state?.optString("routing_profile").orEmpty(),listOf("bypass-cn","proxy-all","balanced"),writable && state?.has("routing_profile")==true,Diagnostics::label) {send("routing",mapOf("profile" to it))} }
                     item { Choice("到节点地址族", state?.optString("node_family").orEmpty(), listOf("auto", "ipv4-only", "ipv6-only"), writable, Diagnostics::label) { send("family", mapOf("family" to it)) } }
-                    item { Text("共享上限 · ${Diagnostics.traffic(state, "upload_bytes_per_second", true)}\n已计预算 · ${Diagnostics.traffic(state, "upload_bytes")}") }
+                    item { Text("共享上限 · ${Diagnostics.traffic(state, "upload_bytes_per_second", true)}\n大流有效上限 · ${Diagnostics.traffic(state, "bulk_bytes_per_second", true)}\n网络监视 · ${Diagnostics.monitor(state)}\n已计预算 · ${Diagnostics.traffic(state, "upload_bytes")}") }
                     val conflict = uploadLimit.isNotEmpty() && limitBase != limitRevision()
                     item(key = "upload-limit") { OutlinedTextField(uploadLimit, {
                         if (it.length <= 12 && it.all { c -> c.isDigit() || c == '.' }) {
@@ -177,7 +178,7 @@ class MainActivity : ComponentActivity() {
                     item { Text("释放可重建缓存，正在使用的连接和稳定 Fake-IP 映射保留。",style=MaterialTheme.typography.bodySmall) }
                     item(key = "resources") { DiagnosticGroup("资源占用") { Diagnostics.resources(state) } }
                     item(key = "budget") { DiagnosticGroup("共享预算") { Diagnostics.budget(state) } }
-                    item { OutlinedButton(onClick={send("diagnostics")},enabled=writable){Text("读取背压累计")} }
+                    item { OutlinedButton(onClick={send("diagnostics")},enabled=writable){Text("读取背压和远端容量")} }
                     item(key = "backpressure") { DiagnosticGroup("上次主动读取的背压累计") { Diagnostics.backpressure(state) } }
                     item(key = "paths") { DiagnosticGroup("路径能力") { Diagnostics.paths(state) } }
                     item(key = "cooldowns") { DiagnosticGroup("作用域冷却") { Diagnostics.cooldowns(state) } }

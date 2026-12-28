@@ -47,7 +47,7 @@ struct Measurement {
 type Entry = Arc<Mutex<Sample>>;
 #[derive(Default)]
 pub(super) struct Measurements {
-    // At most 16 configured nodes × 3 protocols × 2 carriers per revision.
+    // At most 16 configured nodes × 5 protocols × 2 carriers per revision.
     samples: Mutex<HashMap<(String, Protocol, Carrier), Entry>>,
 }
 impl Measurements {
@@ -89,8 +89,9 @@ impl Measurements {
                 && let Some((at, outcome)) = sample.value
             {
                 row.source = sample.source.label().into();
-                row.age_ms = Some(at.elapsed().as_millis().min(u64::MAX as u128) as u64);
-                row.fresh = at.elapsed() < Duration::from_secs(config.interval_secs);
+                let age = at.elapsed();
+                row.age_ms = Some(age.as_millis().min(u64::MAX as u128) as u64);
+                row.fresh = age < Duration::from_secs(config.interval_secs);
                 row.reason = match outcome {
                     Outcome::Measured(delay) => {
                         row.delay_ms = Some(delay.as_millis() as u64);
@@ -393,7 +394,7 @@ impl Client {
         ));
         let mut link = match tokio::time::timeout(
             Duration::from_secs(4),
-            self.negotiate(stream, protocol, target, &options),
+            self.negotiate(stream, protocol, target, &options, state.network_generation),
         )
         .await
         {

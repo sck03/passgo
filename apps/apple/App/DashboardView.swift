@@ -11,8 +11,10 @@ struct DashboardView: View {
             Task { await model.command("outbound_mode", values: ["mode": value]) }
         })
     }
+    @Environment(\.dynamicTypeSize) private var typeSize
     private var traffic: some View {
-        HStack(spacing: 16) {
+        let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 16))
+        return layout {
             metric("应用上传", key: "upload", symbol: "arrow.up")
             metric("应用下载", key: "download", symbol: "arrow.down")
         }.padding(.vertical, 5)
@@ -56,6 +58,11 @@ struct DashboardView: View {
                 Button(action: openConnections) {
                     LabeledContent("活动连接", value: (model.snapshot["flows_total"] as? NSNumber)?.stringValue ?? "未知")
                 }
+            }
+            Section("当前出站") {
+                LabeledContent("首选节点", value: (model.snapshot["nodes"] as? [String])?.first ?? "未配置")
+                let strategy = model.snapshot["node_strategy"] as? String
+                LabeledContent("节点策略", value: ["manual":"手动选择", "fallback":"顺序回退", "urltest":"响应延迟优选", "auto":"自动"][strategy ?? ""] ?? strategy ?? "待核对")
             }
             Section("配置状态") {
                 let saved = (try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath: $0.path) }

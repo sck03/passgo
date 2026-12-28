@@ -11,6 +11,15 @@ enum TcpInner {
     Proxy { link: Link, context: Context },
     Direct(TcpStream, passgo_protocol::quota::Class),
 }
+/// Per-flow payload credit, independent of HTTP and socket buffering.
+#[derive(Debug)]
+pub struct TcpWindows {
+    pub initial: usize,
+    pub negotiated: usize,
+    pub send_peak: usize,
+    pub receive_peak: usize,
+}
+
 pub struct TcpTunnel {
     inner: TcpInner,
     guard: FlowGuard,
@@ -33,8 +42,10 @@ async fn forward_proxy(
     mut link: Link,
     context: Context,
     guard: &FlowGuard,
-) -> Result<()> {
+) -> Result<TcpWindows> {
     let mut state = TcpState::new(io, &link)?;
+    let (initial, _) = state.window_sizes();
+    let negotiated = link.n.window;
     let mut quality = Some(super::quality::TcpQuality::default());
     loop {
         let quiescent = state.quiescent(&link);
@@ -94,7 +105,13 @@ async fn forward_proxy(
             if let Some(sample) = quality.and_then(|q| q.goodput()) {
                 context.observe(link.stream.carrier, sample).await;
             }
-            return Ok(());
+            let (send_peak, receive_peak) = state.window_sizes();
+            return Ok(TcpWindows {
+                initial,
+                negotiated,
+                send_peak,
+                receive_peak,
+            });
         }
     }
 }
@@ -122,6 +139,11 @@ impl TcpTunnel {
         self.forward_io(Box::new(socket)).await
     }
     pub async fn forward_io(self, io: BoxIo) -> Result<()> {
+        self.forward_io_with_windows(io).await.map(|_| ())
+    }
+    /// Read the final high-water marks without sampling the forwarding loop.
+    /// Direct TCP has no protocol credit, so it returns None.
+    pub async fn forward_io_with_windows(self, io: BoxIo) -> Result<Option<TcpWindows>> {
         let Self { inner, mut guard } = self;
         let mut io = guard.meter(io);
         let result = tokio::select! { biased;
@@ -145,9 +167,9 @@ impl TcpTunnel {
                         };
                         let down = async { tokio::io::copy(&mut remote_read, &mut write).await?; write.shutdown().await };
                         tokio::try_join!(up, down)?;
-                        Ok(())
+                        Ok(None)
                     }
-                    TcpInner::Proxy { link, context } => forward_proxy(io, link, context, &guard).await,
+                    TcpInner::Proxy { link, context } => forward_proxy(io, link, context, &guard).await.map(Some),
                 }
             } => result,
         };

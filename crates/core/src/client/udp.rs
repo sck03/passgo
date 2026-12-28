@@ -22,6 +22,27 @@ mod direct;
 mod idle;
 use idle::Idle;
 
+// Keep packet metadata bounded independently of the byte permits. A terminal
+// receive error has its own slot and never competes with a payload.
+const MAX_QUEUE_SLOTS: usize = 8;
+fn queue_slots(window: usize, packet: usize) -> usize {
+    (window / packet.max(1)).clamp(1, MAX_QUEUE_SLOTS)
+}
+fn reply_slots(slots: usize) -> usize {
+    // Include the terminal slot in the queue's metadata bound.
+    (slots + 1).min(MAX_QUEUE_SLOTS)
+}
+
+pub(super) fn direct_capacity(share: usize, limit: usize) -> (usize, usize) {
+    let packet = crate::session::STREAM_PACKET;
+    let window = share.clamp(packet, MAX_QUEUE_SLOTS * packet).min(limit);
+    let inbound = (reply_slots(queue_slots(window, packet)) - 1) * packet.min(window);
+    (
+        window,
+        crate::resources::FLOW_METADATA + window + inbound + 16384,
+    )
+}
+
 struct Queued {
     at: Instant,
     data: Option<Bytes>,
@@ -118,9 +139,10 @@ impl UdpTunnel {
         let time_query = idle::TimeQuery::new(context.options.metadata.ingress.as_deref(), port);
         let id = guard.id;
         let link_window = link.n.window;
-        let (tx, mut queue) = mpsc::channel::<Queued>(8);
-        let (incoming, rx) = mpsc::channel(8);
         let max_packet = link.n.max_packet;
+        let slots = queue_slots(link_window, max_packet);
+        let (tx, mut queue) = mpsc::channel::<Queued>(slots);
+        let (incoming, rx) = mpsc::channel(reply_slots(slots));
         let limit = Arc::new(AtomicUsize::new(max_packet));
         let current_limit = limit.clone();
         let out_bytes = Arc::new(tokio::sync::Semaphore::new(link_window));
@@ -276,6 +298,26 @@ async fn forward_udp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn direct_capacity_reserves_both_queues_and_always_fits_one_legal_packet() {
+        let packet = crate::session::STREAM_PACKET;
+        for (share, limit, slots) in [
+            (0, packet * 8, 1),
+            (packet * 3, packet * 8, 3),
+            (usize::MAX, 4096, 1),
+            (usize::MAX, packet * 8, 8),
+        ] {
+            let (window, charge) = direct_capacity(share, limit);
+            assert_eq!(reply_slots(slots), (slots + 1).min(8));
+            assert!(window <= limit && window >= packet.min(limit));
+            assert_eq!(queue_slots(window, packet), slots);
+            assert_eq!(
+                charge,
+                crate::resources::FLOW_METADATA + window + slots.min(7) * packet.min(limit) + 16384
+            );
+        }
+    }
 
     #[tokio::test(start_paused = true)]
     async fn reply_handoff_absorbs_a_short_consumer_pause_and_preserves_error_capacity() {

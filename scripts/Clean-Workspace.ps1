@@ -84,6 +84,19 @@ if ($PruneTestArtifacts -and !$BuildOnly) {
     }
 }
 $relativeTargets += @($relativeTargets | Where-Object { $_ -like 'target/*' } | ForEach-Object { ".local/$_" })
+if ($PruneTestArtifacts -and !$BuildOnly) {
+    # Only disposable Cargo review profiles, never custom target directories.
+    $target = SafeTarget 'target'
+    if ($target) { foreach ($review in Get-ChildItem -LiteralPath $target -Directory -Force) {
+        if ($review.Name -notmatch '^passgo-review-[0-9a-f]{8,40}$') { continue }
+        $profile = SafeTarget "target/$($review.Name)"
+        if (!(Test-Path -LiteralPath (Join-Path $profile 'CACHEDIR.TAG') -PathType Leaf) -or
+            !(Test-Path -LiteralPath (Join-Path $profile '.rustc_info.json') -PathType Leaf)) { continue }
+        $entries = @(Get-ChildItem -LiteralPath $profile -Force)
+        if ($entries | Where-Object { $_.Name -notin @('CACHEDIR.TAG','.rustc_info.json','debug','tmp') }) { continue }
+        foreach ($leaf in @('debug','tmp')) { $relativeTargets += "target/$($review.Name)/$leaf" }
+    } }
+}
 function PackageGroup([string]$name) {
     if ($name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|vps-(x86_64|aarch64)|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))(?:-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8})?$') {
         return $Matches[1]
@@ -149,12 +162,31 @@ if (($PruneSupersededArtifacts -or $PruneStagingArtifacts) -and !$BuildOnly) {
             $records += [pscustomobject]@{Path=$directory;Group=$group;Build=$build}
         }
     } }
+    $public = if ($PruneSupersededArtifacts) { SafeTarget 'dist/public' }
     foreach ($group in $records | Group-Object Group) {
         $latest = ($group.Group | Sort-Object Build -Descending | Select-Object -First 1)
         VerifyPackage $latest.Path
         foreach ($old in $group.Group | Where-Object { $PruneSupersededArtifacts -and $_.Build -lt $latest.Build }) {
             VerifyPackage $old.Path
             $relativeTargets += [IO.Path]::GetRelativePath($project, $old.Path)
+        }
+        # Retire only the matching architecture's old public archive and checksum.
+        if (!$public -or $group.Name -notin @('vps-aarch64','vps-x86_64')) { continue }
+        $name = "passgo-$($group.Name).tar.gz"
+        $archive = Join-Path $latest.Path $name
+        $checksum = "$archive.sha256"
+        if (!(Test-Path -LiteralPath $archive -PathType Leaf) -or !(Test-Path -LiteralPath $checksum -PathType Leaf) -or
+            (Get-Item -LiteralPath $checksum).Length -gt 256) { continue }
+        $expected = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        if ((Get-Content -LiteralPath $checksum -Raw).Trim() -ne "$expected  $name") { continue }
+        foreach ($old in Get-ChildItem -LiteralPath $public -Directory) {
+            if ($old.Name -notmatch '^vps-v\d+\.\d+\.\d+-r(\d+)-\d{4}-\d{2}-\d{2}-[0-9a-f]{8}$' -or
+                [long]$Matches[1] -ge $latest.Build) { continue }
+            foreach ($file in @($name,"$name.sha256")) {
+                $relative = "dist/public/$($old.Name)/$file"
+                $source = SafeTarget $relative
+                if ($source -and (Test-Path -LiteralPath $source -PathType Leaf)) { $relativeTargets += $relative }
+            }
         }
     }
     $windows = SafeTarget 'dist/windows'

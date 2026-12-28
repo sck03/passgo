@@ -101,6 +101,11 @@ impl TcpState {
             feedback_progress: tokio::time::Instant::now(),
         })
     }
+    /// Local send and receive capacities only grow over the lifetime of a flow.
+    #[cfg(feature = "client")]
+    pub fn window_sizes(&self) -> (usize, usize) {
+        (self.send_window, self.window.current())
+    }
     pub fn finished(&self) -> bool {
         self.tx.fin.is_some() && self.tx.fin_acked && self.rx.fin.is_some()
     }

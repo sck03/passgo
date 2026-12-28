@@ -25,7 +25,9 @@ impl TcpState {
         }
         if frame.op == "BYTES" {
             link.budget
-                .observe_path(started.elapsed(), link.stream.path_sample());
+                .observe_path(link.network_generation, started.elapsed(), || {
+                    link.stream.path_sample()
+                });
         }
         Ok(())
     }

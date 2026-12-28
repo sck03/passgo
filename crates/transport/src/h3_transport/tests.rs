@@ -98,6 +98,8 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
     let address = endpoint.local_addr().unwrap();
     let stop = CancellationToken::new();
     let (incoming, _requests) = mpsc::channel(1);
+    let authorized = Arc::new(tokio::sync::Notify::new());
+    let observed = authorized.clone();
     let gateway = Gateway {
         pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
@@ -109,7 +111,10 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
                 cancel: CancellationToken::new(),
             })
         }),
-        capabilities: Arc::new(|_| Bytes::from_static(b"bounded")),
+        capabilities: Arc::new(move |_| {
+            observed.notify_one();
+            Bytes::from_static(b"bounded")
+        }),
         incoming,
     };
     let serving = tokio::spawn(super::serve(endpoint, gateway, stop.clone()));
@@ -144,28 +149,25 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
         .await
         .unwrap();
     stalled.finish().await.unwrap();
-    // The peer advertises one byte of stream credit, then refuses to read a response.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(6)).await;
-    tokio::time::resume();
-    let response = tokio::time::timeout(Duration::from_secs(2), stalled.recv_response())
+    // A single byte cannot carry the response headers. Start the next
+    // request after authorization, without granting any further credit.
+    tokio::time::timeout(Duration::from_secs(2), authorized.notified())
         .await
         .unwrap();
-    assert!(
-        response.is_err(),
-        "a stalled authenticated response must reset its request"
-    );
-    assert!(
-        connection.close_reason().is_none(),
-        "the shared connection remains usable"
-    );
-    let mut fresh = sender
+    let resets = connection.stats().frame_rx.reset_stream;
+    let unfinished = sender
         .send_request(crate::request("localhost", "/capabilities", &token, None).unwrap())
         .await
         .unwrap();
-    fresh.finish().await.unwrap();
-    let body = tokio::time::timeout(Duration::from_secs(2), async {
+    tokio::time::timeout(Duration::from_secs(2), authorized.notified())
+        .await
+        .unwrap();
+    let body = tokio::time::timeout(Duration::from_secs(3), async {
+        let mut fresh = sender
+            .send_request(crate::request("localhost", "/capabilities", &token, None).unwrap())
+            .await
+            .unwrap();
+        fresh.finish().await.unwrap();
         assert_eq!(
             fresh.recv_response().await.unwrap().status(),
             http::StatusCode::OK
@@ -180,6 +182,34 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
     .await
     .unwrap();
     assert_eq!(body, b"bounded");
+    assert_eq!(connection.stats().frame_rx.reset_stream, resets);
+    // Both blocked requests must time out independently.
+    // Real I/O requires a real deadline. Reading the stalled response before
+    // RESET_STREAM arrives would itself unblock the writer.
+    tokio::time::timeout(REQUEST_TIMEOUT + Duration::from_secs(2), async {
+        while connection.stats().frame_rx.reset_stream < resets + 2 {
+            assert!(
+                connection.close_reason().is_none(),
+                "{:?}",
+                connection.close_reason()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("blocked requests were not reset");
+    drop(unfinished);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), stalled.recv_response())
+            .await
+            .unwrap()
+            .is_err()
+    );
+    assert!(
+        connection.close_reason().is_none(),
+        "{:?}",
+        connection.close_reason()
+    );
     stop.cancel();
     connection.close(0u32.into(), b"done");
     driving.abort();

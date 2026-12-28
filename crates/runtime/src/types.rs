@@ -65,6 +65,7 @@ pub struct Link {
     pub stream: Stream,
     pub n: Negotiated,
     pub budget: Arc<Budget>,
+    pub network_generation: u64,
     pub budget_wait_micros: std::sync::atomic::AtomicU64,
 }
 /// Opening and lease-control records use the same exit budget as live streams.
@@ -127,7 +128,9 @@ impl Link {
         };
         if result.is_ok() && !matches!(self.traffic(f), Traffic::Control) {
             self.budget
-                .observe_path(started.elapsed(), self.stream.path_sample());
+                .observe_path(self.network_generation, started.elapsed(), || {
+                    self.stream.path_sample()
+                });
         }
         Ok(result?)
     }

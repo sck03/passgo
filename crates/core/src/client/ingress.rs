@@ -27,13 +27,32 @@ pub struct UdpAssociations<K> {
 }
 impl Client {
     /// Called once per distinct virtual TCP socket, including half-open sockets.
-    pub fn reserve_tun_tcp(&self, bytes: usize) -> Option<Box<dyn Send + Sync>> {
-        if bytes == 0 {
+    pub fn reserve_tun_tcp(
+        &self,
+        mtu: usize,
+        handoff: usize,
+    ) -> Option<(usize, Box<dyn Send + Sync>)> {
+        let limit = self
+            .state
+            .read()
+            .expect("state lock")
+            .config
+            .resources
+            .window_limit(self.slots.buffer_limit());
+        // smoltcp chooses window scaling at SYN and cannot resize a live ring.
+        // Charge both rings and their bounded handoffs before publishing credit.
+        let window = self
+            .slots
+            .direction_share(true)
+            .max(mtu.saturating_mul(2))
+            .min(limit)
+            .min(1 << 30);
+        if window < mtu || mtu == 0 {
             return None;
         }
-        self.slots
-            .try_ingress(bytes)
-            .map(|guard| Box::new(guard) as _)
+        let charge = 2 * (window + window.min(handoff));
+        let guard = self.slots.try_ingress(charge)?;
+        Some((window, Box::new(guard)))
     }
     pub fn udp_associations<K>(&self, packet_limit: usize) -> UdpAssociations<K> {
         UdpAssociations::new(self.slots.clone(), packet_limit)
@@ -82,16 +101,18 @@ impl<K: Clone + std::hash::Hash + Eq> UdpAssociations<K> {
         {
             return send(tx);
         }
+        let slots =
+            (self.pool.direction_share(true) / self.packet_limit.max(1)).clamp(1, QUEUE_PACKETS);
         let memory = self
             .pool
-            .try_ingress(TASK_BYTES + QUEUE_PACKETS * self.packet_limit)
+            .try_ingress(TASK_BYTES + slots * self.packet_limit)
             .ok_or(IngressDrop::FlowLimit)?;
         // Reap stale keys geometrically. Hits never scan or lock the budget.
         if self.entries.len() >= self.sweep_at {
             self.entries.retain(|_, tx| !tx.is_closed());
             self.sweep_at = (self.entries.len() * 2).max(16);
         }
-        let (tx, rx) = mpsc::channel(QUEUE_PACKETS);
+        let (tx, rx) = mpsc::channel(slots);
         send(&tx)?;
         self.entries.insert(key.clone(), tx);
         start(
@@ -214,12 +235,12 @@ mod tests {
             );
         }
         let tun_bytes = pool.view(None).buffer_used;
-        assert_eq!(tun_bytes, 40 * (TASK_BYTES + QUEUE_PACKETS * 1472));
+        assert!(tun_bytes <= 40 * (TASK_BYTES + QUEUE_PACKETS * 1472));
         assert!(matches!(
             tun.dispatch(50, 1473, || panic!("oversize allocation"), |_, _| panic!()),
             Err(IngressDrop::UdpPayload)
         ));
-        let remaining = (bytes / 2 - tun_bytes) / (TASK_BYTES + QUEUE_PACKETS * 16000);
+        let remaining = (bytes / 2 - tun_bytes) / (TASK_BYTES + 16000);
         for key in 0..remaining {
             assert!(
                 socks

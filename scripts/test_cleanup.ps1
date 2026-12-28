@@ -111,9 +111,17 @@ Put '.local/logs/ci-job-123.log' 'duplicate remote CI log'
 Put '.local/logs/runtime/owned.log' 'product log'
 Put '.local/reports/failure.log' 'original failure evidence'
 Put '.local/tools/browsers/review-cache' 'rebuildable browser'
+foreach ($review in @('abcd1234','abcdef12')) {
+    Put "target/passgo-review-$review/CACHEDIR.TAG" 'Cargo'
+    Put "target/passgo-review-$review/.rustc_info.json" '{}'
+    Put "target/passgo-review-$review/debug/deps/cache" 'rebuildable'
+}
+Put 'target/passgo-review-abcdef12/notes' 'custom target'
 & $cleaner -KeepTools -PruneTestArtifacts | Out-Null
 Require (Test-Path -LiteralPath (Join-Path $fixture '.local/state/fakeip.db')) 'Test artifact preview deleted a database.'
 & $cleaner -Apply -KeepTools -PruneTestArtifacts | Out-Null
+Require (!(Test-Path -LiteralPath (Join-Path $fixture 'target/passgo-review-abcd1234/debug'))) 'Review profile retained.'
+Require (Test-Path -LiteralPath (Join-Path $fixture 'target/passgo-review-abcdef12/debug/deps/cache')) 'Custom target removed.'
 foreach ($removed in @('.local/state/fakeip.db', '.local/private/test-vps-setup/state/fakeip.db', '.local/logs/ci-job-123.log', '.local/tools/browsers/review-cache')) {
     Require (!(Test-Path -LiteralPath (Join-Path $fixture $removed))) 'Disposable test artifact was retained.'
 }
@@ -125,6 +133,11 @@ Put "dist/ci/$head/vps-x86_64/passgo-vps-x86_64.tar.gz" 'verified VPS replacemen
 Put "dist/ci/$head/vps-x86_64/BUILD.json" ('{"commit":"'+$fullHead+'","build":83}')
 $vpsHash = (Get-FileHash -LiteralPath (Join-Path $fixture "dist/ci/$head/vps-x86_64/passgo-vps-x86_64.tar.gz") -Algorithm SHA256).Hash.ToLowerInvariant()
 Put "dist/ci/$head/vps-x86_64/SHA256SUMS" "$vpsHash  passgo-vps-x86_64.tar.gz`n"
+Put "dist/ci/$head/vps-x86_64/passgo-vps-x86_64.tar.gz.sha256" "$vpsHash  passgo-vps-x86_64.tar.gz`n"
+$legacy = 'dist/public/vps-v0.2.0-r1-2026-12-01-00000000'
+Put "$legacy/passgo-vps-x86_64.tar.gz" 'old'
+Put "$legacy/passgo-vps-aarch64.tar.gz" 'only ARM build'
+Put "$legacy/notes" 'retain'
 Put 'dist/ci/000000000000/vps/passgo-vps-x86_64.tar.gz' 'old VPS archive'
 Put 'dist/ci/000000000000/vps/release.json' '{"commit":"0000000000000000000000000000000000000000","tag":"vps-v0.2.0-r1-2026-12-01-00000000"}'
 $oldVpsHash = (Get-FileHash -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/vps/passgo-vps-x86_64.tar.gz') -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -140,6 +153,9 @@ Put "dist/ci/$head/vps-x86_64/passgo-vps-x86_64.tar.gz" 'verified VPS replacemen
 & $cleaner -Apply -KeepTools -PruneSupersededArtifacts | Out-Null
 Require (!(Test-Path -LiteralPath (Join-Path $fixture 'dist/ci/000000000000/vps'))) 'Verified newer architecture did not replace the old archive.'
 Require (Test-Path -LiteralPath (Join-Path $fixture "dist/ci/$head/vps-x86_64")) 'Newest verified package was removed.'
+Require (!(Test-Path -LiteralPath (Join-Path $fixture "$legacy/passgo-vps-x86_64.tar.gz"))) 'Old public archive retained.'
+Require (Test-Path -LiteralPath (Join-Path $fixture "$legacy/passgo-vps-aarch64.tar.gz")) 'Unreplaced architecture removed.'
+Require (Test-Path -LiteralPath (Join-Path $fixture "$legacy/notes")) 'Non-package files removed.'
 Require (Test-Path -LiteralPath (Join-Path $fixture $evidence)) 'Replacement pruning removed failure evidence.'
 
 $linuxPackage = "dist/ci/$head/linux-x86_64"

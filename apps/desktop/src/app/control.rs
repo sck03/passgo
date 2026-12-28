@@ -2,6 +2,19 @@ use super::*;
 
 impl Desktop {
     pub fn control(&mut self, command: Command, cx: &mut Context<Self>) {
+        let limit = if let Command::UploadLimit {
+            bytes_per_second, ..
+        } = &command
+        {
+            if self.stale_limit() {
+                self.notice = "实例或配置已变化，请重新核对限额".into();
+                cx.notify();
+                return;
+            }
+            Some(*bytes_per_second)
+        } else {
+            None
+        };
         let measurement = matches!(command, Command::TestNode { .. });
         let write = !command.read_only() && !measurement;
         if write && (self.pending || self.uncertain) {
@@ -11,6 +24,9 @@ impl Desktop {
         }
         match self.controller.send(Work::Control(command)) {
             Ok(()) => {
+                if write {
+                    self.submitted_limit = limit;
+                }
                 self.pending |= write;
                 self.measuring |= measurement;
             }
@@ -115,28 +131,16 @@ impl Desktop {
             std::sync::atomic::Ordering::Release,
         );
         self.endpoint = endpoint;
+        self.limit_base = None;
+        self.submitted_limit = None;
+        self.pending_limit = None;
+        self.measuring = false;
+        self.selected_node = None;
+        self.selected_flow = None;
         self.snapshot = None;
         self.uncertain = false;
         self.traffic.reset();
-        self._events = cx.spawn(async move |this, cx| {
-            loop {
-                events.wait().await;
-                let mut batch = Vec::with_capacity(8);
-                while let Ok(event) = events.try_recv() {
-                    batch.push(event);
-                }
-                let Some(this) = this.upgrade() else { break };
-                this.update(cx, |view, cx| {
-                    let mut changed = false;
-                    for event in batch {
-                        changed |= view.accept(event);
-                    }
-                    if changed {
-                        cx.notify();
-                    }
-                });
-            }
-        });
+        self._events = Self::listen(events, cx);
         self.notice = "正在连接新的本机控制地址".into();
         cx.notify();
     }

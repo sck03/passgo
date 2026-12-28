@@ -23,10 +23,15 @@ internal class ClientController(
         val previous = state
         if (previous != null && previous.optString("instance") == next.optString("instance") &&
             next.optLong("sequence") < previous.optLong("sequence")) return false
-        if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("backpressure") && previous.has("backpressure"))
-            next.put("backpressure", previous.getJSONObject("backpressure"))
-        if (previous != null && previous.optString("instance") == next.optString("instance") && previous.optLong("generation") == next.optLong("generation") && previous.optLong("network_generation") == next.optLong("network_generation") && !next.has("last_probe") && previous.has("last_probe"))
-            next.put("last_probe", previous.getJSONObject("last_probe"))
+        if (previous != null && listOf("instance", "generation", "network_generation").all { previous.opt(it) == next.opt(it) }) {
+            if (next.isNull("backpressure") && !previous.isNull("backpressure")) {
+                next.put("backpressure", previous.getJSONObject("backpressure"))
+                val remote = previous.optJSONObject("resources")?.optJSONObject("remote")
+                if (remote != null) next.optJSONObject("resources")?.put("remote", remote)
+            }
+            if (!next.has("last_probe") && previous.has("last_probe"))
+                next.put("last_probe", previous.getJSONObject("last_probe"))
+        }
         state = next
         fresh = true
         if (previous != null && previous.optString("instance") != next.optString("instance")) revision.advance()
@@ -82,12 +87,13 @@ internal class ClientController(
             } finally { if (read) reading = false else if (probe) measuring = false else pending = false }
         }
     }
-    suspend fun refresh(full: Boolean, manual: Boolean = false) {
+    suspend fun refresh(full: Boolean, manual: Boolean = false, connections: Boolean = false) {
         if (reading || pending || handle() <= 0) return
         val ticket = revision.capture(handle())
         reading = true
         try {
-            val next = control.poll(if (fresh) state else null, full)
+            val current = state?.takeIf { fresh && (connections || it.isNull("flows_after")) }
+            val next = control.poll(current, full)
             if (revision.isCurrent(ticket, handle()) && next != null) {
                 publish(next)
                 if (manual) error = ""

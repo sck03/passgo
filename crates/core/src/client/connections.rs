@@ -127,7 +127,9 @@ impl Client {
         log.stage = "target-open";
         let started = Instant::now();
         let config = &state.config;
-        let mut link = self.negotiate(stream, p, target, &options).await?;
+        let mut link = self
+            .negotiate(stream, p, target, &options, state.network_generation)
+            .await?;
         if p.descriptor().directional() {
             self.bind_download(state, &node, conn.clone(), &caps.instance, &mut link)
                 .await?;
@@ -175,6 +177,7 @@ impl Client {
         p: Protocol,
         target: &Target,
         options: &FlowOptions,
+        network_generation: u64,
     ) -> Result<Link> {
         let mut offered = options.clone();
         let packet_limit = offered.bind_protocol(p, stream.native_limit())?;
@@ -193,6 +196,7 @@ impl Client {
             stream,
             n,
             budget: self.budget.clone(),
+            network_generation,
             budget_wait_micros: Default::default(),
         })
     }

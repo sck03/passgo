@@ -8,6 +8,19 @@ pub fn render(view: &Desktop) -> Div {
     let b = &s.budget;
     let mut lines = vec![
         format!(
+            "网络变化监视 {} · 大流有效上限 {}",
+            if s.network_monitor_active {
+                "已启用"
+            } else {
+                "未启用"
+            },
+            if s.bulk_bytes_per_second == 0 {
+                "未限速".into()
+            } else {
+                format!("{} B/s", s.bulk_bytes_per_second)
+            }
+        ),
+        format!(
             "业务 {} · 承载 {} · 建立中 {} / {}",
             r.flows_used, r.connections_used, r.pending_used, r.pending_limit
         ),
@@ -54,8 +67,9 @@ pub fn render(view: &Desktop) -> Div {
     ];
     if let Some(remote) = &r.remote {
         lines.push(format!(
-            "远端 {} · 采样年龄 {} ms · 预留 {} / {} B · 其中承载 {} B",
+            "上次远端采样 {} / {} · 读取时已过去 {} ms · 预留 {} / {} B · 其中承载 {} B",
             remote.node,
+            remote.carrier,
             remote.age_ms,
             remote.capacity.buffer_used,
             remote.capacity.buffer_limit,

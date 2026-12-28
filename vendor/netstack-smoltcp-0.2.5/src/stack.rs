@@ -92,10 +92,11 @@ impl StackBuilder {
     }
 
     /// Reserve both TCP windows and both handoff buffers before allocating a
-    /// socket. The returned guard lives as long as the socket or its stream.
+    /// socket. Given the handoff ceiling per direction, return the TCP window
+    /// per direction and a guard that lives as long as the socket or stream.
     pub fn reserve_tcp_buffers(
         mut self,
-        reserve: impl Fn(usize) -> Option<Box<dyn Send + Sync>> + Send + 'static,
+        reserve: impl Fn(usize) -> Option<(usize, Box<dyn Send + Sync>)> + Send + 'static,
     ) -> Self {
         self.reserve_tcp = Some(Box::new(reserve));
         self
