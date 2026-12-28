@@ -10,11 +10,12 @@ import unittest
 from protocol_catalog import PROTOCOLS
 
 ROOT = Path(__file__).resolve().parents[1]
+# Windows runners may expose only Git's cmd directory on PATH.
+BASH = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
 
 
 class GatewayReceipt(unittest.TestCase):
     def test_owned_log_cron_is_idempotent_and_preserves_foreign_jobs(self):
-        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         source = (ROOT / 'platforms/openwrt/passgo-log-cron').read_text(encoding='utf-8')
         base = ROOT / '.local/tests'
         base.mkdir(parents=True, exist_ok=True)
@@ -28,7 +29,7 @@ class GatewayReceipt(unittest.TestCase):
             foreign = '5 * * * * /usr/bin/other-service\n'
             root.write_text(foreign, encoding='utf-8')
             def run(action):
-                return subprocess.run([bash,'--noprofile','--norc','-s','--',action],input=source,
+                return subprocess.run([BASH,'--noprofile','--norc','-s','--',action],input=source,
                     text=True,encoding='utf-8',capture_output=True,timeout=5)
             for _ in range(2):
                 result = run('install')
@@ -44,7 +45,6 @@ class GatewayReceipt(unittest.TestCase):
             self.assertEqual(root.read_text(encoding='utf-8'),conflict)
 
     def test_profile_download_returns_a_job_and_polling_never_stops_the_core(self):
-        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8').replace('. /usr/share/libubox/jshn.sh', ':')
         base = ROOT / '.local/tests'
         base.mkdir(parents=True, exist_ok=True)
@@ -75,7 +75,7 @@ CORE=core
             started = Path(tmp) / 'started'
             result_file = Path(tmp) / 'passgo-profile-download/result.json'
             def request(method, job=''):
-                return subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', method], input=script,
+                return subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', method], input=script,
                     text=True, encoding='utf-8', capture_output=True, timeout=5,
                     env=dict(os.environ, REQUEST_JOB=job, TEST_STARTED=local+'/started', TEST_RELEASE=local+'/release'))
             try:
@@ -106,7 +106,6 @@ CORE=core
                     time.sleep(.01)
 
     def test_logs_read_only_the_owned_store_without_system_log_fallback(self):
-        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
         script = script.replace('. /usr/share/libubox/jshn.sh', ':')
         mocks = r'''
@@ -123,7 +122,7 @@ CORE=core
             fixture.write_text(__import__('json').dumps({'ok':True, 'text':'passgo-core: OPEN_DIAL', 'retention_hours':24, 'capacity_bytes':4194304}), encoding='utf-8')
             local = fixture.as_posix()
             if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
-            result = subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', 'logs'],
+            result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', 'logs'],
                 input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
                 env=dict(os.environ, LOG_FIXTURE=local))
             self.assertEqual(result.returncode, 0, result.stderr)
@@ -132,7 +131,6 @@ CORE=core
             self.assertNotIn('forbidden', result.stderr)
 
     def test_display_reads_do_not_contend_with_mutations(self):
-        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
         script = script.replace('. /usr/share/libubox/jshn.sh', ':')
         mocks = r'''
@@ -151,7 +149,7 @@ CORE=core
             script = script.replace('/var/run', local)
             script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
             for action in ['inspect', 'inspect_page', 'export_chunk', 'rules', 'rule', 'verify', 'preview', 'history', 'save']:
-                result = subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', 'profile_editor'],
+                result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', 'profile_editor'],
                     input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
                     env=dict(os.environ, READ_ACTION=action))
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -160,7 +158,6 @@ CORE=core
     def test_read_only_preview_and_receipt_bound_to_candidate_not_later_writer(self):
         base = ROOT / '.local/tests'
         base.mkdir(parents=True, exist_ok=True)
-        bash = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
         with tempfile.TemporaryDirectory(prefix='rpc-receipt-', dir=base) as tmp:
             directory = Path(tmp)
             local = directory.as_posix()
@@ -186,7 +183,7 @@ restart() { printf later > "$LIVE"; return 1; }
 '''
             script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
             def request(method, content, busy=False):
-                result = subprocess.run([bash, '--noprofile', '--norc', '-s', '--', 'call', method],
+                result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', method],
                     input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
                     env=dict(os.environ, BASE=hashlib.sha256(content).hexdigest(), LIVE=local + '/passgo',
                              BUSY_COMMIT='1' if busy else ''))
@@ -232,16 +229,16 @@ mutate() { printf '%s\n' "$@"; }
             if os.name == 'nt':
                 local = '/' + local[0].lower() + local[2:]
             script = script.replace('/var/run', local)
-            rpc.write_text(script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1), encoding='utf-8')
+            rpc.write_text(script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1), encoding='utf-8', newline='\n')
             for method, args in [('set', ['select', '--strategy', 'manual', '--']), ('test_node', ['test-node', '--', 'fixture'])]:
                 for key in (*PROTOCOLS, '', '--bad', 'a b', 'A', 'a' * 65):
-                    result = subprocess.run(['bash', str(rpc), 'call', method], input='{}', text=True,
-                                            capture_output=True, env=dict(os.environ, TEST_KEY=key))
+                    result = subprocess.run([BASH, str(rpc), 'call', method], input='{}', text=True,
+                                            capture_output=True, timeout=10, env=dict(os.environ, TEST_KEY=key))
                     if key in PROTOCOLS:
+                        self.assertEqual(result.returncode, 0, result.stderr)
                         self.assertEqual(result.stdout.splitlines(), args + [key], result.stderr)
                     else:
                         self.assertNotIn(args[0], result.stdout.splitlines())
-
 
     @unittest.skipUnless(os.name != 'nt' and shutil.which('flock'), 'requires POSIX flock')
     def test_slow_measurement_does_not_block_confirmation_or_stop(self):
@@ -277,9 +274,9 @@ CORE="$TEST_ROOT/core"
             core.chmod(0o700)
             env = dict(os.environ, TEST_ROOT=str(local))
             def request(method):
-                return subprocess.run(['bash', str(rpc), 'call', method], input='{}',
+                return subprocess.run([BASH, str(rpc), 'call', method], input='{}',
                                       text=True, capture_output=True, env=env, timeout=3)
-            probe = subprocess.Popen(['bash', str(rpc), 'call', 'test_node'], stdin=subprocess.PIPE,
+            probe = subprocess.Popen([BASH, str(rpc), 'call', 'test_node'], stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
             try:
                 probe.stdin.write('{}'); probe.stdin.close(); probe.stdin = None

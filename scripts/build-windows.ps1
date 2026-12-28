@@ -9,7 +9,9 @@ try {
     }
     $env:CARGO_TARGET_DIR = Join-Path (Get-Location) 'target'
     New-Item -ItemType Directory -Force -Path 'dist/windows' | Out-Null
-    cargo build --locked --release -p passgo -p passgo-desktop
+    # Avoid two simultaneous ThinLTO links on memory-constrained build hosts.
+    $jobs = if ($env:CARGO_BUILD_JOBS) { $env:CARGO_BUILD_JOBS } else { '1' }
+    cargo build --locked --release --jobs $jobs -p passgo -p passgo-desktop
     if ($LASTEXITCODE -ne 0) { throw 'Windows compilation failed' }
     Copy-Item -LiteralPath 'target/release/passgo.exe', 'target/release/passgo-desktop.exe', 'scripts/network_supervisor.py' -Destination 'dist/windows'
     python scripts/package-notices.py dist/windows
