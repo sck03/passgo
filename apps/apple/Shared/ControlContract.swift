@@ -9,7 +9,8 @@ enum ControlContract {
         guard count>0, count<=output.count else {return []}
         return (try? JSONDecoder().decode([ProtocolDescriptor].self,from:Data(output.prefix(count)))) ?? []
     }()
-    static var protocolKeys: [String] {protocols.map(\.key)}
+    private static let labels = Dictionary(uniqueKeysWithValues: protocols.map { ($0.key, $0.label) })
+    static func protocolLabel(_ key: String) -> String { labels[key.lowercased()] ?? key }
     static func kind(_ name: String) -> Int {
         let data=Data(name.utf8)
         return data.withUnsafeBytes {Int(pg_control_kind($0.bindMemory(to:UInt8.self).baseAddress,data.count))}

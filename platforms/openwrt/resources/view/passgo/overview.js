@@ -47,7 +47,7 @@ return view.extend({
             E('div',{'class':'pg-traffic-card pg-flow-card'},[E('dl',{'class':'pg-rate'},metric('活动连接')),
                 E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','connections')},'查看活动连接')])]);
         var processStats=E('dl',{'class':'pg-process-summary'},[metric('核心内存'),metric('核心 CPU')]);
-        var strategy=facts(['节点策略','协议策略','协议候选']);
+        var strategy=facts(['节点候选','节点策略','协议策略','协议候选']);
         var technical=facts(['核心实际配置','设备配置文件','节点凭据文件','待确认时间','系统接管核验','内核直连例外命中']);
         var version=E('span',{'class':'pg-count'});
         function put(label,text){var node=cells[label];text=String(text ?? '状态未知');if(node.textContent!==text)node.textContent=text;}
@@ -57,9 +57,11 @@ return view.extend({
         });
             serviceButtons.forEach(item=>{item.button.disabled=!item.enabled();});
             var names={manual:'手动选择',fallback:'故障切换',urltest:'按需测速',auto:'自动选择'};
+            var nodes=modeSnapshot?.nodes;
+            put('节点候选',nodes?.length?nodes[0]+(nodes.length>1?' 等 '+nodes.length+' 个':''):null);
             put('节点策略',modeSnapshot?names[pg.strategyKey(modeSnapshot.node_strategy)] || '状态未知':null);
             put('协议策略',modeSnapshot?names[pg.strategyKey(modeSnapshot.protocol_strategy)] || '状态未知':null);
-            put('协议候选',Array.isArray(modeSnapshot?.protocol_order) && modeSnapshot.protocol_order.length?modeSnapshot.protocol_order.join(' / '):null);
+            put('协议候选',Array.isArray(modeSnapshot?.protocol_order) && modeSnapshot.protocol_order.length?modeSnapshot.protocol_order.map(key=>modeSnapshot.protocol_catalog?.find(p=>p.key===key.toLowerCase())?.label || key).join(' / '):null);
         }
         var modes=E('div',{'class':'pg-actions','aria-label':'出站模式'},['rule','global','direct'].map(function(value,index){
             var button=pg.button(['规则分流','全局代理','全部直连'][index],async function(){

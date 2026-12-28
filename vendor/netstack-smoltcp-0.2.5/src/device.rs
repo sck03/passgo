@@ -24,7 +24,7 @@ impl VirtualDevice {
         mtu: usize,
     ) -> (Self, Sender<Vec<u8>>, Arc<AtomicBool>) {
         let iface_ingress_tx_avail = Arc::new(AtomicBool::new(false));
-        let (iface_ingress_tx, iface_ingress_rx) = channel(128);
+        let (iface_ingress_tx, iface_ingress_rx) = channel(iface_egress_tx.max_capacity());
         (
             Self {
                 in_buf_avail: iface_ingress_tx_avail.clone(),

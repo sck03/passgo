@@ -86,8 +86,8 @@ struct ProfileImport: View {
             Form {
                 Text("确认下载来源").font(.headline)
                 Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒，不跟随跳转。确认保存时记住此在线来源，不会自动连接或自动覆盖运行配置。地址可能含令牌，请勿分享。")
-                TextField("HTTPS URL", text: $url, axis: .vertical).lineLimit(1...5)
-                Button("下载并预览") { let source = url; urlDialog = false; prepare { try ProfileAPI.fetch(source) } }.disabled(active || busy)
+                SecureField("HTTPS URL", text: $url)
+                Button("下载并预览") { let source = url.trimmingCharacters(in: .whitespacesAndNewlines); urlDialog = false; prepare { try ProfileAPI.fetch(source) } }.disabled(active || busy || url.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Button("取消") { urlDialog = false }
             }.padding().frame(minWidth: 320, minHeight: 320)
         }

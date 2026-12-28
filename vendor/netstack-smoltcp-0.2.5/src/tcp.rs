@@ -59,10 +59,9 @@ struct TcpSocketCreation {
 
 type SharedNotify = Arc<Notify>;
 type SharedControl = Arc<SpinMutex<TcpSocketControl>>;
-pub(crate) type ReserveBuffers = Box<dyn Fn(usize) -> Option<(usize, Box<dyn Send + Sync>)> + Send>;
-const HANDOFF_QUEUE: usize = 64;
-// Stream handoff buffers are independent of the advertised TCP window.
-const STREAM_BUFFER_BYTES: usize = 16 * 1024;
+pub(crate) type ReserveBuffers = Box<dyn Fn() -> Option<(usize, usize, Box<dyn Send + Sync>)> + Send>;
+const STANDALONE_SOCKETS: usize = 64;
+const STANDALONE_HANDOFF: usize = 16 * 1024;
 
 struct TcpListenerRunner;
 
@@ -82,7 +81,7 @@ impl TcpListenerRunner {
     ) -> Runner {
         Runner::new(async move {
             let notify = Arc::new(Notify::new());
-            let (socket_tx, socket_rx) = channel::<TcpSocketCreation>(HANDOFF_QUEUE);
+            let (socket_tx, socket_rx) = channel::<TcpSocketCreation>(stream_tx.max_capacity());
             let res = tokio::select! {
                 v = Self::handle_packet(notify.clone(), iface_ingress_tx, iface_ingress_tx_avail.clone(), tcp_rx, stream_tx, socket_tx, tcp_recv_buffer_size, tcp_send_buffer_size, reserve_tcp) => v,
                 v = Self::handle_socket(notify, device, iface, iface_ingress_tx_avail, sockets, socket_rx) => v,
@@ -106,7 +105,7 @@ impl TcpListenerRunner {
         reserve_tcp: Option<ReserveBuffers>,
     ) -> std::io::Result<()> {
         // Duplicate SYNs feed the existing socket without a second charge.
-        let mut sweep_at = HANDOFF_QUEUE;
+        let mut sweep_at = stream_tx.max_capacity();
         let mut live: HashMap<(SocketAddr, SocketAddr), Weak<SpinMutex<TcpSocketControl>>> = HashMap::new();
         while let Some(frame) = tcp_rx.recv().await {
             let packet = match IpPacket::new_checked(frame.as_slice()) {
@@ -153,17 +152,18 @@ impl TcpListenerRunner {
                         let c = c.lock(); c.recv_state != TcpSocketState::Closed || c.send_state != TcpSocketState::Closed
                     }));
                     if reserve_tcp.is_some() {
-                        sweep_at = (live.len() * 2).max(HANDOFF_QUEUE);
+                        sweep_at = (live.len() * 2).max(stream_tx.max_capacity());
                     }
                 }
-                let (rx, tx, reservation) = match &reserve_tcp {
-                    Some(reserve) => match reserve(STREAM_BUFFER_BYTES) {
-                        Some((window, guard)) => (window, window, Some(guard)),
-                        None => continue,
+                let (rx, tx, handoff, reservation) = match &reserve_tcp {
+                    Some(reserve) => match reserve() {
+                        Some((window, handoff, guard)) if window > 0 && handoff > 0 =>
+                            (window, window, handoff, Some(guard)),
+                        _ => continue,
                     },
                     // Standalone users without an external budget retain the original bound.
-                    None if live.len() >= HANDOFF_QUEUE => continue,
-                    None => (tcp_recv_buffer_size as usize, tcp_send_buffer_size as usize, None),
+                    None if live.len() >= STANDALONE_SOCKETS => continue,
+                    None => (tcp_recv_buffer_size as usize, tcp_send_buffer_size as usize, STANDALONE_HANDOFF, None),
                 };
                 let mut socket = TcpSocket::new(
                     TcpSocketBuffer::new(vec![0u8; rx]),
@@ -184,9 +184,9 @@ impl TcpListenerRunner {
 
                 let control = Arc::new(SpinMutex::new(TcpSocketControl {
                     _reservation: reservation,
-                    send_buffer: RingBuffer::new(vec![0u8; tx.min(STREAM_BUFFER_BYTES)]),
+                    send_buffer: RingBuffer::new(vec![0u8; tx.min(handoff)]),
                     send_waker: None,
-                    recv_buffer: RingBuffer::new(vec![0u8; rx.min(STREAM_BUFFER_BYTES)]),
+                    recv_buffer: RingBuffer::new(vec![0u8; rx.min(handoff)]),
                     recv_waker: None,
                     recv_state: TcpSocketState::Normal,
                     send_state: TcpSocketState::Normal,
@@ -421,7 +421,8 @@ impl TcpListener {
             VirtualDevice::new(stack_tx, mtu);
         let iface = Self::create_interface(&mut device)?;
 
-        let (stream_tx, stream_rx) = channel(HANDOFF_QUEUE);
+        let slots = if reserve_tcp.is_some() { tcp_rx.max_capacity() } else { STANDALONE_SOCKETS };
+        let (stream_tx, stream_rx) = channel(slots);
 
         let runner = TcpListenerRunner::create(
             device,

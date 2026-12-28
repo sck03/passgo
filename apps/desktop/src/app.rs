@@ -32,6 +32,7 @@ pub struct Desktop {
     pub collapsed: bool,
     pub zoom: f32,
     pub content_width: f32,
+    pub viewport_height: f32,
     pub selected_node: Option<String>,
     pub selected_flow: Option<u64>,
     pub profile_node: usize,
@@ -117,7 +118,12 @@ impl Desktop {
             "本地 YAML / TOML 配置路径",
             4096,
         );
-        let input_url = input(window, cx, "", "完整配置 HTTPS 来源", 4096);
+        let input_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("粘贴 VPS 生成的完整配置 HTTPS 链接")
+                .masked(true)
+                .validate(|text, _| text.len() <= 4096)
+        });
         let input_raw =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴完整配置，先预览后保存"));
         let input_endpoint = input(window, cx, &endpoint, "本机控制地址", 4096);
@@ -130,6 +136,18 @@ impl Desktop {
                     cx.notify()
                 }),
             ];
+        subscriptions.push(cx.subscribe_in(
+            &input_path,
+            window,
+            |this, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::Change) {
+                    if this.path_changed(cx) {
+                        this.draft_epoch = this.draft_epoch.wrapping_add(1);
+                    }
+                    cx.notify();
+                }
+            },
+        ));
         subscriptions.push(cx.subscribe_in(
             &input_log_filter,
             window,
@@ -224,6 +242,7 @@ impl Desktop {
             collapsed: false,
             zoom: 1.,
             content_width: 800.,
+            viewport_height: 640.,
             selected_node: None,
             selected_flow: None,
             profile_node: 0,
@@ -294,7 +313,7 @@ impl Desktop {
                 this.update(cx, |view, cx| {
                     let mut changed = false;
                     for event in batch {
-                        changed |= view.accept(event);
+                        changed |= view.accept(event, cx);
                     }
                     if changed {
                         cx.notify();

@@ -1,11 +1,15 @@
-name: Build Apple
+name: Build iOS
 on:
   workflow_dispatch:
-  workflow_call:
+    inputs:
+      publish:
+        description: Create a verified ios draft release from main
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
-  apple:
+  ios:
     runs-on: macos-15-intel
     timeout-minutes: 120
     steps:
@@ -21,12 +25,28 @@ jobs:
       - name: Check native UI driver under the system Bash before compiling
         run: bash scripts/test_apple_ui_shell.sh
       - run: bash scripts/test_apple_lifecycle.sh
-      - run: bash scripts/build-apple.sh
+      - run: bash scripts/build-ios.sh
       - name: Exercise compiled iOS navigation and version layout
         run: bash scripts/test_apple_ui.sh
       - uses: actions/upload-artifact@v7.0.2
         with:
-          name: apple-unsigned-archives-and-xcframework-${{ env.PASSGO_ARTIFACT }}
-          path: dist/apple
+          name: ios-unsigned-${{ env.PASSGO_ARTIFACT }}
+          path: dist/ios
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    needs: ios
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/draft-release
+        with:
+          platform: ios
+        env:
+          GH_TOKEN: ${{ github.token }}

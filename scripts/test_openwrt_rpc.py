@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+from protocol_catalog import PROTOCOLS
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -206,8 +207,43 @@ restart() { printf later > "$LIVE"; return 1; }
             self.assertEqual(request('save_gateway', b'candidate')['code'], 'GATEWAY_CONFLICT')
 
 
-@unittest.skipUnless(os.name != 'nt' and shutil.which('flock'), 'requires POSIX flock')
 class RpcAdmission(unittest.TestCase):
+    def test_protocols_are_forwarded_as_individual_arguments(self):
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
+        script = script.replace('. /usr/share/libubox/jshn.sh', ':')
+        mocks = r'''
+json_load() { :; }
+json_get_var() {
+    case "$2" in
+        instance) field=00000000000000000000000000000000 ;;
+        generation) field=1 ;; node) field=fixture ;; kind) field=protocol ;;
+        strategy) field=manual ;; protocol|value) field="$TEST_KEY" ;;
+    esac
+    printf -v "$1" '%s' "$field"
+}
+flock() { :; }
+mutate() { printf '%s\n' "$@"; }
+'''
+        with tempfile.TemporaryDirectory(dir=base) as tmp:
+            rpc = Path(tmp) / 'rpc'
+            local = Path(tmp).resolve().as_posix()
+            if os.name == 'nt':
+                local = '/' + local[0].lower() + local[2:]
+            script = script.replace('/var/run', local)
+            rpc.write_text(script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1), encoding='utf-8')
+            for method, args in [('set', ['select', '--strategy', 'manual', '--']), ('test_node', ['test-node', '--', 'fixture'])]:
+                for key in (*PROTOCOLS, '', '--bad', 'a b', 'A', 'a' * 65):
+                    result = subprocess.run(['bash', str(rpc), 'call', method], input='{}', text=True,
+                                            capture_output=True, env=dict(os.environ, TEST_KEY=key))
+                    if key in PROTOCOLS:
+                        self.assertEqual(result.stdout.splitlines(), args + [key], result.stderr)
+                    else:
+                        self.assertNotIn(args[0], result.stdout.splitlines())
+
+
+    @unittest.skipUnless(os.name != 'nt' and shutil.which('flock'), 'requires POSIX flock')
     def test_slow_measurement_does_not_block_confirmation_or_stop(self):
         base = ROOT / '.local/tests'
         base.mkdir(parents=True, exist_ok=True)

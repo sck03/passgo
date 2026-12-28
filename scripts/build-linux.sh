@@ -11,4 +11,4 @@ install -m755 target/release/passgo-desktop dist/linux/passgo-desktop
 cp scripts/network_supervisor.py dist/linux/
 python3 scripts/package-notices.py dist/linux
 python3 scripts/build_version.py --write-manifest dist/linux/BUILD.json
-(cd dist/linux && sha256sum passgo passgo-desktop network_supervisor.py BUILD.json > SHA256SUMS)
+python3 scripts/package-checksums.py dist/linux

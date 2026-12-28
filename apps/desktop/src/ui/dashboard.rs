@@ -169,7 +169,9 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .collect::<Vec<_>>();
     let chart = (samples.len() >= 2).then(|| {
         div()
-            .h(px(if narrow { 118. } else { 148. }))
+            .h(px(
+                (view.viewport_height * 0.18).clamp(88., if narrow { 118. } else { 164. })
+            ))
             .w_full()
             .child(
                 AreaChart::new(samples)
@@ -190,30 +192,31 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             )
             .into_any_element()
     });
-    let nodes = s.map(|s| s.nodes.iter()).into_iter().flatten();
-    let choices = h_flex()
-        .flex_wrap()
-        .gap_2()
-        .children(nodes.take(4).map(|name| {
-            action(
-                view,
-                id("node", name),
-                name.clone(),
-                expected(view, |s| Command::SelectNode {
-                    expected_instance: s.instance.clone(),
-                    expected_generation: s.generation,
-                    name: name.clone(),
-                    strategy: "manual".into(),
-                }),
-                cx,
-            )
-            .max_w_full()
-            .min_w_0()
-            .tooltip(name.clone())
-            .selected(
-                s.is_some_and(|s| s.node_strategy == "manual" && s.nodes.first() == Some(name)),
-            )
-        }));
+    let nodes = s.into_iter().flat_map(|s| s.nodes.iter());
+    let choices =
+        h_flex()
+            .flex_wrap()
+            .gap_2()
+            .children(nodes.take(if narrow { 2 } else { 4 }).map(|name| {
+                action(
+                    view,
+                    id("node", name),
+                    name.clone(),
+                    expected(view, |s| Command::SelectNode {
+                        expected_instance: s.instance.clone(),
+                        expected_generation: s.generation,
+                        name: name.clone(),
+                        strategy: "manual".into(),
+                    }),
+                    cx,
+                )
+                .max_w_full()
+                .min_w_0()
+                .tooltip(name.clone())
+                .selected(
+                    s.is_some_and(|s| s.node_strategy == "manual" && s.nodes.first() == Some(name)),
+                )
+            }));
     let empty = s.is_none_or(|s| s.nodes.is_empty());
     let node_cards = v_flex()
         .flex_1()
@@ -233,7 +236,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .child(
             Button::new("all-nodes")
                 .label(if empty {
-                    "配置与订阅"
+                    "导入配置"
                 } else {
                     "管理全部节点"
                 })

@@ -14,8 +14,6 @@ pub(crate) use setup::connect;
 #[cfg(test)]
 mod tests;
 
-pub(crate) const DATAGRAM_SEND_BUFFER: usize = 256 * 1024;
-
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_REQUESTS: u32 = 32;
 
@@ -36,8 +34,8 @@ fn build_transport(parameters: Parameters) -> Arc<quinn::TransportConfig> {
         .stream_receive_window(parameters.window.into())
         .receive_window(parameters.connection_window().into())
         .send_window(parameters.connection_window() as u64)
-        .datagram_receive_buffer_size(Some(256 * 1024))
-        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER)
+        .datagram_receive_buffer_size(Some(parameters.datagram_bytes()))
+        .datagram_send_buffer_size(parameters.datagram_bytes())
         .max_idle_timeout(None)
         .keep_alive_interval(None);
     let controller: Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> =
@@ -83,11 +81,11 @@ macro_rules! bridge {
         let (send, mut recv) = stream.split();
         let (tx, mut outgoing) = mpsc::channel::<channel::Outgoing>(1);
         let (incoming, rx) = mpsc::channel(1);
-        let (native, native_rx) = crate::datagram::channel();
+        let routes: Routes = $routes;
+        let (native, native_rx) = routes.inbox(channel::native_limit(&$conn));
         let native_active = native.active.clone();
         let datagram_counters = native.counters.clone();
         let errors = incoming.clone();
-        let routes: Routes = $routes;
         routes
             .lock()
             .map_err(|_| Error::Closed)?
@@ -289,7 +287,7 @@ async fn handle(
         )
         .await?
         .map_err(|_| Error::Http)?;
-    let routes = channel::routes();
+    let routes = channel::routes(&conn);
     let _tasks = Tasks(vec![channel::datagram_router(conn.clone(), routes.clone())]);
     let mut resolving = FuturesUnordered::new();
     let mut replies = FuturesUnordered::new();

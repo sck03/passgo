@@ -1,10 +1,10 @@
 use super::*;
-use crate::{app::Desktop, controller::Work};
+use crate::app::Desktop;
 use passgo_control::{Command, profile::Action};
 use std::path::PathBuf;
-pub(super) fn profile_fields(
+pub(super) fn profile_fields<'a>(
     view: &Desktop,
-    fields: Vec<passgo_control::profile::Field>,
+    fields: impl IntoIterator<Item = &'a passgo_control::profile::Field>,
     cx: &mut Context<Desktop>,
 ) -> Div {
     v_flex()
@@ -15,22 +15,28 @@ pub(super) fn profile_fields(
             } else {
                 &view.fields
             })
-            .get(&field.key)?
-            .clone();
-            let choices = if field.boolean {
-                vec!["true".to_string(), "false".to_string()]
-            } else {
-                field.choices.clone()
-            };
-            let control = if choices.is_empty() {
+            .get(&field.key)?;
+            let control = if !field.boolean && field.choices.is_empty() {
                 state.render()
             } else {
+                let current = state.value(cx);
+                let choices = ["true", "false"]
+                    .into_iter()
+                    .take(if field.boolean { 2 } else { 0 })
+                    .chain(
+                        field
+                            .choices
+                            .iter()
+                            .map(String::as_str)
+                            .filter(|_| !field.boolean),
+                    );
                 h_flex()
                     .flex_wrap()
                     .gap_2()
-                    .children(choices.into_iter().map(|value| {
+                    .children(choices.map(|value| {
+                        let value = value.to_owned();
                         let key = field.key.clone();
-                        let selected = state.value(cx).as_ref() == value;
+                        let selected = current.as_ref() == value;
                         Button::new(id(&key, &value))
                             .label(if field.boolean {
                                 if value == "true" {
@@ -51,50 +57,31 @@ pub(super) fn profile_fields(
             Some(
                 v_flex()
                     .gap_1()
-                    .child(div().font_medium().child(field.label))
+                    .child(div().font_medium().child(field.label.clone()))
                     .child(control)
-                    .child(div().text_xs().opacity(0.7).child(field.hint)),
+                    .when(!field.hint.is_empty(), |row| {
+                        row.child(div().text_xs().opacity(0.7).child(field.hint.clone()))
+                    }),
             )
         }))
 }
 
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
-    let tabs = h_flex().flex_wrap().gap_2().children(
-        [
-            ("nodes", "节点"),
-            ("proxy_groups", "节点组"),
-            ("dns", "DNS"),
-            ("tun", "入站与TUN"),
-            ("transport", "传输与资源"),
-            ("subscription", "来源与更新"),
-            ("other", "其他"),
-        ]
-        .map(|(key, label)| {
-            Button::new(id("section", key))
-                .label(label)
-                .selected(view.section == key)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.section = key.into();
-                    cx.notify();
-                }))
-        }),
-    );
-    let fields = view
-        .profile
-        .as_ref()
-        .map(|p| {
-            p.fields
-                .iter()
-                .filter(|f| view.visible_field(f))
-                .cloned()
-                .collect()
-        })
-        .unwrap_or_default();
+    let busy = view.file_pending || view.file_uncertain;
+    let blocked = busy
+        || !view.drafts.is_empty()
+        || view.rule.is_some()
+        || !view.rule_drafts.is_empty()
+        || view.review.is_some();
+    let path_changed = view.path_changed(cx);
+    let apply_disabled =
+        blocked || path_changed || view.pending || view.uncertain || view.snapshot.is_none();
     let file = card(
         view.dark,
         "本地配置",
         v_flex().gap_3().child(Input::new(&view.input_path)).child(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .child(
                     Button::new("choose-profile")
@@ -105,7 +92,10 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 .child(
                     Button::new("load-profile")
                         .label("读取配置")
-                        .disabled(view.file_pending)
+                        .primary()
+                        .disabled(
+                            view.file_pending || view.input_path.read(cx).value().trim().is_empty(),
+                        )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.load_path(
                                 PathBuf::from(this.input_path.read(cx).value().as_ref()),
@@ -113,149 +103,231 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                             );
                         })),
                 )
-                .child(
-                    Button::new("apply-profile")
-                        .label("应用至核心")
-                        .disabled(
-                            view.pending
-                                || view.uncertain
-                                || view.snapshot.is_none()
-                                || !view.drafts.is_empty()
-                                || view.rule.is_some(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(s) = &this.snapshot {
-                                this.control(
-                                    Command::ApplyFile {
-                                        expected_instance: s.instance.clone(),
-                                        expected_generation: s.generation,
-                                        path: this.path.to_string_lossy().into_owned(),
-                                    },
-                                    cx,
-                                );
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("restart-profile")
-                        .label("重启加载配置")
-                        .disabled(
-                            view.pending
-                                || view.uncertain
-                                || view.snapshot.is_none()
-                                || !view.drafts.is_empty()
-                                || view.rule.is_some(),
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(s) = &this.snapshot {
-                                this.control(
-                                    Command::RestartFile {
-                                        expected_instance: s.instance.clone(),
-                                        expected_generation: s.generation,
-                                        path: this.path.to_string_lossy().into_owned(),
-                                    },
-                                    cx,
-                                );
-                            }
-                        })),
-                ),
+                .when(view.profile.is_some(), |row| {
+                    row.child(
+                        Button::new("apply-profile")
+                            .label("应用至核心")
+                            .disabled(apply_disabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(s) = &this.snapshot {
+                                    this.control(
+                                        Command::ApplyFile {
+                                            expected_instance: s.instance.clone(),
+                                            expected_generation: s.generation,
+                                            path: this.path.to_string_lossy().into_owned(),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("restart-profile")
+                            .label("重启加载配置")
+                            .disabled(apply_disabled)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(s) = &this.snapshot {
+                                    this.control(
+                                        Command::RestartFile {
+                                            expected_instance: s.instance.clone(),
+                                            expected_generation: s.generation,
+                                            path: this.path.to_string_lossy().into_owned(),
+                                        },
+                                        cx,
+                                    );
+                                }
+                            })),
+                    )
+                }),
         ),
     );
-    let source = card(
-        view.dark,
-        "完整配置来源",
-        v_flex()
-            .gap_3()
-            .child(Input::new(&view.input_url))
-            .child(
-                Button::new("scan-qr")
-                    .label("读取PNG二维码")
-                    .disabled(view.file_pending)
-                    .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
-            )
-            .child(
-                Button::new("download")
-                    .label("下载到新候选文件")
-                    .disabled(
-                        view.file_pending
-                            || view.path.as_os_str().is_empty()
-                            || !view.drafts.is_empty()
-                            || view.rule.is_some()
-                            || !view.rule_drafts.is_empty()
-                            || view.review.is_some(),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| this.download(cx))),
-            )
-            .child(gpui_kit::component::input::Textarea::new(&view.input_raw))
-            .child(
-                Button::new("import-text")
-                    .label("预览粘贴的完整配置")
-                    .disabled(view.file_pending)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let text = this.input_raw.read(cx).value().to_string();
-                        if this.file_uncertain || this.path.as_os_str().is_empty() {
-                            return;
-                        }
-                        this.file_ticket = this.file_ticket.wrapping_add(1);
-                        this.submitted_epoch = this.draft_epoch;
-                        if this
-                            .controller
-                            .send(Work::Import(this.path.clone(), text, this.file_ticket))
-                            .is_ok()
-                        {
-                            this.file_pending = true;
-                        }
+    let import_disabled = !view.import_ready(cx);
+    let source = |cx: &mut Context<Desktop>| {
+        card(
+            view.dark,
+            "在线订阅与导入",
+            v_flex()
+                .gap_3()
+                .child(div().text_sm().child(if view.profile.is_some() && path_changed {
+                    "路径已更改，请重新读取或恢复原路径"
+                } else if view.profile.is_none() {
+                    "使用 VPS 的桌面完整配置链接，下载后预览确认。留空本地路径可选择保存位置。"
+                } else {
+                    "完整订阅需预览后保存。仅节点链接请填入更新设置。"
+                }))
+                .child(Input::new(&view.input_url))
+                .child(
+                    h_flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("scan-qr")
+                                .label("读取 PNG 二维码")
+                                .disabled(view.file_pending)
+                                .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
+                        )
+                        .child(
+                            Button::new("download")
+                                .label("下载并预览")
+                                .primary()
+                                .disabled(import_disabled || view.input_url.read(cx).value().trim().is_empty())
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.import_profile(true, cx)),
+                                ),
+                        ),
+                )
+                .child(gpui_kit::component::input::Textarea::new(&view.input_raw))
+                .child(
+                    Button::new("import-text")
+                        .label("预览粘贴的完整配置")
+                        .disabled(import_disabled || view.input_raw.read(cx).value().is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| this.import_profile(false, cx))),
+                ),
+        )
+    };
+    let Some(profile) = &view.profile else {
+        return columns(view.content_width >= 820., file, source(cx)).into_any_element();
+    };
+    let tabs = h_flex()
+        .flex_wrap()
+        .gap_2()
+        .children(Desktop::SECTIONS.map(|(key, label, _)| {
+            Button::new(id("section", key))
+                .label(label)
+                .selected(view.section == key)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.section = key.into();
+                    cx.notify();
+                }))
+        }));
+    let mut content = v_flex().gap_3().child(file).child(tabs);
+    if view.section == "nodes" {
+        let names = profile
+            .nodes
+            .iter()
+            .map(|node| node.name.as_str())
+            .chain(std::iter::once("添加节点"));
+        content = content.child(h_flex().flex_wrap().gap_2().children(names.enumerate().map(
+            |(index, label)| {
+                Button::new(id("profile-node", index))
+                    .label(label.to_owned())
+                    .selected(view.profile_node == index)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.profile_node = index;
                         cx.notify();
-                    })),
-            ),
-    );
-    v_flex()
-        .gap_4()
-        .child(file)
-        .child(tabs)
-        .when(view.section == "nodes", |body| body.child(h_flex().flex_wrap().gap_2().children(view.profile.as_ref().into_iter().flat_map(|p| p.nodes.iter().enumerate().map(|(index, node)| (index, node.name.clone())).chain(std::iter::once((p.nodes.len(), "添加节点".into())))).map(|(index, label)| {
-            Button::new(id("profile-node", index)).label(label).selected(view.profile_node == index)
-                .on_click(cx.listener(move |this, _, _, cx| { this.profile_node = index; cx.notify(); }))
-        }))))
+                    }))
+            },
+        )));
+    }
+    let mut fields = profile
+        .fields
+        .iter()
+        .filter(|f| view.visible_field(f))
+        .peekable();
+    let has_fields = fields.peek().is_some();
+    if view.section != "subscription" {
+        let body = if has_fields {
+            profile_fields(view, fields, cx)
+        } else {
+            div().text_sm().child("此分组暂无可编辑字段")
+        };
+        return content
+            .child(card(view.dark, "配置字段", body))
+            .into_any_element();
+    }
+    let source = source(cx);
+    content = if has_fields {
+        content.child(columns(
+            view.content_width >= 820.,
+            source,
+            card(view.dark, "更新设置", profile_fields(view, fields, cx)),
+        ))
+    } else {
+        content.child(source)
+    };
+    let maintenance = h_flex()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            Button::new("verify-file")
+                .label("只读检查")
+                .disabled(view.file_pending)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(p) = &this.profile {
+                        this.file(
+                            Action::Verify {
+                                revision: p.revision.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                })),
+        )
+        .child(
+            Button::new("private-backup")
+                .label("导出私密备份（包含认证信息）")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.backup(cx))),
+        )
+        .child(
+            Button::new("save-as")
+                .label("另存为新配置")
+                .disabled(busy)
+                .on_click(cx.listener(|this, _, _, cx| this.save_as(cx))),
+        )
+        .child(
+            Button::new("profile-history")
+                .label("读取历史版本")
+                .disabled(view.file_pending)
+                .on_click(cx.listener(|this, _, _, cx| this.file(Action::History {}, cx))),
+        )
+        .child(
+            Button::new("clear-fake-ip")
+                .label("重置已停止配置的 Fake-IP 库")
+                .disabled(busy || view.snapshot.as_ref().is_some_and(|s| s.running))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(p) = &this.profile {
+                        this.review_action(
+                            "重置持久Fake-IP",
+                            "仅对停止配置执行，原有映射将失效；核心将核对文件和数据库所有权。",
+                            Action::ClearFakeIpCache {
+                                revision: p.revision.clone(),
+                            },
+                            cx,
+                        );
+                    }
+                })),
+        );
+    content
         .child(card(
             view.dark,
-            "配置字段",
-            profile_fields(view, fields, cx),
+            "文件维护",
+            v_flex().gap_3().child(maintenance).children(
+                view.history
+                    .as_ref()
+                    .and_then(|h| h.as_array())
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|h| {
+                        let revision = h["revision"].as_str()?.to_owned();
+                        Some(
+                            Button::new(id("history", &revision))
+                                .label(format!(
+                                    "{} · {} B · 预览恢复",
+                                    &revision[..revision.len().min(12)],
+                                    h["bytes"]
+                                ))
+                                .disabled(
+                                    view.file_pending
+                                        || !view.drafts.is_empty()
+                                        || view.rule.is_some(),
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.restore(revision.clone(), cx)
+                                })),
+                        )
+                    }),
+            ),
         ))
-        .child(
-            h_flex()
-                .gap_2()
-                .child(
-                    Button::new("verify-file")
-                        .label("只读检查")
-                        .disabled(view.profile.is_none() || view.file_pending)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(p) = &this.profile {
-                                this.file(
-                                    Action::Verify {
-                                        revision: p.revision.clone(),
-                                    },
-                                    cx,
-                                );
-                            }
-                        })),
-                )
-                ,
-        )
-        .child(source)
-        .child(Button::new("private-backup").label("导出私密备份（包含认证信息）").disabled(view.file_pending || view.path.as_os_str().is_empty()).on_click(cx.listener(|this, _, _, cx| this.backup(cx))))
-        .child(card(view.dark, "文件维护", v_flex().gap_3().child(
-            h_flex().flex_wrap().gap_2()
-                .child(Button::new("save-as").label("另存为新配置").disabled(view.file_pending || view.profile.is_none()).on_click(cx.listener(|this, _, _, cx| this.save_as(cx))))
-                .child(Button::new("profile-history").label("读取历史版本").disabled(view.file_pending).on_click(cx.listener(|this, _, _, cx| this.file(Action::History {}, cx))))
-                .child(Button::new("clear-fake-ip").label("重置停止配置的Fake-IP库").disabled(view.file_pending || view.profile.is_none() || view.snapshot.as_ref().is_some_and(|s| s.running)).on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(p) = &this.profile { this.review_action("重置持久Fake-IP", "仅对停止配置执行，原有映射将失效；核心将核对文件和数据库所有权。", Action::ClearFakeIpCache { revision: p.revision.clone() }, cx); }
-                })))
-        ).children(view.history.as_ref().and_then(|h| h.as_array()).into_iter().flatten().filter_map(|h| {
-            let revision = h["revision"].as_str()?.to_owned();
-            Some(Button::new(id("history", &revision)).label(format!("{} · {} B · 预览恢复", &revision[..revision.len().min(12)], h["bytes"]))
-                .disabled(view.file_pending || !view.drafts.is_empty() || view.rule.is_some())
-                .on_click(cx.listener(move |this, _, _, cx| this.restore(revision.clone(), cx))))
-        }))))
         .into_any_element()
 }

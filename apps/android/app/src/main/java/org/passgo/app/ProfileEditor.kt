@@ -162,7 +162,11 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                             val choices=f.getJSONArray("choices")
                             Choice(label,values[key].orEmpty(),List(choices.length()){choices.getString(it)},enabled && !busy) {values[key]=it}
                         } else OutlinedTextField(value = values[key] ?: "", onValueChange = { if (it.length <= 8192) values[key] = it },
-                            keyboardOptions=KeyboardOptions(keyboardType=if(f.optString("input")=="number") KeyboardType.Number else KeyboardType.Text),
+                            keyboardOptions = KeyboardOptions(keyboardType = when (f.optString("input")) {
+                                "number" -> KeyboardType.Number
+                                "password" -> KeyboardType.Password
+                                else -> KeyboardType.Text
+                            }),
                             visualTransformation = if (f.optString("input") == "password") PasswordVisualTransformation() else VisualTransformation.None,
                             label = { Text(label) }, isError=errorField==key, supportingText={if(errorField==key) Text("请按字段约束修正；配置未提交")}, enabled = enabled && !busy, modifier = Modifier.fillMaxWidth(),
                             singleLine = f.optString("input") != "lines", maxLines = if (f.optString("input") == "lines") 5 else 1)

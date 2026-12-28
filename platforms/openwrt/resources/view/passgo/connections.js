@@ -27,23 +27,23 @@ return view.extend({
         }
         var first=pg.button('首页',()=>page(null),'pg-action',()=>!!current);
         var next=pg.button('下一页',()=>page(current.flows_next),'pg-action',()=>!!current && current.flows_next!=null);
-        async function change(name,id){
+        async function closeFlow(id){
             if(writing || !current)return;
             writing=true;
             ++sequence;
             try {
-                var next=await pg.mutate(name,id==null?[]:[String(id)],id==null?[]:['id'],current);
+                var next=await pg.mutate('close_flow',[String(id)],['id'],current);
                 draw({core:next});
-                if(id==null)pg.confirmed();
+
             } finally {writing=false;}
         }
-        var update=pg.button('更新核心规则',function(){return change('update_rules');},'pg-action pg-refresh',function(){return !!current;});
+
         var columns=['编号','节点','协议 / 承载','到节点 / 到目标','上传 / 下载','详情','操作'];
         var table=E('table',{'class':'pg-data pg-grid pg-flows','aria-label':'活动连接'},[E('tr',{},columns.map(s=>E('th',{scope:'col'},s)))]);
         function familyLabel(value){return ({ipv4:'IPv4',ipv6:'IPv6',unverified:'未验证'})[value] || value || '未知';}
         function draw(value){
             current=value.core;
-            update.disabled=!current;
+
             first.disabled=!current;next.disabled=!current || current.flows_next==null;
             var c=current || {}, alive=new Set();
             status.textContent=current ? '已确认版本 '+c.generation : '核心状态未知；连接操作已停用。';
@@ -61,7 +61,7 @@ return view.extend({
                 if(!row){
                     row=E('tr',{},columns.map(label=>E('td',{'data-label':label})));
                     row.children[5].appendChild(E('details',{},[E('summary',{},'选路与载荷'),E('p')]));
-                    row.children[6].appendChild(pg.button('关闭连接 '+f.id,function(){if(rows.get(f.id)===row)return change('close_flow',f.id);},'pg-action pg-danger pg-x'));
+                    row.children[6].appendChild(pg.button('关闭连接 '+f.id,function(){if(rows.get(f.id)===row)return closeFlow(f.id);},'pg-action pg-danger pg-x'));
                     rows.set(f.id,row);table.appendChild(row);
                 }
                 var d=f.datagrams, packets=d ? '提交 '+d.sent+' / 匹配 '+d.received+' / 激活前丢弃 '+(d.inactive_dropped==null?'未知':d.inactive_dropped)+' / 队列丢弃 '+d.queue_dropped+' / 应用丢弃 '+d.application_dropped : '无观测';
@@ -96,6 +96,6 @@ return view.extend({
         return pg.page('活动连接',null,[
             pg.section('活动连接',null,[E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort)]),
                 table,empty,E('div',{'class':'pg-actions'},[first,next,count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。')])]),
-            pg.section('最近原因码',null,events)],E('div',{'class':'pg-approval'},[status,update]));
+            pg.section('最近原因码',null,events)],E('div',{'class':'pg-approval'},[status]));
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

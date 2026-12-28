@@ -7,6 +7,7 @@ No firewall, routing or existing service is changed.
 import argparse, hashlib, json, os, shlex, socket, subprocess, sys, time, uuid
 from pathlib import Path
 import paramiko
+from protocol_catalog import PROTOCOLS
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -78,20 +79,20 @@ cidrs=["127.0.0.0/8","::1/128"]
                 else:result['error']=done.stderr.strip()
             except subprocess.TimeoutExpired:result={'case':label,'error':'test timeout'}
             results.append(result);print(json.dumps({'case':label,'passed':result.get('exit_code')==0}),flush=True)
-        local_h3 = json.loads(command(f'python3 {shlex.quote(remote+"/loopback.py")} {shlex.quote(remote)}', timeout=210))
+        local_h3 = json.loads(command(f'python3 {shlex.quote(remote+"/loopback.py")} {shlex.quote(remote)} {shlex.join(PROTOCOLS)}', timeout=120 * len(PROTOCOLS) + 30))
         (local/'loopback-results.json').write_text(json.dumps(local_h3,indent=2))
         for result in local_h3['tests']:
             print(json.dumps({'path':'VPS loopback','case':result['case'],'passed':result.get('exit_code')==0}),flush=True)
         if scope == 'h3-repeat':
             for iteration in range(3):
-                for protocol in ('anchor', 'quota', 'folio'):
+                for protocol in PROTOCOLS:
                     bench(protocol,'h3',True,4096,label=f'{protocol}-h3-udp-repeat-{iteration}')
         elif scope == 'all':
-            for protocol in ('anchor','quota','folio'):
+            for protocol in PROTOCOLS:
                 for carrier in ('h2','h3'):
                     bench(protocol,carrier)
                     bench(protocol,carrier,True,4096)
-            for protocol in ('anchor','quota','folio'):bench(protocol,'h2',False,262144,4,f'{protocol}-h2-parallel4')
+            for protocol in PROTOCOLS:bench(protocol,'h2',False,262144,4,f'{protocol}-h2-parallel4')
             deadline=time.monotonic()+60;iteration=0
             while time.monotonic()<deadline:
                 bench('quota','h2',False,65536,2,f'stability-{iteration}');iteration+=1

@@ -48,9 +48,21 @@ pub struct Event {
     pub native: bool,
 }
 pub(crate) struct RouteTable {
+    send_capacity: usize,
+    inbox_budget: Arc<tokio::sync::Semaphore>,
     entries: Mutex<HashMap<u64, crate::datagram::Inbox>>,
 }
 impl RouteTable {
+    pub fn inbox(
+        &self,
+        payload: usize,
+    ) -> (
+        crate::datagram::Inbox,
+        mpsc::Receiver<crate::datagram::Datagram>,
+    ) {
+        crate::datagram::channel(self.inbox_budget.clone(), self.send_capacity, payload)
+    }
+
     pub fn lock(
         &self,
     ) -> std::sync::LockResult<std::sync::MutexGuard<'_, HashMap<u64, crate::datagram::Inbox>>>
@@ -59,8 +71,13 @@ impl RouteTable {
     }
 }
 pub(crate) type Routes = Arc<RouteTable>;
-pub(crate) fn routes() -> Routes {
+pub(crate) fn routes(conn: &quinn::Connection) -> Routes {
+    // Sample once before any CONNECT can enqueue a datagram. Both sides
+    // configure symmetric QUIC queues, shared by every stream on this route.
+    let send_capacity = conn.datagram_send_buffer_space();
     Arc::new(RouteTable {
+        send_capacity,
+        inbox_budget: Arc::new(tokio::sync::Semaphore::new(send_capacity)),
         entries: Mutex::new(HashMap::new()),
     })
 }
@@ -228,10 +245,14 @@ impl Stream {
     /// Snapshot of queued native payload across this QUIC connection, not
     /// bytes in flight or a reservation. Sending still uses send_datagram_wait.
     pub fn native_queued_bytes(&self) -> Option<usize> {
-        self.datagram.as_ref().map(|(conn, _)| {
-            crate::h3_transport::DATAGRAM_SEND_BUFFER
-                .saturating_sub(conn.datagram_send_buffer_space())
-        })
+        let (conn, _) = self.datagram.as_ref()?;
+        Some(
+            self._route
+                .as_ref()?
+                .routes
+                .send_capacity
+                .saturating_sub(conn.datagram_send_buffer_space()),
+        )
     }
     pub async fn send(&self, frame: &Frame) -> Result<()> {
         self.send_encoded(frame.record()?).await

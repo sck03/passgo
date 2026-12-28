@@ -6,8 +6,7 @@ export CARGO_TARGET_DIR="$PWD/target"
 export TMPDIR="$PWD/.local/tmp"
 export DEVELOPMENT_TEAM="${DEVELOPMENT_TEAM:-}"
 export IPHONEOS_DEPLOYMENT_TARGET=16.0
-export MACOSX_DEPLOYMENT_TARGET=13.0
-mkdir -p "$TMPDIR" apps/apple/build dist/apple
+mkdir -p "$TMPDIR" apps/apple/build dist/ios
 for entry in 'aarch64-apple-ios:iphoneos' 'aarch64-apple-ios-sim:iphonesimulator' 'x86_64-apple-ios:iphonesimulator'; do
     IFS=: read -r target sdk <<< "$entry"
     rustup target add "$target"
@@ -20,13 +19,13 @@ xcodebuild -create-xcframework -library "$PWD/target/aarch64-apple-ios/release/l
 xcodegen generate --spec apps/apple/project.yml
 signing=(CODE_SIGNING_ALLOWED=NO)
 if [[ -n "$DEVELOPMENT_TEAM" ]]; then signing=("DEVELOPMENT_TEAM=$DEVELOPMENT_TEAM"); fi
-for entry in 'PassGo-iOS:generic/platform=iOS'; do
-    IFS=: read -r scheme destination <<< "$entry"
-    xcodebuild -project apps/apple/PassGo.xcodeproj -scheme "$scheme" -configuration Release -destination "$destination" -archivePath "$PWD/dist/apple/$scheme.xcarchive" "MARKETING_VERSION=$PASSGO_VERSION" "CURRENT_PROJECT_VERSION=$PASSGO_BUILD" "PASSGO_LABEL=$PASSGO_LABEL" "${signing[@]}" archive
-    ditto -c -k --keepParent "dist/apple/$scheme.xcarchive" "dist/apple/$scheme-$PASSGO_ARTIFACT.xcarchive.zip"
-    mv "dist/apple/$scheme.xcarchive" "$build/$scheme-$PASSGO_ARTIFACT.xcarchive"
-done
-ditto -c -k --keepParent "$build/PassGoCore.xcframework" dist/apple/PassGoCore.xcframework.zip
-python3 scripts/package-notices.py dist/apple
-python3 scripts/build_version.py --write-manifest dist/apple/BUILD.json
-python3 scripts/package-checksums.py dist/apple
+archive="$build/PassGo-iOS.xcarchive"
+xcodebuild -project apps/apple/PassGo.xcodeproj -scheme PassGo-iOS -configuration Release \
+    -destination 'generic/platform=iOS' -archivePath "$archive" \
+    "MARKETING_VERSION=$PASSGO_VERSION" "CURRENT_PROJECT_VERSION=$PASSGO_BUILD" \
+    "PASSGO_LABEL=$PASSGO_LABEL" "${signing[@]}" archive
+ditto -c -k --keepParent "$archive" dist/ios/PassGo-iOS.xcarchive.zip
+ditto -c -k --keepParent "$build/PassGoCore.xcframework" dist/ios/PassGoCore.xcframework.zip
+python3 scripts/package-notices.py dist/ios
+python3 scripts/build_version.py --write-manifest dist/ios/BUILD.json
+python3 scripts/package-checksums.py dist/ios

@@ -246,7 +246,7 @@ impl Pool {
     ) -> Option<ConnectionReservation> {
         let bytes = 384 * 1024
             + if carrier == passgo_transport::Carrier::H3 {
-                512 * 1024
+                passgo_transport::Parameters::DATAGRAM_RESERVATION
             } else {
                 0
             };

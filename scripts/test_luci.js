@@ -272,7 +272,8 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
       const toggle=open=>pane.toggle({currentTarget:{open}});
       await pane.tick();assert.equal(ip+web,0);
       document.hidden=true;await toggle(true);assert.equal(ip+web,0);
-      document.hidden=false;await pane.tick();assert.deepEqual([ip,web],[4,4]);
+      document.hidden=false;await pane.tick();assert.deepEqual([ip,web],[0,0]);
+      await click(pane.element,'开启自动刷新');assert.deepEqual([ip,web],[4,4]);
       await pane.tick();assert.equal(ip+web,8);
       await click(pane.element,'隐藏 IP');await click(pane.element,'重新检查');
       assert.deepEqual([ip,web],[4,8]);
@@ -386,6 +387,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   profilesPg.mutate=async(name,args,params,core)=>{assert.equal(name,'update_subscription');observed=core;};
   await click(profilePage,'更新节点');assert.equal(observed.generation,8,'node updates use the observed core generation');
   const online=walk(profilePage,n=>n.attrs['aria-label']==='配置订阅地址');
+  assert.equal(online.attrs.type,'password','saved subscription links are private');
   assert.equal(online.value,'https://source.invalid/saved','the saved subscription URL is prefilled');
   let imports=0,aborts=0,finishDownload,profileReloads=0;
   const previousLocation=window.location;
@@ -554,7 +556,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     pg.status=()=>new Promise((ok,no)=>{release=()=>failure?no(new Error('late')):ok({core:previous});});
     const oldRead=poll.tick();
     current={...current,generation:current.generation+1};
-    await click(table,'更新核心规则');release();await oldRead;
+    await click(table,'关闭连接 1');release();await oldRead;
     assert.ok(walk(table,n=>n.textContent==='已确认版本 '+current.generation));
   }
   let finishClose;const beforeClose=current;

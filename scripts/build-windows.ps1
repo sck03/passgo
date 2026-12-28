@@ -16,9 +16,6 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'License packaging failed' }
     python scripts/build_version.py --write-manifest dist/windows/BUILD.json
     if ($LASTEXITCODE -ne 0) { throw 'Build identification failed' }
-    $checksums = 'passgo.exe', 'passgo-desktop.exe', 'network_supervisor.py', 'BUILD.json' | ForEach-Object {
-        $hash = Get-FileHash -LiteralPath (Join-Path 'dist/windows' $_) -Algorithm SHA256
-        '{0}  {1}' -f $hash.Hash.ToLowerInvariant(), $_
-    }
-    [IO.File]::WriteAllText((Join-Path (Get-Location) 'dist/windows/SHA256SUMS'), ($checksums -join "`n") + "`n", [Text.UTF8Encoding]::new($false))
+    python scripts/package-checksums.py dist/windows
+    if ($LASTEXITCODE -ne 0) { throw 'Checksum generation failed' }
 } finally { Pop-Location }

@@ -27,21 +27,54 @@ pub fn exchange(
 ) -> Result<Response, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     let session = session(cache, path)?;
-    let result =
-        profile::transfer::exchange(action, |action| session.exchange(action, deadline, cancel));
+    let importing = matches!(action, Action::CommitImport { .. });
+    let mut exchange = |action| {
+        profile::transfer::exchange(action, |action| session.exchange(action, deadline, cancel))
+    };
+    let mut result = exchange(action);
+    // The import receipt confirms the write, but has no editor view. Only
+    // attach a read-back of the committed revision, never repeat the commit.
+    if importing
+        && let Ok(receipt) = &mut result
+        && receipt.error.is_none()
+        && receipt.outcome == "saved"
+    {
+        let revision = receipt
+            .explanation
+            .as_ref()
+            .and_then(|v| v["revision"].as_str());
+        receipt.profile = exchange(Action::Inspect {})
+            .ok()
+            .filter(|view| view.error.is_none())
+            .and_then(|view| view.profile)
+            .filter(|view| Some(view.revision.as_str()) == revision);
+        if receipt.profile.is_none() {
+            *cache = None;
+            receipt.notice = "配置已保存，回读未确认，请重新读取文件".into();
+            return result;
+        }
+    }
     // A late frame after timeout must never become the next operation's receipt.
     if result.is_err() {
         *cache = None;
     }
     result
 }
+pub enum ImportSource {
+    Subscription(String),
+    Text(String),
+}
+
 pub fn import(
     cache: &mut Cache,
     path: &Path,
-    text: &str,
+    source: ImportSource,
     cancel: &AtomicBool,
 ) -> Result<Response, String> {
-    let result = import_inner(cache, path, text, cancel);
+    let result = match source {
+        ImportSource::Subscription(url) => download(&url, path, cancel),
+        ImportSource::Text(text) => import_inner(cache, path, &text, cancel),
+    };
     if result.is_err() {
         *cache = None;
     }
@@ -89,39 +122,22 @@ fn import_inner(
         offset = end;
     }
 }
-pub fn download(url: &str, path: &Path, cancel: &AtomicBool) -> Result<(), String> {
-    let mut child = crate::process::command()?
-        .args(["fetch-profile", "--output"])
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "无法启动下载工具")?;
-    let sent = child
-        .stdin
-        .take()
-        .is_some_and(|mut input| input.write_all(url.as_bytes()).is_ok());
-    let deadline = Instant::now() + Duration::from_secs(40);
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                return if sent && status.success() {
-                    Ok(())
-                } else {
-                    Err("下载失败，请核对HTTPS链接、证书和新文件名".into())
-                };
-            }
-            Ok(None) if Instant::now() < deadline && !cancel.load(Ordering::Acquire) => {
-                std::thread::sleep(Duration::from_millis(25))
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("本次下载等待结束；请核对候选文件，勿重复提交未知写入".into());
-            }
-        }
-    }
+fn download(url: &str, path: &Path, cancel: &AtomicBool) -> Result<Response, String> {
+    let mut command = crate::process::command()?;
+    command.args(["fetch-profile-import", "--config"]).arg(path);
+    // Private links, including optional certificate pins, stay off argv.
+    let bytes = helper_output(
+        command,
+        Some(url.trim()),
+        profile::MAX_MESSAGE,
+        Duration::from_secs(130),
+        cancel,
+    )
+    .map_err(|_| "订阅下载或预览失败，请核对完整配置链接、证书和保存位置")?;
+    serde_json::from_slice::<Response>(&bytes)
+        .ok()
+        .filter(|response| response.version == profile::VERSION)
+        .ok_or_else(|| "订阅预览回执无效".into())
 }
 pub fn backup(
     cache: &mut Cache,
@@ -163,65 +179,74 @@ pub fn backup(
     Ok(response)
 }
 pub fn logs(cancel: &AtomicBool) -> Result<serde_json::Value, String> {
-    let mut child = crate::process::command()?
-        .args(["logs", "--role", "client", "read"])
+    let mut command = crate::process::command()?;
+    command.args(["logs", "--role", "client", "read"]);
+    let bytes = helper_output(command, None, 1048576, Duration::from_secs(5), cancel)
+        .map_err(|_| "未能读取核心日志")?;
+    serde_json::from_slice(&bytes).map_err(|_| "日志响应无效".into())
+}
+
+fn helper_output(
+    mut command: std::process::Command,
+    input: Option<&str>,
+    limit: usize,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind};
+    let deadline = Instant::now() + timeout;
+    let mut child = command
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
-        .map_err(|_| "无法读取核心日志")?;
-    let mut stdout = child.stdout.take().ok_or("日志通道未连接")?;
-    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        .spawn()?;
+    let mut stdout = child.stdout.take().ok_or(ErrorKind::BrokenPipe)?;
     let reader = std::thread::spawn(move || {
         let mut bytes = Vec::new();
-        let result = stdout
+        stdout
             .by_ref()
-            .take(1048577)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "日志读取失败")
-            .and({
-                if bytes.len() <= 1048576 {
-                    Ok(bytes)
-                } else {
-                    Err("日志响应超过边界")
-                }
-            });
-        let _ = sender.send(result);
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > limit {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        Ok(bytes)
     });
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let result = loop {
-        if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
-            break Err("日志等待已结束".to_owned());
+    let status = (|| {
+        if let Some(input) = input {
+            child
+                .stdin
+                .take()
+                .ok_or(ErrorKind::BrokenPipe)?
+                .write_all(input.as_bytes())?;
         }
-        match receiver.recv_timeout(Duration::from_millis(25)) {
-            Ok(result) => break result.map_err(str::to_owned),
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-            Err(_) => break Err("日志通道关闭".into()),
-        }
-    };
-    // EOF alone does not prove the child exited; keep the same absolute deadline.
-    let success = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None)
-                if result.is_ok()
-                    && !cancel.load(Ordering::Acquire)
-                    && Instant::now() < deadline =>
-            {
-                std::thread::sleep(Duration::from_millis(25))
+        loop {
+            if let Some(status) = child.try_wait()? {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(Error::other("helper failed"))
+                };
             }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break false;
+            if cancel.load(Ordering::Acquire) || Instant::now() >= deadline {
+                return Err(ErrorKind::TimedOut.into());
             }
+            std::thread::sleep(Duration::from_millis(25));
         }
-    };
-    let _ = reader.join();
-    let bytes = result?;
-    if !success {
-        return Err("日志工具未成功返回".into());
+    })();
+    if status.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
     }
-    serde_json::from_slice(&bytes).map_err(|_| "日志响应无效".into())
+    let output = reader
+        .join()
+        .map_err(|_| Error::other("helper reader stopped"))?;
+    status?;
+    output
 }
 pub fn scan(path: &Path) -> Option<String> {
     let file = File::open(path).ok()?;

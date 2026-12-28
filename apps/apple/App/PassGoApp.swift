@@ -3,6 +3,8 @@ import NetworkExtension
 import UniformTypeIdentifiers
 
 
+let strategyLabels = ["manual":"手动选择", "fallback":"顺序回退", "urltest":"响应延迟优选", "auto":"自动"]
+
 @main struct PassGoApp: App {
     var body: some Scene { WindowGroup { ContentView() } }
 }
@@ -119,12 +121,11 @@ private struct ProxiesView: View {
         }
     }
     private var firstProtocol: String? { (model.snapshot["protocol_order"] as? [String])?.first }
-    private let strategies = ["manual":"手动选择", "fallback":"顺序回退", "urltest":"响应延迟优选", "auto":"自动"]
     private func strategyMenu(_ key: String, title: String, member: String?) -> some View {
         let strategy = model.snapshot[key + "_strategy"] as? String ?? ""
-        return Menu(title + " · " + (strategies[strategy] ?? "未知")) {
+        return Menu(title + " · " + (strategyLabels[strategy] ?? "未知")) {
             ForEach(["manual", "fallback", "urltest", "auto"], id: \.self) { choice in
-                Button(strategies[choice] ?? choice) {
+                Button(strategyLabels[choice] ?? choice) {
                     guard let member else { return }
                     Task {
                         if key == "node" { await model.command("select_node", values: ["name":member, "strategy":choice]) }
@@ -154,9 +155,9 @@ private struct ProxiesView: View {
     private var protocolSection: some View {
         Section("默认协议") {
             strategyMenu("protocol", title: "协议策略", member: firstProtocol)
-            Menu("手动协议 · " + (firstProtocol ?? "未知")) {
-                ForEach(ControlContract.protocolKeys, id: \.self) { name in
-                    Button(name) { Task { await model.command("select", values: ["protocol": name, "strategy": "manual"]) } }
+            Menu("手动协议 · " + ControlContract.protocolLabel(firstProtocol ?? "未知")) {
+                ForEach(ControlContract.protocols, id: \.key) { descriptor in
+                    Button(descriptor.label) { Task { await model.command("select", values: ["protocol": descriptor.key, "strategy": "manual"]) } }
                 }
             }
             DisclosureGroup("协议能力说明") {
@@ -168,7 +169,7 @@ private struct ProxiesView: View {
         }
     }
     private func groupSection(_ group: Group) -> some View {
-        Section(group.name + " · " + (strategies[group.strategy] ?? group.strategy)) {
+        Section(group.name + " · " + (strategyLabels[group.strategy] ?? group.strategy)) {
             ForEach(group.members) { member in
                 if group.strategy == "manual" {
                     Button(member.name + (member.selected ? "（已确认）" : "")) {
@@ -343,12 +344,12 @@ private extension ToolsView {
         }
         Picker("测试协议", selection: $selection.testProtocol) {
             Text("请选择协议").tag("")
-            ForEach(protocols, id: \.self) { Text($0).tag($0) }
+            ForEach(protocols, id: \.self) { Text(ControlContract.protocolLabel($0)).tag($0) }
         }
         Button(model.measuring ? "正在测量" : "测试所选节点与协议") {
             let target = selection
             Task { await model.command("test_node", values: ["name": target.testNode, "protocol": target.testProtocol]) }
-        }.disabled(model.measuring || measurements == nil || !nodes.contains(selection.testNode) || !protocols.contains(selection.testProtocol))
+        }.disabled(model.measuring || model.snapshot["running"] as? Bool != true || measurements == nil || !nodes.contains(selection.testNode) || !protocols.contains(selection.testProtocol))
         Text(model.probe)
         if let measurements {
             let samples = measurements["samples"] as? [[String: Any]] ?? []

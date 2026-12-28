@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import time
 import uuid
+from protocol_catalog import PROTOCOLS
 from process_metrics import sample as process_sample
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -163,7 +164,7 @@ async def main():
         # Shuffle a fixed seed for reproducible order; retain every failed sample.
         import random
         cases = [(i, j, protocol, carrier, udp) for i in range(2) for j in range(2)
-                 for protocol in ('anchor', 'quota', 'folio') for carrier in ('h2', 'h3') for udp in (False, True)]
+                 for protocol in PROTOCOLS for carrier in ('h2', 'h3') for udp in (False, True)]
         rng = random.Random(20261203)
         for round_number in range(args.rounds):
             rng.shuffle(cases)

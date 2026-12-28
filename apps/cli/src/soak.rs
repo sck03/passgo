@@ -15,6 +15,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+const PROTOCOL_COUNT: usize = Protocol::ALL.len();
+const CARRIERS: [Carrier; 2] = [Carrier::H2, Carrier::H3];
+
 fn target(value: &str) -> Result<Target> {
     let (host, port) = value.rsplit_once(':').ok_or("target requires host:port")?;
     Ok(Target::new(host.trim_matches(['[', ']']), port.parse()?)?)
@@ -90,7 +93,7 @@ pub async fn run(
     let start = Instant::now();
     let deadline = start + Duration::from_secs(seconds);
     let (mut iterations, mut failed) = (0u64, 0u64);
-    let mut case_counts = [[0u64; 3]; 2];
+    let mut case_counts = [[0u64; PROTOCOL_COUNT]; CARRIERS.len()];
     let mut last_report = start;
     let mut cancelled = false;
     let mut persistent = persistent::Persistent::start(&client, &mut cfg, &tcp).await?;
@@ -101,10 +104,10 @@ pub async fn run(
     writeln!(
         log,
         "{}",
-        json!({"schema":2,"kind":"start","requested_seconds":seconds,"shared_budget_bps":cfg.upload_bytes_per_second,"bytes":bytes,"wan_bytes_measured":false,"persistent_protocols":3,"slow_reader":true,"injected_failures":"local flow cancellation only; physical WAN failure remains unverified"})
+        json!({"schema":3,"kind":"start","requested_seconds":seconds,"shared_budget_bps":cfg.upload_bytes_per_second,"bytes":bytes,"wan_bytes_measured":false,"persistent_protocols":PROTOCOL_COUNT,"slow_reader":true,"injected_failures":"local flow cancellation only; physical WAN failure remains unverified"})
     )?;
     'run: while Instant::now() < deadline {
-        for (carrier_index, carrier) in [Carrier::H2, Carrier::H3].into_iter().enumerate() {
+        for (carrier_index, carrier) in CARRIERS.into_iter().enumerate() {
             for (protocol_index, protocol) in Protocol::ALL.into_iter().enumerate() {
                 persistent.check()?;
                 cfg.protocols = vec![protocol];
@@ -113,7 +116,7 @@ pub async fn run(
                 persistent::apply(&client, &cfg).await?;
                 // Rotate cancellation across all protocols while leaving at
                 // most one 15-second Anchor lease beside the mixed workload.
-                if protocol_index == (cancelled_flows % 3) as usize
+                if protocol_index == (cancelled_flows % PROTOCOL_COUNT as u64) as usize
                     && carrier == Carrier::H2
                     && (cancelled_flows == 0
                         || last_cancellation.elapsed() >= Duration::from_secs(20))
@@ -176,7 +179,10 @@ pub async fn run(
                 }
                 // Keep long acceptance runs bounded: retain every failure and a
                 // periodic successful sample, while counting every business case.
-                if !passed || iterations <= 6 || last_report.elapsed() >= Duration::from_secs(10) {
+                if !passed
+                    || iterations <= (PROTOCOL_COUNT * CARRIERS.len()) as u64
+                    || last_report.elapsed() >= Duration::from_secs(10)
+                {
                     last_report = Instant::now();
                     writeln!(
                         log,
@@ -207,7 +213,19 @@ pub async fn run(
         && final_state.budget.pending_jobs == 0;
     let coverage = case_counts.iter().flatten().all(|count| *count > 0) && cancelled_flows > 0;
     let completed = !cancelled && Instant::now() >= deadline && failed == 0 && idle && coverage;
-    let summary = json!({"kind":"summary","completed":completed,"cancelled":cancelled,"requested_seconds":seconds,"elapsed_seconds":start.elapsed().as_secs_f64(),"iterations":iterations,"failed":failed,"case_counts_h2_h3_anchor_quota_folio":case_counts,"persistent_cycles":persistent_cycles,"cancelled_flows":cancelled_flows,"idle_after_drain":idle,"resource":resource(),"backpressure":client.budget.backpressure()});
+    let by_protocol = |counts: [u64; PROTOCOL_COUNT]| {
+        Protocol::ALL
+            .into_iter()
+            .zip(counts)
+            .map(|(p, n)| (p.descriptor().key, n))
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let cases = CARRIERS
+        .into_iter()
+        .zip(case_counts)
+        .map(|(carrier, counts)| (format!("{carrier:?}"), by_protocol(counts)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let summary = json!({"kind":"summary","completed":completed,"cancelled":cancelled,"requested_seconds":seconds,"elapsed_seconds":start.elapsed().as_secs_f64(),"iterations":iterations,"failed":failed,"case_counts":cases,"persistent_cycles":by_protocol(persistent_cycles),"cancelled_flows":cancelled_flows,"idle_after_drain":idle,"resource":resource(),"backpressure":client.budget.backpressure()});
     writeln!(log, "{summary}")?;
     log.sync_all()?;
     println!("{summary}");

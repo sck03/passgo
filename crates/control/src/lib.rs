@@ -1,9 +1,7 @@
 //! Versioned local control contract. Never carries credentials or proxy payloads.
 mod capabilities;
 mod protocols;
-pub use protocols::{
-    ProtocolCatalog, ProtocolView, protocol_catalog, protocol_key, protocol_labels,
-};
+pub use protocols::{ProtocolCatalog, ProtocolView, protocol_catalog};
 #[cfg(feature = "ipc")]
 pub mod ipc;
 pub mod profile;

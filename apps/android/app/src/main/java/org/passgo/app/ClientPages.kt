@@ -64,7 +64,8 @@ internal fun ClientScaffold(connectionsOpen: Boolean, showConnections: (Boolean)
     var tool by rememberSaveable { mutableStateOf(ClientPage.NETWORK) }
     val page = if (connectionsOpen) ClientPage.CONNECTIONS else tab.page ?: tool
     val config = LocalConfiguration.current
-    val wide = config.screenWidthDp >= 600 && config.screenHeightDp >= 480
+    val wide = config.screenWidthDp >= 600 && config.screenHeightDp >= 420 * config.fontScale.coerceAtLeast(1f)
+    val compact = config.screenHeightDp < 500 || config.screenWidthDp < 380
     val stateHolder = rememberSaveableStateHolder()
     BackHandler(connectionsOpen) { showConnections(false) }
     Scaffold(
@@ -91,7 +92,8 @@ internal fun ClientScaffold(connectionsOpen: Boolean, showConnections: (Boolean)
                     Surface(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(8.dp),
                         shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.surface) {
                         LazyColumn(Modifier.fillMaxSize(), state = rememberLazyListState(),
-                            contentPadding = PaddingValues(20.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+                            contentPadding = PaddingValues(if (compact) 12.dp else 20.dp),
+                            verticalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 16.dp)) {
                             content(page) { showConnections(true) }
                         }
                     }
@@ -122,6 +124,17 @@ internal fun DiagnosticGroup(title: String, details: () -> String) {
 
 @Composable
 internal fun <T> Segments(options: List<T>, selected: T, enabled: Boolean, label: (T) -> String, select: (T) -> Unit) {
+    val config = LocalConfiguration.current
+    if (config.screenWidthDp / config.fontScale < 280) {
+        Column(Modifier.fillMaxWidth()) {
+            options.forEach { option ->
+                FilterChip(selected = option == selected, enabled = enabled,
+                    onClick = { if (option != selected) select(option) },
+                    label = { Text(label(option)) })
+            }
+        }
+        return
+    }
     SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
         options.forEachIndexed { index, option ->
             SegmentedButton(selected = option == selected, onClick = { if (option != selected) select(option) },
@@ -167,7 +180,7 @@ internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map
         Choice("策略", state?.optString("protocol_strategy").orEmpty(), strategies, enabled && order.isNotEmpty(), Diagnostics::label) {
             send("select", mapOf("protocol" to order.first(), "strategy" to it))
         }
-        Choice("手动指定", order.firstOrNull().orEmpty(), Protocols.keys, enabled) {
+        Choice("手动指定", order.firstOrNull().orEmpty(), Protocols.keys, enabled, Protocols::label) {
             send("select", mapOf("protocol" to it, "strategy" to "manual"))
         }
         Text(state?.optString("selection_policy").orEmpty(), style = MaterialTheme.typography.bodySmall)

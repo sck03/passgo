@@ -98,7 +98,7 @@ if ($PruneTestArtifacts -and !$BuildOnly) {
     } }
 }
 function PackageGroup([string]$name) {
-    if ($name -match '^(android-debug-apks|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|vps-(x86_64|aarch64)|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))(?:-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8})?$') {
+    if ($name -match '^(android-debug-apks|ios-unsigned|macos-(?:x86_64|aarch64)|apple-unsigned-archives-and-xcframework|linux-x86_64|windows-x86_64|vps-(x86_64|aarch64)|openwrt-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf))(?:-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8})?$') {
         return $Matches[1]
     }
     return $null

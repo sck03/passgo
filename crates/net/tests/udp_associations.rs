@@ -22,9 +22,9 @@ async fn tun_oversize_keeps_the_original_native_association() {
             let client = fixture.client(protocol, Carrier::H3);
             let target = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let address = target.local_addr().unwrap();
-            let (mut port, runner) = packet_port();
+            let (mut port, runner) = packet_port(client.clone(), 1500).unwrap();
             let cancel = CancellationToken::new();
-            let task = tokio::spawn(runner.run(client.clone(), 1500, false, cancel.clone()));
+            let task = tokio::spawn(runner.run(false, cancel.clone()));
             let packet = |data: &[u8]| {
                 let mut bytes = Vec::new();
                 PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)

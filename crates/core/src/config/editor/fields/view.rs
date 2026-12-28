@@ -40,6 +40,8 @@ pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -
                 boolean,
                 input: if boolean {
                     "boolean"
+                } else if matches!(key, "subscription.url" | "profile_source.url") {
+                    "password"
                 } else if key.contains("real_ip_") || key == "inbound.listen" {
                     "lines"
                 } else if section == "resources" || matches!(key, "tun.mtu" | "dns.cache_capacity" | "subscription.interval_hours" | "updates.interval_hours") {

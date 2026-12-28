@@ -24,6 +24,19 @@ impl Default for Parameters {
     }
 }
 impl Parameters {
+    /// Safety reservation per H3 connection for both Quinn queues and the
+    /// aggregate of request inboxes. No individual request reserves this amount.
+    pub const DATAGRAM_RESERVATION: usize = 512 * 1024;
+
+    pub(crate) fn datagram_bytes(self) -> usize {
+        // Allow a window of originals plus repair / framing headroom even
+        // when the consumer pauses. Stream credit reflects the resource pool.
+        let window = self.window as usize;
+        window
+            .saturating_add(window / 2)
+            .clamp(4 * 1200, Self::DATAGRAM_RESERVATION / 3)
+    }
+
     pub fn new(window: usize, congestion: Congestion) -> Self {
         // HTTP/2's 31-bit flow-control domain also bounds the shared setting.
         Self {

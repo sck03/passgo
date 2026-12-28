@@ -184,6 +184,11 @@ fn listeners_sources_and_update_schedules_share_sparse_cas_validation() {
     let (_dir, path) = fixture();
     let original = std::fs::read(&path).unwrap();
     let before = inspect(&path);
+    for key in ["profile_source.url", "subscription.url"] {
+        let field = before.fields.iter().find(|field| field.key == key).unwrap();
+        assert_eq!(field.input, "password");
+        assert!(field.sensitive, "keep {key} out of persisted drafts");
+    }
     for (key, value) in [
         ("inbound.listen", "0.0.0.0:1080"),
         ("inbound.listen", "127.0.0.1:1080\n127.0.0.1:1080"),

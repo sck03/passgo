@@ -10,14 +10,10 @@ on:
         description: Optional comma-separated native test classes
         type: string
         default: ''
-  workflow_call:
-    inputs:
-      verify:
+      publish:
+        description: Create a verified android draft release from main
         type: boolean
-        default: true
-      test_class:
-        type: string
-        default: ''
+        default: false
 permissions:
   contents: read
 jobs:
@@ -70,3 +66,19 @@ jobs:
           path: dist/android
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    needs: android
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/draft-release
+        with:
+          platform: android
+        env:
+          GH_TOKEN: ${{ github.token }}

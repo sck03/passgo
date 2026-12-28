@@ -40,14 +40,3 @@ pub fn protocol_catalog() -> ProtocolCatalog {
     });
     CATALOG.clone()
 }
-pub fn protocol_labels() -> Vec<&'static str> {
-    passgo_protocol::registry::DESCRIPTORS
-        .iter()
-        .map(|d| d.label)
-        .collect()
-}
-pub fn protocol_key(index: usize) -> Option<&'static str> {
-    passgo_protocol::registry::DESCRIPTORS
-        .get(index)
-        .map(|d| d.key)
-}

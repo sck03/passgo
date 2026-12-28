@@ -162,7 +162,7 @@
 .pg-page .pg-addresses th { background: var(--pg-shade); font-size: .94em; font-weight: 600; }
 .pg-page .pg-addresses td { border-bottom: 1px solid var(--pg-line); }
 .pg-page .pg-addresses tr:hover td { background: var(--pg-shade); }
-.pg-page .pg-addresses :is(th,td):first-child:nth-last-child(3) { width: 27%; }
+.pg-page .pg-addresses :is(th,td):first-child:nth-last-child(3) { width: max(27%, 10.5rem); }
 .pg-page .pg-addresses :is(th,td):last-child { width: 5rem; text-align: center; }
 .pg-page .pg-addresses input { max-width: 35rem; font-variant-numeric: tabular-nums; }
 
@@ -337,7 +337,7 @@
 	.pg-page .pg-tabs button { font-size: .93em; padding: .5rem .6rem; min-height: 2.65rem; }
 	.pg-page .pg-addresses :is(td,th) { padding: .5rem .25rem; }
 	.pg-page .pg-addresses :is(th,td):last-child { width: 3rem; }
-	.pg-page .pg-addresses :is(th,td):first-child:nth-last-child(3) { width: 36%; }
+	.pg-page .pg-addresses :is(th,td):first-child:nth-last-child(3) { width: max(36%, 9rem); }
 	.pg-page .pg-editor-tools { grid-template-columns: repeat(2,minmax(0,1fr)); }
 	.pg-page .pg-split, .pg-page .pg-rule-editor { grid-template-columns: minmax(0,1fr); gap: 0; }
 	.pg-page .pg-rule-editor > :first-child { border: 0; padding: 0 0 1rem; }
@@ -365,3 +365,17 @@
 	.pg-page .pg-interfaces { grid-template-columns: minmax(0,1fr); justify-items: start; }
 	.pg-page .pg-interfaces > div { width: 100%; }
 }
+
+
+.pg-page :is(.pg-source-grid,.pg-device-grid) {
+    display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,29rem),1fr)); gap:1rem;
+}
+.pg-page :is(.pg-source-panel,.pg-device-grid > .pg-entries) {
+    min-width:0; padding:1rem; border:1px solid var(--pg-line); border-radius:10px;
+}
+.pg-page .pg-source-panel h3, .pg-page .pg-device-grid .pg-list-head h3 { margin:0; }
+.pg-page .pg-device-grid .pg-list-head { padding-top:0; }
+.pg-page .pg-source-panel .pg-setting-row { grid-template-columns:minmax(0,1fr); gap:.35rem; }
+.pg-page .pg-source-panel .pg-setting-label { padding-top:0; text-align:start; }
+.pg-page .pg-source-panel .pg-status-note { margin:.5rem 0 1rem; }
+.pg-page .pg-route-card .pg-facts td { overflow-wrap:anywhere; }

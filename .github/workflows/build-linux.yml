@@ -1,10 +1,15 @@
 name: Build Linux
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
       verify:
+        description: Run release loopback and recovery checks
         type: boolean
-        default: true
+        default: false
+      publish:
+        description: Create a verified linux draft release from main
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
@@ -34,3 +39,19 @@ jobs:
           path: dist/linux
           if-no-files-found: error
           retention-days: 7
+
+  publish:
+    needs: linux
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/draft-release
+        with:
+          platform: linux
+        env:
+          GH_TOKEN: ${{ github.token }}

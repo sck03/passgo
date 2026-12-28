@@ -28,7 +28,10 @@ cidrs=["127.0.0.0/8","::1/128"]
     env['PASSGO_LOOPBACK_TOKEN'] = (root / 'device-token.hex').read_text().strip()
     env['TMPDIR'] = str(root)
     results = []
-    cases = ((protocol, carrier, udp) for protocol in ('anchor', 'quota', 'folio')
+    protocols = sys.argv[2:]
+    if not protocols:
+        raise ValueError("Missing protocol catalog")
+    cases = ((protocol, carrier, udp) for protocol in protocols
              for carrier in ('h2', 'h3') for udp in (False, True))
     for protocol, carrier, udp in cases:
         name = f'{protocol}-{carrier}-{"udp" if udp else "tcp"}'

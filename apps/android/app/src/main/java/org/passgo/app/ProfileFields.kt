@@ -11,8 +11,8 @@ internal object ProfileFields {
     }
     fun category(section: String) = when (section) {
         "inbound" -> "网络"; "dns" -> "DNS"; "nodes" -> "节点"; "proxy_groups" -> "节点组"
-        "transport", "resources" -> "传输与资源"
-        "tun", "url_test" -> "TUN"; "subscription", "profile_source" -> "订阅"; "updates" -> "数据集"
+        "transport", "resources", "url_test" -> "传输与资源"
+        "tun" -> "TUN"; "subscription", "profile_source" -> "订阅"; "updates" -> "数据集"
         else -> "其他"
     }
     fun overlay(profile: JSONObject?, values: Map<String, String>, sensitive: Boolean = false): Map<String, String> {

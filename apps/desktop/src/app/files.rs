@@ -1,26 +1,63 @@
 use super::*;
 
 impl Desktop {
-    pub fn download(&mut self, cx: &mut Context<Self>) {
-        if self.file_pending
-            || self.path.as_os_str().is_empty()
-            || !self.drafts.is_empty()
-            || self.rule.is_some()
-            || !self.rule_drafts.is_empty()
-            || self.review.is_some()
-        {
+    pub fn path_changed(&self, cx: &App) -> bool {
+        std::path::Path::new(self.input_path.read(cx).value().as_ref()) != self.path
+    }
+
+    pub fn import_ready(&self, cx: &App) -> bool {
+        !self.file_pending
+            && !self.file_uncertain
+            && self.drafts.is_empty()
+            && self.rule.is_none()
+            && self.rule_drafts.is_empty()
+            && self.review.is_none()
+            && (self.profile.is_none() || !self.path_changed(cx))
+    }
+
+    pub fn import_profile(&mut self, download: bool, cx: &mut Context<Self>) {
+        if !self.import_ready(cx) {
             return;
         }
-        self.file_ticket = self.file_ticket.wrapping_add(1);
-        let context = controller::FileContext {
-            path: self.path.clone(),
-            ticket: self.file_ticket,
-            epoch: self.draft_epoch,
+        let path = PathBuf::from(self.input_path.read(cx).value().as_ref());
+        if !path.as_os_str().is_empty() {
+            self.stage_profile(path, download, cx);
+            return;
+        }
+        let epoch = self.draft_epoch;
+        let result = cx.prompt_for_new_path(std::path::Path::new("."), Some("passgo.yaml"));
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(path))) = result.await {
+                let _ = this.update(cx, |view, cx| {
+                    if view.draft_epoch == epoch && view.import_ready(cx) {
+                        view.pending_path = Some(path.clone());
+                        view.stage_profile(path, download, cx);
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn stage_profile(&mut self, path: PathBuf, download: bool, cx: &mut Context<Self>) {
+        use crate::profile::ImportSource;
+        let source = if download {
+            ImportSource::Subscription(self.input_url.read(cx).value().to_string())
+        } else {
+            ImportSource::Text(self.input_raw.read(cx).value().to_string())
         };
-        let url = self.input_url.read(cx).value().to_string();
-        let path = self.path.with_extension("candidate.yaml");
-        match self.controller.send(Work::Download(url, path, context)) {
+        self.path = path;
+        self.file_ticket = self.file_ticket.wrapping_add(1);
+        self.submitted_epoch = self.draft_epoch;
+        let work = Work::Import(self.path.clone(), source, self.file_ticket);
+        match self.controller.send(work) {
             Ok(()) => {
+                self.notice = if download {
+                    "正在下载并校验订阅…"
+                } else {
+                    "正在校验配置…"
+                }
+                .into();
                 self.file_pending = true;
                 self.file_operation = false;
             }
@@ -78,6 +115,12 @@ impl Desktop {
                 | Action::ReadDraft {}
                 | Action::ReadRuleDraft {}
         );
+        if operation && !matches!(action, Action::AbortImport { .. }) && self.path_changed(cx) {
+            self.notice = "配置路径有改动，请恢复原路径或重新读取后再提交".into();
+            self.next_commit = None;
+            cx.notify();
+            return;
+        }
         if operation && self.file_uncertain {
             self.notice = "文件写入结果未知，请先只读核对；不会自动重复保存".into();
             cx.notify();

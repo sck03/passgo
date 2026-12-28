@@ -33,41 +33,50 @@ pub struct PacketPort {
     pub output: mpsc::Receiver<Vec<u8>>,
 }
 pub struct PacketRunner {
+    client: Arc<Client>,
+    mtu: usize,
+    _reservation: Box<dyn Send + Sync>,
     input: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<Vec<u8>>,
 }
-pub fn packet_port() -> (PacketPort, PacketRunner) {
-    let (tx, input) = mpsc::channel(64);
-    let (output, rx) = mpsc::channel(64);
-    (
+pub fn packet_port(client: Arc<Client>, mtu: usize) -> io::Result<(PacketPort, PacketRunner)> {
+    if !(1280..=fragments::MAX).contains(&mtu) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let (slots, reservation) = client
+        .reserve_packet_queues(mtu)
+        .ok_or(io::ErrorKind::OutOfMemory)?;
+    let (tx, input) = mpsc::channel(slots);
+    let (output, rx) = mpsc::channel(slots);
+    Ok((
         PacketPort {
             input: tx,
             output: rx,
         },
-        PacketRunner { input, output },
-    )
+        PacketRunner {
+            input,
+            output,
+            client,
+            mtu,
+            _reservation: reservation,
+        },
+    ))
 }
 impl PacketRunner {
-    pub async fn run(
-        mut self,
-        client: Arc<Client>,
-        mtu: usize,
-        hijack_dns: bool,
-        cancel: CancellationToken,
-    ) -> io::Result<()> {
-        if !(1280..=fragments::MAX).contains(&mtu) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
+    pub async fn run(mut self, hijack_dns: bool, cancel: CancellationToken) -> io::Result<()> {
+        let mtu = self.mtu;
+        let client = self.client;
+        let slots = self.input.max_capacity();
         let sockets = client.clone();
         let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
-            .reserve_tcp_buffers(move |handoff| sockets.reserve_tun_tcp(mtu, handoff))
+            .reserve_tcp_buffers(move || sockets.reserve_tun_tcp(mtu))
             .enable_tcp(true)
             .enable_udp(true)
             .enable_icmp(false)
             .mtu(mtu)
-            .stack_buffer_size(64)
-            .tcp_buffer_size(64)
-            .udp_buffer_size(64)
+            .stack_buffer_size(slots)
+            .tcp_buffer_size(slots)
+            .udp_buffer_size(slots)
             .build()?;
         let (mut stack_tx, mut stack_rx) = stack.split();
         let mut tasks = tokio::task::JoinSet::<io::Result<()>>::new();
@@ -188,6 +197,8 @@ pub async fn serve(
     cancel: CancellationToken,
 ) -> io::Result<()> {
     config.validate().map_err(io::Error::other)?;
+    let mtu = config.mtu as usize;
+    let (port, runner) = packet_port(client.clone(), mtu)?;
     let mut builder = tun_rs::DeviceBuilder::new()
         .name(&config.name)
         .mtu(config.mtu)
@@ -220,12 +231,10 @@ pub async fn serve(
         });
     }
     let device = Arc::new(builder.build_async()?);
-    let (port, runner) = packet_port();
     let mut output = port.output;
     let input = port.input;
     let mut tasks = tokio::task::JoinSet::new();
     let d = device.clone();
-    let mtu = config.mtu as usize;
     tasks.spawn(async move {
         let mut b = vec![0; mtu + 1];
         loop {
@@ -244,7 +253,7 @@ pub async fn serve(
         }
         Ok::<_, io::Error>(())
     });
-    tasks.spawn(runner.run(client, mtu, config.dns_hijack, cancel.clone()));
+    tasks.spawn(runner.run(config.dns_hijack, cancel.clone()));
     let result = tokio::select! {_=cancel.cancelled()=>Ok(()),done=tasks.join_next()=>match done{Some(Ok(r))=>r,Some(Err(e))=>Err(io::Error::other(e)),None=>Ok(())}};
     tasks.abort_all();
     while tasks.join_next().await.is_some() {}

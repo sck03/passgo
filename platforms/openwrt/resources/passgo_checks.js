@@ -62,7 +62,7 @@ function visit(site,signal){
 }
 return baseclass.extend({
     create:function(){
-        var active=null,hidden=false,expanded=false,automatic=true,settle=0;
+        var active=null,hidden=false,expanded=false,automatic=false,settle=0;
         var addressSchedule={due:0,interval:300000},siteSchedule={due:0,interval:60000};
         function schedule(state,group){
             var success=group.some(c=>c.result && !c.result.error);
@@ -180,10 +180,11 @@ return baseclass.extend({
             cancel();hidden=!hidden;addressSchedule.due=0;privacy.textContent=hidden?'显示 IP':'隐藏 IP';display();
             if(siteSchedule.last || addressSchedule.last)summarize();
         },'pg-action');
-        var auto=pg.button('暂停自动刷新',function(){
+        var auto=pg.button('开启自动刷新',function(){
             automatic=!automatic;
             auto.textContent=automatic?'暂停自动刷新':'开启自动刷新';
-            if(automatic)tick();else cancel();
+            if(automatic)return tick();
+            cancel();
         },'pg-action');
         function group(name,items,tools){
             return E('div',{'class':'pg-check-group'},[
@@ -194,7 +195,7 @@ return baseclass.extend({
         var element=E('div',{'class':'pg-checks'},[
             E('div',{'class':'pg-check-panels'},[group('IP 地址',ips,privacy),group('访问检查',web,checkButton)]),
             E('div',{'class':'pg-check-head'},[E('span',{},'检查来源 · 当前浏览器'),summary,auto]),
-            E('p',{'class':'pg-help'},'展开时自动检测。网站图标约每分钟、出口 IP 约每 5 分钟刷新。隐藏 IP 暂停地址查询，收起或切至后台暂停检测。结果仅反映本浏览器的访问情况。')
+            E('p',{'class':'pg-help'},'默认手动检查。开启自动刷新后，网站图标约每分钟、出口 IP 约每 5 分钟刷新。隐藏 IP 暂停地址查询，收起或切至后台暂停检测。结果仅反映本浏览器的访问情况。')
         ]);
         return {invalidate:invalidate,toggle:toggle,tick:tick,element:element};
     }

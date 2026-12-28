@@ -75,7 +75,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     this.edit_rule(None, Some(selection.clone()), cx)
                 }))
         }));
-        let properties = profile_fields(view, rule.fields.clone(), cx);
+        let properties = profile_fields(view, &rule.fields, cx);
         let edit =
             h_flex()
                 .flex_wrap()

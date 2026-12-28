@@ -411,7 +411,7 @@ async fn quota_udp_expiry_includes_shared_budget_wait_on_both_carriers() {
 async fn confirmed_half_close_survives_peer_teardown() {
     let fixture = support::Fixture::new(false).await;
     for carrier in [Carrier::H2, Carrier::H3] {
-        for protocol in [Protocol::Anchor, Protocol::Quota, Protocol::Folio] {
+        for protocol in Protocol::ALL {
             let client = fixture.client(protocol, carrier);
             for iteration in 0..12 {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -460,7 +460,7 @@ async fn confirmed_half_close_survives_peer_teardown() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn disconnect_before_peer_fin_remains_an_error() {
     for carrier in [Carrier::H2, Carrier::H3] {
-        for protocol in [Protocol::Quota, Protocol::Folio] {
+        for protocol in Protocol::ALL.into_iter().filter(|p| !p.descriptor().resume) {
             let fixture = support::Fixture::new(false).await;
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();

@@ -74,7 +74,7 @@ impl Pending {
             },
         )
         .await?;
-        let routes = channel::routes();
+        let routes = channel::routes(&conn);
         let datagrams = channel::datagram_router(conn.clone(), routes.clone());
         let task = tokio::spawn(async move {
             let _ = poll_fn(|cx| driver.poll_close(cx)).await;

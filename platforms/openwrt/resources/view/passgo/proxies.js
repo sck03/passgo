@@ -27,6 +27,11 @@ return view.extend({
             stale=stale || !next.instance || (c.instance && next.instance!==c.instance) ||
                 JSON.stringify((next.nodes || []).slice().sort())!==JSON.stringify((c.nodes || []).slice().sort()) ||
                 JSON.stringify(groupMembers(next))!==JSON.stringify(groupMembers(c));
+            if(changed){
+                var options=measurementOptions(next), previous=probeProtocol.value;
+                probeProtocol.replaceChildren(...options.map(([key,label])=>E('option',{value:key},label)));
+                probeProtocol.value=options.some(([key])=>key===previous)?previous:(options[0]?.[0] || '');
+            }
             c=next;
             fields.forEach(function(f){
                 if(f.capture()!==f.base && (f!==source || f.capture()!==submitted)){
@@ -106,11 +111,17 @@ return view.extend({
 
         var measuring=false, samples=E('div'),comparison=E('div',{'class':'pg-protocol-comparison'});
         var probeNode=pg.select((c.nodes || []).map(function(n){return[n,n];}),(c.nodes || [])[0]);
-        var probeProtocol=pg.select(protocolOptions,String((c.protocol_order || [])[0] || '').toLowerCase());
+        function measurementOptions(snapshot){
+            return (snapshot.protocol_order || []).map(function(key){
+                key=key.toLowerCase();
+                return protocolOptions.find(option=>option[0]===key) || [key,key];
+            });
+        }
+        var probeProtocol=pg.select(measurementOptions(c),String((c.protocol_order || [])[0] || '').toLowerCase());
         probeNode.className+=' pg-control';probeProtocol.className+=' pg-control';
         probeNode.setAttribute('aria-label','测速节点');probeProtocol.setAttribute('aria-label','测速协议');
         var probeResult=E('p',{'class':'pg-status-note','role':'status','aria-live':'polite'});
-        function canMeasure(){return !!(!measuring && !stale && c.instance && c.running && c.url_test && probeNode.value);}
+        function canMeasure(){return !!(!measuring && !stale && c.instance && c.running && c.url_test && probeNode.value && probeProtocol.value);}
         function controls(){
             measure.disabled=compare.disabled=!canMeasure();
             probeNode.disabled=probeProtocol.disabled=measuring;

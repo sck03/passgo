@@ -48,16 +48,34 @@ fn tun_windows_follow_memory_pressure_and_explicit_limits() {
     let small = configured_client(4 << 20, 0);
     let large = configured_client(64 << 20, 0);
     let limited = configured_client(64 << 20, 8192);
-    let reserve = |client: &Client| client.reserve_tun_tcp(1500, 16384).unwrap();
-    let (first, guard) = reserve(&small);
+    let reserve = |client: &Client| client.reserve_tun_tcp(1500).unwrap();
+    let (first, handoff, guard) = reserve(&small);
     assert_eq!(
         small.snapshot().resources.flow_buffer_used,
-        2 * (first + first.min(16384))
+        2 * (first + handoff)
     );
     assert!(reserve(&small).0 < first);
     assert!(reserve(&large).0 > first);
+    assert!(reserve(&large).1 > handoff);
     assert_eq!(reserve(&limited).0, 8192);
     drop(guard);
+    assert_eq!(small.snapshot().resources.flow_buffer_used, 0);
+}
+#[test]
+fn packet_queues_follow_the_budget_and_release_their_charge() {
+    let small = configured_client(4 << 20, 0);
+    let large = configured_client(64 << 20, 0);
+    assert!(packet_port(small.clone(), 1279).is_err());
+    assert_eq!(small.snapshot().resources.flow_buffer_used, 0);
+    let (port, runner) = packet_port(small.clone(), 1500).unwrap();
+    let slots = port.input.max_capacity();
+    assert_eq!(port.output.max_capacity(), slots);
+    assert!(packet_port(large, 1500).unwrap().0.input.max_capacity() > slots);
+    assert_eq!(
+        small.snapshot().resources.flow_buffer_used,
+        slots * 6 * (1500 + std::mem::size_of::<Vec<u8>>())
+    );
+    drop((port, runner));
     assert_eq!(small.snapshot().resources.flow_buffer_used, 0);
 }
 async fn receive(port: &mut PacketPort) -> Vec<u8> {
@@ -74,9 +92,9 @@ async fn out_of_order_fragments_reach_one_udp_socket_after_complete_validation()
             .unwrap();
         let address = socket.local_addr().unwrap();
         let core = client();
-        let (mut port, runner) = packet_port();
+        let (mut port, runner) = packet_port(core.clone(), 1500).unwrap();
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(runner.run(core.clone(), 1500, false, cancel.clone()));
+        let task = tokio::spawn(runner.run(false, cancel.clone()));
         let mut whole = Vec::new();
         if v6 {
             PacketBuilder::ipv6(
@@ -159,9 +177,9 @@ async fn udp_ipv4_ipv6_dns_and_bad_checksum() {
             let (n, peer) = socket.recv_from(&mut b).await.unwrap();
             socket.send_to(&b[..n], peer).await.unwrap();
         });
-        let (mut port, runner) = packet_port();
+        let (mut port, runner) = packet_port(client(), 1500).unwrap();
         let cancel = CancellationToken::new();
-        let task = tokio::spawn(runner.run(client(), 1500, true, cancel.clone()));
+        let task = tokio::spawn(runner.run(true, cancel.clone()));
         let mut packet = Vec::new();
         if v6 {
             PacketBuilder::ipv6(
@@ -212,9 +230,9 @@ async fn virtual_tcp_sockets_charge_bytes_and_release_on_cancellation() {
     let client = client();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    let (mut port, runner) = packet_port();
+    let (mut port, runner) = packet_port(client.clone(), 1500).unwrap();
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(runner.run(client.clone(), 1500, false, cancel.clone()));
+    let task = tokio::spawn(runner.run(false, cancel.clone()));
     let mut peers = Vec::new();
     for source in 42000..42065 {
         let mut syn = Vec::new();
@@ -275,9 +293,9 @@ async fn tcp_packets_forward_without_duplicate_syn_dials() {
             }
         }
     });
-    let (mut port, runner) = packet_port();
+    let (mut port, runner) = packet_port(client(), 1500).unwrap();
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(runner.run(client(), 1500, true, cancel.clone()));
+    let task = tokio::spawn(runner.run(true, cancel.clone()));
     let mut syn = Vec::new();
     PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
         .tcp(42000, addr.port(), 100, 65535)
@@ -318,9 +336,9 @@ async fn tcp_packets_forward_without_duplicate_syn_dials() {
 #[tokio::test]
 async fn oversized_valid_packet_gets_local_feedback_and_count_without_opening_flow() {
     let client = client();
-    let (mut port, runner) = packet_port();
+    let (mut port, runner) = packet_port(client.clone(), 1280).unwrap();
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(runner.run(client.clone(), 1280, false, cancel.clone()));
+    let task = tokio::spawn(runner.run(false, cancel.clone()));
     let mut packet = Vec::new();
     PacketBuilder::ipv6([1; 16], [2; 16], 64)
         .udp(1000, 2000)

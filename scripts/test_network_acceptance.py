@@ -5,6 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from network_acceptance import ROOT, cases, verify
+from protocol_catalog import PROTOCOLS
 
 
 class AcceptanceTests(unittest.TestCase):
@@ -16,7 +17,8 @@ class AcceptanceTests(unittest.TestCase):
             manifest = {"version": 1, "source_commit": "test", "platform": "windows", "records": []}
             report = verify(manifest, directory, "test")
             self.assertFalse(report["evidence_complete"])
-            self.assertEqual(len(report["cases"]), 35)
+            self.assertEqual(len(report["cases"]), 8 * len(PROTOCOLS) + 11)
+            self.assertEqual({case['protocol'] for case in cases().values() if 'protocol' in case}, set(PROTOCOLS))
             with self.assertRaises(ValueError):
                 verify(manifest, directory, "new-source")
             key = next(iter(cases()))

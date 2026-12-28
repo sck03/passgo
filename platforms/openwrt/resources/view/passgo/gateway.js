@@ -40,7 +40,7 @@ function entries(settings, title, kinds, limit, compact) {
         count.textContent=totals.reduce((n,v)=>n+v,0)+' 条';
         feedback.textContent=totals.some(n=>n>limit)?'每类最多 '+limit+' 项。':'';
     }
-    function insert(key, value){
+    function insert(key, value, batch=false){
         var type=kinds.length>1?pg.select(kinds,key):null;
         var input=E('input',{type:'text',value:value,spellcheck:'false',autocomplete:'off','aria-label':title+'地址'});
         function hint(){
@@ -69,18 +69,20 @@ function entries(settings, title, kinds, limit, compact) {
             var parts=text.trim().split(/\s+/,limit+1), target=row.key();
             if(parts.length+rows.filter(r=>r!==row && r.key()===target && r.input.value.trim()).length>limit ||
                rows.length-1+parts.length>limit*kinds.length){feedback.textContent='每类最多 '+limit+' 项，本次未粘贴。';return;}
-            input.value=parts.shift();parts.forEach(v=>insert(target,v));update();
+            input.value=parts.shift();parts.forEach(v=>insert(target,v,true));update();
         };
-        rows.push(row);body.appendChild(node);update();
+        rows.push(row);body.appendChild(node);
+        if(!batch)update();
         return input;
     }
     kinds.forEach(function(pair){
         var values=settings[pair[0]] || [];
         if(!Array.isArray(values))values=[values];
         if(values.length>limit)throw new Error(title+'超出 '+limit+' 项，未截断配置。');
-        values.forEach(v=>insert(pair[0],v));
+        values.forEach(v=>insert(pair[0],v,true));
     });
-    if(!rows.length)insert(kinds[0][0],'');
+    if(!rows.length)insert(kinds[0][0],'',true);
+    update();
     var header=E('div',{'class':'pg-list-head'},[E('h3',{},title),count,add]);
     var labels=(kinds.length>1?['匹配类型']:[]).concat(['地址或网段','操作']);
     var element=compact?E('div',{'class':'pg-interfaces'},[body,add,feedback]):
@@ -140,7 +142,8 @@ return view.extend({
         };
         this.revision=data.revision;
         var page=pg.page('网络设置',null,[
-            pg.section('设备控制',null,[pg.setting('仅接管指定设备',modes),include.element,exclude.element]),
+            pg.section('设备控制',null,[pg.setting('仅接管指定设备',modes,'按 IP、网段或 MAC 地址匹配设备。排除列表始终生效。'),
+                E('div',{'class':'pg-device-grid'},[include.element,exclude.element])]),
             pg.section('网络选项',null,[
                 pg.setting('LAN 接口',interfaceMode,data.lan_device?'当前接口：'+data.lan_device:null),interfaces.element,interfaceStatus,
                 ...dns,recovery,E('details',{'class':'pg-fold'},[E('summary',{},'内核直连例外'),

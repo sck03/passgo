@@ -6,13 +6,12 @@ use reads::periodic as passive_read;
 
 pub enum Work {
     Backup(std::path::PathBuf, std::path::PathBuf, u64),
-    Download(String, std::path::PathBuf, FileContext),
     Scan(std::path::PathBuf, FileContext),
     Control(Command),
     Launch(String),
     Wake,
     Profile(std::path::PathBuf, passgo_control::profile::Action, u64),
-    Import(std::path::PathBuf, String, u64),
+    Import(std::path::PathBuf, crate::profile::ImportSource, u64),
     Logs(u64),
 }
 pub struct Reply {
@@ -24,7 +23,6 @@ pub struct Reply {
 pub enum Event {
     Overflow,
     Core(Box<Reply>),
-    Download(FileContext, Result<std::path::PathBuf, String>),
     Scan(FileContext, Option<String>),
     Profile(
         std::path::PathBuf,
@@ -35,10 +33,9 @@ pub enum Event {
 }
 enum FileWork {
     Backup(std::path::PathBuf, std::path::PathBuf, u64),
-    Download(String, std::path::PathBuf, FileContext),
     Scan(std::path::PathBuf, FileContext),
     Profile(std::path::PathBuf, passgo_control::profile::Action, u64),
-    Import(std::path::PathBuf, String, u64),
+    Import(std::path::PathBuf, crate::profile::ImportSource, u64),
     Logs(u64),
 }
 struct StopFiles(std::sync::Arc<std::sync::atomic::AtomicBool>);
@@ -135,10 +132,6 @@ fn run_with_page(
                     )),
                     ticket,
                 ),
-                FileWork::Download(url, path, context) => Event::Download(
-                    context,
-                    crate::profile::download(&url, &path, &file_stop).map(|_| path),
-                ),
                 FileWork::Scan(path, context) => Event::Scan(context, crate::profile::scan(&path)),
                 FileWork::Profile(path, action, ticket) => Event::Profile(
                     path.clone(),
@@ -150,12 +143,12 @@ fn run_with_page(
                     )),
                     ticket,
                 ),
-                FileWork::Import(path, text, ticket) => Event::Profile(
+                FileWork::Import(path, source, ticket) => Event::Profile(
                     path.clone(),
                     Box::new(crate::profile::import(
                         &mut session,
                         &path,
-                        &text,
+                        source,
                         &file_stop,
                     )),
                     ticket,
@@ -251,17 +244,13 @@ fn run_with_page(
                 };
                 let (command, kind) = match work {
                     Work::Backup(path, output, ticket) => { if files.try_send(FileWork::Backup(path.clone(), output, ticket)).is_err() { notify(&tx, Event::Profile(path, Box::new(Err("文件任务繁忙，本次未执行".into())), ticket)); } continue; },
-                    Work::Download(url, path, context) => {
-                        if files.try_send(FileWork::Download(url, path, context.clone())).is_err() { notify(&tx, Event::Download(context, Err("文件任务繁忙".into()))); }
-                        continue;
-                    }
                     Work::Scan(path, context) => {
                         if files.try_send(FileWork::Scan(path, context.clone())).is_err() { notify(&tx, Event::Scan(context, None)); }
                         continue;
                     }
                     Work::Wake => { idle_stamp = None; refresh = visibility.load(std::sync::atomic::Ordering::Acquire); continue; }
                     Work::Profile(path,action,ticket)=>{if files.try_send(FileWork::Profile(path.clone(),action,ticket)).is_err(){notify(&tx,Event::Profile(path,Box::new(Err("文件任务繁忙，本次未执行".into())),ticket));}continue;}
-                    Work::Import(path,text,ticket)=>{if files.try_send(FileWork::Import(path.clone(),text,ticket)).is_err(){notify(&tx,Event::Profile(path,Box::new(Err("文件任务繁忙，本次未执行".into())),ticket));}continue;}
+                    Work::Import(path,source,ticket)=>{if files.try_send(FileWork::Import(path.clone(),source,ticket)).is_err(){notify(&tx,Event::Profile(path,Box::new(Err("文件任务繁忙，本次未执行".into())),ticket));}continue;}
                     Work::Logs(ticket)=>{if files.try_send(FileWork::Logs(ticket)).is_err(){notify(&tx,Event::Logs(ticket,Err("文件任务繁忙，本次未执行".into())));}continue;}
                     Work::Launch(path) => {
                         if busy[Kind::Operation as usize] { publish(&tx, Err("控制任务繁忙".into()), Kind::Operation, false); continue; }

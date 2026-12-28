@@ -13,7 +13,7 @@ return view.extend({
         var epoch=0,onlineEpoch=0,pending=false,base=initial?.profile?.revision || null;
         function field(key){return initial?.profile?.fields.find(f=>f.key===key)?.value || '';}
         var status=E('p',{'class':'pg-status-note',role:'status'},initial?'已载入设备配置，修改后保存，下次启动生效。':'配置读取失败，可重新导入完整配置或修复配置文件。');
-        var online=E('input',{type:'url',value:field('profile_source.url'),maxlength:4096,spellcheck:'false',autocomplete:'off',
+        var online=E('input',{type:'password',value:field('profile_source.url'),maxlength:4096,spellcheck:'false',autocomplete:'new-password',
             placeholder:'粘贴 VPS 生成的完整配置订阅链接','aria-label':'配置订阅地址',input:function(){onlineEpoch++;}});
         var onlineStatus=E('p',{'class':'pg-status-note',role:'status'},online.value?'已载入完整配置来源；先下载预览，确认保存时再停止核心。':'尚未设置完整配置来源。');
         var raw=E('textarea',{rows:22,spellcheck:'false',autocomplete:'off','class':'pg-control pg-code-editor','aria-label':'配置文件内容',input:function(){epoch++;}},'');
@@ -123,11 +123,18 @@ return view.extend({
             var version=++epoch;return file.text().then(function(text){if(version===epoch){raw.value=text;base=null;status.textContent='已载入文件，检查后保存。';}});
         }});
         return pg.page('配置订阅',null,[
-            pg.section('订阅管理','完整配置更新替换本地设置；节点自动更新保留规则、DNS、TUN 和认证信息。',()=>[
-                pg.setting('完整配置订阅地址',online,'使用 VPS 的 OpenWrt 完整配置链接，自签链接请保留证书指纹部分。'),
-                E('div',{'class':'pg-actions'},[pg.button('更新配置',updateOnline,'cbi-button cbi-button-apply pg-primary')]),onlineStatus,
-                E('h3',{},'节点自动更新'),E('p',{'class':'pg-status-note'},'此处使用 VPS 单独提供的 nodes.yaml 链接。仅需手动更新完整配置时，可关闭节点自动更新。'),
-                form(s=>s==='subscription',{actions:[pg.button('更新节点',refreshNodes,'cbi-button cbi-button-apply')]}),subscriptionStatus
+            pg.section('订阅管理',null,()=>[
+                E('div',{'class':'pg-source-grid'},[
+                    E('section',{'class':'pg-source-panel'},[
+                        E('h3',{},'完整配置'),E('p',{'class':'pg-status-note'},'更新会替换本地设置，请先核对来源。'),
+                        pg.setting('完整配置订阅地址',online,'使用 VPS 的 OpenWrt 完整配置链接，自签链接请保留证书指纹部分。'),
+                        E('div',{'class':'pg-actions'},[pg.button('更新配置',updateOnline,'cbi-button cbi-button-apply pg-primary')]),onlineStatus
+                    ]),
+                    E('section',{'class':'pg-source-panel'},[
+                        E('h3',{},'节点自动更新'),E('p',{'class':'pg-status-note'},'使用 VPS 的 nodes.yaml 链接。更新会保留规则、DNS、TUN 和认证信息。'),
+                        form(s=>s==='subscription',{actions:[pg.button('更新节点',refreshNodes,'cbi-button cbi-button-apply')]}),subscriptionStatus
+                    ])
+                ])
             ],'subscriptions'),
             pg.section('节点管理','订阅节点自动显示在列表中，按需编辑或添加。',()=>[form(s=>s==='nodes',{nodes:true,credentials:readiness.nodes}),E('h3',{},'认证信息'),credentials,
                 secretRows.length?E('div',{'class':'pg-actions'},[pg.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]):'',credentialStatus],'nodes'),

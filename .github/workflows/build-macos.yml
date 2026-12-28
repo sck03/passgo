@@ -1,0 +1,47 @@
+name: Build macOS
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Create a verified macos draft release from main
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 scripts/build_version.py --github
+      - run: bash scripts/build-macos.sh
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: macos-${{ matrix.os == 'macos-15-intel' && 'x86_64' || 'aarch64' }}-${{ env.PASSGO_ARTIFACT }}
+          path: dist/macos
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: macos
+    if: inputs.publish && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: ./.github/actions/draft-release
+        with:
+          platform: macos
+        env:
+          GH_TOKEN: ${{ github.token }}

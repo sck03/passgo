@@ -312,7 +312,7 @@ async fn h3_connection_churn_keeps_new_streams_alive_without_business_retries() 
             for round in 0..24 {
                 progress[worker].store(round * 4, Relaxed);
                 let mut config = config.clone();
-                config.protocols = vec![Protocol::ALL[round % 3]];
+                config.protocols = vec![Protocol::ALL[round % Protocol::ALL.len()]];
                 let token = token.clone();
                 let client =
                     Client::with_credentials(config, Arc::new(move |_| Some(token.clone())))

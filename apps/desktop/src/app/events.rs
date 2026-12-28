@@ -1,7 +1,7 @@
 use super::*;
 
 impl Desktop {
-    pub(super) fn accept(&mut self, event: Event) -> bool {
+    pub(super) fn accept(&mut self, event: Event, cx: &mut Context<Self>) -> bool {
         match event {
             Event::Overflow => {
                 self.file_uncertain |= self.file_pending && self.file_operation;
@@ -134,39 +134,23 @@ impl Desktop {
                         self.uncertain = reply.operation;
                     }
                     Err(error) => {
+                        if reply.passive {
+                            let disconnected = self.snapshot.take().is_some();
+                            if disconnected {
+                                self.traffic.reset();
+                            }
+                            if !disconnected
+                                && self.notice != "正在连接独立核心…"
+                                && self.notice != "正在连接新的本机控制地址"
+                            {
+                                return false;
+                            }
+                        }
                         self.notice = error;
                         if reply.operation {
                             self.uncertain = true;
-                        } else if reply.passive {
-                            self.snapshot = None;
-                            self.traffic.reset();
                         }
                     }
-                }
-            }
-            Event::Download(context, result) => {
-                if !context.current(&self.path, self.file_ticket) {
-                    return false;
-                }
-                self.file_pending = false;
-                match result {
-                    Ok(_) if context.epoch != self.draft_epoch => {
-                        self.notice =
-                            "候选已下载，但期间有新输入；当前文件和草稿已保留，可手动选择候选"
-                                .into();
-                    }
-                    Ok(path) => {
-                        self.pending_path = Some(path.clone());
-                        self.path = path;
-                        self.profile = None;
-                        self.fields.clear();
-                        self.field_subscriptions.clear();
-                        self.history = None;
-                        self.export = None;
-                        self.rule_page = None;
-                        self.notice = "候选文件已下载，尚未应用".into();
-                    }
-                    Err(error) => self.notice = error,
                 }
             }
             Event::Scan(context, url) => {
@@ -212,9 +196,34 @@ impl Desktop {
                                 | "validation_failed"
                                 | "read_failed"
                         );
-                        self.notice = response.notice.clone();
+                        if response
+                            .explanation
+                            .as_ref()
+                            .is_some_and(|v| v["discarded"] == true)
+                        {
+                            return true;
+                        }
+                        self.notice = response.notice;
+                        if response.outcome == "saved"
+                            && response
+                                .explanation
+                                .as_ref()
+                                .is_some_and(|v| v.get("candidate_sha256").is_some())
+                        {
+                            self.profile = None;
+                            self.profile_node = 0;
+                            self.rule_page = None;
+                            self.history = None;
+                            self.export = None;
+                            self.fields.clear();
+                            self.field_subscriptions.clear();
+                        }
                         if let Some(view) = response.profile {
                             if self.draft_epoch == self.submitted_epoch && self.replace_profile {
+                                let source =
+                                    view.fields.iter().find(|f| f.key == "profile_source.url");
+                                self.pending_url =
+                                    Some(source.map(|f| f.value.clone()).unwrap_or_default());
                                 self.profile = Some(view);
                                 self.fields.clear();
                                 self.field_subscriptions.clear();
@@ -245,21 +254,32 @@ impl Desktop {
                             }
                             if explanation.get("preview").is_some() {
                                 let p = &explanation["preview"];
-                                if p["valid"] == false {
-                                    self.notice = p["impact"]["note"]
-                                        .as_str()
-                                        .unwrap_or("候选配置无效")
-                                        .into();
-                                } else if self.draft_epoch == self.submitted_epoch
-                                    && let (Some(upload), Some(revision), Some(candidate)) = (
-                                        explanation["upload"].as_str(),
-                                        p["revision"].as_str(),
-                                        p["candidate_sha256"].as_str(),
-                                    )
+                                let Some(upload) = explanation["upload"].as_str() else {
+                                    self.notice = "预览缺少下载回执，请稍后重试".into();
+                                    return true;
+                                };
+                                if p["valid"] != true || self.draft_epoch != self.submitted_epoch {
+                                    self.notice = if self.draft_epoch != self.submitted_epoch {
+                                        "预览期间有新输入，已撤销旧候选，请重新预览"
+                                    } else {
+                                        p["impact"]["note"].as_str().unwrap_or("候选配置无效")
+                                    }
+                                    .into();
+                                    self.file(
+                                        Action::AbortImport {
+                                            upload: upload.into(),
+                                        },
+                                        cx,
+                                    );
+                                } else if let (Some(revision), Some(candidate)) =
+                                    (p["revision"].as_str(), p["candidate_sha256"].as_str())
                                 {
                                     self.review_epoch = self.draft_epoch;
                                     self.review = Some(Review {
-                                        title: "保存完整配置".into(),
+                                        title: format!(
+                                            "确认保存完整配置 · {} 个节点",
+                                            p["nodes"].as_array().map_or(0, Vec::len)
+                                        ),
                                         text: p["impact"]["note"]
                                             .as_str()
                                             .unwrap_or("确认替换配置文件，运行应用仍需独立确认")
@@ -271,6 +291,14 @@ impl Desktop {
                                         },
                                         upload: Some(upload.into()),
                                     });
+                                } else {
+                                    self.notice = "预览缺少版本信息，请重新下载".into();
+                                    self.file(
+                                        Action::AbortImport {
+                                            upload: upload.into(),
+                                        },
+                                        cx,
+                                    );
                                 }
                             } else if let Some(action) = self.next_commit.take() {
                                 if explanation["valid"] == false {
@@ -293,7 +321,9 @@ impl Desktop {
                                         upload: None,
                                     });
                                 }
-                            } else if let Some(note) = explanation["note"].as_str() {
+                            } else if response.outcome != "saved"
+                                && let Some(note) = explanation["note"].as_str()
+                            {
                                 self.notice = note.into();
                             }
                         }
@@ -301,6 +331,7 @@ impl Desktop {
                     Ok(response) => {
                         self.next_commit = None;
                         self.result_output = None;
+                        self.file_uncertain |= self.file_operation && response.outcome == "unknown";
                         self.notice = response.error.unwrap_or_else(|| "配置回执未确认".into())
                     }
                     Err(error) => {

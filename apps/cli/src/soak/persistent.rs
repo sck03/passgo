@@ -1,4 +1,4 @@
-//! Three overlapping, bounded application streams on the same client and budget.
+//! One bounded application stream per registered protocol on the same client and budget.
 use super::*;
 use passgo_core::client::FlowOptions;
 use std::sync::{Arc, atomic::AtomicU64};
@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) struct Persistent {
     tasks: JoinSet<Result<()>>,
     stop: CancellationToken,
-    cycles: Arc<[AtomicU64; 3]>,
+    cycles: Arc<[AtomicU64; PROTOCOL_COUNT]>,
 }
 impl Persistent {
     pub async fn start(
@@ -78,7 +78,7 @@ impl Persistent {
         }
         Ok(())
     }
-    pub async fn finish(mut self) -> Result<[u64; 3]> {
+    pub async fn finish(mut self) -> Result<[u64; PROTOCOL_COUNT]> {
         self.stop.cancel();
         while let Some(done) =
             tokio::time::timeout(Duration::from_secs(35), self.tasks.join_next()).await?

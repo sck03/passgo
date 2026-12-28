@@ -12,12 +12,15 @@ struct DashboardView: View {
         })
     }
     @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.horizontalSizeClass) private var sizeClass
+    @Environment(\.verticalSizeClass) private var heightClass
+    @State private var saved: Bool?
     private var traffic: some View {
         let layout = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 16))
         return layout {
-            metric("应用上传", key: "upload", symbol: "arrow.up")
             metric("应用下载", key: "download", symbol: "arrow.down")
-        }.padding(.vertical, 5)
+            metric("应用上传", key: "upload", symbol: "arrow.up")
+        }.padding(.vertical, heightClass == .compact ? 0 : 5)
     }
     private func metric(_ title: String, key: String, symbol: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
@@ -30,14 +33,15 @@ struct DashboardView: View {
     var body: some View {
         Form {
             Section {
-                HStack {
+                let header = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading)) : AnyLayout(HStackLayout())
+                header {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("系统 VPN").font(.caption).foregroundStyle(.secondary)
-                        Text(model.status).font(.headline)
+                        Text(model.status).font(.title3.bold())
                         Label(model.confirmed ? "核心状态已确认" : "核心状态待核对", systemImage: model.confirmed ? "checkmark.shield" : "questionmark.circle")
                             .font(.caption).foregroundStyle(model.confirmed ? Color.green : Color.secondary)
                     }
-                    Spacer()
+                    if !typeSize.isAccessibilitySize { Spacer() }
                     Button(model.active ? "断开" : "连接") { Task { await model.toggle() } }
                         .buttonStyle(.borderedProminent).disabled(model.busy && !model.active)
                 }
@@ -59,21 +63,40 @@ struct DashboardView: View {
                     LabeledContent("活动连接", value: (model.snapshot["flows_total"] as? NSNumber)?.stringValue ?? "未知")
                 }
             }
-            Section("当前出站") {
-                LabeledContent("首选节点", value: (model.snapshot["nodes"] as? [String])?.first ?? "未配置")
-                let strategy = model.snapshot["node_strategy"] as? String
-                LabeledContent("节点策略", value: ["manual":"手动选择", "fallback":"顺序回退", "urltest":"响应延迟优选", "auto":"自动"][strategy ?? ""] ?? strategy ?? "待核对")
+            Section {
+                statusPanels
             }
-            Section("配置状态") {
-                let saved = (try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath: $0.path) }
+            if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
+        }.formStyle(.grouped)
+        .onAppear {
+            saved = (try? ProfileStore.directory.appendingPathComponent("client.toml")).map { FileManager.default.fileExists(atPath: $0.path) }
+        }
+    }
+    private func strategy(_ field: String) -> String {
+        let key = model.snapshot[field] as? String ?? ""
+        return strategyLabels[key] ?? "待核对"
+    }
+    private var statusPanels: some View {
+        let split = sizeClass == .regular && !typeSize.isAccessibilitySize
+        let layout = split ? AnyLayout(HStackLayout(alignment: .top, spacing: 24)) : AnyLayout(VStackLayout(alignment: .leading, spacing: 16))
+        return layout {
+            VStack(alignment: .leading, spacing: 10) {
+                Label("当前出站", systemImage: "network").font(.headline)
+                LabeledContent("首选节点", value: (model.snapshot["nodes"] as? [String])?.first ?? "未配置")
+                LabeledContent("节点策略", value: strategy("node_strategy"))
+                let first = (model.snapshot["protocol_order"] as? [String])?.first
+                LabeledContent("首选协议", value: first.map(ControlContract.protocolLabel) ?? "待核对")
+                LabeledContent("协议策略", value: strategy("protocol_strategy"))
+            }.frame(maxWidth: .infinity, alignment: .leading)
+            VStack(alignment: .leading, spacing: 10) {
+                Label("配置状态", systemImage: "doc.text").font(.headline)
                 LabeledContent("本机文件", value: saved.map { $0 ? "已保存" : "未保存" } ?? "未知")
                 LabeledContent("配置版本", value: model.confirmed ? (model.snapshot["generation"] as? NSNumber)?.stringValue ?? "未确认" : "未确认")
                 LabeledContent("系统接管", value: model.connected ? "已确认" : "未确认")
                 if let fake = model.snapshot["fake_ip"] as? [String: Any] {
                     LabeledContent("FakeIP", value: "\(fake["used"] ?? "未知") / \(fake["capacity"] ?? "未知") · \(fake["state"] ?? "未知")")
                 }
-            }
-            if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
-        }.formStyle(.grouped)
+            }.frame(maxWidth: .infinity, alignment: .leading)
+        }
     }
 }

@@ -11,6 +11,9 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
@@ -104,8 +107,10 @@ internal fun ProfileImport(store: ProfileStore, enabled: Boolean) {
     if(camera && enabled) QrScanner(onResult={url=it;camera=false;urlDialog=true},onClose={camera=false})
     if(urlDialog) AlertDialog(onDismissRequest={urlDialog=false},title={Text("确认下载来源")},text={Column {
         Text("使用系统网络下载完整 PassGo YAML / TOML，最多 1 MiB、15 秒；不跟随跳转。下载后先预览，确认保存时记住此在线来源，不会自动连接或自动替换运行配置。地址可能包含令牌，请勿分享。")
-        OutlinedTextField(url,{if(it.toByteArray().size<=4096)url=it},label={Text("HTTPS URL")},maxLines=4)
-    }},confirmButton={TextButton(onClick={urlDialog=false;prepare { withContext(Dispatchers.IO){ Native.fetchProfile(url.trim().toByteArray()) } }},enabled=enabled && !busy){Text("下载并预览")}},dismissButton={TextButton(onClick={urlDialog=false}){Text("取消")}})
+        OutlinedTextField(url, { if (it.toByteArray().size <= 4096) url = it }, label = { Text("HTTPS URL") },
+            singleLine = true, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+            visualTransformation = PasswordVisualTransformation())
+    }},confirmButton={TextButton(onClick={val source=url.trim();urlDialog=false;prepare { withContext(Dispatchers.IO){ Native.fetchProfile(source.toByteArray()) } }},enabled=enabled && !busy && url.isNotBlank()){Text("下载并预览")}},dismissButton={TextButton(onClick={urlDialog=false}){Text("取消")}})
     preview?.let { p -> AlertDialog(onDismissRequest={if(!busy){preview=null;data=null}},title={Text("确认替换完整配置")},text={Text(
         "节点 ${p.getJSONArray("nodes").length()} · 路由规则 ${p.getInt("rules")} · DNS 规则 ${p.getInt("dns_rules")}\nDNS ${p.getBoolean("dns")} · TUN ${p.getBoolean("tun")}\nSHA-256：${p.getString("candidate_sha256")}\n\n旧配置会被替换。${p.getJSONObject("impact").getString("note")}。完整订阅可包含认证信息；外部 CA 文件请另行核对，保存后启动生效。"
     )},confirmButton={TextButton(onClick={

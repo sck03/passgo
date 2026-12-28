@@ -46,7 +46,9 @@ impl Desktop {
         );
         let _ = self.controller.send(Work::Wake);
         match page {
-            Page::Profiles if self.profile.is_none() => self.file(Action::Inspect {}, cx),
+            Page::Profiles if self.profile.is_none() && !self.path.as_os_str().is_empty() => {
+                self.file(Action::Inspect {}, cx)
+            }
             Page::Rules => self.file(
                 Action::Rules {
                     kind: self.rule_kind,

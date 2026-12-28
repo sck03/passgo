@@ -9,6 +9,7 @@ import json
 import math
 import subprocess
 from pathlib import Path
+from protocol_catalog import PROTOCOLS
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_REPORT = 1024 * 1024
@@ -17,7 +18,7 @@ PLATFORMS = ("windows", "linux", "android", "ios", "macos", "openwrt")
 
 def cases():
     result = {}
-    for protocol in ("anchor", "quota", "folio"):
+    for protocol in PROTOCOLS:
         for kind in ("tcp", "udp"):
             for ingress in ("ipv4", "ipv6"):
                 for egress in ("ipv4", "ipv6"):
@@ -33,7 +34,7 @@ def cases():
         "pmtu": {"ipv6_reduced_mtu": True, "oversize_not_truncated": True},
         "authorization": {"denied_no_dial_or_send": True, "unknown_public_denied": True, "no_retry": True},
         "physical-network-change": {"real_interface_change": True, "anchor_same_target_socket": True,
-                                    "quota_folio_failure_reported": True, "new_flow_recovered": True},
+                                    "non_resumable_failure_reported": True, "new_flow_recovered": True},
         "system-recovery": {"owned_routes_restored_v4_v6": True, "dns_restored": True,
                             "unowned_settings_unchanged": True, "crash_recovery": True},
         "sleep-resume": {"physical_device": True, "suspend_resume": True, "no_dns_or_ipv6_leak": True},

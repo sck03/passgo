@@ -26,12 +26,21 @@ pub struct UdpAssociations<K> {
     sweep_at: usize,
 }
 impl Client {
+    /// Budget MTU-sized packets for the two adapter queues, stack output,
+    /// TCP and UDP dispatch and smoltcp's virtual device input.
+    /// Recompute at adapter creation against the remaining ingress allowance.
+    pub fn reserve_packet_queues(&self, mtu: usize) -> Option<(usize, Box<dyn Send + Sync>)> {
+        const PACKET_QUEUES: usize = 6;
+        let charge = mtu.checked_add(std::mem::size_of::<Vec<u8>>())?;
+        let slots = (self.slots.direction_share(true) / charge).clamp(1, 4096);
+        let guard = self
+            .slots
+            .try_ingress(charge.checked_mul(slots)?.checked_mul(PACKET_QUEUES)?)?;
+        Some((slots, Box::new(guard)))
+    }
+
     /// Called once per distinct virtual TCP socket, including half-open sockets.
-    pub fn reserve_tun_tcp(
-        &self,
-        mtu: usize,
-        handoff: usize,
-    ) -> Option<(usize, Box<dyn Send + Sync>)> {
+    pub fn reserve_tun_tcp(&self, mtu: usize) -> Option<(usize, usize, Box<dyn Send + Sync>)> {
         let limit = self
             .state
             .read()
@@ -50,9 +59,12 @@ impl Client {
         if window < mtu || mtu == 0 {
             return None;
         }
-        let charge = 2 * (window + window.min(handoff));
+        // Handoffs absorb short application stalls without duplicating an
+        // entire window. Even the smallest admitted ring can hold one MTU.
+        let handoff = (window / 4).max(mtu);
+        let charge = (window + handoff).checked_mul(2)?;
         let guard = self.slots.try_ingress(charge)?;
-        Some((window, Box::new(guard)))
+        Some((window, handoff, Box::new(guard)))
     }
     pub fn udp_associations<K>(&self, packet_limit: usize) -> UdpAssociations<K> {
         UdpAssociations::new(self.slots.clone(), packet_limit)

@@ -23,7 +23,7 @@ async fn idle_tcp_does_not_close_or_generate_periodic_anchor_recovery() {
         .await
         .unwrap();
     let mut sessions = Vec::new();
-    for protocol in [Protocol::Anchor, Protocol::Quota, Protocol::Folio] {
+    for protocol in Protocol::ALL {
         for carrier in [Carrier::H2, Carrier::H3] {
             let client = fixture.client(protocol, carrier);
             let tunnel = client

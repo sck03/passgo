@@ -1,8 +1,9 @@
 name: Build VPS
 on:
-  workflow_call:
+  workflow_dispatch:
     inputs:
       publish:
+        description: Publish verified VPS installer assets from main
         type: boolean
         default: false
 permissions:
@@ -35,23 +36,13 @@ jobs:
         run: cargo test --locked -p passgo --bin passgo server_admin
         env:
           TMPDIR: ${{ github.workspace }}/.local/tmp
-      - run: bash -n pg.sh scripts/install-vps.sh scripts/vps/launcher.sh scripts/vps/server.sh
+      - run: for script in pg.sh scripts/build-vps.sh scripts/install-vps.sh scripts/vps/{launcher,server}.sh; do bash -n "$script"; done
       - name: Install the Ubuntu static compiler tools
         run: |
           sudo apt-get -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=- update
           sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build static VPS binary
-        shell: bash
-        run: |
-          target='${{ matrix.arch }}-unknown-linux-musl'
-          linker="CARGO_TARGET_${target^^}_LINKER"
-          linker="${linker//-/_}"
-          env "$linker=musl-gcc" CC=musl-gcc cargo build --locked --release -p passgo --target "$target"
-          mkdir -p .local/vps-client
-          cp "target/$target/release/passgo" .local/vps-client/passgo
-          env "$linker=musl-gcc" CC=musl-gcc cargo build --locked --release -p passgo --no-default-features --target "$target"
-          python3 scripts/package-vps.py "target/$target/release/passgo" '${{ matrix.arch }}' dist/vps
-          "target/$target/release/passgo" --version
+        run: bash scripts/build-vps.sh '${{ matrix.arch }}'
       - name: Validate the complete published archive through the installer
         run: bash scripts/install-vps.sh --verify-archive "dist/vps/passgo-vps-${{ matrix.arch }}.tar.gz" --version "vps-${PASSGO_ARTIFACT}"
         env:

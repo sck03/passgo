@@ -300,7 +300,9 @@ pub unsafe extern "C" fn pg_start(
         {
             return ERROR;
         }
-        let (port, runner) = passgo_net::packet_port();
+        let Ok((port, runner)) = passgo_net::packet_port(client.clone(), mtu) else {
+            return ERROR;
+        };
         let cancel = CancellationToken::new();
         // Updaters use the same loopback SOCKS path, routing and budget on every OS.
         // Bind all endpoints before publishing a handle; a partial startup is an error.
@@ -326,7 +328,7 @@ pub unsafe extern "C" fn pg_start(
         let c = client.clone();
         let stop = cancel.clone();
         runtime.spawn(async move {
-            let _ = runner.run(c.clone(), mtu, true, stop.clone()).await;
+            let _ = runner.run(true, stop.clone()).await;
             stop.cancel();
             let _ = c
                 .command(Command::Stop {

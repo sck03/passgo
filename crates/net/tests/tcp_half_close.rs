@@ -44,8 +44,8 @@ async fn remote_half_close_does_not_block_tun_upload_before_local_fin() {
                     received.send(()).unwrap();
                     assert_eq!(socket.read(&mut first).await.unwrap(),0);
                 });
-                let (mut port,runner)=packet_port();let cancel=CancellationToken::new();
-                let task=tokio::spawn(runner.run(client.clone(),1500,false,cancel.clone()));
+                let (mut port,runner)=packet_port(client.clone(), 1500).unwrap();let cancel=CancellationToken::new();
+                let task=tokio::spawn(runner.run(false,cancel.clone()));
                 let mut syn=Vec::new();PacketBuilder::ipv4([10,0,0,2],[127,0,0,1],64).tcp(42000,target_port,100,65535).syn().write(&mut syn,&[]).unwrap();
                 port.input.send(syn).await.unwrap();
                 let synack=loop {let p=port.output.recv().await.unwrap();if p[33]&0x12==0x12 {break p}};

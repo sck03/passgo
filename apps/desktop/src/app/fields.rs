@@ -1,20 +1,35 @@
 use super::*;
 
 impl Desktop {
+    pub const SECTIONS: [(&'static str, &'static str, &'static [&'static str]); 7] = [
+        ("nodes", "节点", &["nodes"]),
+        ("proxy_groups", "节点组", &["proxy_groups"]),
+        ("dns", "DNS", &["dns"]),
+        ("tun", "入站与 TUN", &["tun", "inbound"]),
+        (
+            "transport",
+            "传输与资源",
+            &["transport", "resources", "url_test"],
+        ),
+        (
+            "subscription",
+            "订阅与更新",
+            &["subscription", "profile_source", "updates"],
+        ),
+        ("other", "其他", &[]),
+    ];
+
     pub fn prepare_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rules = self.page == Page::Rules;
-        let fields = if self.page == Page::Rules {
-            self.rule.as_ref().map(|r| r.fields.clone())
+        let fields = if rules {
+            self.rule.as_ref().map(|r| r.fields.as_slice())
         } else {
-            self.profile.as_ref().map(|p| {
-                p.fields
-                    .iter()
-                    .filter(|f| self.visible_field(f))
-                    .cloned()
-                    .collect()
-            })
+            self.profile.as_ref().map(|p| p.fields.as_slice())
         };
         for field in fields.unwrap_or_default() {
+            if !rules && !self.visible_field(field) {
+                continue;
+            }
             if (if rules {
                 &self.rule_fields
             } else {
@@ -65,10 +80,11 @@ impl Desktop {
                     },
                 );
                 if rules {
-                    self.rule_fields.insert(field.key, Editor::Lines(state));
+                    self.rule_fields
+                        .insert(field.key.clone(), Editor::Lines(state));
                     self.rule_subscriptions.push(subscription);
                 } else {
-                    self.fields.insert(field.key, Editor::Lines(state));
+                    self.fields.insert(field.key.clone(), Editor::Lines(state));
                     self.field_subscriptions.push(subscription);
                 }
             } else {
@@ -96,10 +112,11 @@ impl Desktop {
                         }
                     });
                 if rules {
-                    self.rule_fields.insert(field.key, Editor::Line(state));
+                    self.rule_fields
+                        .insert(field.key.clone(), Editor::Line(state));
                     self.rule_subscriptions.push(subscription);
                 } else {
-                    self.fields.insert(field.key, Editor::Line(state));
+                    self.fields.insert(field.key.clone(), Editor::Line(state));
                     self.field_subscriptions.push(subscription);
                 }
             }
@@ -133,35 +150,19 @@ impl Desktop {
         }
     }
 
-    pub fn visible_section(&self, section: &str) -> bool {
-        match self.section.as_str() {
-            "transport" => matches!(section, "transport" | "resources" | "url_test"),
-            "tun" => matches!(section, "tun" | "inbound"),
-            "subscription" => matches!(section, "subscription" | "profile_source" | "updates"),
-            "other" => !matches!(
-                section,
-                "nodes"
-                    | "proxy_groups"
-                    | "dns"
-                    | "tun"
-                    | "inbound"
-                    | "transport"
-                    | "resources"
-                    | "url_test"
-                    | "subscription"
-                    | "profile_source"
-                    | "updates"
-            ),
-            _ => section == self.section,
-        }
-    }
-
     pub fn visible_field(&self, field: &profile::Field) -> bool {
-        self.visible_section(&field.section)
-            && (field.section != "nodes"
+        let section = Self::SECTIONS
+            .iter()
+            .find(|(_, _, keys)| keys.contains(&field.section.as_str()))
+            .map_or("other", |(key, _, _)| *key);
+        section == self.section
+            && (section != "nodes"
                 || field
                     .key
-                    .starts_with(&format!("nodes.{}.", self.profile_node)))
+                    .strip_prefix("nodes.")
+                    .and_then(|key| key.split_once('.'))
+                    .and_then(|(index, _)| index.parse::<usize>().ok())
+                    == Some(self.profile_node))
     }
 
     pub fn edit_rule(

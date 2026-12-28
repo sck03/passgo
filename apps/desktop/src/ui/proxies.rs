@@ -10,9 +10,15 @@ const STRATEGIES: [(&str, &str); 4] = [
 
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let s = view.snapshot.as_ref();
-    let protocols = s
-        .map(|s| s.protocol_catalog.clone())
-        .unwrap_or_else(passgo_control::protocol_catalog);
+    let Some(snapshot) = s else {
+        return card(
+            view.dark,
+            "节点与协议",
+            div().child("连接核心后可查看节点、协议和策略"),
+        )
+        .into_any_element();
+    };
+    let protocols = &snapshot.protocol_catalog;
     let strategies = v_flex()
         .gap_3()
         .child(div().text_sm().child("节点策略"))
@@ -163,30 +169,39 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     let chosen = view.selected_node.as_deref() == Some(name);
                     let node = name.clone();
                     let tests = chosen.then(|| {
-                        h_flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(protocols.iter().map(|entry| {
-                                dashboard::action(
-                                    view,
-                                    id("test", &entry.key),
-                                    format!("测量 {}", entry.label),
-                                    s.filter(|s| s.url_test.is_some())
-                                        .map(|s| Command::TestNode {
-                                            expected_instance: s.instance.clone(),
-                                            expected_generation: s.generation,
-                                            name: name.clone(),
-                                            protocol: entry.key.clone(),
+                        h_flex().flex_wrap().gap_2().children(
+                            snapshot
+                                .protocol_order
+                                .iter()
+                                .filter_map(|key| {
+                                    protocols
+                                        .iter()
+                                        .find(|entry| entry.key.eq_ignore_ascii_case(key))
+                                })
+                                .map(|entry| {
+                                    dashboard::action(
+                                        view,
+                                        id("test", &entry.key),
+                                        format!("测量 {}", entry.label),
+                                        s.filter(|s| s.running && s.url_test.is_some()).map(|s| {
+                                            Command::TestNode {
+                                                expected_instance: s.instance.clone(),
+                                                expected_generation: s.generation,
+                                                name: name.clone(),
+                                                protocol: entry.key.clone(),
+                                            }
                                         }),
-                                    cx,
-                                )
-                                .disabled(
-                                    view.measuring
-                                        || view.pending
-                                        || view.uncertain
-                                        || s.is_none_or(|s| s.url_test.is_none()),
-                                )
-                            }))
+                                        cx,
+                                    )
+                                    .disabled(
+                                        view.measuring
+                                            || view.pending
+                                            || view.uncertain
+                                            || !snapshot.running
+                                            || snapshot.url_test.is_none(),
+                                    )
+                                }),
+                        )
                     });
                     v_flex()
                         .gap_2()
@@ -200,10 +215,11 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                                     Button::new(id("inspect-node", index))
                                         .ghost()
                                         .label(name.clone())
+                                        .selected(chosen)
                                         .flex_1()
                                         .min_w_0()
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.selected_node = Some(node.clone());
+                                            this.selected_node = (!chosen).then(|| node.clone());
                                             cx.notify();
                                         })),
                                 )
@@ -231,30 +247,43 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                         .children(tests)
                 },
             ));
-    let measurements = s.and_then(|s| s.url_test.as_ref()).map(|test| {
-        v_flex().gap_2().children(test.samples.iter().map(|sample| {
-            div().text_sm().child(format!(
-                "{} · {} / {} · {} · 年龄 {} · {}",
-                sample.node,
-                sample.protocol,
-                sample.carrier,
-                sample.delay_ms.map_or("未测".into(), |n| format!("{n} ms")),
-                sample.age_ms.map_or("未知".into(), |n| format!("{n} ms")),
-                sample.reason
-            ))
-        }))
-    });
-    v_flex()
-        .gap_4()
+    let measurements = snapshot
+        .url_test
+        .as_ref()
+        .filter(|test| !test.samples.is_empty())
+        .map(|test| {
+            v_flex().gap_2().children(test.samples.iter().map(|sample| {
+                div().text_sm().child(format!(
+                    "{} · {} / {} · {} · 年龄 {} · {}",
+                    sample.node,
+                    sample.protocol,
+                    sample.carrier,
+                    sample.delay_ms.map_or("未测".into(), |n| format!("{n} ms")),
+                    sample.age_ms.map_or("未知".into(), |n| format!("{n} ms")),
+                    sample.reason
+                ))
+            }))
+        });
+    let policy = v_flex()
+        .gap_3()
         .child(card(view.dark, "新流选择", strategies))
-        .child(card(view.dark, "命名节点组", groups))
-        .child(card(view.dark, "节点 · 点击名称展开测量", nodes))
-        .child(card(view.dark, "协议与能力", protocol_rows))
-        .children(measurements.map(|rows| card(view.dark, "测量记录", rows)))
-        .child(div().text_sm().opacity(0.7).child(
-            s.map_or("连接核心后可选择节点与协议".into(), |s| {
-                s.selection_policy.clone()
-            }),
+        .when(!snapshot.proxy_groups.is_empty(), |col| {
+            col.child(card(view.dark, "节点组", groups))
+        })
+        .child(
+            div()
+                .text_sm()
+                .opacity(0.7)
+                .child(snapshot.selection_policy.clone()),
+        );
+    let members = v_flex()
+        .gap_3()
+        .child(card(
+            view.dark,
+            format!("节点 · {}  点击名称展开测量", snapshot.nodes.len()),
+            nodes,
         ))
-        .into_any_element()
+        .children(measurements.map(|rows| card(view.dark, "测量记录", rows)))
+        .child(card(view.dark, "协议与能力", protocol_rows));
+    columns(view.content_width >= 820., policy, members).into_any_element()
 }

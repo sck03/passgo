@@ -9,6 +9,11 @@ STATE=/var/run/passgo-owned
 reply() { json_init; json_add_boolean ok "$1"; json_add_string code "${2:-}"; json_dump; }
 file_revision() { local sum; sum=$(sha256sum "$1") || return 1; printf '%s\n' "${sum%% *}"; }
 control() { "$CORE" control --endpoint "$ENDPOINT" "$@" 2>/dev/null; }
+# Only check argument shape here. The core owns the protocol registry.
+valid_protocol_key() {
+    case "$1" in ''|[!a-z]*|*[!a-z0-9_-]*) return 1 ;; esac
+    [ "${#1}" -le 64 ]
+}
 preflight_report() {
     report=$("$CORE" openwrt preflight 2>/dev/null) || { reply 0 CONFIGURATION_CHECK_FAILED; return; }
     json_load "$report"; json_get_var ready ready
@@ -247,10 +252,10 @@ call)
             load_input; precondition; json_get_var kind kind; json_get_var value value
             json_get_var strategy strategy || strategy=''
             case "$kind" in group) ;; *)
-            case "$strategy" in ''|manual|selector|fallback|urltest|auto) ;; *) exit 1 ;; esac
-            strategy=${strategy:-selector} ;; esac
+            case "$strategy" in ''|manual|fallback|urltest|auto) ;; *) exit 1 ;; esac
+            strategy=${strategy:-manual} ;; esac
             case "$kind" in
-            protocol) case "$value" in anchor|quota|folio) mutate select "$value" --strategy "$strategy" ;; *) exit 1 ;; esac ;;
+            protocol) valid_protocol_key "$value" && mutate select --strategy "$strategy" -- "$value" ;;
             group) [ -n "$value" ] && [ "${#value}" -le 128 ] && [ -n "$strategy" ] && [ "${#strategy}" -le 128 ] && mutate select-group -- "$value" "$strategy" ;;
             node) [ "${#value}" -le 128 ] && [ -n "$value" ] && mutate select-node --strategy "$strategy" -- "$value" ;;
             family) case "$value" in auto|ipv4-only|ipv6-only) mutate family "$value" ;; *) exit 1 ;; esac ;;
@@ -266,7 +271,7 @@ call)
         test_node)
             load_input; precondition; json_get_var node node; json_get_var protocol protocol
             [ -n "$node" ] && [ "${#node}" -le 128 ] || exit 1
-            case "$protocol" in anchor|quota|folio) ;; *) exit 1 ;; esac
+            valid_protocol_key "$protocol" || exit 1
             mutate test-node -- "$node" "$protocol" ;;
         update_rules) load_input; precondition; mutate update-rules ;;
         update_subscription) load_input; precondition; mutate update-subscription ;;

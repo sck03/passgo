@@ -4,7 +4,6 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-import hashlib
 import json
 import zipfile
 from unittest.mock import patch
@@ -56,6 +55,26 @@ class BuildVersionTest(unittest.TestCase):
             tags.append(identity['PASSGO_ARTIFACT'])
         self.assertEqual(tags[::-1], sorted(tags, reverse=True))
 
+    def test_standalone_build_workflows(self):
+        workflows = ROOT / '.github/workflows'
+        targets = {'windows', 'linux', 'macos', 'ios', 'android', 'openwrt', 'vps'}
+        platforms = set()
+        for source in workflows.glob('build*.yml'):
+            platform = source.stem.removeprefix('build-')
+            platforms.add(platform)
+            workflow = source.read_text(encoding='utf-8')
+            self.assertIn('  workflow_dispatch:', workflow)
+            self.assertNotIn('workflow_call:', workflow)
+            self.assertNotIn('  push:', workflow)
+            self.assertNotIn('uses: ./.github/workflows/', workflow)
+            script = f'scripts/build-{platform}.' + ('ps1' if platform == 'windows' else 'sh')
+            self.assertIn(script, workflow)
+            for other in targets - {platform}:
+                self.assertNotIn(f'scripts/build-{other}.', workflow)
+            self.assertTrue((ROOT / script).is_file())
+            self.assertIn("inputs.publish && github.ref == 'refs/heads/main'", workflow)
+        self.assertEqual(targets, platforms)
+
     def test_release_bundles_verify_content_and_exact_source(self):
         parent = ROOT / '.local/tests'
         parent.mkdir(parents=True, exist_ok=True)
@@ -64,20 +83,28 @@ class BuildVersionTest(unittest.TestCase):
             source = root / 'source'
             source.mkdir()
             version = build_version.identity()
-            for index in range(7):
-                bundle = source / f'platform-{index}-{version["PASSGO_ARTIFACT"]}'
-                bundle.mkdir()
-                payload = bundle / 'program'
-                payload.write_bytes(b'fixture')
-                (bundle / 'BUILD.json').write_text(json.dumps({'commit': version['PASSGO_COMMIT'], 'artifact': version['PASSGO_ARTIFACT']}), encoding='utf-8')
-                (bundle / 'SHA256SUMS').write_text(f'{hashlib.sha256(payload.read_bytes()).hexdigest()}  program\n', encoding='ascii')
-            command = [os.sys.executable, str(ROOT / 'scripts/package_release.py'), str(source)]
+            bundle = source / f'linux-x86_64-{version["PASSGO_ARTIFACT"]}'
+            bundle.mkdir()
+            payload = bundle / 'program'
+            payload.write_bytes(b'fixture')
+            manifest = bundle / 'BUILD.json'
+            manifest.write_text(json.dumps({'commit': version['PASSGO_COMMIT'], 'artifact': version['PASSGO_ARTIFACT']}), encoding='utf-8')
+            subprocess.run([os.sys.executable, str(ROOT / 'scripts/package-checksums.py'), str(bundle)], check=True)
+            command = [os.sys.executable, str(ROOT / 'scripts/package_release.py'), '--platform', 'linux', str(source)]
             success = subprocess.run(command + [str(root / 'output')], capture_output=True, text=True)
             self.assertEqual(0, success.returncode, success.stderr)
             archives = list((root / 'output').glob('*.zip'))
-            self.assertEqual(7, len(archives))
+            self.assertEqual(1, len(archives))
             with zipfile.ZipFile(archives[0]) as archive:
                 self.assertEqual(b'fixture', archive.read('program'))
+            other = source / f'android-debug-apks-{version["PASSGO_ARTIFACT"]}'
+            other.mkdir()
+            self.assertNotEqual(0, subprocess.run(command + [str(root / 'mixed')], capture_output=True).returncode)
+            other.rmdir()
+            untracked = bundle / 'extra'
+            untracked.write_bytes(b'not in manifest')
+            self.assertNotEqual(0, subprocess.run(command + [str(root / 'untracked')], capture_output=True).returncode)
+            untracked.unlink()
             payload.write_bytes(b'tampered')
             failed = subprocess.run(command + [str(root / 'tampered')], capture_output=True, text=True)
             self.assertNotEqual(0, failed.returncode)

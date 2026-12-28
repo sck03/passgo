@@ -3,6 +3,7 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
     let p = crate::palette::colors(view.dark);
     window.set_rem_size(px(14. * view.zoom));
     let width = window.viewport_size().width.as_f32() / view.zoom;
+    view.viewport_height = window.viewport_size().height.as_f32() / view.zoom;
     let compact = width < 1000. || view.collapsed;
     let drawer = width < 640.;
     let rail = if compact { 64. } else { 184. };
@@ -75,7 +76,8 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
             ),
         )
     });
-    let editing = matches!(view.page, Page::Profiles | Page::Rules);
+    let editing = (view.page == Page::Profiles && view.profile.is_some())
+        || (view.page == Page::Rules && view.rule.is_some());
     let notice = view.notice.clone();
     let footer = v_flex()
         .flex_shrink_0()
@@ -169,8 +171,6 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                         .px_4()
                         .py_2()
                         .gap_2()
-                        .border_b_1()
-                        .border_color(rgb(p.border))
                         .when(width >= 1000., |header| {
                             header.child(
                                 Button::new("toggle-navigation")

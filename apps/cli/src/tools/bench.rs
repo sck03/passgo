@@ -38,12 +38,7 @@ pub async fn bench(b: Bench) -> Result<()> {
     if !(1..=8).contains(&b.parallel) || !(1..=536_870_912).contains(&b.bytes) {
         return Err("parallel must be 1..8 and bytes 1..536870912".into());
     }
-    let protocol = match b.protocol.as_str() {
-        "anchor" => Protocol::Anchor,
-        "quota" => Protocol::Quota,
-        "folio" => Protocol::Folio,
-        _ => return Err("unknown protocol".into()),
-    };
+    let protocol = Protocol::parse(&b.protocol).ok_or("unknown protocol")?;
     let carrier = match b.carrier.as_str() {
         "h2" => Carrier::H2,
         "h3" => Carrier::H3,

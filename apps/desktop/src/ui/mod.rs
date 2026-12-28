@@ -79,7 +79,7 @@ impl Page {
         match self {
             Self::Overview => "概览",
             Self::Proxies => "代理",
-            Self::Profiles => "配置与订阅",
+            Self::Profiles => "配置",
             Self::Connections => "连接",
             Self::Rules => "规则",
             Self::Logs => "日志",
@@ -98,6 +98,23 @@ impl Page {
         }
     }
 }
+fn columns(wide: bool, left: Div, right: Div) -> Div {
+    let column = |body: Div| {
+        div()
+            .min_w_0()
+            .when(wide, |col| col.flex_1())
+            .when(!wide, |col| col.w_full())
+            .child(body)
+    };
+    h_flex()
+        .w_full()
+        .items_start()
+        .gap_3()
+        .when(!wide, |row| row.flex_col())
+        .child(column(left))
+        .child(column(right))
+}
+
 pub fn card(dark: bool, title: impl Into<SharedString>, body: impl IntoElement) -> Div {
     let p = crate::palette::colors(dark);
     v_flex()
@@ -113,4 +130,19 @@ pub fn card(dark: bool, title: impl Into<SharedString>, body: impl IntoElement) 
         .rounded_lg()
         .child(div().text_base().font_semibold().child(title.into()))
         .child(body)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Page;
+
+    #[test]
+    fn navigation_labels_fit_the_rail() {
+        assert!(
+            Page::ALL
+                .iter()
+                .all(|page| page.label().chars().count() == 2)
+        );
+        assert_eq!(Page::Profiles.label(), "配置");
+    }
 }

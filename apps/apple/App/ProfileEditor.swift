@@ -171,7 +171,8 @@ struct ProfileEditor: View {
                                 VStack(alignment: .leading) {
                                     Text(field.label)
                                     if field.input == "password" {
-                                        SecureField(field.label, text: Binding(get: { values[field.key] ?? "" }, set: { if $0.utf8.count <= 64 { values[field.key] = $0 } }))
+                                        let maxBytes = field.key.hasSuffix(".token") ? 64 : 4096
+                                        SecureField(field.label, text: Binding(get: { values[field.key] ?? "" }, set: { if $0.utf8.count <= maxBytes { values[field.key] = $0 } }))
                                             .accessibilityLabel(field.label)
                                     } else {
                                         TextField(field.label, text: Binding(get: { values[field.key] ?? "" }, set: { if $0.utf8.count <= 8192 { values[field.key] = $0 } }), axis: field.input == "lines" ? .vertical : .horizontal)

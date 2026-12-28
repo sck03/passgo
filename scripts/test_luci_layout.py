@@ -3,10 +3,11 @@ import argparse
 import json
 import os
 from pathlib import Path
+from protocol_catalog import PROTOCOLS
 
 ROOT = Path(__file__).resolve().parents[1]
 ASSETS = ROOT / 'platforms/openwrt/resources'
-BOOT = '''async ({common, editor, checksSource, source, name, titles}) => {
+BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}) => {
   const base = {extend: x => x};
   const E = (tag, attrs = {}, children = []) => {
     const node = document.createElement(tag);
@@ -23,7 +24,8 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles}) => {
     node_family:'IPv4',target_family:i?'未验证':'IPv6',selection_reason:'node:PINNED;path:ELIGIBLE_ORDER',
     application_upload_bytes:12500*(i+1),application_download_bytes:920000*(i+1)}));
   const core={instance:'a'.repeat(32),generation:2,network_generation:1,running:true,nodes,flows,active_flows:3,
-    node_strategy:'manual',protocol_order:['anchor'],protocol_strategy:'manual',outbound_mode:'rule',node_family:'auto',
+    protocol_catalog:protocols.map(key=>({key,label:key.toUpperCase(),description:key})),
+    node_strategy:'manual',protocol_order:[protocols.at(-1),protocols[0]],protocol_strategy:'manual',outbound_mode:'rule',node_family:'auto',
     events:[{id:23,flow_id:3,reason:'FLOW_CLOSED'},{id:22,reason:'NETWORK_CHANGED'}],
     application_upload_bytes:24202555,application_download_bytes:391824312,adaptive_upload:true,
     subscription_configured:true,subscription_update_status:'未更新',upload_bytes_per_second:2500000,
@@ -153,9 +155,9 @@ def exercise(page, name, index):
         assert page.locator('.pg-traffic-card').count() == 3
         assert page.get_by_text('新连接策略', exact=True).is_visible()
         assert not button('开始检查').is_visible()
-        page.get_by_text('连通性检查', exact=True).click()
+        page.locator('.pg-overview-checks > summary').click()
         assert button('开始检查').is_visible()
-        page.get_by_text('连通性检查', exact=True).click()
+        page.locator('.pg-overview-checks > summary').click()
         assert not page.get_by_text('核心实际配置', exact=True).is_visible()
         page.get_by_text('诊断信息', exact=True).click()
         button('读取资源详情').click()
@@ -212,7 +214,11 @@ def exercise(page, name, index):
         page.get_by_role('checkbox').uncheck()
         button('恢复核心值').click()
         assert page.get_by_role('checkbox').is_checked()
+    if name == 'proxies' and index == 2:
+        probe = page.get_by_role('combobox', name='测速协议')
+        assert probe.locator('option').evaluate_all('opts=>opts.map(o=>o.value)') == [PROTOCOLS[-1], PROTOCOLS[0]]
     if name == 'connections' and index == 0:
+        assert not button('更新核心规则').count()
         page.locator('summary:visible').first.click()
         assert page.get_by_role('searchbox').count() == 0
     if name == 'rules':
@@ -287,7 +293,7 @@ def main():
             for name in views:
                 page.goto(origin)
                 page.evaluate('theme=>document.documentElement.dataset.theme=theme', theme)
-                page.evaluate(BOOT, dict(name=name,titles=views,common=(ASSETS/'passgo.js').read_text(encoding='utf-8'),
+                page.evaluate(BOOT, dict(name=name,titles=views,protocols=PROTOCOLS,common=(ASSETS/'passgo.js').read_text(encoding='utf-8'),
                     editor=(ASSETS/'passgo_editor.js').read_text(encoding='utf-8'),
                     checksSource=(ASSETS/'passgo_checks.js').read_text(encoding='utf-8'),
                     source=(ASSETS/'view/passgo'/f'{name}.js').read_text(encoding='utf-8')))
@@ -311,7 +317,7 @@ def main():
                         page.screenshot(path=output/f'{name}-{width}.png', full_page=True)
                     exercise(page, name, index)
                     check(page, context)
-                    if capture and (name, index) in [('profiles',0),('rules',0),('proxies',2),('proxies',3),('overview',1)]:
+                    if capture and (name, index) in [('profiles',0),('rules',0),('proxies',2)]:
                         page.evaluate('document.activeElement.blur()')
                         page.mouse.move(0, 0)
                         page.screenshot(path=output/f'{name}-{index}-{width}.png', full_page=True)

@@ -16,7 +16,7 @@ internal fun MeasurementSelection(state: JSONObject?, node: String, protocol: St
     selectNode: (String) -> Unit, selectProtocol: (String) -> Unit) {
     Column {
         Choice("测试节点", node, Diagnostics.nodes(state), select = selectNode)
-        Choice("测试协议", protocol, Diagnostics.protocols(state), select = selectProtocol)
+        Choice("测试协议", protocol, Diagnostics.protocols(state), display = Protocols::label, select = selectProtocol)
     }
 }
 

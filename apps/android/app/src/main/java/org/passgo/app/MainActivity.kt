@@ -94,7 +94,7 @@ class MainActivity : ComponentActivity() {
             }
             when (page) {
                 ClientPage.DASHBOARD -> item {
-                    Dashboard(state, service, TunnelService.handle > 0, fresh, writable, store.profile.exists(),
+                    Dashboard(state, service, TunnelService.handle > 0, fresh, writable, remember(store, service) { store.profile.exists() },
                         ::toggleTunnel, openConnections) { send("outbound_mode", mapOf("mode" to it)) }
                 }
                 ClientPage.PROXIES -> item { Strategies(state, writable, ::send) }
@@ -158,7 +158,7 @@ class MainActivity : ComponentActivity() {
                     val measurements = state?.optJSONObject("url_test")
                     item {
                         OutlinedButton(onClick = { send("test_node", mapOf("name" to testNode, "protocol" to testProtocol)) },
-                            enabled = writable && measurements != null && !measuring && Diagnostics.containsNode(state, testNode)
+                            enabled = writable && state?.optBoolean("running") == true && measurements != null && !measuring && Diagnostics.containsNode(state, testNode)
                                 && testProtocol in Diagnostics.protocols(state)) {
                             Text(if (measuring) "正在测量" else "测试所选节点与协议")
                         }
