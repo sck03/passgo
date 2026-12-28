@@ -21,7 +21,6 @@ pub struct Review {
     pub title: String,
     pub text: String,
     pub action: Action,
-    pub upload: Option<String>,
 }
 pub struct Desktop {
     pub controller: controller::Handle,

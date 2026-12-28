@@ -274,23 +274,21 @@ impl Desktop {
                                 } else if let (Some(revision), Some(candidate)) =
                                     (p["revision"].as_str(), p["candidate_sha256"].as_str())
                                 {
-                                    self.review_epoch = self.draft_epoch;
-                                    self.review = Some(Review {
-                                        title: format!(
+                                    self.review_action(
+                                        format!(
                                             "确认保存完整配置 · {} 个节点",
                                             p["nodes"].as_array().map_or(0, Vec::len)
                                         ),
-                                        text: p["impact"]["note"]
+                                        p["impact"]["note"]
                                             .as_str()
-                                            .unwrap_or("确认替换配置文件，运行应用仍需独立确认")
-                                            .into(),
-                                        action: Action::CommitImport {
+                                            .unwrap_or("确认替换配置文件，运行应用仍需独立确认"),
+                                        Action::CommitImport {
                                             upload: upload.into(),
                                             revision: revision.into(),
                                             candidate: candidate.into(),
                                         },
-                                        upload: Some(upload.into()),
-                                    });
+                                        cx,
+                                    );
                                 } else {
                                     self.notice = "预览缺少版本信息，请重新下载".into();
                                     self.file(
@@ -309,17 +307,15 @@ impl Desktop {
                                 } else if explanation["valid"] == true
                                     && self.draft_epoch == self.submitted_epoch
                                 {
-                                    self.review_epoch = self.draft_epoch;
-                                    self.review = Some(Review {
-                                        title: "确认保存".into(),
-                                        text: explanation["impact"]["note"]
+                                    self.review_action(
+                                        "确认保存",
+                                        explanation["impact"]["note"]
                                             .as_str()
                                             .or_else(|| explanation["impact"].as_str())
-                                            .unwrap_or("保存文件不等于核心已应用")
-                                            .into(),
+                                            .unwrap_or("保存文件不等于核心已应用"),
                                         action,
-                                        upload: None,
-                                    });
+                                        cx,
+                                    );
                                 }
                             } else if response.outcome != "saved"
                                 && let Some(note) = explanation["note"].as_str()
@@ -332,7 +328,18 @@ impl Desktop {
                         self.next_commit = None;
                         self.result_output = None;
                         self.file_uncertain |= self.file_operation && response.outcome == "unknown";
-                        self.notice = response.error.unwrap_or_else(|| "配置回执未确认".into())
+                        self.notice = match response.error.as_deref() {
+                            Some("PROFILE_CONFLICT") => {
+                                "本地配置已更改，未覆盖。请重新读取后再预览".into()
+                            }
+                            Some("configuration already owned") => {
+                                "配置正在使用，未保存。请先停止占用该文件的核心，再重新预览".into()
+                            }
+                            Some("PROFILE_UPLOAD_CONFLICT") => {
+                                "导入预览已失效，请重新下载或粘贴配置".into()
+                            }
+                            _ => response.error.unwrap_or_else(|| "配置回执未确认".into()),
+                        };
                     }
                     Err(error) => {
                         self.next_commit = None;

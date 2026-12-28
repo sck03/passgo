@@ -67,12 +67,9 @@ pub(super) fn profile_fields<'a>(
 }
 
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
-    let busy = view.file_pending || view.file_uncertain;
-    let blocked = busy
-        || !view.drafts.is_empty()
-        || view.rule.is_some()
-        || !view.rule_drafts.is_empty()
-        || view.review.is_some();
+    let busy = view.preview_blocked();
+    let blocked =
+        busy || !view.drafts.is_empty() || view.rule.is_some() || !view.rule_drafts.is_empty();
     let path_changed = view.path_changed(cx);
     let apply_disabled =
         blocked || path_changed || view.pending || view.uncertain || view.snapshot.is_none();
@@ -86,7 +83,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 .child(
                     Button::new("choose-profile")
                         .label("选择文件")
-                        .disabled(view.file_pending)
+                        .disabled(view.file_pending || view.review.is_some())
                         .on_click(cx.listener(|this, _, _, cx| this.choose(false, cx))),
                 )
                 .child(
@@ -94,7 +91,9 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                         .label("读取配置")
                         .primary()
                         .disabled(
-                            view.file_pending || view.input_path.read(cx).value().trim().is_empty(),
+                            view.file_pending
+                                || view.review.is_some()
+                                || view.input_path.read(cx).value().trim().is_empty(),
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.load_path(
@@ -163,7 +162,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                         .child(
                             Button::new("scan-qr")
                                 .label("读取 PNG 二维码")
-                                .disabled(view.file_pending)
+                                .disabled(view.file_pending || view.review.is_some())
                                 .on_click(cx.listener(|this, _, _, cx| this.choose(true, cx))),
                         )
                         .child(
@@ -317,11 +316,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                                     &revision[..revision.len().min(12)],
                                     h["bytes"]
                                 ))
-                                .disabled(
-                                    view.file_pending
-                                        || !view.drafts.is_empty()
-                                        || view.rule.is_some(),
-                                )
+                                .disabled(blocked)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.restore(revision.clone(), cx)
                                 })),

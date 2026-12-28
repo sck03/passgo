@@ -10,7 +10,12 @@ async fn subscription_uses_verified_https_and_rotation_revokes_old_urls() {
     let secret = rand::random::<[u8; 32]>();
     let profiles = TEMPLATES
         .into_iter()
-        .map(|name| (name.to_string(), "# bounded export\n".repeat(900)))
+        .map(|name| {
+            (
+                name.to_string(),
+                format!("# {name}\n{}", "# bounded export\n".repeat(900)),
+            )
+        })
         .collect::<BTreeMap<_, _>>();
     let mut config = f.server_config.clone();
     config.subscription = Some(Published {
@@ -18,6 +23,19 @@ async fn subscription_uses_verified_https_and_rotation_revokes_old_urls() {
         token_sha256: hex::encode(Sha256::digest(secret)),
         profiles: profiles.clone(),
     });
+    // Exercise the same file boundary as publishing and restarting a VPS.
+    // A reload from memory alone cannot catch normalization of export names.
+    for (file, content) in [
+        ("server.toml", toml::to_string_pretty(&config).unwrap()),
+        ("server.yaml", serde_yaml_ng::to_string(&config).unwrap()),
+    ] {
+        let path = f.ca.with_file_name(file);
+        std::fs::write(&path, content).unwrap();
+        let loaded = passgo_core::config::ServerConfig::load(&path);
+        std::fs::remove_file(path).unwrap();
+        config = loaded.unwrap();
+        assert_eq!(config.subscription.as_ref().unwrap().profiles, profiles);
+    }
     f.server.server.reload(config.clone()).unwrap();
     let address = f.server.addresses[0];
     let root = format!(

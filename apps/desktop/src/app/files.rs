@@ -5,13 +5,15 @@ impl Desktop {
         std::path::Path::new(self.input_path.read(cx).value().as_ref()) != self.path
     }
 
+    pub fn preview_blocked(&self) -> bool {
+        self.file_pending || self.file_uncertain || self.review.is_some()
+    }
+
     pub fn import_ready(&self, cx: &App) -> bool {
-        !self.file_pending
-            && !self.file_uncertain
+        !self.preview_blocked()
             && self.drafts.is_empty()
             && self.rule.is_none()
             && self.rule_drafts.is_empty()
-            && self.review.is_none()
             && (self.profile.is_none() || !self.path_changed(cx))
     }
 
@@ -100,6 +102,7 @@ impl Desktop {
         let operation = !matches!(
             action,
             Action::Inspect {}
+                | Action::AbortImport { .. }
                 | Action::Verify { .. }
                 | Action::InspectPage { .. }
                 | Action::History {}
@@ -115,7 +118,7 @@ impl Desktop {
                 | Action::ReadDraft {}
                 | Action::ReadRuleDraft {}
         );
-        if operation && !matches!(action, Action::AbortImport { .. }) && self.path_changed(cx) {
+        if operation && self.path_changed(cx) {
             self.notice = "配置路径有改动，请恢复原路径或重新读取后再提交".into();
             self.next_commit = None;
             cx.notify();
@@ -200,7 +203,7 @@ impl Desktop {
     }
 
     pub fn save_fields(&mut self, cx: &mut Context<Self>) {
-        if self.file_pending || self.file_uncertain {
+        if self.preview_blocked() {
             return;
         }
         if self
@@ -249,7 +252,7 @@ impl Desktop {
 
     pub fn cancel_review(&mut self, cx: &mut Context<Self>) {
         if let Some(review) = self.review.take()
-            && let Some(upload) = review.upload
+            && let Action::CommitImport { upload, .. } = review.action
         {
             self.file(Action::AbortImport { upload }, cx);
         }
@@ -267,7 +270,6 @@ impl Desktop {
             cx.notify();
             return;
         }
-        self.cancel_review(cx);
         self.path = path.clone();
         self.pending_path = Some(path);
         self.profile = None;
@@ -300,7 +302,7 @@ impl Desktop {
     }
 
     pub fn save_as(&mut self, cx: &mut Context<Self>) {
-        if self.file_pending || self.file_uncertain || self.profile.is_none() {
+        if self.preview_blocked() || self.profile.is_none() {
             return;
         }
         let source = self.path.clone();
@@ -312,7 +314,7 @@ impl Desktop {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(path))) = result.await {
                 let _ = this.update(cx, |view, cx| {
-                    if view.path != source || view.draft_epoch != epoch || view.file_pending {
+                    if view.path != source || view.draft_epoch != epoch || view.preview_blocked() {
                         return;
                     }
                     view.save_output = Some(path.to_string_lossy().into_owned());
@@ -360,30 +362,32 @@ impl Desktop {
 
     pub fn review_action(
         &mut self,
-        title: &str,
+        title: impl Into<String>,
         text: &str,
         action: Action,
         cx: &mut Context<Self>,
     ) {
-        if self.file_pending || self.file_uncertain {
+        if self.preview_blocked() {
             return;
         }
+        let page = match action {
+            Action::PutRule { .. } | Action::MoveRule { .. } | Action::RemoveRule { .. } => {
+                Page::Rules
+            }
+            _ => Page::Profiles,
+        };
+        self.scrolls[page as usize].set_offset(Default::default());
         self.review_epoch = self.draft_epoch;
         self.review = Some(Review {
             title: title.into(),
             text: text.into(),
             action,
-            upload: None,
         });
         cx.notify();
     }
 
     pub fn restore(&mut self, revision: String, cx: &mut Context<Self>) {
-        if self.file_pending
-            || self.file_uncertain
-            || !self.drafts.is_empty()
-            || self.rule.is_some()
-        {
+        if self.preview_blocked() || !self.drafts.is_empty() || self.rule.is_some() {
             return;
         }
         if let Some(profile) = &self.profile {

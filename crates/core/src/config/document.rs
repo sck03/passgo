@@ -22,7 +22,14 @@ pub(super) fn keys(value: Value, yaml: bool, depth: usize) -> Result<Value> {
                 } else {
                     key.replace('-', "_")
                 };
-                if out.insert(key, keys(value, yaml, depth + 1)?).is_some() {
+                // The entries in subscription.profiles are literal HTTPS filenames,
+                // not field names. Published::validate checks the exact set.
+                let value = if depth == 1 && key == "profiles" {
+                    value
+                } else {
+                    keys(value, yaml, depth + 1)?
+                };
+                if out.insert(key, value).is_some() {
                     return Err(invalid());
                 }
             }

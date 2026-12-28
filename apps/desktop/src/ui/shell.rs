@@ -86,7 +86,7 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
         .px_4()
         .py_2()
         .gap_2()
-        .when(editing, |footer| {
+        .when(editing && view.review.is_none(), |footer| {
             footer.child(
                 h_flex()
                     .flex_wrap()

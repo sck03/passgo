@@ -184,7 +184,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         body = body.child(
             Button::new("delete-rule")
                 .label("删除整条规则")
-                .disabled(view.file_pending)
+                .disabled(view.preview_blocked())
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.review_action(
                         "删除规则",
@@ -209,7 +209,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                         Button::new(id("root-move", direction))
                             .label(label)
                             .disabled(
-                                view.file_pending
+                                view.preview_blocked()
                                     || target.is_none()
                                     || target.is_some_and(|i| {
                                         view.rule_page.as_ref().is_none_or(|p| i >= p.total)

@@ -27,18 +27,29 @@ pub fn exchange(
 ) -> Result<Response, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     let session = session(cache, path)?;
-    let importing = matches!(action, Action::CommitImport { .. });
+    let upload = match &action {
+        Action::CommitImport { upload, .. } => Some(upload.clone()),
+        _ => None,
+    };
     let mut exchange = |action| {
         profile::transfer::exchange(action, |action| session.exchange(action, deadline, cancel))
     };
     let mut result = exchange(action);
-    // The import receipt confirms the write, but has no editor view. Only
-    // attach a read-back of the committed revision, never repeat the commit.
-    if importing
+    if let Some(upload) = upload
         && let Ok(receipt) = &mut result
-        && receipt.error.is_none()
-        && receipt.outcome == "saved"
     {
+        // Confirmation consumes the desktop preview. Release just that upload on
+        // explicit rejection so the next download need not wait for its expiry.
+        if receipt.outcome == "not_committed" {
+            if exchange(Action::AbortImport { upload }).is_err() {
+                *cache = None;
+            }
+            return result;
+        }
+        if receipt.error.is_some() || receipt.outcome != "saved" {
+            return result;
+        }
+        // Read back only the committed revision. Never replay a write.
         let revision = receipt
             .explanation
             .as_ref()
