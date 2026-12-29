@@ -1,4 +1,4 @@
-//! Bounded diagnostics; never stores a destination, credential or payload.
+//! Bounded flow accounting. Endpoint details stay out of routine diagnostics and logs.
 use super::*;
 
 #[derive(Default)]
@@ -153,12 +153,18 @@ pub(super) struct Diagnostics {
 }
 pub(super) struct FlowRecord {
     pub view: FlowView,
+    pub endpoints: passgo_control::FlowEndpointsView,
     pub counters: Arc<Counters>,
     pub cancel: CancellationToken,
     pub datagrams: Option<Arc<passgo_transport::DatagramCounters>>,
     pub download: Option<std::sync::Weak<passgo_transport::ClientConnection>>,
 }
 impl FlowRecord {
+    pub fn endpoint_snapshot(&self) -> FlowView {
+        let mut view = self.snapshot();
+        view.endpoints = Some(self.endpoints.clone());
+        view
+    }
     pub fn snapshot(&self) -> FlowView {
         let mut view = self.view.clone();
         view.application_upload_bytes = self.counters.upload.load(Ordering::Relaxed);

@@ -20,8 +20,10 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
     return node;
   };
   const nodes=['示例节点 A','示例节点 B','示例节点 C'];
-  const flows=nodes.map((node,i)=>({id:i+1,node,protocol:['Anchor','Quota','Folio'][i],carrier:i?'H3':'H2',
-    node_family:'IPv4',target_family:i?'未验证':'IPv6',selection_reason:'node:PINNED;path:ELIGIBLE_ORDER',
+  const flows=nodes.map((node,i)=>({id:i+1,node:i?node:'直连',protocol:i?['Anchor','Quota','Folio'][i]:'tcp',carrier:i?'H3':'本机套接字',
+    node_family:i?'IPv4':'不适用',target_family:i?'未验证':'IPv6',selection_reason:i?'node:PINNED;path:ELIGIBLE_ORDER':'DIRECT_RULE',
+    endpoints:{target:{host:['example.test','203.0.113.20','2001:db8::20'][i],port:443},
+      source:{host:i?'192.0.2.10':'2001:db8::10',port:51234+i},ingress:'tun',network:i===2?'udp':'tcp',connected_peer:i?null:'[2001:db8::20]:443'},
     application_upload_bytes:12500*(i+1),application_download_bytes:920000*(i+1)}));
   const core={instance:'a'.repeat(32),generation:2,network_generation:1,running:true,nodes,flows,active_flows:3,
     protocol_catalog:protocols.map(key=>({key,label:key.toUpperCase(),description:key})),
@@ -167,7 +169,7 @@ def exercise(page, name, index):
         page.get_by_text('诊断信息', exact=True).click()
     if name == 'profiles' and index == 0:
         assert page.get_by_label('配置订阅地址', exact=True).input_value() == 'https://example.invalid/profile'
-        assert page.get_by_role('button', name='更新配置', exact=True).is_visible()
+        assert page.get_by_role('button', name='下载并预览', exact=True).is_visible()
         assert not page.get_by_role('button', name='读取已保存来源', exact=True).count()
         if page.viewport_size['width']>=768:
             save=page.get_by_role('button',name='保存配置',exact=True).bounding_box()
@@ -223,6 +225,8 @@ def exercise(page, name, index):
         assert probe.locator('option').evaluate_all('opts=>opts.map(o=>o.value)') == [PROTOCOLS[-1], PROTOCOLS[0]]
     if name == 'connections' and index == 0:
         assert not button('更新核心规则').count()
+        assert page.get_by_text('example.test:443', exact=True).is_visible()
+        assert page.get_by_text('[2001:db8::10]:51234', exact=True).is_visible()
         page.locator('summary:visible').first.click()
         assert page.get_by_role('searchbox').count() == 0
     if name == 'rules':

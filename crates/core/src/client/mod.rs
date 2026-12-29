@@ -3,6 +3,7 @@ mod capabilities;
 mod connections;
 mod control;
 mod direct;
+mod endpoints;
 mod flows;
 mod ingress;
 pub use ingress::{IngressDrop, UdpAssociations, UdpInbox};
@@ -394,6 +395,7 @@ impl Client {
             .log_admit(&target, &options, log)
             .admit(&state, target, &mut options, Kind::Tcp, force_proxy, log)
             .await?;
+        let endpoints = endpoints::view(&target, &options, Kind::Tcp);
         match path {
             admission::Path::Direct => {
                 log.stage = "direct-connect";
@@ -404,7 +406,7 @@ impl Client {
                 .await
                 .map_err(|_| Reject::Timeout)??;
                 log.stage = "forward";
-                let guard = self.track_direct(permit, "tcp", socket.peer_addr()?, &state, *log);
+                let guard = self.track_direct(permit, endpoints, socket.peer_addr()?, &state, *log);
                 let limit = state
                     .config
                     .resources
@@ -424,7 +426,7 @@ impl Client {
                     .open_link(&state, &target, options, node, protocol, log)
                     .await?;
                 log.stage = "forward";
-                let guard = self.track(&ready, permit, *log);
+                let guard = self.track(&ready, permit, endpoints, *log);
                 Ok(TcpTunnel::proxy(ready.link, ready.context, guard))
             }
         }
@@ -480,13 +482,14 @@ impl Client {
             .log_admit(&target, &options, log)
             .admit(&state, target, &mut options, Kind::Udp, force_proxy, log)
             .await?;
+        let endpoints = endpoints::view(&target, &options, Kind::Udp);
         match path {
             admission::Path::Direct => {
                 log.stage = "direct-connect";
                 let socket =
                     crate::dns::direct::connect_udp(&target, state.config.dns.as_ref()).await?;
                 log.stage = "forward";
-                let guard = self.track_direct(permit, "udp", socket.peer_addr()?, &state, *log);
+                let guard = self.track_direct(permit, endpoints, socket.peer_addr()?, &state, *log);
                 Ok(UdpTunnel::direct(
                     socket,
                     guard,
@@ -499,7 +502,7 @@ impl Client {
                     .open_link(&state, &target, options, node, protocol, log)
                     .await?;
                 log.stage = "forward";
-                let guard = self.track(&ready, permit, *log);
+                let guard = self.track(&ready, permit, endpoints, *log);
                 Ok(UdpTunnel::proxy(
                     ready.link,
                     ready.context,
@@ -540,22 +543,24 @@ impl Client {
     fn track_direct(
         self: &Arc<Self>,
         permit: crate::resources::Permit,
-        kind: &str,
+        mut endpoints: passgo_control::FlowEndpointsView,
         peer: std::net::SocketAddr,
         state: &ClientState,
         log_context: telemetry::LogContext,
     ) -> FlowGuard {
+        endpoints.connected_peer = Some(peer.to_string());
         self.register(
             FlowView {
                 node: "直连".into(),
-                protocol: kind.into(),
+                protocol: endpoints.network.clone(),
                 carrier: "本机套接字".into(),
-                mode: kind.into(),
+                mode: endpoints.network.clone(),
                 node_family: "不适用".into(),
                 target_family: if peer.is_ipv6() { "IPv6" } else { "IPv4" }.into(),
                 selection_reason: "DIRECT_RULE".into(),
                 ..FlowView::default()
             },
+            endpoints,
             permit,
             state,
             log_context,
@@ -565,6 +570,7 @@ impl Client {
         self: &Arc<Self>,
         ready: &Ready,
         mut permit: crate::resources::Permit,
+        endpoints: passgo_control::FlowEndpointsView,
         log_context: telemetry::LogContext,
     ) -> FlowGuard {
         permit.negotiated(&ready.link.n);
@@ -583,13 +589,14 @@ impl Client {
             selection_reason: ready.reason.clone(),
             ..FlowView::default()
         };
-        let guard = self.register(flow, permit, &ready.context.state, log_context);
+        let guard = self.register(flow, endpoints, permit, &ready.context.state, log_context);
         guard.datagrams(&ready.link);
         guard
     }
     fn register(
         self: &Arc<Self>,
         mut view: FlowView,
+        endpoints: passgo_control::FlowEndpointsView,
         permit: crate::resources::Permit,
         state: &ClientState,
         log_context: telemetry::LogContext,
@@ -604,6 +611,7 @@ impl Client {
         self.flows.write().expect("flows lock").insert(
             id,
             telemetry::FlowRecord {
+                endpoints,
                 datagrams: None,
                 download: None,
                 view,

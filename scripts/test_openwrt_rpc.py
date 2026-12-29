@@ -15,6 +15,51 @@ BASH = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bi
 
 
 class GatewayReceipt(unittest.TestCase):
+    def test_preflight_reports_actionable_gateway_errors_without_raw_details(self):
+        script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')
+        script = script.replace('. /usr/share/libubox/jshn.sh', ':')
+        script = script.replace('/usr/libexec/passgo-supervisor', 'supervisor')
+        mocks = r'''
+json_load() { :; }; json_get_var() { printf -v "$1" 1; }
+json_add_boolean() { printf '%s=%s\n' "$1" "$2"; }
+json_add_string() { printf '%s=%s\n' "$1" "$2"; }; json_dump() { :; }
+core() { printf '{"ok":true,"ready":true,"code":"READY"}'; }
+supervisor() { [ "$1" = validate ] || exit 97; printf '%s\n' "$TEST_DETAIL" >&2; return 1; }
+CORE=core
+'''
+        script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
+        cases = [
+            ('selected-client mode requires at least one IP/CIDR or MAC', 'GATEWAY_CLIENTS_REQUIRED', '设备控制'),
+            ('select 1..8 distinct LAN devices, excluding loopback/TUN', 'INTERFACE_NOT_FOUND', 'LAN 接口'),
+            ('managed capture requires IPv6 configuration', 'TUN_IPV6_REQUIRED', '入站与 TUN'),
+            ('managed capture requires DNS interception and usable dual-stack peers', 'GATEWAY_DNS_REQUIRED', 'DNS 设置'),
+            ('unsupported Fake-IP journal format', 'FAKE_IP_STORE_INVALID', '持久化文件'),
+            ('Fake-IP range changed; stop the core and clear the saved cache', 'FAKE_IP_STORE_INVALID', 'DNS 设置'),
+            ('Missing dependency: nft', 'MISSING_DEPENDENCY', '运行组件'),
+            ('fw4 forward chain required', 'FW4_NOT_READY', 'fw4'),
+            ('LAN interface unavailable', 'INTERFACE_NOT_FOUND', 'LAN 接口'),
+            ('OpenWrt 25.12 or newer required', 'UNSUPPORTED_OPENWRT', '25.12'),
+            ('unknown validation error', 'GATEWAY_CONFIGURATION_INVALID', '网关配置检查失败'),
+        ]
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='rpc-preflight-', dir=base) as directory:
+            local = Path(directory).as_posix()
+            if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
+            script = script.replace('/var/run', local)
+            for detail, code, hint in cases:
+                with self.subTest(code=code, detail=detail):
+                    result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', 'preflight'],
+                        input=script, text=True, encoding='utf-8', capture_output=True, timeout=5,
+                        env=dict(os.environ, TEST_DETAIL=detail + '\nprivate-token-fixture'))
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    report = dict(line.split('=', 1) for line in result.stdout.splitlines())
+                    self.assertEqual(report['ok'], '0')
+                    self.assertEqual(report['ready'], '0')
+                    self.assertEqual(report['code'], code)
+                    self.assertIn(hint, report['message'])
+                    self.assertNotIn('private-token-fixture', result.stdout + result.stderr)
+
     def test_owned_log_cron_is_idempotent_and_preserves_foreign_jobs(self):
         source = (ROOT / 'platforms/openwrt/passgo-log-cron').read_text(encoding='utf-8')
         base = ROOT / '.local/tests'

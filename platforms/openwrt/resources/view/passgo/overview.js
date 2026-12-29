@@ -30,7 +30,19 @@ return view.extend({
             if(value?.ready!==false)return;
             startup.appendChild(E('strong',{},'启动检查未通过'));
             startup.appendChild(E('p',{},value.message || '请检查配置。'));
-            startup.appendChild(E('a',{'class':'cbi-button',href:L.url('admin','services','passgo','profiles')+'#nodes'},'配置节点'));
+            var code=value.code || '',links;
+            if(['GATEWAY_CONFIGURATION_INVALID','GATEWAY_CLIENTS_REQUIRED','INTERFACE_NOT_FOUND'].includes(code))
+                links=[['gateway','','网关设置']];
+            else if(['TUN_NOT_CONFIGURED','TUN_IPV6_REQUIRED','CONTROL_ENDPOINT_REQUIRED'].includes(code))
+                links=[['profiles','#tun','入站与 TUN']];
+            else if(code==='GATEWAY_DNS_REQUIRED')
+                links=[['profiles','#dns','DNS 设置'],['profiles','#tun','入站与 TUN']];
+            else if(code==='FAKE_IP_STORE_INVALID')links=[['profiles','#dns','DNS 设置']];
+            else if(['MISSING_DEPENDENCY','UNSUPPORTED_OPENWRT'].includes(code))
+                links=[['maintenance/status','','更新与依赖']];
+            else if(code==='FW4_NOT_READY')links=[['gateway','','网关设置']];
+            else links=[['profiles','#nodes','配置节点']];
+            links.forEach(function(link){startup.appendChild(E('a',{'class':'cbi-button',href:L.url('admin','services','passgo',...link[0].split('/'))+link[1]},link[2]));});
             startup.appendChild(E('a',{'class':'cbi-button',href:L.url('admin','services','passgo','maintenance','logs')},'查看日志'));
         }
         function metric(label){cells[label]=E('dd');return E('div',{},[E('dt',{},label),cells[label]]);}

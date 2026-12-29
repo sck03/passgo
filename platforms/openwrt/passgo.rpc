@@ -37,6 +37,11 @@ preflight_report() {
     elif grep -q 'fw4 forward chain required' "$check"; then code=FW4_NOT_READY; message='系统防火墙未就绪，请检查 fw4。'
     elif grep -q 'Cannot find device\|does not exist\|LAN interface unavailable' "$check"; then code=INTERFACE_NOT_FOUND; message='LAN 接口不可用，请在网络设置中核对自动识别或手动选择。'
     elif grep -q 'OpenWrt 25.12 or newer' "$check"; then code=UNSUPPORTED_OPENWRT; message='需要 OpenWrt 25.12 或更新版本。'
+    elif grep -Fq 'selected-client mode requires at least one IP/CIDR or MAC' "$check"; then code=GATEWAY_CLIENTS_REQUIRED; message='尚未选择接管设备。请在“网关设置 → 设备控制”添加需要接管的设备 IP、网段或 MAC，保存后再启动。'
+    elif grep -Fq 'select 1..8 distinct LAN devices, excluding loopback/TUN' "$check"; then code=INTERFACE_NOT_FOUND; message='接管接口无效。请在“网关设置 → 网络选项”选择实际 LAN 接口，不能选择回环或 TUN 接口。'
+    elif grep -Fq 'managed capture requires IPv6 configuration' "$check"; then code=TUN_IPV6_REQUIRED; message='TUN 缺少 IPv6 配置。请在“配置订阅 → 入站与 TUN”补全双栈设置，或下载并预览 OpenWrt 完整配置。'
+    elif grep -Fq 'managed capture requires DNS interception and usable dual-stack peers' "$check"; then code=GATEWAY_DNS_REQUIRED; message='当前网关选择了 DNS 接管，但配置未启用 DNS 或 TUN DNS 接管。请核对“配置订阅 → DNS 设置 / 入站与 TUN”。'
+    elif grep -Eq 'unsupported Fake-IP journal format|truncated FakeIP|invalid FakeIP|Fake-IP range changed|FakeIP journal is too large|FakeIP journal must be a regular file' "$check"; then code=FAKE_IP_STORE_INVALID; message='Fake-IP 持久化文件无法读取或与地址池不匹配。请在“配置订阅 → DNS 设置”核对地址池、持久化文件和程序版本，保留原文件以便恢复。'
     fi
     rm -f "$check"
     json_load "$report"; json_add_boolean ok 0; json_add_boolean ready 0

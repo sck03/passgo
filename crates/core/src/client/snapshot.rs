@@ -2,9 +2,9 @@ use super::*;
 
 impl Client {
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot_page(None)
+        self.snapshot_page(None, false)
     }
-    pub(super) fn snapshot_page(&self, after: Option<u64>) -> Snapshot {
+    pub(super) fn snapshot_page(&self, after: Option<u64>, endpoints: bool) -> Snapshot {
         // Keep the configuration read lock until its sequence is sampled. An old
         // configuration must never consume the sequence of a newer publication.
         let state = self.state.read().expect("state lock");
@@ -18,8 +18,18 @@ impl Client {
             ));
             let flows: Vec<_> = page
                 .by_ref()
-                .take(passgo_control::FLOW_PAGE_SIZE)
-                .map(|(_, flow)| flow.snapshot())
+                .take(if endpoints {
+                    passgo_control::FLOW_ENDPOINT_PAGE_SIZE
+                } else {
+                    passgo_control::FLOW_PAGE_SIZE
+                })
+                .map(|(_, flow)| {
+                    if endpoints {
+                        flow.endpoint_snapshot()
+                    } else {
+                        flow.snapshot()
+                    }
+                })
                 .collect();
             let next = page.next().and_then(|_| flows.last().map(|flow| flow.id));
             (flows, records.len(), next)

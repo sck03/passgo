@@ -317,6 +317,10 @@
 .pg-page .pg-events th:nth-child(-n+2) { width: 18%; }
 .pg-page .pg-flows td:last-child, .pg-page .pg-flows th:last-child { text-align: end; }
 .pg-page .pg-flows td:last-child { width: 10rem; }
+.pg-page .pg-flows .pg-flow-main { font-weight: 600; }
+.pg-page .pg-flows .pg-flow-sub { display: block; margin-top: .2rem; opacity: .75; }
+.pg-page .pg-flows td:nth-child(2) { min-width: 10rem; }
+.pg-page .pg-flows td:nth-child(3) { min-width: 8rem; }
 .pg-page .pg-empty { margin: 0; padding: 1.6rem .5rem; text-align: center; background: var(--pg-shade); }
 .pg-page .pg-rule-tools select { width: 12rem; }
 .pg-page .pg-rules th:first-child { width: 5rem; }

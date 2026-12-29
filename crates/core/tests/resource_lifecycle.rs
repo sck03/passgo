@@ -6,6 +6,7 @@ use passgo_core::{
     Error,
     client::{Client, FlowOptions},
     config::NodeGroup,
+    route::FlowMetadata,
 };
 use passgo_protocol::{Protocol, Target};
 use passgo_transport::Carrier;
@@ -170,10 +171,18 @@ async fn default_identity_expands_beyond_peer_credit_and_pages_all_flows() {
     let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
     let mut flows = Vec::new();
     let mut sockets = Vec::new();
+    let source = "[2001:db8::10]:12345".parse().unwrap();
     for _ in 0..40 {
         flows.push(
             client
-                .open_tcp(target.clone(), FlowOptions::tcp())
+                .open_tcp(
+                    target.clone(),
+                    FlowOptions::tcp().metadata(FlowMetadata {
+                        application: Some("private-application".into()),
+                        process: Some("private-process".into()),
+                        ..FlowMetadata::ingress("tun", source)
+                    }),
+                )
                 .await
                 .unwrap(),
         );
@@ -183,24 +192,41 @@ async fn default_identity_expands_beyond_peer_credit_and_pages_all_flows() {
     assert_eq!(snapshot.resources.flows_used, 40);
     assert_eq!(snapshot.flows.len(), passgo_control::FLOW_PAGE_SIZE);
     assert_eq!(snapshot.flows_total, 40);
-    let first_ids: std::collections::BTreeSet<_> = snapshot.flows.iter().map(|f| f.id).collect();
+    assert!(snapshot.flows.iter().all(|flow| flow.endpoints.is_none()));
+    assert!(
+        client
+            .flow_view(snapshot.flows[0].id)
+            .unwrap()
+            .endpoints
+            .is_none()
+    );
     let page = client
         .command(Command::FlowPage {
             expected_instance: snapshot.instance.clone(),
             expected_generation: snapshot.generation,
-            after: snapshot.flows_next,
+            after: None,
         })
         .await
         .snapshot
         .unwrap();
-    let mut seen = first_ids;
+    let mut seen = std::collections::BTreeSet::new();
     let mut page = page;
     loop {
         assert!(!page.flows.is_empty());
-        assert!(page.flows.len() <= passgo_control::FLOW_PAGE_SIZE);
+        assert!(page.flows.len() <= passgo_control::FLOW_ENDPOINT_PAGE_SIZE);
         assert_eq!(page.flows_total, 40);
+        let encoded = serde_json::to_string(&page).unwrap();
+        assert!(!encoded.contains("private-application") && !encoded.contains("private-process"));
         for flow in &page.flows {
             assert!(seen.insert(flow.id), "pages must not repeat an active flow");
+            let endpoints = flow.endpoints.as_ref().unwrap();
+            assert_eq!(endpoints.target.host, target.host);
+            assert_eq!(endpoints.target.port, target.port);
+            assert_eq!(endpoints.source.as_ref().unwrap().host, "2001:db8::10");
+            assert_eq!(endpoints.source.as_ref().unwrap().port, source.port());
+            assert_eq!(endpoints.ingress.as_deref(), Some("tun"));
+            assert_eq!(endpoints.network, "tcp");
+            assert!(endpoints.connected_peer.is_none());
         }
         assert!(seen.len() <= 40);
         let Some(after) = page.flows_next else { break };
@@ -226,18 +252,87 @@ async fn default_identity_expands_beyond_peer_credit_and_pages_all_flows() {
             expected_generation: snapshot.generation,
         })
         .await;
+    let sampled = sampled.snapshot.unwrap();
+    assert!(sampled.flows.iter().all(|flow| flow.endpoints.is_none()));
     assert_eq!(
-        sampled
-            .snapshot
-            .unwrap()
-            .resources
-            .remote
-            .unwrap()
-            .capacity
-            .device_limit,
+        sampled.resources.remote.unwrap().capacity.device_limit,
         None
     );
+    let watched = client
+        .command(Command::Watch {
+            after_instance: "previous-instance".into(),
+            after_sequence: 0,
+        })
+        .await
+        .snapshot
+        .unwrap();
+    assert!(watched.flows.iter().all(|flow| flow.endpoints.is_none()));
+    assert!(client.command(Command::Health).await.snapshot.is_none());
     drop((flows, sockets));
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn explicit_connection_pages_report_only_successful_direct_socket_peers() {
+    let f = support::Fixture::new(false).await;
+    let mut config = f.config(Protocol::Quota, Carrier::H2);
+    config.rules = vec![toml::from_str("name='direct'\naction='direct'").unwrap()];
+    let token = f.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let udp = UdpSocket::bind("[::1]:0").await.unwrap();
+    let tcp_peer = tcp.local_addr().unwrap();
+    let udp_peer = udp.local_addr().unwrap();
+    let source = "192.0.2.10:23456".parse().unwrap();
+    let tcp_flow = client
+        .open_tcp(
+            Target::new(tcp_peer.ip().to_string(), tcp_peer.port()).unwrap(),
+            FlowOptions::tcp().metadata(FlowMetadata::ingress("socks", source)),
+        )
+        .await
+        .unwrap();
+    let socket = tcp.accept().await.unwrap().0;
+    let udp_flow = client
+        .open_udp(
+            Target::new(udp_peer.ip().to_string(), udp_peer.port()).unwrap(),
+            FlowOptions::udp(false).metadata(FlowMetadata::ingress("tun", source)),
+        )
+        .await
+        .unwrap();
+    let state = client.snapshot();
+    assert!(state.flows.iter().all(|flow| flow.endpoints.is_none()));
+    let page = client
+        .command(Command::FlowPage {
+            expected_instance: state.instance.clone(),
+            expected_generation: state.generation,
+            after: None,
+        })
+        .await
+        .snapshot
+        .unwrap();
+    assert_eq!(page.flows.len(), 2);
+    for (flow, peer, network, ingress) in [
+        (&page.flows[0], tcp_peer, "tcp", "socks"),
+        (&page.flows[1], udp_peer, "udp", "tun"),
+    ] {
+        let endpoints = flow.endpoints.as_ref().unwrap();
+        assert_eq!(endpoints.target.host, peer.ip().to_string());
+        assert_eq!(endpoints.target.port, peer.port());
+        assert_eq!(
+            endpoints.connected_peer.as_deref(),
+            Some(peer.to_string().as_str())
+        );
+        assert_eq!(
+            endpoints.source.as_ref().unwrap().host,
+            source.ip().to_string()
+        );
+        assert_eq!(endpoints.source.as_ref().unwrap().port, source.port());
+        assert_eq!(endpoints.network, network);
+        assert_eq!(endpoints.ingress.as_deref(), Some(ingress));
+    }
+    udp_flow.close().await;
+    drop((tcp_flow, socket));
+    assert_eq!(client.snapshot().flows_total, 0);
     f.server.shutdown().await;
 }
 

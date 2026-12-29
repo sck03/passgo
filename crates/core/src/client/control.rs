@@ -54,7 +54,7 @@ impl Client {
             ..
         } = command
         {
-            let snapshot = self.snapshot_page(after);
+            let snapshot = self.snapshot_page(after, true);
             return if snapshot.generation == expected_generation {
                 Response::ok(snapshot)
             } else {

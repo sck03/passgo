@@ -24,6 +24,23 @@ pub const DESKTOP_UNIX_SOCKET: &str = "/tmp/passgo-desktop/control.sock";
 pub const URL_TEST_VIEW_LIMIT: usize = 6;
 /// Leave space for recent events, escaped node names and diagnostics in a 64 KiB response.
 pub const FLOW_PAGE_SIZE: usize = 16;
+/// Explicit endpoint pages reserve additional space for validated local metadata.
+pub const FLOW_ENDPOINT_PAGE_SIZE: usize = 8;
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FlowEndpointView {
+    pub host: String,
+    pub port: u16,
+}
+/// Sensitive local details, returned only by an explicit FlowPage request.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct FlowEndpointsView {
+    pub target: FlowEndpointView,
+    pub source: Option<FlowEndpointView>,
+    pub ingress: Option<String>,
+    pub network: String,
+    /// Actual connected destination socket, only available for core direct flows.
+    pub connected_peer: Option<String>,
+}
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct FakeIpView {
     pub capacity: usize,
@@ -54,6 +71,8 @@ pub struct UrlTestView {
 pub type SharedLabels = std::sync::Arc<std::collections::BTreeMap<String, String>>;
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct FlowView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoints: Option<FlowEndpointsView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

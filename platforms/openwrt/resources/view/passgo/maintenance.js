@@ -6,7 +6,8 @@ return view.extend({
     load:function(){return Promise.all([pg.status(),editor.load().catch(function(){return null;})]).then(function(v){v[0].settings=v[1];return v[0];});},
     render:function(data){
         var current=null,epoch=0,pending=false;
-        var coreInfo=E('div'),rulesInfo=E('div'),settings=E('div'),feedback=E('p',{'class':'pg-status-note',role:'status'});
+        var coreInfo=E('div'),rulesInfo=E('div'),diagnosticInfo=E('div'),settings=E('div');
+        var feedback=E('p',{'class':'pg-status-note',role:'status'}),diagnosticFeedback=E('p',{'class':'pg-status-note',role:'status'});
         var update=pg.button('更新 PGR 数据集',async function(){
             var observed=current;
             if(!observed?.running || pending)return;
@@ -29,14 +30,37 @@ return view.extend({
         var release=pg.button('释放空闲内存',async function(){
             var observed=current;if(!observed || pending)return;
             pending=true;++epoch;
-            try {var next=await pg.mutate('release_memory',[],[],observed);draw({core:next,gateway:lastGateway});feedback.textContent='可重建缓存已释放；正在使用的连接和稳定 Fake-IP 映射保留。';}
+            try {var next=await pg.mutate('release_memory',[],[],observed);draw({core:next,gateway:lastGateway});diagnosticFeedback.textContent='可重建缓存已释放；正在使用的连接和稳定 Fake-IP 映射保留。';}
             finally {pending=false;release.disabled=!current?.instance;}
         },'pg-action pg-reset',()=>!!current?.instance && !pending);
+        var diagnosticPanel=E('details',{'class':'pg-diagnostics'},[
+            E('summary',{},'资源与背压诊断'),
+            E('p',{'class':'pg-status-note'},'排障时按需读取。累计计数不代表 WAN 流量或对端交付，等待时间可能重叠。'),
+            diagnosticInfo,E('div',{'class':'pg-actions'},[diagnostics,release,
+                pg.button('刷新诊断状态',refresh,'pg-action pg-refresh')]),diagnosticFeedback
+        ]);
+        diagnosticPanel.ontoggle=function(){if(diagnosticPanel.open)drawDiagnostics();};
         function draw(value){
             current=value.core || null;lastGateway=value.gateway || lastGateway;
             coreInfo.replaceChildren(pg.table([
                 ['已安装核心 / 插件版本',lastGateway.version || '未取得'],
                 ['当前核心状态',current?.running===true?'运行中':current?.running===false?'已停止':'未取得核心确认'],
+                ['升级范围','Rust 核心与 LuCI 使用同一个 PassGo 软件包'],
+                ['配置保护','升级保留私有配置、凭据、规则和 FakeIP 数据；仍需核对启动与网络接管']
+            ]));
+            if(diagnosticPanel.open)drawDiagnostics();
+            rulesInfo.replaceChildren(pg.table([
+                ['标准数据集','sites.pgr（域名） / ip.pgr（地址）'],
+                ['已加载规则类别',current?.rule_set_count ?? '未取得'],
+                ['CN 类别',current?.cn_rules_ready===true?'可用':current?.cn_rules_ready===false?'未加载':'未知'],
+                ['更新状态',current?.rule_update_running?'下载 / 校验 / 激活中':current?.rule_update_status || '尚无确认结果']
+            ]));
+            update.disabled=!current?.running || current.rule_update_running || pending;
+            release.disabled=!current?.instance || pending;
+            diagnostics.disabled=!current?.instance || pending;
+        }
+        function drawDiagnostics(){
+            diagnosticInfo.replaceChildren(pg.table([
                 ['配置版本',Number.isSafeInteger(current?.generation)?current.generation:'未知'],
                 ['缓冲缓存',pg.bytes(current?.resources?.memory?.cached_bytes)+' / '+pg.bytes(current?.resources?.memory?.cache_limit_bytes)+'（独立于 RSS）'],
                 ['缓冲使用中',pg.bytes(current?.resources?.memory?.in_use_bytes)],
@@ -50,19 +74,8 @@ return view.extend({
                 ['上次读取的预算 / 承载等待 μs',(current?.backpressure?.budget_wait_micros ?? '尚未读取')+' / '+(current?.backpressure?.transport_send_wait_micros ?? '尚未读取')],
                 ['上次读取的窗口 / 本地待写 μs',(current?.backpressure?.tcp_window_blocked_micros ?? '尚未读取')+' / '+(current?.backpressure?.tcp_write_pending_micros ?? '尚未读取')],
                 ['实际写入 / 待写高水位',pg.bytes(current?.backpressure?.tcp_socket_written_bytes)+' / '+pg.bytes(current?.backpressure?.tcp_pending_peak_bytes)],
-                ['观测范围','提交不代表 WAN 或对端交付；累计等待可能重叠，不能相加'],
-                ['升级范围','Rust 核心与 LuCI 使用同一个 PassGo 软件包'],
-                ['配置保护','升级保留私有配置、凭据、规则和 FakeIP 数据；仍需核对启动与网络接管']
+                ['观测范围','提交不代表 WAN 或对端交付；累计等待可能重叠，不能相加']
             ]));
-            rulesInfo.replaceChildren(pg.table([
-                ['标准数据集','sites.pgr（域名） / ip.pgr（地址）'],
-                ['已加载规则类别',current?.rule_set_count ?? '未取得'],
-                ['CN 类别',current?.cn_rules_ready===true?'可用':current?.cn_rules_ready===false?'未加载':'未知'],
-                ['更新状态',current?.rule_update_running?'下载 / 校验 / 激活中':current?.rule_update_status || '尚无确认结果']
-            ]));
-            update.disabled=!current?.running || current.rule_update_running || pending;
-            release.disabled=!current?.instance || pending;
-            diagnostics.disabled=!current?.instance || pending;
         }
         async function refresh(){
             if(pending)return;
@@ -74,7 +87,7 @@ return view.extend({
         draw(data);
         return pg.page('监控维护',null,[
             pg.section('插件更新','核心与界面使用同一个 PassGo 软件包。',[
-                coreInfo,E('div',{'class':'pg-actions'},[release,diagnostics,
+                coreInfo,E('div',{'class':'pg-actions'},[
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','system','package-manager')},'系统软件包管理'),
                     E('a',{'class':'pg-action pg-download',href:'https://github.com/sck03/passgo/releases',target:'_blank',rel:'noopener noreferrer'},'官方版本与软件包')
                 ]),E('p',{'class':'pg-status-note'},'本页尚不提供自动核心安装。请使用匹配设备架构、附带校验清单的完整包升级；文件版本、运行实例与接管确认分别核对。')]),
@@ -90,7 +103,7 @@ return view.extend({
                 ]),E('div',{'class':'pg-actions'},[
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','services','passgo','maintenance','connections')},'连接与原因码'),
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','services','passgo','proxies')},'代理路径与按需测量')
-                ])])
+                ]),diagnosticPanel])
         ]);
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

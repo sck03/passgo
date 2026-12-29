@@ -264,6 +264,27 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
   await click(lifecyclePage,'停止并恢复网络');assert.equal(startService.disabled,false,'confirmed stop must re-enable start');
   await click(lifecyclePage,'启动');assert.equal(startService.disabled,true,'confirmed start must disable repeated start');
   {
+    const stopped={core:{...current,running:false},gateway:{phase:'stopped'}};
+    for(const [code,label,suffix] of [
+      ['GATEWAY_CLIENTS_REQUIRED','网关设置','/gateway'],
+      ['GATEWAY_CONFIGURATION_INVALID','网关设置','/gateway'],
+      ['INTERFACE_NOT_FOUND','网关设置','/gateway'],
+      ['TUN_IPV6_REQUIRED','入站与 TUN','/profiles#tun'],
+      ['GATEWAY_DNS_REQUIRED','DNS 设置','/profiles#dns'],
+      ['FAKE_IP_STORE_INVALID','DNS 设置','/profiles#dns'],
+      ['MISSING_DEPENDENCY','更新与依赖','/maintenance/status'],
+      ['MISSING_CREDENTIAL','配置节点','/profiles#nodes']
+    ]){
+      const api={...pg,dashboard:async()=>stopped,status:async()=>stopped,call:async name=>{
+        assert.equal(name,'start');throw Object.assign(new Error('启动检查未通过'),{details:{ready:false,code,message:'请核对设置。'}});
+      }};
+      const pane=loadOverview(view,{add(){}},api,E,checks).render(stopped);
+      await click(pane,'启动');
+      assert.ok(walk(pane,n=>n.tagName==='A' && n.textContent===label && n.attrs.href.endsWith(suffix)),code);
+      assert.equal(walk(pane,n=>n.tagName==='BUTTON' && n.textContent==='启动').disabled,false);
+    }
+  }
+  {
     let state={...current,running:true,network_generation:1},lost=false,release,starts=0;
     const api={...pg,status:async()=>({core:state}),dashboard:async()=>{
       if(lost)throw Error('offline');return {core:state};
@@ -410,12 +431,13 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
   const online=walk(profilePage,n=>n.attrs['aria-label']==='配置订阅地址');
   assert.equal(online.attrs.type,'password','saved subscription links are private');
   assert.equal(online.value,'https://source.invalid/saved','the saved subscription URL is prefilled');
+  assert.equal(walk(profilePage,n=>n.tagName==='BUTTON' && n.textContent==='确认保存').disabled,true);
   let imports=0,aborts=0,finishDownload,profileReloads=0;
   const previousLocation=window.location;
   window.location={reload:()=>{profileReloads++;}};
   profilesPg.call=async(name)=>name==='fetch_profile'?new Promise(resolve=>{finishDownload=()=>resolve({version:1,explanation:{upload:'d'.repeat(32),preview:{valid:true,nodes:['one'],revision:base,candidate_sha256:receipt,impact:{note:'candidate'}}}});}):{core:current};
   profilesPg.profile=async(action)=>{if(action.type==='commit_import'){imports++;return {notice:'saved'};}if(action.type==='abort_import'){aborts++;return {};}throw Error('unexpected online action');};
-  online.value='https://source.invalid/old';const oldDownload=click(profilePage,'更新配置');await Promise.resolve();await Promise.resolve();
+  online.value='https://source.invalid/old';const oldDownload=click(profilePage,'下载并预览');await Promise.resolve();await Promise.resolve();await Promise.resolve();
   online.value='https://source.invalid/new';online.attrs.input();finishDownload();await oldDownload;
   assert.equal(imports,0,'a stale download never replaces the configuration');assert.equal(aborts,1);
   assert.equal(profileReloads,0,'a stale download never refreshes away newer edits');
@@ -427,12 +449,19 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
     assert.equal(name,'fetch_profile','downloads must not stop a live core');
     return {explanation:{upload:'d'.repeat(32),preview:{valid:true,nodes:['one'],revision:base,candidate_sha256:receipt,impact:{note:'candidate'}}}};
   };
-  await click(profilePage,'更新配置');
+  await click(profilePage,'下载并预览');
+  assert.equal(imports,0,'downloading only prepares a visible preview');
+  assert.equal(walk(profilePage,n=>n.tagName==='BUTTON' && n.textContent==='确认保存').disabled,false);
+  await click(profilePage,'确认保存');
   assert.equal(imports,0,'cancelled preview never commits');
   assert.equal(current.running,true,'cancelled preview keeps the active core');
+  await click(profilePage,'取消预览');assert.equal(aborts,2);
+  assert.equal(walk(profilePage,n=>n.tagName==='BUTTON' && n.textContent==='确认保存').disabled,true);
   window.confirm=()=>true;
   profilesPg.call=async(name)=>name==='fetch_profile'?new Promise(resolve=>{finishDownload=()=>resolve({explanation:{upload:'d'.repeat(32),preview:{valid:true,nodes:['one'],revision:base,candidate_sha256:receipt,impact:{note:'candidate'}}}});}):{core:current};
-  const newDownload=click(profilePage,'更新配置');await Promise.resolve();await Promise.resolve();finishDownload();await newDownload;
+  const newDownload=click(profilePage,'下载并预览');await Promise.resolve();await Promise.resolve();await Promise.resolve();finishDownload();await newDownload;
+  assert.equal(imports,0,'preview waits for the separate save button');
+  await click(profilePage,'确认保存');
   assert.equal(imports,1);assert.equal(aborts,3);
   await new Promise(resolve=>setTimeout(resolve,0));
   assert.equal(profileReloads,1,'a confirmed full subscription update automatically shows the new configuration');
@@ -523,6 +552,8 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
   const beforeRulesLoad=calls.length,loadedRules=await maintenance.load();
   assert.deepEqual(calls.slice(beforeRulesLoad).map(c=>c.method),['status'],'dataset page loads the full rule status');
   const loadedRulesPage=maintenance.render(loadedRules);
+  assert.equal(walk(loadedRulesPage,n=>n.textContent==='背压采样时间'),undefined,'internal diagnostics are not rendered on the update page');
+  assert.equal(walk(loadedRulesPage,n=>n.tagName==='DETAILS'),undefined,'resource diagnostics are mounted with the help tab');
   walk(loadedRulesPage,n=>n.attrs.role==='tab' && n.textContent==='规则数据集').attrs.click();
   assert.equal(cell(loadedRulesPage,'已加载规则类别'),'2');
   assert.equal(cell(loadedRulesPage,'CN 类别'),'可用');
@@ -531,12 +562,16 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
   let memoryObserved;
   const memoryPg={...pg,mutate:async(name,args,params,observed)=>{assert.equal(name,'release_memory');memoryObserved=observed;return {...memoryCore,resources:{memory:{cached_bytes:0,cache_limit_bytes:131072,in_use_bytes:16384}}};}};
   const memoryView=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,memoryPg,{render:()=>E('div')},E);
-  const memoryPage=memoryView.render({core:memoryCore});await click(memoryPage,'释放空闲内存');
+  function openResourceDiagnostics(page){
+    walk(page,n=>n.attrs.role==='tab' && n.textContent==='使用帮助').attrs.click();
+    const panel=walk(page,n=>n.tagName==='DETAILS');assert.ok(!panel.open,'resource diagnostics start collapsed');panel.open=true;panel.ontoggle();return panel;
+  }
+  const memoryPage=memoryView.render({core:memoryCore});openResourceDiagnostics(memoryPage);await click(memoryPage,'释放空闲内存');
   assert.equal(memoryObserved.generation,7);assert.equal(cell(memoryPage,'缓冲缓存'),'0 B / 128 KiB（独立于 RSS）');
   assert.equal(cell(memoryPage,'缓冲使用中'),'16 KiB');
   const diagnosticsPg={...pg,call:async(name,args)=>{assert.equal(name,'core_diagnostics');assert.deepEqual(args,[memoryCore.instance,'7']);return {...memoryCore,backpressure:{budget_wait_micros:21,transport_send_wait_micros:42,tcp_window_blocked_micros:0,tcp_write_pending_micros:0}};}};
   const diagnosticsView=new Function('view','pg','editor','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/maintenance.js','utf8'))(view,diagnosticsPg,{render:()=>E('div')},E);
-  const diagnosticsPage=diagnosticsView.render({core:memoryCore});await click(diagnosticsPage,'读取预算与背压');
+  const diagnosticsPage=diagnosticsView.render({core:memoryCore});openResourceDiagnostics(diagnosticsPage);await click(diagnosticsPage,'读取预算与背压');
   assert.equal(cell(diagnosticsPage,'上次读取的预算 / 承载等待 μs'),'21 / 42');
   const paused=maintenance.render({gateway:{version:'0.2.0-test'}});
   walk(paused,n=>n.attrs.role==='tab' && n.textContent==='规则数据集').attrs.click();
@@ -576,8 +611,18 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
     assert.equal(!!walk(probePage,n=>n.textContent==='25 ms'),scenario==='success');
   }
   const connections=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/connections.js','utf8'))(view,poll,pg,E);
-  const flow={id:1,node:'one',protocol:'quota',carrier:'h2',node_family:'ipv4',target_family:'unverified',application_upload_bytes:1,application_download_bytes:2};
-  current={...current,flows:[flow]};const table=connections.render({core:current});
+  const flow={id:1,node:'one',protocol:'quota',carrier:'h2',node_family:'ipv4',target_family:'unverified',endpoints:{network:'tcp',ingress:'tun',target:{host:'example.test',port:443},source:{host:'192.0.2.10',port:51234}},application_upload_bytes:1,application_download_bytes:2};
+  current={...current,flows:[flow]};
+  const beforeConnectionLoad=calls.length,loadedConnections=await connections.load();
+  assert.deepEqual(calls.slice(beforeConnectionLoad).map(c=>c.method),['status','flow_page'],'endpoint metadata is explicitly requested on the first page');
+  const table=connections.render(loadedConnections);
+  assert.ok(walk(table,n=>n.textContent==='example.test:443'));
+  assert.ok(walk(table,n=>n.textContent==='192.0.2.10:51234'));
+  assert.ok(walk(table,n=>n.textContent==='TCP · QUOTA · H2'));
+  assert.equal(walk(table,n=>/配置版本|无观测|不适用\/未知/.test(n.textContent)),undefined,'ordinary rows omit internal and empty diagnostics');
+  const technical=walk(table,n=>n.tagName==='DETAILS');
+  assert.equal(technical.children[1].children.length,0,'technical facts are rendered on demand');
+  technical.open=true;technical.ontoggle();assert.ok(walk(technical,n=>n.textContent==='到节点'));
   const button=walk(table,n=>n.tagName==='BUTTON' && n.textContent==='关闭连接 1');
   current={...current,flows:[{...flow,application_upload_bytes:4}]};await poll.tick();
   assert.equal(walk(table,n=>n.tagName==='BUTTON' && n.textContent==='关闭连接 1'),button,'refresh must retain focused controls');
@@ -591,7 +636,8 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
     const oldRead=poll.tick();
     current={...current,generation:current.generation+1};
     await click(table,'关闭连接 1');release();await oldRead;
-    assert.ok(walk(table,n=>n.textContent==='已确认版本 '+current.generation));
+    assert.ok(walk(table,n=>n.textContent==='已读取活动连接'));
+    assert.equal(calls.filter(c=>c.method==='flow_page').at(-1).args[2],String(current.generation),'post-close detail read uses the confirmed generation');
   }
   let finishClose;const beforeClose=current;
   pg.status=()=>new Promise(ok=>finishClose=()=>ok({core:beforeClose}));
@@ -619,7 +665,20 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
     finish({...active,flows_after:2,flows_next:null,flows:[{...flow,id:3,configuration_generation:17}]});
     await moving;
     assert.ok(walk(pages,n=>n.textContent==='关闭连接 3'));
-    assert.ok(walk(pages,n=>n.textContent.includes('配置版本 17')));
+    assert.equal(walk(pages,n=>n.textContent.includes('配置版本')),undefined,'configuration generations do not clutter connection rows');
+    pg.call=before;
+  }
+  {
+    const before=pg.call;
+    let finish,detailReads=0;
+    current={...current,flows:[flow],flows_after:null,flows_next:null};
+    const active=connections.render({core:current}),old=current;
+    pg.call=(method,...args)=>method==='flow_page' && ++detailReads===1?new Promise(ok=>{finish=()=>ok(old);}):before(method,...args);
+    const pending=poll.tick();await new Promise(setImmediate);
+    assert.equal(typeof finish,'function');
+    current={...current,flows:[]};await click(active,'关闭连接 1');
+    finish();await pending;
+    assert.equal(walk(active,n=>n.textContent==='关闭连接 1'),undefined,'late explicit flow metadata cannot resurrect a closed connection');
     pg.call=before;
   }
   const missingReceipt=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))({declare:({method})=>async()=>method==='summary'?{core:{running:false}}:{version:1}},ui,view,E);

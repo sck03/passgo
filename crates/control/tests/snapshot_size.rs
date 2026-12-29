@@ -117,6 +117,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
             .collect(),
         flows: (0..FLOW_PAGE_SIZE)
             .map(|_| FlowView {
+                endpoints: None,
                 node_port: Some(65535),
                 download_port: Some(65535),
                 profile: "split-download".into(),
@@ -218,6 +219,31 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         "{} bytes must leave room below 64 KiB",
         bytes.len()
     );
+    let mut endpoint_page = snapshot.clone();
+    endpoint_page
+        .flows
+        .truncate(passgo_control::FLOW_ENDPOINT_PAGE_SIZE);
+    for flow in &mut endpoint_page.flows {
+        flow.endpoints = Some(FlowEndpointsView {
+            target: FlowEndpointView {
+                host: "a".repeat(253),
+                port: u16::MAX,
+            },
+            source: Some(FlowEndpointView {
+                host: "ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255".into(),
+                port: u16::MAX,
+            }),
+            ingress: Some("\"".repeat(256)),
+            network: "udp".into(),
+            connected_peer: Some("[ffff:ffff:ffff:ffff:ffff:ffff:255.255.255.255]:65535".into()),
+        });
+    }
+    let endpoint_bytes = serde_json::to_vec(&Response::ok(endpoint_page)).expect("endpoint page");
+    assert!(
+        endpoint_bytes.len() < 64 * 1024,
+        "{} endpoint bytes exceed IPC limit",
+        endpoint_bytes.len()
+    );
     snapshot.resources.remote = remote;
     snapshot.backpressure = Some(BackpressureView {
         sampled_at: Some("2026-12-27 23:59:59.999999999 +00:00:00".into()),
@@ -230,6 +256,12 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         tcp_pending_peak_bytes: u64::MAX,
     });
     let diagnostic = serde_json::to_vec(&Response::ok(snapshot)).expect("diagnostic telemetry");
+    println!(
+        "snapshot={} endpoint_page={} diagnostics={} bytes",
+        bytes.len(),
+        endpoint_bytes.len(),
+        diagnostic.len()
+    );
     assert!(
         diagnostic.len() < 64 * 1024,
         "explicit diagnostics must remain within the message limit"
