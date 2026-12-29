@@ -5,7 +5,8 @@ mkdir -p /etc/passgo
 chmod 700 /etc/passgo
 chmod 600 /etc/config/passgo
 /usr/libexec/passgo-log-cron install
-/etc/init.d/rpcd reload
+# Reload can leave exec-plugin registrations stale after an upgrade.
+/etc/init.d/rpcd restart
 rm -f /tmp/luci-indexcache
 # The pre-upgrade hook has recovered the old process before replacing it.
 # Preserve the user's enable flag and require the usual ownership/confirmation path.

@@ -103,6 +103,10 @@ function profileRequest(action, transfer) {
     });
 }
 function checked(result) {
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+        var invalid=new Error('管理接口回执无效，状态或操作结果尚未确认；请刷新核对，勿重复提交。');
+        invalid.code='INVALID_RPC_REPLY';invalid.outcome='unknown';throw invalid;
+    }
     var reasons={CONFIRMATION_REQUIRED:'请先确认本次网关配置，或停止并恢复上次配置。',STOP_UNCONFIRMED:'停止或恢复未完成，请核对运行状态后重试。',BUSY:'正在处理其他操作，未提交，请稍后重试。',STOP_BEFORE_IMPORT:'此操作需要先停止核心，请在运行状态停止后重试。',PROFILE_DOWNLOAD_OR_VALIDATION_FAILED:'完整配置下载或校验失败，原配置保留；请查看运行日志。'};
     if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.message || reasons[result.code] || result.code || result.error));error.code=result.code;error.details=result;error.field=result.error_field;error.outcome=['BUSY','CONFIRMATION_REQUIRED'].includes(result.code)?'not_committed':result.outcome;throw error; }
     return result;

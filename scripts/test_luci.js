@@ -186,6 +186,25 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
   const checks=checkModule(view,pg,E,(url)=>{external.push(url);throw Error('blocked');},class {},setTimeout,clearTimeout);
   const loadOverview=new Function('view','poll','pg','E','checks',fs.readFileSync('platforms/openwrt/resources/view/passgo/overview.js','utf8'));
   const overview=loadOverview(view,poll,pg,E,checks);
+  {
+    let reply=9,requests=[];
+    const invalidPg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))({declare:({method})=>async()=>{
+      requests.push(method);return method==='summary'?{core:{running:false}}:reply;
+    }},ui,view,E);
+    const invalid=error=>error.code==='INVALID_RPC_REPLY' && error.outcome==='unknown' && /请刷新核对，勿重复提交/.test(error.message);
+    for(reply of [9,0,null,undefined,false,'',[],[{}]]) {
+      await assert.rejects(invalidPg.dashboard(),invalid);
+      await assert.rejects(invalidPg.status(),invalid);
+      const before=requests.length;
+      await assert.rejects(invalidPg.call('start'),invalid);
+      assert.equal(requests.length,before+1,'invalid mutation receipts must not replay the operation');
+      await assert.rejects(invalidPg.profile({type:'save'}),invalid);
+    }
+    const unavailable=loadOverview(view,{add(){}},invalidPg,E,checks);
+    assert.deepEqual(await unavailable.load(),{strategy:null},'scalar ubus errors must render unknown status without a TypeError');
+    reply={core:current};
+    assert.deepEqual(await invalidPg.dashboard(),reply,'failed shared reads must be evicted so a restored RPC can recover');
+  }
   current={...current,running:true};const overviewPage=overview.render({core:current});
   const running=walk(overviewPage,n=>n.tagName==='DD' && n.textContent==='运行中');
   assert.ok(running);
