@@ -227,9 +227,9 @@ pub(in crate::server_admin) fn templates(
         if index == 2 {
             raw["control"] = "/var/run/passgo/control.sock".into();
         } else if index == 0 {
-            raw["control"] = r"\\.\pipe\passgo".into();
+            raw["control"] = passgo_control::DESKTOP_WINDOWS_PIPE.into();
         } else if index >= 4 {
-            raw["control"] = "/tmp/passgo-desktop/control.sock".into();
+            raw["control"] = passgo_control::DESKTOP_UNIX_SOCKET.into();
         }
         if let Some(secret) = secret {
             let root = format!("{}/subscription/{secret}", base(server, settings)?);

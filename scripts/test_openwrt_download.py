@@ -18,10 +18,15 @@ class Verification(unittest.TestCase):
     def tearDown(self):self.temp.cleanup()
     def manifest(self,value):(self.path/'SHA256SUMS').write_text(value,encoding='ascii')
     def run_verify(self,arch='aarch64'):
-        local_shell=ROOT/'.local/tools/git/usr/bin/sh.exe'
-        shell=local_shell if os.name=='nt' and local_shell.exists() else Path(shutil.which('bash') or shutil.which('sh'))
+        shell=shutil.which('bash') or shutil.which('sh')
+        if os.name=='nt':
+            git=shutil.which('git')
+            candidates=[ROOT/'.local/tools/git/usr/bin/sh.exe']
+            if git:candidates.append(Path(git).parent.parent/'usr/bin/sh.exe')
+            shell=next((path for path in candidates if path.is_file()),shell)
+        if not shell:raise RuntimeError('OpenWrt verification requires a POSIX shell')
         env=os.environ.copy()
-        if os.name=='nt':env['PATH']=str(shell.parent)+os.pathsep+env['PATH']
+        if os.name=='nt':env['PATH']=str(Path(shell).parent)+os.pathsep+env['PATH']
         return subprocess.run([str(shell),(ROOT/'scripts/install-openwrt.sh').as_posix(),'--verify-package',self.path.as_posix(),arch],capture_output=True,text=True,env=env)
     def test_valid_package_and_exact_architecture(self):
         result=self.run_verify()

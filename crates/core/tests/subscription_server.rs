@@ -178,3 +178,91 @@ fn published_profiles_are_bounded_and_require_an_authorized_device() {
     })).unwrap();
     assert!(config.validate().is_err());
 }
+
+#[test]
+fn legacy_server_load_derives_unix_desktops_without_rewriting_the_profile() {
+    use passgo_core::config::{ServerConfig, document};
+    let hash = hex::encode([7u8; 32]);
+    let pin = format!("#pin-sha256={hash}");
+    let base = "https://example.test/subscription/desktop.yaml";
+    let desktop = format!(
+        "listen: [127.0.0.1:1080]
+proxies:
+  - name: local
+    host: 127.0.0.1
+    port: 24443
+    server-name: localhost
+upload-bytes-per-second: 12345
+routing:
+  profile: bypass-cn
+profile-source:
+  url: {base}/desktop.yaml{pin}
+subscription:
+  url: {base}/nodes.yaml{pin}
+"
+    );
+    let mut legacy: ServerConfig = serde_json::from_value(serde_json::json!({
+        "listen":["127.0.0.1:24443"], "certificate":"unused", "private_key":"unused",
+        "devices":[{"id":"device","token_sha256":hash}],
+        "subscription":{"device_id":"device","token_sha256":hash,"profiles":{
+            "desktop.yaml": desktop, "mobile.yaml": "mobile", "openwrt.yaml": "router", "nodes.yaml": "nodes"
+        }}
+    })).unwrap();
+    let original = legacy.subscription.as_ref().unwrap().profiles.clone();
+    assert!(legacy.validate().is_err());
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("legacy-{:032x}.toml", rand::random::<u128>()));
+    let bytes = toml::to_string_pretty(&legacy).unwrap();
+    std::fs::write(&path, &bytes).unwrap();
+    let current = ServerConfig::load(&path).unwrap().subscription.unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), bytes);
+    assert_eq!(current.profiles.len(), TEMPLATES.len());
+    for (name, body) in &original {
+        assert_eq!(&current.profiles[name], body);
+    }
+    for name in ["desktop-linux.yaml", "desktop-macos.yaml"] {
+        let mut derived = document::decode(current.profiles[name].as_bytes()).unwrap();
+        // A real client still needs verified routing data before starting.
+        assert!(derived.validate().is_err());
+        derived.routing.load(&dir).unwrap();
+        derived
+            .routing
+            .prepare(&derived.rules, derived.dns.as_ref())
+            .unwrap();
+        derived.validate().unwrap();
+        assert_eq!(
+            derived.control.as_deref(),
+            Some("/tmp/passgo-desktop/control.sock")
+        );
+        assert_eq!(derived.upload_bytes_per_second, 12345);
+        assert_eq!(
+            derived.profile_source.unwrap().url,
+            format!("{base}/{name}{pin}")
+        );
+        assert_eq!(
+            derived.subscription.unwrap().url,
+            format!("{base}/nodes.yaml{pin}")
+        );
+    }
+    for (name, value) in [
+        ("desktop-linux.yaml", desktop.clone()),
+        (
+            "desktop.yaml",
+            desktop.replace("/desktop.yaml#", "/other.yaml#"),
+        ),
+        ("desktop.yaml", "x".repeat(16 * 1024 + 1)),
+        ("desktop.yaml", "invalid".into()),
+        (
+            "desktop.yaml",
+            "listen: [127.0.0.1:1080]\nproxies: []".into(),
+        ),
+    ] {
+        let profiles = &mut legacy.subscription.as_mut().unwrap().profiles;
+        *profiles = original.clone();
+        profiles.insert(name.into(), value);
+        std::fs::write(&path, toml::to_string_pretty(&legacy).unwrap()).unwrap();
+        assert!(ServerConfig::load(&path).is_err());
+    }
+    std::fs::remove_file(path).unwrap();
+}

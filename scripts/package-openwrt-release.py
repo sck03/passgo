@@ -24,6 +24,6 @@ if set(archives)!=expected_names:raise SystemExit('Expected four supported APK a
 manifest=[]
 for name,(path,digest) in sorted(archives.items()):
     shutil.copy2(path,output/name);manifest.append(f'{digest}  {name}\n')
-(output/'SHA256SUMS').write_text(''.join(manifest),encoding='ascii')
+(output/'SHA256SUMS').write_text(''.join(manifest),encoding='ascii',newline='\n')
 shutil.copy2(Path(__file__).resolve().parent/'install-openwrt.sh',output/'install-openwrt.sh')
 print('Verified four APKs and generated the immutable OpenWrt release assets.')

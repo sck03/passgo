@@ -252,6 +252,9 @@ impl ServerConfig {
     }
     pub fn load(path: &Path) -> Result<Self> {
         let mut c: Self = read(path)?;
+        if let Some(subscription) = &mut c.subscription {
+            subscription.upgrade_legacy_desktops()?;
+        }
         c.validate()?;
         let root = path.parent().unwrap_or(Path::new("."));
         resolve(root, &mut c.certificate);
@@ -300,6 +303,20 @@ impl ClientConfig {
                 .any(|group| group.strategy == Strategy::UrlTest)
     }
     pub fn validate(&self) -> Result<()> {
+        self.validate_fields()?;
+        self.routing.validate(&self.rules)?;
+        if let Some(dns) = &self.dns {
+            for rule in &dns.rules {
+                if let Some(condition) = &rule.condition {
+                    self.routing.validate_condition(condition)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    /// A server exporting a profile must not load paths from a client's file system.
+    /// Client startup and apply also resolve and validate the local rule sets above.
+    pub(crate) fn validate_fields(&self) -> Result<()> {
         check_common(&self.path, &self.protocols)?;
         self.resources.validate()?;
         if self.default_udp_mode == Some(passgo_protocol::Mode::Stream) {
@@ -423,12 +440,10 @@ impl ClientConfig {
                 return Err(Error::Config("route references an unknown node"));
             }
         }
-        self.routing.validate(&self.rules)?;
         if let Some(dns) = &self.dns {
             for rule in &dns.rules {
                 if let Some(condition) = &rule.condition {
                     condition.validate(&mut match_budget, true)?;
-                    self.routing.validate_condition(condition)?;
                 }
             }
             dns.validate()?;

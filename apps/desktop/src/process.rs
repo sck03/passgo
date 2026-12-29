@@ -23,8 +23,8 @@ pub fn command() -> Result<Command, String> {
 }
 pub fn default_endpoint() -> String {
     if cfg!(windows) {
-        r"\\.\pipe\passgo".into()
+        passgo_control::DESKTOP_WINDOWS_PIPE.into()
     } else {
-        "/tmp/passgo-desktop/control.sock".into()
+        passgo_control::DESKTOP_UNIX_SOCKET.into()
     }
 }

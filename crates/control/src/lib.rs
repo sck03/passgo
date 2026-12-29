@@ -17,6 +17,9 @@ pub use strategy::{
 };
 pub use validation::{OperationKind, operation_kind};
 pub const VERSION: u16 = 2;
+/// Desktop defaults shared by the UI and the server's cross-platform exports.
+pub const DESKTOP_WINDOWS_PIPE: &str = r"\\.\pipe\passgo";
+pub const DESKTOP_UNIX_SOCKET: &str = "/tmp/passgo-desktop/control.sock";
 /// Snapshot summary only. The measurement cache and individual results are independent.
 pub const URL_TEST_VIEW_LIMIT: usize = 6;
 /// Leave space for recent events, escaped node names and diagnostics in a 64 KiB response.
