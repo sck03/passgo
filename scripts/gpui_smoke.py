@@ -47,7 +47,8 @@ def exercise_caption(user, hwnd, pid):
     user.GetForegroundWindow.restype = W.HWND
     user.IsZoomed.argtypes = user.IsIconic.argtypes = [W.HWND]
     user.ShowWindow.argtypes = [W.HWND, C.c_int]
-    user.GetWindowRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
+    user.GetClientRect.argtypes = [W.HWND, C.POINTER(W.RECT)]
+    user.ClientToScreen.argtypes = [W.HWND, C.POINTER(W.POINT)]
 
     def wait_for(condition, operation):
         deadline = time.monotonic() + 4
@@ -57,38 +58,58 @@ def exercise_caption(user, hwnd, pid):
             time.sleep(.05)
         time.sleep(.25)  # Allow the native window animation to settle.
 
-    def click(right):
-        frame, owner = W.RECT(), W.DWORD()
-        if not user.GetWindowRect(hwnd, C.byref(frame)):
-            raise RuntimeError('Missing GPUI frame')
-        scale = user.GetDpiForWindow(hwnd) / 96
-        x, y = frame.right - round(right * scale), frame.top + round(18 * scale)
+    def check_target(point):
+        owner = W.DWORD()
         user.GetWindowThreadProcessId(hwnd, C.byref(owner))
-        if owner.value != pid or user.GetForegroundWindow() != hwnd or user.WindowFromPoint(W.POINT(x, y)) != hwnd:
+        if owner.value != pid or user.GetForegroundWindow() != hwnd or user.WindowFromPoint(point) != hwnd:
             raise RuntimeError('Refusing input outside the isolated GPUI test window')
-        if not user.SetCursorPos(x, y):
+
+    def move(column, *, below=False, immediate=False):
+        # Controls are 46 logical pixels wide in a 36-pixel client titlebar.
+        frame = W.RECT()
+        if not user.GetClientRect(hwnd, C.byref(frame)):
+            raise RuntimeError('Missing GPUI client area')
+        scale = user.GetDpiForWindow(hwnd) / 96
+        point = W.POINT(frame.right - round((column + .5) * 46 * scale), round((90 if below else 18) * scale))
+        if not user.ClientToScreen(hwnd, C.byref(point)):
+            raise RuntimeError('Cannot locate GPUI caption')
+        check_target(point)
+        if not user.SetCursorPos(point.x, point.y):
             raise RuntimeError('Cannot position test pointer')
-        time.sleep(.08)
+        if not immediate:
+            time.sleep(.08)
         pos = W.POINT()
-        if not user.GetCursorPos(C.byref(pos)) or (pos.x, pos.y) != (x, y) or user.WindowFromPoint(pos) != hwnd:
+        if not user.GetCursorPos(C.byref(pos)) or (pos.x, pos.y) != (point.x, point.y):
             raise RuntimeError('Caption target changed')
+        check_target(pos)
+
+    def click(column, *, cancel=False, immediate=False):
+        move(column, immediate=immediate)
         user.mouse_event(2, 0, 0, 0, 0)
-        user.mouse_event(4, 0, 0, 0, 0)
+        try:
+            if cancel:
+                move(column, below=True)
+        finally:
+            user.mouse_event(4, 0, 0, 0, 0)
 
     previous = user.SetThreadDpiAwarenessContext(W.HANDLE(-4))
     try:
         wait_for(lambda: user.GetForegroundWindow() == hwnd, 'focus')
         original = window_geometry(hwnd)
-        click(69)
-        wait_for(lambda: user.IsZoomed(hwnd), 'maximize')
-        click(69)
-        wait_for(lambda: not user.IsZoomed(hwnd), 'restore')
-        assert window_geometry(hwnd) == original, 'Restore changed the original frame'
-        click(115)
+        click(0, cancel=True)
+        for cycle in range(2):
+            move(4)  # Cross from the draggable title into the client buttons.
+            click(1, immediate=cycle == 1)
+            wait_for(lambda: user.IsZoomed(hwnd), f'maximize {cycle + 1}')
+            click(1)
+            wait_for(lambda: not user.IsZoomed(hwnd), f'restore {cycle + 1}')
+            assert window_geometry(hwnd) == original, 'Restore changed the original frame'
+        click(2)
         wait_for(lambda: user.IsIconic(hwnd), 'minimize')
         user.ShowWindow(hwnd, 9)  # SW_RESTORE
-        wait_for(lambda: not user.IsIconic(hwnd), 'unminimize')
-        click(23)
+        wait_for(lambda: not user.IsIconic(hwnd) and user.GetForegroundWindow() == hwnd, 'unminimize')
+        assert window_geometry(hwnd) == original, 'Unminimize changed the original frame'
+        click(0)
     finally:
         if previous:
             user.SetThreadDpiAwarenessContext(previous)

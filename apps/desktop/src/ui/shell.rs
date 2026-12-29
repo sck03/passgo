@@ -293,8 +293,8 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
     root.child(body).into_any_element()
 }
 
-// GPUI's Windows zoom_window only maximizes. Keep the native toggle hit
-// area free of click handlers so both press and release reach the platform.
+// Only the title is a non-client drag region. All three buttons use the
+// same client-area click path, including cancellation on release outside.
 #[cfg(windows)]
 fn caption(window: &Window, p: crate::palette::Palette, title: String) -> Div {
     let maximized = window.is_maximized();
@@ -328,23 +328,16 @@ fn caption(window: &Window, p: crate::palette::Palette, title: String) -> Div {
                 .on_click(|_, w, _| w.minimize_window()),
         )
         .child(
-            div()
-                .id("window-zoom")
-                .flex()
-                .items_center()
-                .justify_center()
-                .w(px(46.))
-                .h_full()
-                .hover(move |style| style.bg(rgb(p.nav)))
-                .window_control_area(WindowControlArea::Max)
-                .child(
-                    Icon::new(if maximized {
-                        IconName::WindowRestore
-                    } else {
-                        IconName::WindowMaximize
-                    })
-                    .size(px(14.)),
-                ),
+            control(
+                "window-zoom",
+                if maximized {
+                    IconName::WindowRestore
+                } else {
+                    IconName::WindowMaximize
+                },
+                if maximized { "还原" } else { "最大化" },
+            )
+            .on_click(|_, w, _| passgo_window_frame::toggle_maximize(w)),
         )
         .child(
             control(

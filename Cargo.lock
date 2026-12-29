@@ -5418,6 +5418,7 @@ version = "0.2.0"
 dependencies = [
  "gpui-kit",
  "passgo-control",
+ "passgo-window-frame",
  "png",
  "quircs",
  "serde",
@@ -5567,6 +5568,14 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "webpki-roots",
+]
+
+[[package]]
+name = "passgo-window-frame"
+version = "0.2.0"
+dependencies = [
+ "raw-window-handle",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

@@ -12,6 +12,8 @@ tokio.workspace = true
 gpui-kit = "=1.1.0"
 png = "0.18"
 quircs = "0.10"
+[target.'cfg(windows)'.dependencies]
+passgo-window-frame = { path = "window-frame" }
 [lints.clippy]
 unwrap_used = "warn"
 [lints.rust]
