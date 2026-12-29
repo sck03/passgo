@@ -16,6 +16,7 @@ class BuildVersionTest(unittest.TestCase):
     def test_luci_upgrade_changes_view_module_and_style_urls(self):
         parent = ROOT / '.local/tests'
         parent.mkdir(parents=True, exist_ok=True)
+        source_menu = json.loads((package_luci.SOURCE / 'menu.json').read_text(encoding='utf-8'))
         with tempfile.TemporaryDirectory(dir=parent) as directory:
             old = None
             for letter in 'ab':
@@ -24,10 +25,15 @@ class BuildVersionTest(unittest.TestCase):
                 menu = json.loads((root / 'usr/share/luci/menu.d/luci-app-passgo.json').read_text(encoding='utf-8'))
                 namespace = 'passgo_' + letter * 12
                 assets = root / 'www/luci-static/resources'
+                self.assertEqual(menu.keys(), source_menu.keys())
                 for url, page in menu.items():
                     action = page['action']
+                    original = source_menu[url]['action']
+                    self.assertEqual(action['type'], original['type'])
                     if action['type'] == 'view':
-                        self.assertEqual(action['path'], namespace + '/' + url.split('/')[-1])
+                        # A nested route such as maintenance/status loads the maintenance view.
+                        self.assertRegex(original['path'], r'^passgo/[^/]+$')
+                        self.assertEqual(action['path'], namespace + '/' + original['path'].removeprefix('passgo/'))
                         view = assets / 'view' / (action['path'] + '.js')
                         self.assertIn(f'require {namespace}.passgo as pg', view.read_text(encoding='utf-8'))
                 self.assertNotEqual(old, menu)
