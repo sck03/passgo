@@ -12,6 +12,39 @@ ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
 
 class StartupRollback(unittest.TestCase):
+    def test_post_upgrade_starts_only_an_enabled_valid_configuration(self):
+        script = (ROOT / 'platforms/openwrt/post-install').read_text(encoding='utf-8')
+        # The pre-upgrade hook has already removed the procd instance. A
+        # second stop via restart would report a missing service to ubus.
+        script = script.replace('/etc/init.d/passgo', 'mock_service')
+        script = script.replace('/usr/libexec/passgo-supervisor', 'mock_supervisor')
+        script = script.replace('/usr/libexec/passgo-log-cron', 'mock_maintenance')
+        script = script.replace('/etc/init.d/rpcd', 'mock_maintenance')
+        mocks = '''
+unset IPKG_INSTROOT
+mkdir() { :; }
+chmod() { :; }
+rm() { :; }
+mock_maintenance() { :; }
+uci() { echo "$ENABLED"; }
+mock_supervisor() { echo "$1"; return "$VALIDATE_CODE"; }
+mock_service() { echo "$1"; return "$START_CODE"; }
+'''
+        cases = [
+            ('0', '0', '0', [], 0),
+            ('1', '23', '0', ['validate'], 23),
+            ('1', '0', '24', ['validate', 'start'], 24),
+            ('1', '0', '0', ['validate', 'start'], 0),
+        ]
+        for enabled, validate, start, calls, expected in cases:
+            with self.subTest(enabled=enabled, validate=validate, start=start):
+                result = subprocess.run(
+                    [BASH, '--noprofile', '--norc', '-s'], input=mocks + script,
+                    env=dict(os.environ, ENABLED=enabled, VALIDATE_CODE=validate, START_CODE=start),
+                    text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, expected, result.stderr)
+                self.assertEqual(result.stdout.splitlines(), calls)
+
     def test_upgrade_recovers_without_a_legacy_helper_and_rejects_a_failed_helper(self):
         base = ROOT / '.local/tests'
         base.mkdir(parents=True, exist_ok=True)
