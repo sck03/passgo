@@ -12,6 +12,26 @@ pub(crate) const SERVER_STARTUP_HINTS: [&str; 7] = [
     "核心启动失败：规则库加载失败。选择 7 查看日志，选择 9 更新规则库，再选择 4 启动。",
     "核心启动失败：证书或私钥校验失败。选择 19 检查并更换证书，保存后选择 4 启动。",
 ];
+#[derive(Debug)]
+struct StartupFailure {
+    hint: &'static str,
+    cause: passgo_core::Error,
+}
+impl std::fmt::Display for StartupFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} {}",
+            self.hint,
+            crate::log_store::lifecycle_detail(&self.cause)
+        )
+    }
+}
+impl std::error::Error for StartupFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.cause)
+    }
+}
 fn server_startup_error(error: passgo_core::Error) -> Box<dyn std::error::Error + Send + Sync> {
     let hint = match &error {
         passgo_core::Error::Io(io)
@@ -28,18 +48,30 @@ fn server_startup_error(error: passgo_core::Error) -> Box<dyn std::error::Error 
         _ => None,
     };
     if let Some(hint) = hint {
-        SERVER_STARTUP_HINTS[hint].into()
+        Box::new(StartupFailure {
+            hint: SERVER_STARTUP_HINTS[hint],
+            cause: error,
+        })
     } else {
         error.into()
     }
 }
+#[cfg(test)]
 pub(super) async fn start_server(
     config: ServerConfig,
 ) -> Result<passgo_core::server::RunningServer> {
     Server::start(config).await.map_err(server_startup_error)
 }
-pub async fn server(path: PathBuf, reload: bool) -> Result<()> {
-    let mut server = start_server(ServerConfig::load(&path).map_err(server_startup_error)?).await?;
+pub async fn server(path: PathBuf, reload: bool, log: &crate::log_store::Lifecycle) -> Result<()> {
+    log.stage("config-load");
+    let config = ServerConfig::load(&path).map_err(server_startup_error)?;
+    log.stage("server-bind");
+    let mut server = Server::start(config).await.map_err(server_startup_error)?;
+    log.stage("runtime");
+    log.emit(
+        "info",
+        "DAEMON_READY role=server listeners=tcp-udp-bound".into(),
+    );
     let events = server.server.subscribe_event_log();
     let owner = server.server.clone();
     let log_stop = tokio_util::sync::CancellationToken::new();

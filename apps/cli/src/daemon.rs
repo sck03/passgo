@@ -9,6 +9,32 @@ mod server_runtime;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) use server_runtime::SERVER_STARTUP_HINTS;
 pub use server_runtime::server;
+#[derive(Debug)]
+pub(crate) struct TaskFailure {
+    pub stage: &'static str,
+    pub cause: Box<dyn std::error::Error + Send + Sync>,
+}
+impl std::fmt::Display for TaskFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "daemon task failed: {} {}",
+            self.stage,
+            crate::log_store::lifecycle_detail(self.cause.as_ref())
+        )
+    }
+}
+impl std::error::Error for TaskFailure {}
+#[cfg(feature = "client")]
+fn task_failure(
+    stage: &'static str,
+    error: impl Into<Box<dyn std::error::Error + Send + Sync>>,
+) -> Box<dyn std::error::Error + Send + Sync> {
+    Box::new(TaskFailure {
+        stage,
+        cause: error.into(),
+    })
+}
 #[cfg(test)]
 use server_runtime::start_server;
 async fn shutdown_signal() {
@@ -104,7 +130,8 @@ mod tests {
                 .await
                 .err()
                 .expect("occupied port must fail");
-            assert_eq!(error.to_string(), SERVER_STARTUP_HINTS[0]);
+            assert!(error.to_string().starts_with(SERVER_STARTUP_HINTS[0]));
+            assert!(error.to_string().contains("kind=AddrInUse"));
             if tcp {
                 assert!(std::net::UdpSocket::bind(address).is_ok());
             } else {

@@ -16,18 +16,26 @@ import org.json.JSONObject
 internal fun Dashboard(state: JSONObject?, service: String, active: Boolean, fresh: Boolean, writable: Boolean,
     saved: Boolean, toggle: () -> Unit, openConnections: () -> Unit, mode: (String) -> Unit) {
     val compact = LocalConfiguration.current.screenHeightDp < 500
+    val stacked = LocalConfiguration.current.run { screenWidthDp / fontScale < 360 }
     val spacing = if (compact) 10.dp else 16.dp
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(spacing)) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            Column(Modifier.weight(1f)) {
+        val status: @Composable () -> Unit = {
+            Column {
                 Text("系统 VPN", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Text(service, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
                 Text(if (fresh) "核心状态已确认" else "核心状态待核对", style = MaterialTheme.typography.labelMedium,
                     color = if (fresh) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
             }
+        }
+        val connection: @Composable () -> Unit = {
             Button(onClick = toggle, enabled = service != "正在断开") {
                 Text(when { service == "正在连接" -> "取消连接"; active -> "断开"; else -> "连接" })
             }
+        }
+        if (stacked) Column(verticalArrangement = Arrangement.spacedBy(12.dp)) { status(); connection() }
+        else Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            Box(Modifier.weight(1f)) { status() }
+            connection()
         }
         SectionTitle("出站模式")
         Segments(listOf("rule", "global", "direct"), state?.optString("outbound_mode").orEmpty(), writable,

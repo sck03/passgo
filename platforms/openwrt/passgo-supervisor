@@ -11,6 +11,32 @@ MARK=0x39000000/0xff000000
 ENDPOINT=/var/run/passgo/control.sock
 . /usr/share/libubox/jshn.sh
 
+# Management events survive core startup failures. Only static codes, stages
+# and numeric exit statuses enter this bounded, atomically published journal.
+management_event() (
+    level=$1 event=$2 stage=$3 status=${4:-0}
+    case "$level" in info|warning|error) ;; *) exit 1 ;; esac
+    case "$event:$stage:$status" in *[!A-Za-z0-9_:-]*) exit 1 ;; esac
+    [ "${#event}" -le 64 ] && [ "${#stage}" -le 64 ] && [ "${#status}" -le 4 ] || exit 1
+    journal=/var/run/passgo-management.log
+    [ ! -L "$journal" ] && [ ! -L /var/run/passgo-management.lock ] || exit 1
+    exec 6>/var/run/passgo-management.lock
+    flock -w 1 6 || exit 1
+    temporary=$(mktemp /var/run/passgo-management.XXXXXX) || exit 1
+    trap 'rm -f "$temporary"' EXIT
+    [ ! -f "$journal" ] || tail -c 24576 "$journal" | tail -n 79 > "$temporary"
+    message="$event stage=$stage exit_status=$status"
+    printf '%s user.%s passgo-supervisor: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$level" "$message" >> "$temporary"
+    mv "$temporary" "$journal" || exit 1
+    case "$level" in error) priority=err ;; *) priority=$level ;; esac
+    logger -p "user.$priority" -t passgo-supervisor "$message"
+)
+startup_step() {
+    startup_stage=$1
+    startup_failure=GATEWAY_FAILED
+    management_event info GATEWAY_STAGE "$startup_stage" || true
+}
+
 pair_digest() {
     [ -f "$1" ] && [ -f "$2" ] && [ ! -L "$1" ] && [ ! -L "$2" ] || return 1
     # Stable names allow the same digest to validate active and staged files.
@@ -172,14 +198,26 @@ recover() {
     fi
 }
 prepare() {
+    startup_stage=dependencies
+    startup_failure=MISSING_DEPENDENCY
     for tool in ip nft flock ubus uci jsonfilter sha256sum fw4; do
         command -v "$tool" >/dev/null 2>&1 || { echo "Missing dependency: $tool" >&2; return 1; }
     done
+    startup_failure=FW4_NOT_READY
     nft list chain inet fw4 forward >/dev/null 2>&1 || { echo 'fw4 forward chain required' >&2; return 1; }
+    startup_failure=UNSUPPORTED_OPENWRT
     . /etc/openwrt_release
     case "$DISTRIB_RELEASE" in 25.12*|2[6-9].*|[3-9][0-9].*) ;; *) echo 'OpenWrt 25.12 or newer required' >&2; return 1 ;; esac
+    startup_stage=environment
+    startup_failure=GATEWAY_FAILED
     secrets
+    startup_stage=configuration-check
+    startup_failure=CORE_UNAVAILABLE
+    command -v "$CORE" >/dev/null 2>&1 || return 1
+    startup_failure=CONFIGURATION_CHECK_FAILED
     "$CORE" check client --config "$CONFIG" >/dev/null
+    startup_stage=interface-resolve
+    startup_failure=INTERFACE_NOT_FOUND
     if [ -n "${3:-}" ]; then cp "$3" "$1/settings.json"; else ubus -t 5 call uci get '{"config":"passgo"}' > "$1/settings.json"; fi
     # Empty selection means the actual LAN device, not a guessed interface name.
     if [ -z "$(jsonfilter -i "$1/settings.json" -e '@.values.main.interfaces[*]' || :)" ]; then
@@ -192,6 +230,8 @@ prepare() {
         json_select ..; json_select ..; json_dump > "$1/settings.json"
     fi
     dns=$(jsonfilter -i "$1/settings.json" -e '@.values.main.dns' || :)
+    startup_stage=network-plan
+    startup_failure=GATEWAY_CONFIGURATION_INVALID
     "$CORE" network-plan --config "$CONFIG" --gateway-dns "${dns:-hijack}" > "$1/network.json"
     "$CORE" router-plan --network "$1/network.json" --settings "$1/settings.json" --owner "$2" > "$1/plan.json"
     jsonfilter -i "$1/plan.json" -e '@.nft' > "$1/active.nft"
@@ -266,6 +306,11 @@ rollback_unconfirmed() {
 finish_run() {
     result=$?
     trap - EXIT
+    if [ "$result" -ne 0 ]; then
+        management_event error "${startup_failure:-GATEWAY_FAILED}" "${startup_stage:-unknown}" "$result" || true
+    else
+        management_event info GATEWAY_STOPPED "${startup_stage:-unknown}" || true
+    fi
     [ -z "$monitor_pid" ] || { kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true; }
     if [ "$result" -ne 0 ] && [ "$startup_pending" = 1 ] && [ ! -f "$STATE/confirmed" ] && [ ! -f "$STATE/stop" ]; then
         # The guard exists before prepare: missing interfaces, dependencies,
@@ -274,6 +319,7 @@ finish_run() {
         recover || return 1
         resume_pending || return 1
         logger -p user.err -t passgo-supervisor 'Unconfirmed gateway startup failed; previous configuration restored'
+        management_event warning GATEWAY_ROLLBACK startup-failed || true
         (/etc/init.d/passgo reload >/dev/null 2>&1) 9>&- &
     else
         recover || return 1
@@ -298,6 +344,7 @@ confirm)
     owner && [ "$(cat "$STATE/phase")" = active ] || exit 1
     [ "$(digest)" = "$(cat "$STATE/digest")" ] || exit 1
     commit_confirmed "${2:-}"
+    management_event info GATEWAY_CONFIRMED confirmation || true
     exit 0 ;;
     run|watch|recover|deactivate) ;;
 *) exit 2 ;;
@@ -311,21 +358,26 @@ case "$1" in
     deactivate) flock -w 6 9 || exit 1; : > "$STATE/stop" ;;
     *) flock -n 9 || exit 1 ;;
 esac
+monitor_pid=
+startup_pending=0
+if [ "$1" = run ]; then
+    startup_step recovery
+    trap finish_run EXIT
+    trap 'exit 0' INT TERM
+fi
 recover
 resume_pending "$1"
 [ "$1" = run ] || exit 0
-monitor_pid=
+startup_step activation
 begin_activation
-trap finish_run EXIT
-trap 'exit 0' INT TERM
 if [ "$(cat "$STATE/phase" 2>/dev/null || true)" = blocked ]; then
     owner || exit 1
 else
     tag=passgo-$(tr -d '-' < /proc/sys/kernel/random/uuid)
 fi
-    logger -t passgo-supervisor '正在检查配置、节点认证与网络设置'
+    startup_step preflight
     prepare "$STATE" "$tag"
-    logger -t passgo-supervisor '配置检查通过，正在启动核心与隧道'
+    startup_step ownership-check
 tun=$(jsonfilter -i "$STATE/plan.json" -e '@.tun')
 interfaces=$(jsonfilter -i "$STATE/plan.json" -e '@.interfaces[*]')
 for family in 4 6; do
@@ -350,6 +402,8 @@ sync "$STATE/owner"
 dns=$(jsonfilter -i "$STATE/plan.json" -e '@.dns') || exit 1
 "$CORE" client --config "$CONFIG" --gateway-dns "$dns" 9>&- &
 child=$!
+startup_step core-ready
+startup_failure=CORE_EXITED
 echo "$child $(awk '{print $22}' "/proc/$child/stat")" > "$STATE/child"
 ready=0
 for i in $(seq 1 60); do
@@ -357,8 +411,9 @@ for i in $(seq 1 60); do
     if ip link show dev "$tun" >/dev/null 2>&1 && "$CORE" control --endpoint "$ENDPOINT" health >/dev/null 2>&1; then ready=1; break; fi
     sleep 1
 done
+startup_failure=CORE_READY_TIMEOUT
 [ "$ready" = 1 ] || exit 1
-logger -t passgo-supervisor '核心与隧道已就绪，正在设置设备接管'
+startup_step capture-install
 link_indices > "$STATE/links.new" || exit 1
 mv "$STATE/links.new" "$STATE/links"
 capture_batch "$STATE/active.nft" > "$STATE/transition.nft"
@@ -372,12 +427,15 @@ for family in 4 6; do
     ip -"$family" rule add priority "$PREF" fwmark "$MARK" lookup "$TABLE" protocol 242
 done
 nft -f "$STATE/install.nft"
+startup_step capture-verify
 "$CORE" openwrt verify
 [ "$startup_digest" = "$(digest)" ] || exit 1
 start_confirmation
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
-logger -t passgo-supervisor 'PassGo 已启动，设备接管已启用'
+management_event info GATEWAY_READY capture-active || true
+startup_stage=runtime
+startup_failure=CORE_EXITED
 if [ "$startup_pending" = 0 ]; then : > "$STATE/confirmed"; fi
 rm -f "$STATE/preparing"
 # The independent Rust adapter checks health + networking every two seconds.
@@ -391,12 +449,13 @@ while kill -0 "$child" 2>/dev/null; do
         wait "$child" 2>/dev/null || true
         resume_pending
         logger -p user.warning -t passgo-supervisor 'Unconfirmed gateway configuration rolled back'
+        management_event warning GATEWAY_ROLLBACK confirmation-expired || true
         # Re-read restored UCI in procd; a disabled rollback removes the instance,
         # and an enabled confirmed configuration starts with its previous policy.
         (/etc/init.d/passgo reload >/dev/null 2>&1) 9>&- &
         exit 0
     fi
-    kill -0 "$monitor_pid" 2>/dev/null || exit 1
+    if ! kill -0 "$monitor_pid" 2>/dev/null; then startup_failure=MONITOR_EXITED; exit 1; fi
     sleep 2
 done
 wait "$child"

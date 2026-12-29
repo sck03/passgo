@@ -6,6 +6,11 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     v_flex()
         .gap_3()
         .child(
+            div()
+                .text_sm()
+                .child("本机日志包含核心启动阶段和失败原因；核心尚未就绪时也可读取。"),
+        )
+        .child(
             h_flex()
                 .flex_wrap()
                 .gap_2()
@@ -49,11 +54,20 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                                 .text_sm()
                                 .text_ellipsis()
                                 .child(visible[index].clone())
+                                .tooltip({
+                                    let line = visible[index].clone();
+                                    move |window, cx| {
+                                        gpui_kit::component::tooltip::Tooltip::new(line.to_string())
+                                            .build(window, cx)
+                                    }
+                                })
                         })
                         .collect::<Vec<_>>()
                 }),
             )
-            .h(px(360.))
+            .h(px(
+                (view.viewport_height - 180.).clamp(120., 480.) * view.zoom
+            ))
             .w_full(),
         )
         .into_any_element()

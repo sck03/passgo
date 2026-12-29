@@ -100,6 +100,17 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
             footer.flex_row().items_center().px_2().py_1().gap_1()
         })
         .when(!strip, |footer| footer.px_4().py_2().gap_2())
+        .when(
+            view.snapshot.is_none() && view.page != Page::Logs,
+            |footer| {
+                footer.child(
+                    Button::new("startup-logs")
+                        .small()
+                        .label("查看启动日志")
+                        .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Logs, cx))),
+                )
+            },
+        )
         .when(editing && view.review.is_none(), |footer| {
             footer.child(
                 h_flex()
@@ -206,10 +217,7 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                                             .small()
                                             .ghost()
                                             .flex_shrink_0()
-                                            .when(width < 490., |b| {
-                                                b.icon(page.icon()).w(px(31. * view.zoom))
-                                            })
-                                            .when(width >= 490., |b| b.label(page.label()))
+                                            .label(page.label())
                                             .tooltip(page.label())
                                             .selected(view.page == page)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -254,7 +262,23 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                                 .icon(IconName::RefreshCw)
                                 .tooltip("只读刷新")
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.control(passgo_control::Command::Snapshot, cx)
+                                    if this.page == Page::Logs {
+                                        this.read_logs(cx);
+                                    } else if this.page == Page::Connections {
+                                        this.control(
+                                            dashboard::expected(this, |s| {
+                                                passgo_control::Command::FlowPage {
+                                                    expected_instance: s.instance.clone(),
+                                                    expected_generation: s.generation,
+                                                    after: s.flows_after,
+                                                }
+                                            })
+                                            .unwrap_or(passgo_control::Command::Snapshot),
+                                            cx,
+                                        );
+                                    } else {
+                                        this.control(passgo_control::Command::Snapshot, cx);
+                                    }
                                 })),
                         ),
                 )

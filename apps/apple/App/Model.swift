@@ -117,7 +117,8 @@ import NetworkExtension
     }
     private var lastSnapshot = Date.distantPast
     func poll(connections: Bool, first: Bool) async {
-        if connections && !first && confirmed, let after = snapshot["flows_after"] as? NSNumber {
+        if connections && confirmed && !snapshot.isEmpty {
+            let after: Any = first ? NSNull() : (snapshot["flows_after"] ?? NSNull())
             await command("flow_page", values: ["after":after], automatic: true)
         } else {
             let full = first || connections || !confirmed || snapshot.isEmpty ||

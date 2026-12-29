@@ -48,11 +48,7 @@ internal class CoreControl : ControlTransport {
 
     override suspend fun poll(current: JSONObject?, full: Boolean): JSONObject? {
         if (current == null || full) {
-            val command = JSONObject().put("type", "snapshot")
-            if (current != null && !current.isNull("flows_after")) command.put("type", "flow_page")
-                .put("after", current.getLong("flows_after")).put("expected_instance", current.getString("instance"))
-                .put("expected_generation", current.getLong("generation"))
-            return request(command)
+            return request(JSONObject().put("type", "snapshot"))
         }
         val health = request(JSONObject().put("type", "health"))
         val changed = listOf("instance", "generation", "network_generation", "sequence", "running").any {

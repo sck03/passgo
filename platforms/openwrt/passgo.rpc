@@ -91,7 +91,19 @@ call)
         fi ;;
     preflight) preflight_report ;;
     logs)
-        "$CORE" logs --role client read 2>/dev/null || reply 0 LOG_READ_FAILED ;;
+        if report=$("$CORE" logs --role client read 2>/dev/null) && json_load "$report"; then
+            json_add_boolean core_log_available 1
+        else
+            json_init; json_add_boolean ok 1; json_add_boolean core_log_available 0
+        fi
+        journal=/var/run/passgo-management.log
+        if [ -f "$journal" ] && [ ! -L "$journal" ]; then
+            json_add_string management_text "$(tail -c 24576 "$journal")"
+        fi
+        if [ -f /var/run/passgo-startup.json ] && [ ! -L /var/run/passgo-startup.json ]; then
+            json_add_string startup_report "$(head -c 4096 /var/run/passgo-startup.json)"
+        fi
+        json_dump ;;
     diagnostics)
         evidence=$("$CORE" openwrt file-status 2>/dev/null) && json_load "$evidence" || json_init
         json_add_boolean ok 1; json_add_object dependencies

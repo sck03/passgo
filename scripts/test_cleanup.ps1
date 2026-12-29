@@ -201,6 +201,40 @@ try { & $cleaner -Apply -KeepTools -PruneDownloadedArchives | Out-Null }
 catch { $rejected = $true }
 Require $rejected 'Archive path traversal was not rejected.'
 
+# Report pruning retains each architecture's newest verified package and evidence.
+foreach ($item in @(
+    @{Revision=80;Arch='aarch64';Base='release-r80/artifacts/openwrt/arm64'},
+    @{Revision=84;Arch='aarch64';Base='luci-live-20261229/r84/openwrt'},
+    @{Revision=81;Arch='x86_64';Base='release-r81/artifacts/openwrt/amd64'}
+)) {
+    $base = ".local/reports/$($item.Base)"
+    $binary = "passgo-$($item.Arch)-unknown-linux-musl"
+    Put "$base/$binary" "verified build $($item.Revision)"
+    Put "$base/passgo-0.2.0.apk" "package $($item.Revision)"
+    Put "$base/BUILD.json" ('{"commit":"'+$fullHead+'","build":'+$item.Revision+'}')
+    $sum = foreach ($name in @($binary,'passgo-0.2.0.apk')) {
+        $digest = (Get-FileHash -LiteralPath (Join-Path $fixture "$base/$name") -Algorithm SHA256).Hash
+        "$digest  $name"
+    }
+    Put "$base/SHA256SUMS" ($sum -join "`n")
+    Put "$base/failure.log" 'keep diagnostic evidence'
+    Put "$base/router-backup_usr_bin_passgo" 'keep recovery binary'
+}
+$oldReport = '.local/reports/release-r80/artifacts/openwrt/arm64'
+& $cleaner -KeepTools -PruneReportPackages | Out-Null
+Require (Test-Path -LiteralPath (Join-Path $fixture "$oldReport/passgo-aarch64-unknown-linux-musl")) 'Report preview removed a binary.'
+& $cleaner -Apply -KeepTools -PruneReportPackages | Out-Null
+Require (!(Test-Path -LiteralPath (Join-Path $fixture "$oldReport/passgo-aarch64-unknown-linux-musl"))) 'Superseded report binary retained.'
+Require (!(Test-Path -LiteralPath (Join-Path $fixture "$oldReport/passgo-0.2.0.apk"))) 'Superseded report package retained.'
+foreach ($name in @('BUILD.json','SHA256SUMS','failure.log','router-backup_usr_bin_passgo')) {
+    Require (Test-Path -LiteralPath (Join-Path $fixture "$oldReport/$name")) 'Report cleanup removed identity, diagnostics or recovery data.'
+}
+foreach ($kept in @('luci-live-20261229/r84/openwrt/passgo-aarch64-unknown-linux-musl',
+                    'release-r81/artifacts/openwrt/amd64/passgo-x86_64-unknown-linux-musl')) {
+    Require (Test-Path -LiteralPath (Join-Path $fixture ".local/reports/$kept")) 'Latest architecture removed.'
+}
+& $cleaner -Apply -KeepTools -PruneReportPackages | Out-Null
+
 Put '.local/cache/sentinel' 'preserve on validation failure'
 Put "$package/passgo.exe" 'corrupt'
 $rejected = $false

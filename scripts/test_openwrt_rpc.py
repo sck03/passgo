@@ -156,7 +156,12 @@ CORE=core
         mocks = r'''
 reply() { printf '%s' "$2"; }
 logread() { echo forbidden >&2; return 97; }
-core() { [ "$*" = 'logs --role client read' ] || return 98; cat "$LOG_FIXTURE"; }
+core() { [ "$*" = 'logs --role client read' ] || return 98; [ "$CORE_FAIL" = 0 ] || return 1; cat "$LOG_FIXTURE"; }
+json_load() { json_value=$1; }
+json_init() { json_value='{}'; }
+json_add_string() { json_value=$(printf '%s' "$json_value" | python -c 'import json,sys; v=json.load(sys.stdin); v[sys.argv[1]]=sys.argv[2]; print(json.dumps(v))' "$1" "$2"); }
+json_add_boolean() { json_value=$(printf '%s' "$json_value" | python -c 'import json,sys; v=json.load(sys.stdin); v[sys.argv[1]]=sys.argv[2]=="1"; print(json.dumps(v))' "$1" "$2"); }
+json_dump() { printf '%s' "$json_value"; }
 CORE=core
 '''
         script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
@@ -167,13 +172,23 @@ CORE=core
             fixture.write_text(__import__('json').dumps({'ok':True, 'text':'passgo-core: OPEN_DIAL', 'retention_hours':24, 'capacity_bytes':4194304}), encoding='utf-8')
             local = fixture.as_posix()
             if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
-            result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', 'logs'],
-                input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
-                env=dict(os.environ, LOG_FIXTURE=local))
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(__import__('json').loads(result.stdout)['text'], 'passgo-core: OPEN_DIAL')
-            self.assertEqual(__import__('json').loads(result.stdout)['retention_hours'], 24)
-            self.assertNotIn('forbidden', result.stderr)
+            script = script.replace('/var/run', local.rsplit('/', 1)[0])
+            (Path(directory) / 'passgo-management.log').write_text('CORE_EXITED stage=core-ready', encoding='utf-8')
+            (Path(directory) / 'passgo-startup.json').write_text('{"ready":false,"code":"INTERFACE_NOT_FOUND"}', encoding='utf-8')
+            for failed in ('0', '1'):
+                result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', 'logs'],
+                    input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
+                    env=dict(os.environ, LOG_FIXTURE=local, CORE_FAIL=failed))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                report = __import__('json').loads(result.stdout)
+                self.assertTrue(report['ok'])
+                self.assertEqual(report['core_log_available'], failed == '0')
+                self.assertIn('CORE_EXITED', report['management_text'])
+                self.assertIn('INTERFACE_NOT_FOUND', report['startup_report'])
+                if failed == '0':
+                    self.assertEqual(report['text'], 'passgo-core: OPEN_DIAL')
+                    self.assertEqual(report['retention_hours'], 24)
+                self.assertNotIn('forbidden', result.stderr)
 
     def test_display_reads_do_not_contend_with_mutations(self):
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8')

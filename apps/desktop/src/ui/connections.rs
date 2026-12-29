@@ -1,7 +1,45 @@
 use super::*;
 use passgo_control::{Command, FlowView};
+fn endpoint(value: &passgo_control::FlowEndpointView) -> String {
+    if value.host.contains(':') {
+        format!("[{}]:{}", value.host, value.port)
+    } else {
+        format!("{}:{}", value.host, value.port)
+    }
+}
+fn target(flow: &FlowView) -> String {
+    flow.endpoints
+        .as_ref()
+        .map_or_else(|| "目标未提供".into(), |value| endpoint(&value.target))
+}
+fn source(flow: &FlowView) -> String {
+    flow.endpoints
+        .as_ref()
+        .and_then(|value| value.source.as_ref())
+        .map_or_else(|| "来源未提供".into(), endpoint)
+}
+fn matches(flow: &FlowView, filter: &str) -> bool {
+    filter.is_empty()
+        || [
+            target(flow),
+            source(flow),
+            flow.node.clone(),
+            flow.protocol.clone(),
+            flow.selection_reason.clone(),
+        ]
+        .iter()
+        .any(|text| text.to_lowercase().contains(filter))
+        || flow.endpoints.as_ref().is_some_and(|value| {
+            value
+                .connected_peer
+                .as_ref()
+                .is_some_and(|peer| peer.to_lowercase().contains(filter))
+        })
+}
 fn detail(flow: &FlowView, reason: &str) -> Div {
     let mut lines = vec![
+        format!("目标 {}", target(flow)),
+        format!("来源 {}", source(flow)),
         format!("{} · {} / {}", flow.node, flow.protocol, flow.carrier),
         format!(
             "配置版本 {} · 网络版本 {}",
@@ -42,6 +80,19 @@ fn detail(flow: &FlowView, reason: &str) -> Div {
         ),
         format!("选路原因：{reason}"),
     ];
+    if let Some(value) = &flow.endpoints {
+        lines.insert(
+            2,
+            format!(
+                "{} · {}",
+                value.network.to_uppercase(),
+                value.ingress.as_deref().unwrap_or("入口未提供")
+            ),
+        );
+        if let Some(peer) = &value.connected_peer {
+            lines.insert(3, format!("实际连接 IP {peer}"));
+        }
+    }
     if let Some(q) = &flow.download_quality {
         lines.push(format!(
             "下行 QUIC RTT {} ms · 已发 {} · 丢失 {} · 载荷 MTU {} B",
@@ -75,12 +126,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let rows = v_flex().children(
         s.into_iter()
             .flat_map(|s| s.flows.iter())
-            .filter(|flow| {
-                filter.is_empty()
-                    || [&flow.node, &flow.protocol, &flow.selection_reason]
-                        .iter()
-                        .any(|text| text.to_lowercase().contains(&filter))
-            })
+            .filter(|flow| matches(flow, &filter))
             .map(|flow| {
                 let flow_id = flow.id;
                 h_flex()
@@ -91,7 +137,8 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     .child(
                         Button::new(id("flow-detail", flow_id))
                             .ghost()
-                            .label(format!("#{} · {}", flow_id, flow.node))
+                            .label(format!("#{} · {}", flow_id, target(flow)))
+                            .tooltip(target(flow))
                             .min_w_0()
                             .flex_1()
                             .selected(view.selected_flow == Some(flow_id))
@@ -99,6 +146,13 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                                 this.selected_flow = Some(flow_id);
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .min_w_0()
+                            .text_ellipsis()
+                            .child(source(flow)),
                     )
                     .child(div().text_sm().child(format!(
                         "{} / {} · {}",
@@ -189,4 +243,34 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 .child(dashboard::action(view, "next-page", "下一页", next, cx)),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{matches, target};
+    use passgo_control::FlowView;
+    #[test]
+    fn endpoints_format_ipv6_and_filter_the_actual_local_metadata() {
+        let mut flow = FlowView {
+            endpoints: Some(passgo_control::FlowEndpointsView {
+                target: passgo_control::FlowEndpointView {
+                    host: "2001:db8::1".into(),
+                    port: 443,
+                },
+                source: Some(passgo_control::FlowEndpointView {
+                    host: "192.0.2.7".into(),
+                    port: 12345,
+                }),
+                connected_peer: Some("[2001:db8::1]:443".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(target(&flow), "[2001:db8::1]:443");
+        assert!(matches(&flow, "192.0.2.7"));
+        assert!(matches(&flow, "2001:db8::1"));
+        assert!(!matches(&flow, "unrelated.invalid"));
+        flow.endpoints = None;
+        assert!(!matches(&flow, "2001:db8::1"));
+    }
 }

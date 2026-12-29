@@ -1,4 +1,4 @@
-param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$PruneTestArtifacts, [switch]$PruneSupersededArtifacts, [switch]$PruneStagingArtifacts, [switch]$BuildOnly)
+param([switch]$Apply, [switch]$KeepTools, [switch]$PruneOldArtifacts, [switch]$PruneDownloadedArchives, [switch]$PruneTestArtifacts, [switch]$PruneSupersededArtifacts, [switch]$PruneStagingArtifacts, [switch]$PruneReportPackages, [switch]$BuildOnly)
 $ErrorActionPreference = 'Stop'
 $project = (Resolve-Path -LiteralPath (Split-Path -Parent $PSScriptRoot)).Path
 $rootPrefix = $project.TrimEnd('\','/') + [IO.Path]::DirectorySeparatorChar
@@ -127,6 +127,46 @@ function VerifyPackage([string]$directory) {
             if (!$candidate.StartsWith($manifest.DirectoryName + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) { throw 'Replacement checksum path escapes its package.' }
             $file = SafeTarget ([IO.Path]::GetRelativePath($project, $candidate))
             if (!$file -or (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $expected) { throw 'Replacement checksum mismatch.' }
+        }
+    }
+}
+if ($PruneReportPackages -and !$BuildOnly) {
+    # Reports can contain repeated CI downloads. Keep their evidence and build
+    # identity, plus the newest verified executable/package for each target.
+    $reports = SafeTarget '.local/reports'
+    $packages = @()
+    if ($reports) { foreach ($report in Get-ChildItem -LiteralPath $reports -Directory) {
+        $candidates = @()
+        if ($report.Name -match '^release-r[0-9]+$') {
+            $artifacts = SafeTarget ([IO.Path]::GetRelativePath($project, (Join-Path $report.FullName 'artifacts/openwrt')))
+            if ($artifacts) { $candidates += @(Get-ChildItem -LiteralPath $artifacts -Directory | Select-Object -ExpandProperty FullName) }
+        } elseif ($report.Name -match '^luci-live-[0-9]{8}$') {
+            $candidates += Join-Path $report.FullName 'openwrt'
+            foreach ($revision in Get-ChildItem -LiteralPath $report.FullName -Directory | Where-Object Name -Match '^r[0-9]+$') {
+                $candidates += Join-Path $revision.FullName 'openwrt'
+            }
+        }
+        foreach ($candidate in $candidates) {
+            $directory = SafeTarget ([IO.Path]::GetRelativePath($project, $candidate))
+            if (!$directory) { continue }
+            $metadata = Join-Path $directory 'BUILD.json'
+            if (!(Test-Path -LiteralPath $metadata -PathType Leaf) -or (Get-Item -LiteralPath $metadata).Length -gt 65536) { continue }
+            $identity = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json
+            if ($identity.commit -notmatch '^[0-9a-f]{40}$' -or [long]$identity.build -lt 1) { continue }
+            git -C $project merge-base --is-ancestor $identity.commit HEAD
+            if ($LASTEXITCODE -ne 0) { continue }
+            $binaries = @(Get-ChildItem -LiteralPath $directory -File | Where-Object Name -Match '^passgo-(aarch64|armv7|x86_64)-unknown-linux-(musl|musleabihf)$')
+            if ($binaries.Count -ne 1) { continue }
+            VerifyPackage $directory
+            $packages += [pscustomobject]@{Path=$directory;Group=$binaries[0].Name;Build=[long]$identity.build}
+        }
+    } }
+    foreach ($group in $packages | Group-Object Group) {
+        $newest = ($group.Group | Measure-Object Build -Maximum).Maximum
+        foreach ($old in $group.Group | Where-Object Build -LT $newest) {
+            foreach ($file in Get-ChildItem -LiteralPath $old.Path -File | Where-Object { $_.Name -eq $old.Group -or $_.Name -match '^passgo-[0-9][0-9A-Za-z.+_-]*\.apk$' }) {
+                $relativeTargets += [IO.Path]::GetRelativePath($project, $file.FullName)
+            }
         }
     }
 }

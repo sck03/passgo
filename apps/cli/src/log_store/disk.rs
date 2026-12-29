@@ -15,6 +15,7 @@ struct Segment {
     path: PathBuf,
     bytes: usize,
     age: u64,
+    newest_age: u64,
 }
 pub(super) struct Store {
     root: PathBuf,
@@ -86,10 +87,44 @@ impl Store {
         if !m.is_dir() || m.file_type().is_symlink() {
             return Err(invalid());
         }
+        let lock = self.root.join(".lock");
+        let file = if lock.exists() {
+            regular(&lock)?;
+            open(&lock, false, false)?
+        } else {
+            match open(&lock, false, true) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    regular(&lock)?;
+                    open(&lock, false, false)?
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            match file.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "log maintenance busy",
+                    ));
+                }
+                Err(std::fs::TryLockError::Error(e)) => return Err(e),
+            }
+        }
+        let guard = Guard(file);
         let owner = self.root.join(".owner");
         let magic = format!("PASSGO_LOGS_1 {}\n", self.role.name());
         if !owner.exists() {
-            if !create || fs::read_dir(&self.root)?.next().is_some() {
+            if !create
+                || fs::read_dir(&self.root)?
+                    .any(|entry| entry.map_or(true, |e| e.file_name() != ".lock"))
+            {
                 return Err(invalid());
             }
             open(&owner, false, true)?.write_all(magic.as_bytes())?;
@@ -97,16 +132,7 @@ impl Store {
         if read(&owner, 64)? != magic.as_bytes() {
             return Err(invalid());
         }
-        let lock = self.root.join(".lock");
-        let file = if lock.exists() {
-            regular(&lock)?;
-            open(&lock, false, false)?
-        } else {
-            open(&lock, false, true)?
-        };
-        file.try_lock()
-            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "log maintenance busy"))?;
-        Ok(Some(Guard(file)))
+        Ok(Some(guard))
     }
     fn segments(&self, now: &Stamp) -> io::Result<Vec<Segment>> {
         let mut result = Vec::new();
@@ -138,14 +164,31 @@ impl Store {
                 use std::os::unix::fs::OpenOptionsExt;
                 reader.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
             }
-            reader.open(&path)?.take(2048).read_to_end(&mut data)?;
+            let mut file = reader.open(&path)?;
+            (&mut file).take(2048).read_to_end(&mut data)?;
             let age = data
                 .split(|b| *b == b'\n')
                 .find(|b| !b.is_empty())
                 .and_then(parse)
                 .and_then(|r| r.age(now))
                 .unwrap_or(u64::MAX);
-            result.push(Segment { path, bytes, age });
+            use std::io::{Seek, SeekFrom};
+            file.seek(SeekFrom::End(-(bytes.min(4096) as i64)))?;
+            data.clear();
+            file.take(4096).read_to_end(&mut data)?;
+            let newest_age = data
+                .split(|b| *b == b'\n')
+                .rev()
+                .find(|b| !b.is_empty())
+                .and_then(parse)
+                .and_then(|r| r.age(now))
+                .unwrap_or(0);
+            result.push(Segment {
+                path,
+                bytes,
+                age,
+                newest_age,
+            });
         }
         result.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.path.cmp(&b.path)));
         Ok(result)
@@ -156,10 +199,6 @@ impl Store {
             return Ok(Status::default());
         }
         serde_json::from_slice(&read(&path, 4096)?).map_err(|_| invalid())
-    }
-    pub(super) fn prepare(&self) -> io::Result<()> {
-        let _guard = self.guard(true)?;
-        Ok(())
     }
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let temp = self
@@ -278,18 +317,33 @@ impl Store {
                 serde_json::json!({"ok":true,"text":"","retention_hours":24,"capacity_bytes":self.role.capacity(),"used_bytes":0}),
             );
         };
-        let segments = self.segments(now)?;
+        let mut segments = self.segments(now)?;
         let total: usize = segments.iter().map(|s| s.bytes).sum();
         let mut rows: VecDeque<(u64, String)> = VecDeque::new();
         let mut text_bytes = 0;
+        let mut full = false;
+        segments.sort_by_key(|segment| segment.newest_age);
         for segment in &segments {
-            for line in read(&segment.path, SEGMENT_BYTES)?.split(|b| *b == b'\n') {
+            if full
+                && rows
+                    .front()
+                    .is_some_and(|(age, _)| *age <= segment.newest_age)
+            {
+                break;
+            }
+            for line in read(&segment.path, SEGMENT_BYTES)?
+                .split(|b| *b == b'\n')
+                .rev()
+            {
                 let Some(record) =
                     parse(line).filter(|r| r.age(now).is_some_and(|a| a < RETENTION_MS))
                 else {
                     continue;
                 };
                 let age = record.age(now).unwrap_or(u64::MAX);
+                if full && rows.front().is_some_and(|(oldest, _)| age >= *oldest) {
+                    break;
+                }
                 let timestamp = record
                     .utc
                     .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t as i64).ok())
@@ -310,10 +364,11 @@ impl Store {
                 text_bytes += row.len();
                 let position = rows
                     .iter()
-                    .position(|(a, _)| *a < age)
+                    .position(|(a, _)| *a <= age)
                     .unwrap_or(rows.len());
                 rows.insert(position, (age, row));
                 while rows.len() > 120 || text_bytes > 24576 {
+                    full = true;
                     if let Some((_, row)) = rows.pop_front() {
                         text_bytes -= row.len();
                     }
@@ -344,6 +399,65 @@ mod tests {
             utc: Some(2000000000 + ms / 1000),
             boot: Arc::from("test-boot"),
             uptime_ms: ms,
+        }
+    }
+    #[test]
+    fn contended_writer_waits_for_a_short_read_instead_of_losing_the_batch() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        let store = Store::new(root.clone(), Role::Client);
+        let guard = store.guard(true).expect("initial lock");
+        let writer = std::thread::spawn(move || {
+            Store::new(root, Role::Client).append(
+                &[Record::new(
+                    stamp(0),
+                    "error",
+                    "STARTUP_FAILED reason=test".into(),
+                )],
+                &stamp(0),
+                (0, 0),
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        drop(guard);
+        writer.join().expect("writer thread").expect("retry lock");
+        assert!(
+            store.read(&stamp(0)).expect("read")["text"]
+                .as_str()
+                .expect("text")
+                .contains("STARTUP_FAILED")
+        );
+    }
+    #[test]
+    fn recent_tail_merges_interleaved_writers_in_chronological_order() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        let mut writers = [
+            Store::new(root.clone(), Role::Client),
+            Store::new(root, Role::Client),
+        ];
+        for i in 0..200 {
+            writers[i % 2]
+                .append(
+                    &[Record::new(
+                        stamp(i as u64),
+                        "info",
+                        format!("EVENT_{i:03}"),
+                    )],
+                    &stamp(i as u64),
+                    (0, 0),
+                )
+                .expect("append");
+        }
+        let result = writers[0].read(&stamp(200)).expect("read");
+        let rows = result["text"]
+            .as_str()
+            .expect("text")
+            .lines()
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 120);
+        for (i, row) in rows.iter().enumerate() {
+            assert!(row.ends_with(&format!("EVENT_{:03}", i + 80)), "{row}");
         }
     }
     #[test]

@@ -1,8 +1,11 @@
 //! Product-owned runtime logs, bounded by time, bytes, segments and response size.
 mod clock;
 mod disk;
+mod lifecycle;
 mod writer;
 use clock::{Clock, Stamp};
+pub(crate) use lifecycle::Lifecycle;
+pub(crate) use lifecycle::detail as lifecycle_detail;
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
 pub(crate) use writer::Writer;
@@ -88,15 +91,30 @@ pub(crate) fn directory(role: Role, directory: Option<PathBuf>) -> PathBuf {
             {
                 if std::path::Path::new("/etc/openwrt_release").exists() {
                     "/var/run/passgo-logs".into()
-                } else {
+                } else if matches!(role, Role::Server) {
                     "/var/lib/passgo-server/logs".into()
+                } else {
+                    std::env::var_os("XDG_STATE_HOME")
+                        .map(PathBuf::from)
+                        .filter(|path| path.is_absolute())
+                        .or_else(|| {
+                            std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/state"))
+                        })
+                        .unwrap_or_else(std::env::temp_dir)
+                        .join("passgo/logs")
                 }
             }
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(target_os = "macos")]
+            {
+                std::env::var_os("HOME")
+                    .map(|p| PathBuf::from(p).join("Library/Application Support/PassGo/logs"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("PassGo/logs"))
+            }
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
             {
                 std::env::var_os("LOCALAPPDATA")
                     .map(|p| PathBuf::from(p).join("PassGo/logs"))
-                    .unwrap_or_else(|| PathBuf::from(".local/logs/runtime"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("PassGo/logs"))
             }
         });
     if base.is_absolute() {

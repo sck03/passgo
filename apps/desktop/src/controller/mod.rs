@@ -329,7 +329,12 @@ async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .map_err(|_| "无法启动核心，请检查配置及同目录的 passgo.exe".to_owned())?;
+        .map_err(|error| {
+            format!(
+                "无法启动核心：{:?}。请检查同目录核心程序与执行权限。",
+                error.kind()
+            )
+        })?;
     let process_id = child.id();
     tokio::time::timeout(Duration::from_secs(6), async {
         loop {
@@ -338,7 +343,7 @@ async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
                 .map_err(|_| "无法核对后台进程状态")?
                 .is_some()
             {
-                return Err("所选配置未能启动；请检查配置、监听冲突或刷新已有核心".into());
+                return Err(launch_failure(process_id).await);
             }
             if let Ok(response) = request(endpoint, Command::Snapshot).await
                 && launched(&response, process_id)
@@ -349,7 +354,26 @@ async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
         }
     })
     .await
-    .map_err(|_| "未能核对所启动的核心实例；请刷新状态，勿重复启动".to_owned())?
+    .map_err(|_| "未能核对所启动的核心实例；请刷新状态并查看本机启动日志，勿重复启动".to_owned())?
+}
+async fn launch_failure(process_id: u32) -> String {
+    let diagnostic = tokio::task::spawn_blocking(move || {
+        let value = crate::profile::logs(&std::sync::atomic::AtomicBool::new(false)).ok()?;
+        let owner = format!("passgo-core[{process_id}]: STARTUP_FAILED ");
+        value
+            .get("text")?
+            .as_str()?
+            .lines()
+            .rev()
+            .find_map(|line| line.split_once(&owner).map(|(_, detail)| detail.to_owned()))
+    })
+    .await
+    .ok()
+    .flatten();
+    diagnostic.map_or_else(
+        || "所选配置未能启动；请到日志页读取本机启动日志，或刷新已有核心".into(),
+        |detail| format!("核心启动失败：{detail}。完整阶段请查看日志页。"),
+    )
 }
 fn launched(response: &Response, process_id: u32) -> bool {
     response.error.is_none()

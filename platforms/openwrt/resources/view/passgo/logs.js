@@ -22,6 +22,15 @@ function entry(raw){
         NETWORK_CHANGED:'网络发生变化，后续连接将重新选择路径。',DNS_CACHE_CLEARED:'DNS 解析缓存已清理，Fake-IP 映射保持不变。',
         LISTENER_RESTART_REQUIRED:'监听或缓存范围已改变，请重新启动核心。'};
     var code=message.split(/\s/,1)[0];
+    var lifecycle={STARTUP_STAGE:'核心启动中',STARTUP_FAILED:'核心启动或运行失败',DAEMON_STARTED:'核心已启动',
+        DAEMON_READY:'核心监听已就绪',DAEMON_STOPPED:'核心已停止',GATEWAY_STAGE:'网关启动中',
+        GATEWAY_FAILED:'网关操作失败',GATEWAY_READY:'设备接管已启用',GATEWAY_CONFIRMED:'本次接管变更已确认',
+        GATEWAY_ROLLBACK:'已恢复上次确认配置',GATEWAY_STOPPED:'监督器已停止',
+        MISSING_DEPENDENCY:'缺少运行组件',FW4_NOT_READY:'系统防火墙未就绪',UNSUPPORTED_OPENWRT:'系统版本不受支持',
+        CONFIGURATION_CHECK_FAILED:'配置检查失败',INTERFACE_NOT_FOUND:'接管接口不可用',
+        GATEWAY_CONFIGURATION_INVALID:'接管方案生成失败',CORE_EXITED:'核心提前退出，请核对核心启动错误',
+        CORE_READY_TIMEOUT:'核心或 TUN 未在 60 秒内就绪',CORE_UNAVAILABLE:'核心程序缺失或不可执行',MONITOR_EXITED:'网络监视器已退出'};
+    if(lifecycle[code])message=lifecycle[code]+message.slice(code.length);
     if(code.startsWith('DOWNLOAD_')) {
         var fields=Object.fromEntries(Array.from(message.matchAll(/([a-z]+)=([^ ]+)/g),m=>[m[1],m[2]]));
         // The first progress event only reports the response headers.
@@ -71,10 +80,16 @@ function entry(raw){
             QUIC_PROTOCOL_ERROR:'QUIC 协议错误',LOCAL_CLOSED:'本端关闭了承载',PEER_RESET:'对端重置了承载',TRANSPORT_CLOSED:'可靠承载已结束',TIMEOUT:'承载操作超时'})[cause] || cause)+message.slice(code.length);
     }
     var stages={'admission':'服务端资源检查','restore-target':'还原目标','routing':'匹配规则','capacity':'本机资源检查',
-        'direct-connect':'直连解析与建连','node-connect':'节点解析与建连','target-open':'远端目标开流','forward':'收发数据','recovery':'恢复连接',
+        'direct-connect':'直连解析与建连','node-connect':'节点解析与建连','target-open':'远端目标开流','forward':'收发数据','recovery':'恢复连接或网络',
         'target-resolve':'目标解析','target-authorize':'出口授权','target-dial':'目标连接','target-connect':'目标连接','open-reply':'开流回复',
         'pool-wait':'等待连接池','reuse':'复用连接','tls-config':'准备证书','resolve':'节点解析','handshake':'安全握手',
-        'http-setup':'建立 HTTP 承载','capabilities':'认证与能力确认'};
+        'http-setup':'建立 HTTP 承载','capabilities':'认证与能力确认',process:'进程初始化',environment:'加载运行环境',
+        'runtime-build':'创建运行时','config-path':'检查配置路径','config-load':'读取配置','configuration-check':'校验配置',
+        'gateway-policy':'检查接管策略','listener-bind':'绑定监听端口',runtime:'运行任务',dependencies:'检查运行组件',
+        'interface-resolve':'识别接管接口','network-plan':'生成双栈接管方案',activation:'准备配置变更',
+        preflight:'启动检查','ownership-check':'检查网络所有权','core-ready':'等待核心与 TUN 就绪',
+        'capture-install':'安装自有接管规则','capture-verify':'核验接管规则','capture-active':'接管已启用',
+        confirmation:'确认配置','startup-failed':'启动失败恢复','confirmation-expired':'确认超时恢复'};
     message=message.replace(/kind=(TCP|UDP)/g,'[$1]').replace(/route=(DIRECT|PROXY|REJECT|UNKNOWN)/g,(_,v)=>({DIRECT:'直连',PROXY:'代理',REJECT:'规则拒绝',UNKNOWN:'路径未选定'})[v])
         .replace(/rule=(\d+|default-direct|default|unknown|builtin-cn|builtin-lan|builtin-invalid-target)/g,(_,v)=>
             ({unknown:'规则尚未匹配',default:'默认代理规则','default-direct':'默认直连规则','builtin-cn':'内置 CN 规则','builtin-lan':'内置局域网规则','builtin-invalid-target':'内置无效目标规则'})[v] || '规则 #'+v)
@@ -93,26 +108,33 @@ function entry(raw){
         .replace(/cause=([A-Za-z_-]+)/g,(_,v)=>'原因：'+(({'connection-refused':'目标拒绝连接','connection-reset':'连接被重置','network-unreachable':'网络不可达',
             'host-unreachable':'目标不可达',timeout:'超时','permission-denied':'权限不足','broken-pipe':'连接已关闭',truncated:'响应不完整'})[v] || v))
         .replace(/trace=([a-f0-9]{32})/g,'请求编号：$1').replace(/target_port=(\d+)/g,'目标端口：$1')
-        .replace(/elapsed_ms=(\d+)/g,'耗时：$1 ms').replace(/os_error=([\w-]+)/g,(_,v)=>v==='unknown'?'':'系统错误码：'+v).trim();
-    return {time:time,level:level,source:tag==='passgo-supervisor' || explanations[parts[4]]?'管理':tag==='passgo-core'?'核心':'程序',message:message};
+        .replace(/elapsed_ms=(\d+)/g,'耗时：$1 ms').replace(/exit_status=(\d+)/g,'退出码：$1')
+        .replace(/os_error=([\w-]+)/g,(_,v)=>v==='unknown'?'':'系统错误码：'+v).trim();
+    return {time:time,order:Number.isFinite(parsed.getTime())?parsed.getTime():0,level:level,source:tag==='passgo-supervisor' || explanations[parts[4]]?'管理':tag==='passgo-core'?'核心':'程序',message:message};
 }
 return view.extend({
     load:function(){return pg.call('logs').catch(function(){return {ok:false};});},
     render:function(data){
         var output=E('div',{'class':'pg-log-view','aria-label':'PassGo 运行日志',role:'log','aria-live':'off'});
-        var status=E('p',{'class':'pg-log-status',role:'status'}),pending=false,paused=false,lastText='';
+        var status=E('p',{'class':'pg-log-status',role:'status'}),pending=false,paused=false,lastText='',management='',startupReport='';
         var level=pg.select([['','全部级别'],['info','信息'],['warning','警告'],['error','错误'],['debug','调试']],'');
         level.setAttribute('aria-label','日志级别');
         function details(value){
             if(value.ok===false)throw new Error('日志存储读取失败');
+            management=value.management_text || '';startupReport=value.startup_report || '';
             status.textContent='更新时间：'+new Date().toLocaleTimeString()+
-                '；最多保留 '+(value.retention_hours || 24)+' 小时；占用 '+pg.bytes(value.used_bytes)+' / '+pg.bytes(value.capacity_bytes)+
+                (value.core_log_available===false?'；核心日志暂不可读取，显示独立管理日志':'；核心日志最多保留 '+(value.retention_hours || 24)+' 小时；占用 '+pg.bytes(value.used_bytes)+' / '+pg.bytes(value.capacity_bytes))+
+                '；管理日志最多 80 条，重启设备后清空'+
                 '；最近清理：'+(value.last_cleanup?new Date(value.last_cleanup*1000).toLocaleString('zh-CN',{hour12:false}):'尚无记录')+
                 (value.dropped?'；丢弃 '+value.dropped+' 条':'')+(value.write_failed?'；存储失败 '+value.write_failed+' 次':'');
         }
         function draw(text){
             lastText=text || '';
-            var lines=lastText.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).filter(Boolean).reverse();
+            var lines=[lastText,management].flatMap(text=>text.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).filter(Boolean))
+                .sort((a,b)=>a.order-b.order).slice(-120).reverse();
+            try{var report=JSON.parse(startupReport);if(report.ready===false || report.ok===false)
+                lines.unshift({time:'最近启动检查',level:'error',source:'管理',message:report.message || report.code || '启动检查失败'});
+            }catch(_){}
             lines=lines.filter(item=>!level.value || item.level===level.value);
             output.replaceChildren(lines.length?E('table',{'class':'pg-log-table'},[
                 E('thead',{},E('tr',{},['时间','级别','来源','内容'].map(label=>E('th',{},label)))),
@@ -131,7 +153,7 @@ return view.extend({
         }
         try{details(data);draw(data.text);}catch(error){status.textContent=error.message;output.textContent='日志状态未知，请重试读取。';}poll.add(()=>refresh(false),5);
         var pause=pg.button('暂停刷新',function(){paused=!paused;pause.textContent=paused?'继续刷新':'暂停刷新';},'pg-action');
-        return pg.page('运行日志',null,[pg.section('运行日志',null,[
+        return pg.page('运行日志',null,[pg.section('运行日志','核心未就绪时仍可查看启动阶段、退出码及配置检查原因。',[
             E('div',{'class':'pg-actions'},[level,pg.button('刷新日志',()=>refresh(true),'pg-action pg-refresh'),pause,
                 pg.button('回到最新日志',()=>{output.scrollTop=0;},'pg-action pg-up')]),status,output
         ])]);

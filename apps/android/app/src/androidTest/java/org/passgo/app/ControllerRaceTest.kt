@@ -68,4 +68,33 @@ class ControllerRaceTest {
 
     @Test fun oldReadCannotInvalidateMutationFailureReconciliation() { race(true) }
     @Test fun displayDuringMutationDoesNotAcknowledgeTheMutation() { race(false) }
+    @Test fun connectionsExplicitlyReadTheFirstPageAndKeepTheCurrentCursor() = runBlocking {
+        val requests = mutableListOf<JSONObject>()
+        var next = snapshot()
+        val transport = object : ControlTransport {
+            override suspend fun request(command: JSONObject): JSONObject { requests.add(command); return next }
+            override suspend fun poll(current: JSONObject?, full: Boolean) = snapshot()
+        }
+        val controller = ClientController(transport, this, { 7L }, { 1 })
+        controller.refresh(true)
+        next = snapshot().put("flows_after", 8)
+        controller.refresh(true, connections = true)
+        assertEquals("flow_page", requests[0].getString("type"))
+        assertTrue(requests[0].isNull("after"))
+        assertEquals("fixture", requests[0].getString("expected_instance"))
+        assertEquals(1, requests[0].getInt("expected_generation"))
+        controller.refresh(true, connections = true)
+        assertEquals(8, requests[1].getInt("after"))
+    }
+    @Test fun endpointSearchUsesProvidedMetadataAndFormatsIpv6() {
+        val endpoints = JSONObject().put("target", JSONObject().put("host", "2001:db8::1").put("port", 443))
+            .put("source", JSONObject().put("host", "192.0.2.7").put("port", 12345))
+            .put("connected_peer", "[2001:db8::2]:443")
+        val flow = JSONObject().put("endpoints", endpoints)
+        assertEquals("[2001:db8::1]:443", Diagnostics.endpoint(endpoints.getJSONObject("target")))
+        assertTrue(Diagnostics.matches(flow, "192.0.2.7"))
+        assertTrue(Diagnostics.matches(flow, "2001:db8::2"))
+        flow.remove("endpoints")
+        assertFalse(Diagnostics.matches(flow, "2001:db8::2"))
+    }
 }

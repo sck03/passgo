@@ -124,7 +124,12 @@ internal class ClientController(
         reading = true
         try {
             val current = state?.takeIf { fresh && (connections || it.isNull("flows_after")) }
-            val next = control.poll(current, full)
+            val next = if (connections && current != null) {
+                control.request(JSONObject().put("type", "flow_page")
+                    .put("after", current.opt("flows_after") ?: JSONObject.NULL)
+                    .put("expected_instance", current.getString("instance"))
+                    .put("expected_generation", current.getLong("generation")))
+            } else control.poll(current, full)
             if (revision.isCurrent(ticket, handle()) && next != null) {
                 publish(next)
                 if (manual) error = ""

@@ -312,6 +312,12 @@ enum Control {
 }
 fn main() -> ExitCode {
     let args = Args::parse();
+    let lifecycle = match &args.command {
+        #[cfg(feature = "client")]
+        Command::Client { .. } => Some(log_store::Lifecycle::new(log_store::Role::Client)),
+        Command::Server { .. } => Some(log_store::Lifecycle::new(log_store::Role::Server)),
+        _ => None,
+    };
     if let Command::Logs {
         role,
         directory,
@@ -326,6 +332,9 @@ fn main() -> ExitCode {
             }
         };
     }
+    if let Some(log) = &lifecycle {
+        log.stage("environment");
+    }
     let command = match passgo_socket::configure_from_env()
         .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
         .and_then(|_| offline::run(args.command))
@@ -334,6 +343,10 @@ fn main() -> ExitCode {
         Ok(Some(command)) => command,
         Err(error) => {
             eprintln!("passgo: {error}");
+            if let Some(log) = lifecycle {
+                log.failure(error.as_ref());
+                log.finish();
+            }
             return ExitCode::FAILURE;
         }
     };
@@ -352,14 +365,29 @@ fn main() -> ExitCode {
     } else {
         tokio::runtime::Builder::new_current_thread()
     };
+    if let Some(log) = &lifecycle {
+        log.stage("runtime-build");
+    }
     let runtime = match builder.enable_all().build() {
         Ok(runtime) => runtime,
         Err(error) => {
             eprintln!("runtime startup failed: {error}");
+            if let Some(log) = lifecycle {
+                log.failure(&error);
+                log.finish();
+            }
             return ExitCode::FAILURE;
         }
     };
-    match runtime.block_on(run(command)) {
+    let result = runtime.block_on(run(command, lifecycle.as_ref()));
+    if let Some(log) = lifecycle {
+        match &result {
+            Ok(()) => log.emit("info", "DAEMON_STOPPED reason=shutdown_complete".into()),
+            Err(error) => log.failure(error.as_ref()),
+        }
+        log.finish();
+    }
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("passgo: {e}");
@@ -367,7 +395,7 @@ fn main() -> ExitCode {
         }
     }
 }
-async fn run(command: Command) -> Result<()> {
+async fn run(command: Command, lifecycle: Option<&log_store::Lifecycle>) -> Result<()> {
     match command {
         #[cfg(feature = "client")]
         Command::ProxyRecover => Ok(passgo_system_proxy::run_owner(0)?),
@@ -439,8 +467,18 @@ async fn run(command: Command) -> Result<()> {
             config,
             reload,
             gateway_dns,
-        } => daemon::client(config, reload, gateway_dns).await,
-        Command::Server { config, reload } => daemon::server(config, reload).await,
+        } => {
+            daemon::client(
+                config,
+                reload,
+                gateway_dns,
+                lifecycle.expect("client lifecycle"),
+            )
+            .await
+        }
+        Command::Server { config, reload } => {
+            daemon::server(config, reload, lifecycle.expect("server lifecycle")).await
+        }
         #[cfg(feature = "client")]
         Command::Control {
             endpoint,

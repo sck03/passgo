@@ -81,10 +81,18 @@ internal object Diagnostics {
             "队列丢弃 ${count("queue_dropped")}，应用丢弃 ${count("application_dropped")}，超限 ${count("too_large")}，" +
             "发送失败 ${count("send_failed")}，发送等待 ${count("send_wait_micros")} μs。未测量链路丢包率。"
     } ?: "此连接无原生数据报观测"
+    fun endpoint(value: JSONObject?): String? {
+        val host = value?.optString("host")?.takeIf { it.isNotEmpty() } ?: return null
+        val port = value.opt("port") as? Number ?: return null
+        return (if (':' in host) "[$host]" else host) + ":$port"
+    }
     fun matches(flow: JSONObject, query: String): Boolean {
         if (query.isBlank()) return true
         val path = if (flow.optString("selection_reason") == "DIRECT_RULE") "直连 direct" else "代理 proxy"
-        return path.contains(query, true) || listOf("id", "node", "protocol", "carrier", "mode", "node_family", "target_family")
+        val endpoints = flow.optJSONObject("endpoints")
+        val addresses = listOfNotNull(endpoint(endpoints?.optJSONObject("target")),
+            endpoint(endpoints?.optJSONObject("source")), endpoints?.optString("connected_peer"))
+        return addresses.any { it.contains(query, true) } || path.contains(query, true) || listOf("id", "node", "protocol", "carrier", "mode", "node_family", "target_family")
             .any { flow.optString(it).contains(query, ignoreCase = true) }
     }
     private fun capability(value: JSONObject, key: String) =

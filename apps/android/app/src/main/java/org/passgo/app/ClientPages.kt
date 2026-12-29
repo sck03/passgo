@@ -72,7 +72,7 @@ internal fun ClientScaffold(connectionsOpen: Boolean, showConnections: (Boolean)
     var tool by rememberSaveable { mutableStateOf(ClientPage.NETWORK) }
     val page = if (connectionsOpen) ClientPage.CONNECTIONS else tab.page ?: tool
     val config = LocalConfiguration.current
-    val wide = config.screenWidthDp >= 600
+    val wide = config.screenWidthDp / config.fontScale >= 600
     val short = config.screenHeightDp / config.fontScale < 420
     val compact = short || config.screenWidthDp / config.fontScale < 380
     val stateHolder = rememberSaveableStateHolder()
@@ -216,7 +216,7 @@ internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map
 
 internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit: (String) -> Unit,
     enabled: Boolean, page: (Long?) -> Unit, close: (String, Long) -> Unit) {
-    item { OutlinedTextField(filter, edit, label = { Text("筛选路径、节点、协议或地址族") },
+    item { OutlinedTextField(filter, edit, label = { Text("筛选目标、来源、节点或协议") },
         modifier = Modifier.fillMaxWidth(), singleLine = true) }
     val flows = state?.optJSONArray("flows")
     val instance = state?.optString("instance").orEmpty()
@@ -235,11 +235,18 @@ internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit:
     }) }
     items(visible, key = { "$instance:${it.getLong("id")}" }) { flow ->
         val id = flow.getLong("id")
+        val endpoints = flow.optJSONObject("endpoints")
+        val target = Diagnostics.endpoint(endpoints?.optJSONObject("target")) ?: "目标未提供"
+        val source = Diagnostics.endpoint(endpoints?.optJSONObject("source")) ?: "来源未提供"
         var expanded by rememberSaveable(instance, id) { mutableStateOf(false) }
-        ListItem(content = { Text("#$id · ${flow.optString("node")}") },
-            supportingContent = { Text("${flow.optString("protocol")} / ${flow.optString("carrier")}\n↑ ${Diagnostics.traffic(flow,"application_upload_bytes")}   ↓ ${Diagnostics.traffic(flow,"application_download_bytes")}") },
+        ListItem(content = { Text("#$id · $target") },
+            supportingContent = { Text("来源 $source\n${flow.optString("node")} · ${flow.optString("protocol")} / ${flow.optString("carrier")}\n↑ ${Diagnostics.traffic(flow,"application_upload_bytes")}   ↓ ${Diagnostics.traffic(flow,"application_download_bytes")}") },
             trailingContent = { TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "详情") } })
         if (expanded) {
+            endpoints?.let {
+                Text("${it.optString("network").uppercase(java.util.Locale.ROOT)} · ${it.optString("ingress", "入口未提供")}")
+                if (!it.isNull("connected_peer")) Text("实际连接 IP ${it.getString("connected_peer")}")
+            }
                 Text("配置版本 ${flow.opt("configuration_generation") ?: "未知"} · 网络版本 ${flow.opt("network_generation") ?: "未知"}")
             Text("到节点 ${flow.optString("node_family")} · 到目标 ${flow.optString("target_family")}")
             if (!flow.isNull("node_port")) Text("入口端口 ${flow.opt("node_port")} · 下行端口 ${if (flow.isNull("download_port")) "未知" else flow.opt("download_port")}")

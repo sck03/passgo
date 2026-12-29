@@ -25,6 +25,7 @@ return view.extend({
         var approval=pg.confirmation(),startup=E('div',{'class':'pg-startup','aria-live':'polite'});
         var pending=E('div',{'class':'pg-confirmation-banner'},approval.element);
         var service=E('div',{'class':'pg-service-card'});
+        var progress=E('p',{'class':'pg-help',role:'status'});
         function startupStatus(value){
             startup.replaceChildren();
             if(value?.ready!==false)return;
@@ -102,6 +103,10 @@ return view.extend({
             cells['变更确认'].setAttribute('data-state',g.confirmation || 'unknown');
             cells['网络接管'].setAttribute('data-state',g.phase || 'unknown');
             pending.hidden=!['pending','pending_unknown','expired'].includes(g.confirmation);
+            progress.textContent=pg.transition(g)?'正在应用或恢复，请等待状态核对；启动错误可在运行日志查看。':
+                ['pending','pending_unknown','expired'].includes(g.confirmation)?'请先核对终端网络，再确认本次变更；超时将恢复上次配置。':
+                g.phase==='active' && c.running===true?'核心与接管状态已读取；保存配置后仍需应用，并完成变更确认。':
+                g.configured===true?'配置已保存。启动后依次核对核心、网络接管和变更确认。':'请先保存配置，再启动并核对接管状态。';
             put('活动连接',c.active_flows ?? c.flows_total ?? c.flows?.length);
             put('累计上传',pg.bytes(c.application_upload_bytes));put('累计下载',pg.bytes(c.application_download_bytes));
             if(fresh){
@@ -185,6 +190,7 @@ return view.extend({
         draw(data);poll.add(refresh,3);
         service.appendChild(E('div',{'class':'pg-service-main'},[E('div',{'class':'pg-service-symbol','aria-hidden':'true'}),E('div',{},[E('h3',{},'PassGo 服务'),state])]));
         service.appendChild(capture);
+        service.appendChild(progress);
         function serviceButton(label,action,style,enabled=()=>!busy){
             var button=pg.button(label,async function(){
                 if(busy || !enabled())return;
@@ -209,7 +215,8 @@ return view.extend({
         service.appendChild(E('div',{'class':'pg-actions pg-service-actions'},[
             serviceButton('启动',async function(){try{await pg.call('start');startupStatus(null);}catch(error){startupStatus(error.details || {ready:false,message:error.message});throw error;}},'pg-primary pg-play',canStart),
             serviceButton('停止并恢复网络',()=>pg.call('stop'),'pg-action pg-stop pg-danger',canStop),
-            serviceButton('刷新状态',()=>{},'pg-action pg-refresh')
+            serviceButton('刷新状态',()=>{},'pg-action pg-refresh'),
+            E('a',{'class':'cbi-button',href:L.url('admin','services','passgo','maintenance','logs')},'运行日志')
         ]));
         syncModes();
         return pg.page('运行概览',null,[pg.section('运行状态',null,[startup,pending,

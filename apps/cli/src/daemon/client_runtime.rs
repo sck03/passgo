@@ -63,6 +63,8 @@ struct Runtime {
     listeners: Listeners,
     tasks: Tasks,
     cancel: CancellationToken,
+    logger: Option<tokio::task::JoinHandle<()>>,
+    log_stop: CancellationToken,
 }
 
 impl Runtime {
@@ -75,10 +77,10 @@ impl Runtime {
         let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
         let events = client.subscribe_event_log();
         let logging = client.clone();
-        let log_stop = cancel.clone();
-        tasks.spawn(async move {
-            event_log::run(logging, events, log_stop).await;
-            Ok(())
+        let log_stop = CancellationToken::new();
+        let logging_stop = log_stop.clone();
+        let logger = tokio::spawn(async move {
+            event_log::run(logging, events, logging_stop).await;
         });
         let monitoring = client.clone();
         let monitor_stop = cancel.clone();
@@ -104,7 +106,9 @@ impl Runtime {
             let c = client.clone();
             let stop = cancel.clone();
             tasks.spawn(async move {
-                passgo_core::socks::serve(listener, c, stop).await?;
+                passgo_core::socks::serve(listener, c, stop)
+                    .await
+                    .map_err(|e| super::task_failure("proxy-listener", e))?;
                 Ok(())
             });
         }
@@ -112,7 +116,9 @@ impl Runtime {
             let c = client.clone();
             let stop = cancel.clone();
             tasks.spawn(async move {
-                passgo_core::dns::serve_bound(c, dns.udp, dns.tcp, stop).await?;
+                passgo_core::dns::serve_bound(c, dns.udp, dns.tcp, stop)
+                    .await
+                    .map_err(|e| super::task_failure("dns-listener", e))?;
                 Ok(())
             });
         }
@@ -120,7 +126,9 @@ impl Runtime {
             let c = client.clone();
             let stop = cancel.clone();
             tasks.spawn(async move {
-                passgo_net::serve(c, tun, stop).await?;
+                passgo_net::serve(c, tun, stop)
+                    .await
+                    .map_err(|e| super::task_failure("tun-start", e))?;
                 Ok(())
             });
         }
@@ -129,6 +137,8 @@ impl Runtime {
             listeners,
             tasks,
             cancel,
+            logger: Some(logger),
+            log_stop,
         }
     }
 
@@ -152,6 +162,14 @@ impl Runtime {
         self.client.cancellation().cancel();
         self.tasks.shutdown().await;
         self.client.retire().await;
+        self.log_stop.cancel();
+        if let Some(mut logger) = self.logger.take()
+            && tokio::time::timeout(Duration::from_secs(3), &mut logger)
+                .await
+                .is_err()
+        {
+            logger.abort();
+        }
     }
 }
 
@@ -278,9 +296,13 @@ pub async fn client(
     path: PathBuf,
     reload: bool,
     gateway_dns: Option<crate::router::GatewayDns>,
+    log: &crate::log_store::Lifecycle,
 ) -> Result<()> {
+    log.stage("config-path");
     let path = path.canonicalize()?;
+    log.stage("config-load");
     let client = Client::from_file(&path)?;
+    log.stage("gateway-policy");
     let mut config = client.config();
     if let Some(policy) = gateway_dns {
         let tun = config.tun.as_mut().ok_or("gateway DNS requires TUN")?;
@@ -289,6 +311,7 @@ pub async fn client(
         }
         tun.dns_hijack = policy.intercept();
     }
+    log.stage("listener-bind");
     let listeners = Listeners::default().prepare(&client).await?;
     let proxy = Arc::new(Manager::default());
     let (current, observed) = watch::channel(client.clone());
@@ -297,13 +320,21 @@ pub async fn client(
     if let Some(endpoint) = config.control {
         let handler = handler(observed, writes, proxy.clone());
         control.spawn(async move {
-            ipc::serve(&endpoint, handler).await.inspect_err(|e| {
-                eprintln!("control listener failed: {:?}", e.kind());
-            })?;
+            ipc::serve(&endpoint, handler)
+                .await
+                .inspect_err(|e| {
+                    eprintln!("control listener failed: {:?}", e.kind());
+                })
+                .map_err(|e| super::task_failure("control-listener", e))?;
             Ok(())
         });
     }
     let mut runtime = Runtime::start(client, listeners, config.tun);
+    log.stage("runtime");
+    log.emit(
+        "info",
+        "DAEMON_STARTED role=client stage=tasks-started".into(),
+    );
     let mut awaiting_confirmation = gateway_dns.is_some();
     if !awaiting_confirmation {
         runtime.start_updates();

@@ -294,13 +294,14 @@ private struct ConnectionsView: View {
                         connectionRow(item)
                     } label: {
                         VStack(alignment: .leading) {
-                            Text("#\(item.number) · \(item.flow["node"] as? String ?? "未知")").font(.headline)
-                            Text("\(item.flow["protocol"] ?? "未知") / \(item.flow["carrier"] ?? "未知")").font(.caption).foregroundStyle(.secondary)
+                            Text("#\(item.number) · \(target(item.flow))").font(.headline)
+                            Text("来源 \(source(item.flow))").font(.subheadline).foregroundStyle(.secondary)
+                            Text("\(item.flow["node"] ?? "未知") · \(item.flow["protocol"] ?? "未知") / \(item.flow["carrier"] ?? "未知")").font(.caption).foregroundStyle(.secondary)
                             Text("↑ \(trafficText(item.flow, "application_upload_bytes"))   ↓ \(trafficText(item.flow, "application_download_bytes"))").monospacedDigit()
                         }
                     }
                 }
-            }.searchable(text: $flowFilter, prompt: "路径、节点、协议或地址族")
+            }.searchable(text: $flowFilter, prompt: "目标、来源、节点或协议")
             .navigationTitle("活动连接")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
@@ -318,9 +319,22 @@ private struct ConnectionsView: View {
             guard let number = (flow["id"] as? NSNumber)?.uint64Value else { return nil }
             let path = flow["selection_reason"] as? String == "DIRECT_RULE" ? "直连 direct" : "代理 proxy"
             let fields = ["node", "protocol", "carrier", "mode", "node_family", "target_family"].compactMap { flow[$0] as? String }
-            guard flowFilter.isEmpty || ([path, String(number)] + fields).contains(where: { $0.localizedCaseInsensitiveContains(flowFilter) }) else { return nil }
+            let endpoints = flow["endpoints"] as? [String: Any]
+            let addresses = [target(flow), source(flow), endpoints?["connected_peer"] as? String ?? ""]
+            guard flowFilter.isEmpty || ([path, String(number)] + fields + addresses).contains(where: { $0.localizedCaseInsensitiveContains(flowFilter) }) else { return nil }
             return Connection(instance: instance, number: number, flow: flow)
         }
+    }
+    private func endpoint(_ value: Any?) -> String? {
+        guard let value = value as? [String: Any], let host = value["host"] as? String,
+              !host.isEmpty, let port = value["port"] as? NSNumber else { return nil }
+        return (host.contains(":") ? "[\(host)]" : host) + ":" + port.stringValue
+    }
+    private func target(_ flow: [String: Any]) -> String {
+        endpoint((flow["endpoints"] as? [String: Any])?["target"]) ?? "目标未提供"
+    }
+    private func source(_ flow: [String: Any]) -> String {
+        endpoint((flow["endpoints"] as? [String: Any])?["source"]) ?? "来源未提供"
     }
     private func selection(_ flow: [String:Any]) -> String {
         let labels=model.snapshot["selection_reasons"] as? [String:String] ?? [:]
@@ -342,6 +356,10 @@ private struct ConnectionsView: View {
     }
     @ViewBuilder private func connectionRow(_ item: Connection) -> some View {
         let flow = item.flow
+        if let endpoints = flow["endpoints"] as? [String: Any] {
+            Text("\((endpoints["network"] as? String ?? "").uppercased()) · \(endpoints["ingress"] as? String ?? "入口未提供")")
+            if let peer = endpoints["connected_peer"] as? String { Text("实际连接 IP " + peer) }
+        }
         Text(description(flow))
         Text("配置版本 \(flow["configuration_generation"] ?? "未知") · 网络版本 \(flow["network_generation"] ?? "未知")")
         if let port=flow["node_port"] as? NSNumber {Text("入口端口 \(port) · 下行端口 \(flow["download_port"] ?? "未知")")}

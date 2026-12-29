@@ -39,6 +39,14 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
 (async()=>{
   const view={extend:x=>x};const poll={add:fn=>poll.tick=fn};
   const logs=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/logs.js','utf8'))(view,poll,pg,E);
+  const startupLogs=logs.render({core_log_available:false,management_text:
+    '2026-12-29T02:01:40Z user.error passgo-supervisor: CORE_READY_TIMEOUT stage=core-ready exit_status=1',
+    startup_report:JSON.stringify({ok:false,code:'INTERFACE_NOT_FOUND',message:'LAN 接口不可用'})});
+  const startupRows=walk(startupLogs,n=>n.tagName==='TBODY').children;
+  assert.equal(startupRows.length,2,'management and preflight errors remain available without the core');
+  assert.equal(startupRows[0].children[3].textContent,'LAN 接口不可用');
+  assert.match(startupRows[1].children[3].textContent,/60 秒内就绪.*等待核心与 TUN 就绪.*退出码：1/);
+  assert.match(walk(startupLogs,n=>n.attrs.class==='pg-log-status').textContent,/核心日志暂不可读取/);
   const logPage=logs.render({text:[
     'Sun Dec 21 02:01:39 2026 daemon.err passgo[123]: PASSGO_EVENT warning OPEN_LIMIT kind=TCP route=PROXY rule=1 protocol=Anchor carrier=H3 stage=capacity last_event=7 last_flow=none occurrences=3',
     'Sun Dec 21 02:01:40 2026 daemon.info passgo[123]: PASSGO_EVENT error OPEN_TLS event=8 flow=none count=1',
