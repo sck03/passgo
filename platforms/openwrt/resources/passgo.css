@@ -315,12 +315,22 @@
 .pg-page .pg-data details :is(p,table) { margin: .45rem 0 0; }
 .pg-page .pg-data .pg-facts :is(th,td) { padding: .45rem; }
 .pg-page .pg-events th:nth-child(-n+2) { width: 18%; }
+.pg-page .pg-flow-list { container: pg-flows / inline-size; }
 .pg-page .pg-flows td:last-child, .pg-page .pg-flows th:last-child { text-align: end; }
 .pg-page .pg-flows td:last-child { width: 10rem; }
+.pg-page .pg-flows :is(th,summary) { white-space: nowrap; }
 .pg-page .pg-flows .pg-flow-main { font-weight: 600; }
 .pg-page .pg-flows .pg-flow-sub { display: block; margin-top: .2rem; opacity: .75; }
 .pg-page .pg-flows td:nth-child(2) { min-width: 10rem; }
 .pg-page .pg-flows td:nth-child(3) { min-width: 8rem; }
+@container pg-flows (max-width: 64rem) {
+	.pg-page .pg-flows, .pg-page .pg-flows > tbody { display: block; }
+	.pg-page .pg-flows > :is(thead,tr:first-child), .pg-page .pg-flows > tbody > tr:first-child:has(>th) { display: none; }
+	.pg-page .pg-flows tr:has(>td[data-label]) { display: block; padding: .65rem 0; border-top: 1px solid var(--pg-line); }
+	.pg-page .pg-flows td[data-label] { display: grid; grid-template-columns: minmax(5rem,24%) minmax(0,1fr); gap: .75rem; width: auto; min-width: 0; padding: .34rem .5rem; border: none; text-align: start; }
+	.pg-page .pg-flows td[data-label]::before { content: attr(data-label); font-weight: 600; }
+	.pg-page .pg-flows td[data-label] > * { grid-column: 2; }
+}
 .pg-page .pg-empty { margin: 0; padding: 1.6rem .5rem; text-align: center; background: var(--pg-shade); }
 .pg-page .pg-rule-tools select { width: 12rem; }
 .pg-page .pg-rules th:first-child { width: 5rem; }

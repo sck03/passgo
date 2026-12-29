@@ -145,7 +145,7 @@ return view.extend({
         draw(data);poll.add(refresh,3);
         return pg.page('活动连接','查看核心已建立连接的目标、来源、实际路径与累计流量。',[
             pg.section('活动连接',null,[E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort)]),
-                table,empty,E('div',{'class':'pg-actions'},[first,next,count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。代理域名的最终解析 IP 未获远端证据时不显示。')])]),
+                E('div',{'class':'pg-flow-list'},table),empty,E('div',{'class':'pg-actions'},[first,next,count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。代理域名的最终解析 IP 未获远端证据时不显示。')])]),
             pg.section('最近原因码',null,events)],E('div',{'class':'pg-approval'},[status]));
     },handleSaveApply:null,handleSave:null,handleReset:null
 });
