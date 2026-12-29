@@ -31,7 +31,7 @@ return view.extend({
             startup.appendChild(E('strong',{},'启动检查未通过'));
             startup.appendChild(E('p',{},value.message || '请检查配置。'));
             startup.appendChild(E('a',{'class':'cbi-button',href:L.url('admin','services','passgo','profiles')+'#nodes'},'配置节点'));
-            startup.appendChild(E('a',{'class':'cbi-button',href:L.url('admin','services','passgo','logs')},'查看日志'));
+            startup.appendChild(E('a',{'class':'cbi-button',href:L.url('admin','services','passgo','maintenance','logs')},'查看日志'));
         }
         function metric(label){cells[label]=E('dd');return E('div',{},[E('dt',{},label),cells[label]]);}
         function traffic(label,total){return E('div',{'class':'pg-traffic-card'},[
@@ -45,18 +45,18 @@ return view.extend({
         var cards=E('div',{'class':'pg-traffic-grid','aria-label':'应用流量'},[
             traffic('上传速度','累计上传'),traffic('下载速度','累计下载'),
             E('div',{'class':'pg-traffic-card pg-flow-card'},[E('dl',{'class':'pg-rate'},metric('活动连接')),
-                E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','connections')},'查看活动连接')])]);
+                E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','maintenance','connections')},'查看活动连接')])]);
         var processStats=E('dl',{'class':'pg-process-summary'},[metric('核心内存'),metric('核心 CPU')]);
         var strategy=facts(['节点候选','节点策略','协议策略','协议候选']);
         var technical=facts(['核心实际配置','设备配置文件','节点凭据文件','待确认时间','系统接管核验','内核直连例外命中']);
         var version=E('span',{'class':'pg-count'});
         function put(label,text){var node=cells[label];text=String(text ?? '状态未知');if(node.textContent!==text)node.textContent=text;}
         function syncModes(){modeButtons.forEach(function(item){
-            item.button.disabled=busy || !modeSnapshot?.running;
+            item.button.disabled=pg.transition(last.gateway) || busy || !modeSnapshot?.running;
             item.button.setAttribute('aria-pressed',String(modeSnapshot?.outbound_mode===item.value));
         });
             serviceButtons.forEach(item=>{item.button.disabled=!item.enabled();});
-            var names={manual:'手动选择',fallback:'故障切换',urltest:'按需测速',auto:'自动选择'};
+            var names=Object.fromEntries((modeSnapshot?.strategy_catalog || []).map(item=>[item.key,item.label]));
             var nodes=modeSnapshot?.nodes;
             put('节点候选',nodes?.length?nodes[0]+(nodes.length>1?' 等 '+nodes.length+' 个':''):null);
             put('节点策略',modeSnapshot?names[pg.strategyKey(modeSnapshot.node_strategy)] || '状态未知':null);
@@ -72,7 +72,7 @@ return view.extend({
                     modeSnapshot=next;draw({core:next,gateway:last.gateway},false);
                 } catch(error){modeSnapshot=null;throw error;}
                 finally {busy=false;syncModes();}
-            },'pg-action',()=>!busy && !!modeSnapshot?.running);
+            },'pg-action',()=>!pg.transition(last.gateway) && !busy && !!modeSnapshot?.running);
             modeButtons.push({value:value,button:button});return button;
         }));
         function draw(value,fresh=true){
@@ -83,9 +83,9 @@ return view.extend({
             if(modeSnapshot && (!stamp(c) || stamp(c)!==stamp(modeSnapshot)))modeSnapshot=null;
             if(fresh)approval.update(g);
             last=value;version.textContent=g.version || '版本未知';
-            put('核心状态',flag(c.running,'运行中','已停止'));
+            put('核心状态',g.phase==='uninitialized'?'尚未初始化':flag(c.running,'运行中','已停止'));
             service.setAttribute('data-state',c.running===true?'running':c.running===false?'stopped':'unknown');
-            put('网络接管',({active:'已接管',stopped:'已恢复原网络',blocked:'故障阻断中',preparing:'准备接管',starting:'正在启动',recovering:'正在恢复'})[g.phase]);
+            put('网络接管',({uninitialized:'尚未接管',active:'已接管',stopped:'已恢复原网络',blocked:'故障阻断中',preparing:'准备接管',starting:'正在启动',recovering:'正在恢复'})[g.phase]);
             put('变更确认',({confirmed:'已确认',none:'无待确认变更',pending:'等待确认',expired:'已到期，等待恢复',pending_unknown:'等待核对'})[g.confirmation]);
             cells['变更确认'].setAttribute('data-state',g.confirmation || 'unknown');
             cells['网络接管'].setAttribute('data-state',g.phase || 'unknown');
@@ -187,8 +187,8 @@ return view.extend({
             serviceButtons.push({button:button,enabled:enabled});return button;
         }
         function canStart(){
-            return !busy && !canStop() &&
-                (last.core?.running===false || last.gateway?.phase==='stopped');
+            return !pg.transition(last.gateway) && !busy && !canStop() &&
+                (last.core?.running===false || ['uninitialized','stopped'].includes(last.gateway?.phase));
         }
         function canStop(){
             return !busy && (last.core?.running===true ||
@@ -200,18 +200,18 @@ return view.extend({
             serviceButton('刷新状态',()=>{},'pg-action pg-refresh')
         ]));
         syncModes();
-        return pg.page('运行状态',null,[pg.section('运行状态',null,[startup,pending,
+        return pg.page('运行概览',null,[pg.section('运行状态',null,[startup,pending,
             E('div',{'class':'pg-overview-grid'},[service,E('div',{'class':'pg-route-card'},[
                 E('h3',{},'新连接策略'),modes,strategy,E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','proxies')},'调整代理策略')])]),
             E('div',{'class':'pg-traffic-head'},[E('h3',{},'应用流量'),E('span',{'class':'pg-help'},'来自当前核心；首个采样显示未知')]),cards,
             E('div',{'class':'pg-overview-footer'},[processStats,E('div',{'class':'pg-shortcuts'},[
                 E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','profiles')},'配置与订阅'),
                 E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','gateway')},'接管设备'),
-                E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','logs')},'运行日志')])]),
+                E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','maintenance','logs')},'运行日志')])]),
             E('details',{'class':'pg-fold pg-overview-checks',toggle:connectivity.toggle},[E('summary',{},'连通性检查与出口 IP'),connectivity.element]),
             E('details',{'class':'pg-fold'},[E('summary',{},'诊断信息'),technical,E('div',{'class':'pg-actions'},[
                 pg.button('读取资源详情',resources,'pg-action pg-refresh'),pg.button('依赖与恢复诊断',showDiagnostics,'pg-action pg-refresh')]),
                 E('p',{'class':'pg-help'},'点击“依赖与恢复诊断”核对保存配置和系统接管；结论仅对应本次实例与核验时间。'),extra,diagnostics])
-        ])],version);
+        ])],version,true);
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

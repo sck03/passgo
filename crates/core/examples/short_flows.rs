@@ -70,14 +70,16 @@ async fn main() {
     config.protocols = vec![passgo_protocol::Protocol::Anchor];
     let peer = tokio::spawn(async move {
         while let Some(mut request) = rx.recv().await {
-            let _ = request.stream.recv_control().await;
-            let _ = request
+            request.stream.recv_control().await.expect("receive OPEN");
+            request
                 .stream
                 .send(&passgo_protocol::wire::Frame::failure(
                     request.protocol,
                     passgo_protocol::Error::Denied,
                 ))
-                .await;
+                .await
+                .expect("send explicit denial");
+            request.stream.finish().await.expect("finish denial");
         }
     });
     let mut samples = Vec::new();

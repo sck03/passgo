@@ -97,6 +97,7 @@ mod tests {
     use super::*;
     fn core(operation: bool, reason: &str) -> Event {
         Event::Core(Box::new(Reply {
+            reconcile: false,
             operation,
             measurement: false,
             passive: !operation,

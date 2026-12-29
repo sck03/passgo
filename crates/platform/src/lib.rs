@@ -74,8 +74,8 @@ pub unsafe extern "C" fn pg_control_validate(
         unsafe { copy(message.as_bytes(), out, capacity) }
     })
 }
-static NEXT: AtomicU64 = AtomicU64::new(1);
-static ENGINE: Mutex<Option<(u64, Arc<Engine>)>> = Mutex::new(None);
+mod lifecycle;
+use lifecycle::{Lease, engine, stop};
 mod profile;
 
 /// Validate or commit a bounded complete profile. Empty expected revision previews.
@@ -172,21 +172,14 @@ struct Engine {
     output: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
     mtu: usize,
     settings: Vec<u8>,
-    reaping: AtomicBool,
+    // Last field: only free the slot once the runtime and all resources have dropped.
+    lease: Lease,
 }
 impl Drop for Engine {
     fn drop(&mut self) {
         self.cancel.cancel();
         self.client.cancellation().cancel();
     }
-}
-fn engine(id: u64) -> Option<Arc<Engine>> {
-    ENGINE
-        .lock()
-        .ok()?
-        .as_ref()
-        .filter(|(key, e)| *key == id && !e.cancel.is_cancelled())
-        .map(|(_, e)| e.clone())
 }
 fn guarded(f: impl FnOnce() -> isize) -> isize {
     catch_unwind(AssertUnwindSafe(f)).unwrap_or(ERROR)
@@ -242,12 +235,10 @@ pub unsafe extern "C" fn pg_start(
         {
             return ERROR;
         }
-        let Ok(mut slot) = ENGINE.lock() else {
-            return ERROR;
+        let lease = match Lease::reserve() {
+            Ok(lease) => lease,
+            Err(code) => return code,
         };
-        if slot.is_some() || profile::fetching() {
-            return BUSY;
-        }
         let Ok(config) = ClientConfig::load(Path::new(path)) else {
             return ERROR;
         };
@@ -347,25 +338,16 @@ pub unsafe extern "C" fn pg_start(
         runtime.spawn(async move {
             c.run_subscription_updates(stop).await;
         });
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        if id == 0 || id > isize::MAX as u64 {
-            cancel.cancel();
-            return ERROR;
-        }
-        *slot = Some((
-            id,
-            Arc::new(Engine {
-                runtime,
-                client,
-                cancel,
-                input: port.input,
-                output: tokio::sync::Mutex::new(port.output),
-                mtu,
-                settings,
-                reaping: AtomicBool::new(false),
-            }),
-        ));
-        id as isize
+        lifecycle::publish(Engine {
+            runtime,
+            client,
+            cancel,
+            input: port.input,
+            output: tokio::sync::Mutex::new(port.output),
+            mtu,
+            settings,
+            lease,
+        })
     }) as i64
 }
 
@@ -374,105 +356,6 @@ pub unsafe extern "C" fn pg_start(
 #[unsafe(no_mangle)]
 pub extern "C" fn pg_stop(id: u64) -> isize {
     guarded(|| stop(id, Duration::from_secs(2)))
-}
-
-fn stop(id: u64, timeout: Duration) -> isize {
-    let Ok(mut slot) = ENGINE.lock() else {
-        return ERROR;
-    };
-    let Some((key, e)) = slot.as_ref() else {
-        return ERROR;
-    };
-    if *key != id {
-        return ERROR;
-    }
-    e.cancel.cancel();
-    e.client.cancellation().cancel();
-    // In-flight ABI calls observe cancellation and release their runtime reference.
-    let until = std::time::Instant::now() + timeout;
-    while Arc::strong_count(e) != 1 {
-        if std::time::Instant::now() >= until {
-            if !e.reaping.swap(true, Ordering::AcqRel)
-                && std::thread::Builder::new()
-                    .name("passgo-stop".into())
-                    .spawn(move || reap(id))
-                    .is_err()
-            {
-                e.reaping.store(false, Ordering::Release);
-                return ERROR;
-            }
-            return BUSY;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    slot.take();
-    0
-}
-
-fn reap(id: u64) {
-    loop {
-        let Ok(mut slot) = ENGINE.lock() else { return };
-        let Some((key, e)) = slot.as_ref() else {
-            return;
-        };
-        if *key != id {
-            return;
-        }
-        if Arc::strong_count(e) == 1 {
-            // Retain the slot lock until the old runtime has shut down. A new
-            // start must not overlap it or reuse its persistent configuration.
-            slot.take();
-            return;
-        }
-        drop(slot);
-        std::thread::sleep(Duration::from_millis(10));
-    }
-}
-
-/// # Safety
-/// data must be readable for len bytes. Packet input is nonblocking and bounded.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pg_input(id: u64, data: *const u8, len: usize) -> isize {
-    guarded(|| {
-        let Some(e) = engine(id) else {
-            return ERROR;
-        };
-        if e.cancel.is_cancelled() {
-            return ERROR;
-        }
-        let Some(packet) = (unsafe { bytes(data, len, e.mtu) }) else {
-            return ERROR;
-        };
-        match e.input.try_send(packet.to_vec()) {
-            Ok(()) => len as isize,
-            Err(mpsc::error::TrySendError::Full(_)) => BUSY,
-            Err(_) => ERROR,
-        }
-    })
-}
-
-/// Returns one packet, 0 after 250 ms of idleness, or a negative error.
-/// # Safety
-/// out must be writable for capacity bytes (at least the configured MTU).
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn pg_output(id: u64, out: *mut u8, capacity: usize) -> isize {
-    guarded(|| {
-        let Some(e) = engine(id) else {
-            return ERROR;
-        };
-        if out.is_null() || capacity > MAX_MESSAGE || capacity < e.mtu {
-            return TOO_SMALL;
-        }
-        e.runtime.block_on(async {
-            tokio::select! { biased;
-                _ = e.cancel.cancelled() => ERROR,
-                packet = async { e.output.lock().await.recv().await } => match packet {
-                    Some(packet) => unsafe { copy(&packet, out, capacity) }, None => ERROR,
-                },
-                _ = tokio::time::sleep(Duration::from_millis(250)) => 0,
-            }
-        })
-    })
 }
 
 /// # Safety

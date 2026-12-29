@@ -99,25 +99,24 @@ impl Desktop {
             action,
             Action::PutRule { .. } | Action::MoveRule { .. } | Action::RemoveRule { .. }
         );
-        let operation = !matches!(
-            action,
-            Action::Inspect {}
-                | Action::AbortImport { .. }
-                | Action::Verify { .. }
-                | Action::InspectPage { .. }
-                | Action::History {}
-                | Action::Restore {
-                    expected_revision: None,
-                    ..
-                }
-                | Action::ExportChunk { .. }
-                | Action::Rules { .. }
-                | Action::Rule { .. }
-                | Action::Draft { .. }
-                | Action::Explain { .. }
-                | Action::ReadDraft {}
-                | Action::ReadRuleDraft {}
-        );
+        let operation = action.writes_profile();
+        if operation
+            && ((saving_rule && !self.drafts.is_empty()) || (!saving_rule && self.rule.is_some()))
+        {
+            self.notice = "请先处理另一页尚未保存的草稿，避免更改其文件基准".into();
+            cx.notify();
+            return;
+        }
+        let owner = self
+            .snapshot
+            .as_ref()
+            .filter(|_| action.edits_in_place())
+            .map(Into::into);
+        if owner.is_some() && (self.pending || self.uncertain) {
+            self.notice = "请先核对当前核心操作，再提交文件".into();
+            cx.notify();
+            return;
+        }
         if operation && self.path_changed(cx) {
             self.notice = "配置路径有改动，请恢复原路径或重新读取后再提交".into();
             self.next_commit = None;
@@ -132,10 +131,12 @@ impl Desktop {
         self.file_ticket = self.file_ticket.wrapping_add(1);
         self.submitted_epoch = self.draft_epoch;
         self.replace_profile = operation || self.drafts.is_empty();
-        match self
-            .controller
-            .send(Work::Profile(self.path.clone(), action, self.file_ticket))
-        {
+        match self.controller.send(Work::Profile(
+            self.path.clone(),
+            Box::new(action),
+            self.file_ticket,
+            owner,
+        )) {
             Ok(()) => {
                 self.file_pending = true;
                 self.file_operation = operation;
@@ -217,7 +218,12 @@ impl Desktop {
         }
         if let Some(profile) = &self.profile {
             let revision = profile.revision.clone();
-            let values = self.drafts.clone();
+            let mut values = self.drafts.clone();
+            if revision == "absent" {
+                values
+                    .entry("inbound.control".into())
+                    .or_insert_with(|| self.endpoint.clone());
+            }
             let remove = profile::removal_sections(&profile.fields, &values);
             self.next_commit = Some(Action::Save {
                 revision: revision.clone(),
@@ -276,8 +282,8 @@ impl Desktop {
         self.fields.clear();
         self.field_subscriptions.clear();
         self.history = None;
-        self.export = None;
         self.rule_page = None;
+        self.explanation = None;
         self.profile_node = 0;
         self.file_uncertain = false;
         self.file(Action::Inspect {}, cx);
@@ -288,13 +294,16 @@ impl Desktop {
             return;
         }
         self.cancel_review(cx);
-        self.drafts.clear();
-        self.fields.clear();
-        self.field_subscriptions.clear();
-        self.rule = None;
-        self.rule_drafts.clear();
-        self.rule_fields.clear();
-        self.rule_subscriptions.clear();
+        if self.page == Page::Rules {
+            self.rule = None;
+            self.rule_drafts.clear();
+            self.rule_fields.clear();
+            self.rule_subscriptions.clear();
+        } else {
+            self.drafts.clear();
+            self.fields.clear();
+            self.field_subscriptions.clear();
+        }
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
         self.next_commit = None;
         self.notice = "当前未保存草稿已丢弃".into();
@@ -371,9 +380,10 @@ impl Desktop {
             return;
         }
         let page = match action {
-            Action::PutRule { .. } | Action::MoveRule { .. } | Action::RemoveRule { .. } => {
-                Page::Rules
-            }
+            Action::ClearRuleDraft {}
+            | Action::PutRule { .. }
+            | Action::MoveRule { .. }
+            | Action::RemoveRule { .. } => Page::Rules,
             _ => Page::Profiles,
         };
         self.scrolls[page as usize].set_offset(Default::default());

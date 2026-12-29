@@ -39,10 +39,17 @@ impl Desktop {
             {
                 continue;
             }
+            let initial = (if rules {
+                &self.rule_drafts
+            } else {
+                &self.drafts
+            })
+            .get(&field.key)
+            .unwrap_or(&field.value);
             if matches!(field.input.as_str(), "lines" | "numbers") {
                 let state = cx.new(|cx| {
                     let mut input = TextareaState::new(window, cx).placeholder(field.label.clone());
-                    input.set_value(field.value.clone(), window, cx);
+                    input.set_value(initial.clone(), window, cx);
                     input
                 });
                 let key = field.key.clone();
@@ -93,7 +100,7 @@ impl Desktop {
                         .placeholder(field.label.clone())
                         .masked(field.sensitive)
                         .validate(|text, _| text.len() <= 8192);
-                    input.set_value(field.value.clone(), window, cx);
+                    input.set_value(initial.clone(), window, cx);
                     input
                 });
                 let key = field.key.clone();
@@ -179,7 +186,9 @@ impl Desktop {
             cx.notify();
             return;
         }
-        if selection.is_some() && !self.rule_drafts.is_empty() {
+        if !self.rule_drafts.is_empty()
+            && !matches!(edit, Some(profile::rules::Edit::Fields { .. }))
+        {
             self.notice = "请先更新当前字段到规则草稿，再切换条件".into();
             cx.notify();
             return;
@@ -187,6 +196,8 @@ impl Desktop {
         if let Some(rule) = &self.rule {
             self.file(
                 Action::Draft {
+                    index: rule.index,
+                    revision: rule.revision.clone(),
                     kind: rule.kind,
                     document: rule.document.clone(),
                     selection: selection.unwrap_or_else(|| rule.selection.clone()),

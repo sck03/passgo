@@ -4,6 +4,10 @@ fn detail(flow: &FlowView, reason: &str) -> Div {
     let mut lines = vec![
         format!("{} · {} / {}", flow.node, flow.protocol, flow.carrier),
         format!(
+            "配置版本 {} · 网络版本 {}",
+            flow.configuration_generation, flow.network_generation
+        ),
+        format!(
             "入口端口 {} · 到节点 {} · 到目标 {}",
             flow.node_port.map_or("未知".into(), |n| n.to_string()),
             flow.node_family,
@@ -40,8 +44,8 @@ fn detail(flow: &FlowView, reason: &str) -> Div {
     ];
     if let Some(q) = &flow.download_quality {
         lines.push(format!(
-            "下行 RTT {} ms · 已发 {} · 丢失 {}",
-            q.rtt_ms, q.sent_packets, q.lost_packets
+            "下行 QUIC RTT {} ms · 已发 {} · 丢失 {} · 载荷 MTU {} B",
+            q.rtt_ms, q.sent_packets, q.lost_packets, q.datagram_mtu
         ));
     }
     if let Some(d) = &flow.datagrams {

@@ -72,7 +72,7 @@ return view.extend({
         settings.appendChild(data.settings?.profile?editor.render(data.settings,s=>s==='updates',{datasets:true}):
             E('p',{'class':'pg-status-note'},'数据集设置无法读取，请先检查配置文件。'));
         draw(data);
-        return pg.page('更新管理',null,[
+        return pg.page('监控维护',null,[
             pg.section('插件更新','核心与界面使用同一个 PassGo 软件包。',[
                 coreInfo,E('div',{'class':'pg-actions'},[release,diagnostics,
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','system','package-manager')},'系统软件包管理'),
@@ -88,7 +88,7 @@ return view.extend({
                     ['原生 UDP 不可用','H2 可靠载包不等于原生 UDP；需要原生或 Folio 修复时按实际协商能力判断。'],
                     ['配置或状态冲突','先只读刷新；文件已保存、核心已应用与系统接管已确认是三个状态，结果未知不自动重放。']
                 ]),E('div',{'class':'pg-actions'},[
-                    E('a',{'class':'pg-action pg-open',href:L.url('admin','services','passgo','connections')},'连接与原因码'),
+                    E('a',{'class':'pg-action pg-open',href:L.url('admin','services','passgo','maintenance','connections')},'连接与原因码'),
                     E('a',{'class':'pg-action pg-open',href:L.url('admin','services','passgo','proxies')},'代理路径与按需测量')
                 ])])
         ]);

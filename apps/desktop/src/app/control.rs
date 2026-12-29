@@ -2,6 +2,13 @@ use super::*;
 
 impl Desktop {
     pub fn control(&mut self, command: Command, cx: &mut Context<Self>) {
+        if self.uncertain && matches!(command, Command::Snapshot) {
+            if let Err(error) = self.controller.send(Work::Reconcile) {
+                self.notice = error;
+                cx.notify();
+            }
+            return;
+        }
         let limit = if let Command::UploadLimit {
             bytes_per_second, ..
         } = &command

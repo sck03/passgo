@@ -29,6 +29,54 @@ private struct ProfileView: Decodable {
     let revision: String
     let fields: [ProfileField]
     let nodes: [ProfileNode]
+    struct Group: Identifiable {
+        let id: String
+        var fields: [ProfileField]
+    }
+    let byKey: [String: ProfileField]
+    private let pages: [String: [Group]]
+    private enum CodingKeys: String, CodingKey { case revision, fields, nodes }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        revision = try container.decode(String.self, forKey: .revision)
+        let decodedFields = try container.decode([ProfileField].self, forKey: .fields)
+        nodes = try container.decode([ProfileNode].self, forKey: .nodes)
+        var lookup: [String: ProfileField] = [:]
+        var grouped: [String: [Group]] = [:]
+        var positions: [String: [String: Int]] = [:]
+        for field in decodedFields {
+            guard lookup.updateValue(field, forKey: field.key) == nil else {
+                throw ProfileStore.failure("配置字段重复")
+            }
+            let page = field.section == "nodes"
+                ? field.key.split(separator: ".").prefix(2).joined(separator: ".")
+                : ProfileSections.category(field.section)
+            let index: Int
+            if let prior = positions[page]?[field.group] {
+                index = prior
+            } else {
+                index = grouped[page]?.count ?? 0
+                positions[page, default: [:]][field.group] = index
+                grouped[page, default: []].append(Group(id: field.group, fields: []))
+            }
+            grouped[page]?[index].fields.append(field)
+        }
+        fields = decodedFields
+        byKey = lookup
+        pages = grouped
+    }
+
+    func groups(_ category: String, node: Int) -> [Group] {
+        pages[category == "节点" ? "nodes.\(node)" : category] ?? []
+    }
+
+    func changes(_ values: [String: String], includeSensitive: Bool) -> [String: String] {
+        values.filter { key, value in
+            guard let field = byKey[key] else { return false }
+            return (includeSensitive || !field.sensitive) && field.value != value
+        }
+    }
 }
 private struct ProfileResponse: Decodable {
     let version: Int
@@ -87,6 +135,7 @@ struct ProfileEditor: View {
     @State private var errorField = ""
     @State private var draftStatus = ""
     @State private var draftTask: Task<Void, Never>?
+    @State private var ownsDraft = false
     @State private var pendingDraft: [String: Any]?
     @State private var recovering = false
     @State private var reloading = false
@@ -105,7 +154,7 @@ struct ProfileEditor: View {
     }
     private func save() {
         guard !busy, !active else { return }
-        let action: [String: Any] = ["type": "save", "revision": profile?.revision ?? "", "values": values.filter { key, value in profile?.fields.contains(where: { $0.key == key && $0.value != value }) == true }, "confirm_remove": sectionsToRemove]
+        let action: [String: Any] = ["type": "save", "revision": profile?.revision ?? "", "values": profile?.changes(values, includeSensitive: true) ?? [:], "confirm_remove": sectionsToRemove]
         busy = true
         Task {
             do {
@@ -115,14 +164,6 @@ struct ProfileEditor: View {
                 staged = preview.valid == false ? nil : action; previewing = true
             } catch { status = "预览失败：" + error.localizedDescription }
             busy = false
-        }
-    }
-    private var groups: [String] {
-        let all = (profile?.fields ?? []).reduce(into: [String]()) { result, field in if !result.contains(field.group) { result.append(field.group) } }
-        return all.filter { group in
-            guard let field = profile?.fields.first(where: { $0.group == group }) else { return false }
-            return ProfileSections.category(field.section) == category &&
-                (category != "节点" || field.key.split(separator: ".").dropFirst().first.map(String.init) == String(selectedNode))
         }
     }
     private var clean: Bool { profile?.fields.allSatisfy { values[$0.key] == $0.value } ?? false }
@@ -148,7 +189,6 @@ struct ProfileEditor: View {
                 Section {
                     Text(status).accessibilityLabel("配置状态：" + status)
                     Text("本地保存、核心应用和系统接管分别确认；保存后下次连接生效。")
-                    Text("字段 1–\(profile?.fields.count ?? 0) / \(profile?.fields.count ?? 0)（完整分页已拼装）")
                     Text(draftStatus).font(.caption)
                     Button("只读核对，保留草稿") { verify() }.disabled(busy)
                     Button("丢弃磁盘草稿") { clearDraft() }.disabled(busy)
@@ -156,9 +196,9 @@ struct ProfileEditor: View {
                 if category == "DNS" {
                     Button("清理 Fake-IP 缓存") { clearingCache = true }.disabled(active || busy || profile == nil)
                 }
-                ForEach(groups, id: \.self) { group in
-                    Section(group) {
-                        ForEach(profile?.fields.filter { $0.group == group } ?? []) { field in
+                ForEach(profile?.groups(category, node: selectedNode) ?? []) { group in
+                    Section(group.id) {
+                        ForEach(group.fields) { field in
                             if field.key == "tun.enabled", let hint = field.hint { Text(hint).font(.caption) }
                             if errorField == field.key { Text("此字段校验失败，请按约束修正；未提交").foregroundStyle(.red) }
                             if field.boolean {
@@ -184,9 +224,10 @@ struct ProfileEditor: View {
                         }
                     }.disabled(active || busy)
                 }
+                if category == "节点", let nodes = profile?.nodes, nodes.indices.contains(selectedNode) {
                 Section("节点私有 CA") {
                     Text("仅供所选节点验证 TLS，不会安装到系统信任库。先保存字段草稿，再导入证书。")
-                    ForEach(profile?.nodes ?? []) { item in
+                    let item = nodes[selectedNode]
                         Text(item.name + (item.private_ca ? " · 私有 CA" : " · 公共信任库"))
                         Button("为 \(item.name) 导入证书") { node = item.name; picking = true }
                             .disabled(active || busy || !clean)
@@ -202,7 +243,6 @@ struct ProfileEditor: View {
             }
             .navigationTitle("配置设置")
             .toolbar { Button("关闭") { visible = false }.disabled(busy) }
-            .frame(minWidth: 320, minHeight: 440)
             .task { if profile == nil { send(["type": "inspect"]) } }
             .interactiveDismissDisabled(busy)
             .onChange(of: values) { _ in persistDraft() }
@@ -212,7 +252,8 @@ struct ProfileEditor: View {
             } message: { Text("磁盘草稿保留；只读核对不会替换表单。") }
             .alert("恢复进程退出前的私有草稿", isPresented: $recovering) {
                 Button("恢复到表单") {
-                    if let draft = pendingDraft, draft["stale"] as? Bool != true, let overlay = draft["values"] as? [String:String] {
+                    if let draft = pendingDraft, draft["stale"] as? Bool != true, draft["revision"] as? String == profile?.revision, let overlay = draft["values"] as? [String:String] {
+                        ownsDraft = true
                         for (key,value) in overlay where values[key] != nil { values[key] = value }
                         status="已恢复草稿，尚未提交"
                     }
@@ -264,15 +305,26 @@ struct ProfileEditor: View {
     private func persistDraft() {
         draftTask?.cancel()
         guard let profile = profile, !busy else { return }
-        let overlay = values.filter { key,value in profile.fields.contains { $0.key==key && !$0.sensitive && $0.value != value } }
-        guard !overlay.isEmpty else { return }
+        let overlay = profile.changes(values, includeSensitive: false)
+        guard !overlay.isEmpty || ownsDraft else { return }
         draftTask = Task {
             do {
                 try await Task.sleep(nanoseconds:600_000_000)
                 try Task.checkCancellation()
-                _ = try await ProfileDraftWriter.shared.request(["type":"save_draft","revision":profile.revision,"values":overlay])
-                draftStatus="私有草稿已落盘，24 小时内可手动恢复"
-            } catch is CancellationError {} catch { draftStatus="草稿未落盘："+error.localizedDescription }
+                if overlay.isEmpty {
+                    _ = try await ProfileDraftWriter.shared.request(["type":"clear_draft"])
+                    try Task.checkCancellation()
+                    ownsDraft = false
+                    draftStatus = ""
+                } else {
+                    ownsDraft = true
+                    _ = try await ProfileDraftWriter.shared.request(["type":"save_draft","revision":profile.revision,"values":overlay])
+                    try Task.checkCancellation()
+                    draftStatus = "私有草稿已落盘，24 小时内可手动恢复"
+                }
+            } catch is CancellationError {} catch {
+                if !Task.isCancelled { draftStatus="草稿未落盘："+error.localizedDescription }
+            }
         }
     }
     private func verify() {
@@ -285,7 +337,7 @@ struct ProfileEditor: View {
     }
     private func clearDraft() {
         draftTask?.cancel(); busy=true
-        Task { do { _ = try await ProfileDraftWriter.shared.request(["type":"clear_draft"]); draftStatus="磁盘草稿已丢弃";pendingDraft=nil } catch { draftStatus=error.localizedDescription };busy=false }
+        Task { do { _ = try await ProfileDraftWriter.shared.request(["type":"clear_draft"]); draftStatus="磁盘草稿已丢弃";pendingDraft=nil;ownsDraft=false } catch { draftStatus=error.localizedDescription };busy=false }
     }
     private func clearFakeIpCache() {
         guard !active, !busy, let revision = profile?.revision else { return }
@@ -300,12 +352,15 @@ struct ProfileEditor: View {
     private func send(_ action: [String: Any]) {
         guard !busy, !active else { return }
         busy = true
-        draftTask?.cancel()
+        let pendingWrite = draftTask
         Task {
             do {
+                await pendingWrite?.value
                 let (next, notice) = try await Task.detached { try EditorCore.request(action) }.value
                 profile = next
-                values = Dictionary(uniqueKeysWithValues: next.fields.map { ($0.key, $0.value) })
+                ownsDraft = false
+                selectedNode = min(selectedNode, min(15, next.nodes.count))
+                values = next.byKey.mapValues(\.value)
                 errorField=""
                 if action["type"] as? String == "inspect" {
                     status="文件已读取；核心应用与系统接管状态请在连接页核对"

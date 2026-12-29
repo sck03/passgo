@@ -32,6 +32,9 @@ impl Client {
             state.running,
         );
         Snapshot {
+            profile_id: self.profile_id.clone(),
+            active_revision: state.active_revision.to_string(),
+            pending_revision: state.pending_revision.as_deref().map(str::to_owned),
             process_id: std::process::id(),
             protocol_catalog: passgo_control::protocol_catalog(),
             backpressure: None,
@@ -89,6 +92,7 @@ impl Client {
                 commands_used: CONTROL_SLOTS.saturating_sub(self.control_slots.available_permits()),
                 commands_limit: CONTROL_SLOTS,
             },
+            strategy_catalog: passgo_control::strategy_catalog(config.url_test.is_some()),
             url_test: config
                 .url_test
                 .as_ref()
@@ -136,6 +140,7 @@ impl Client {
             .into(),
             upload_bytes: self.budget.charged.load(Ordering::Relaxed),
             upload_bytes_per_second: config.upload_bytes_per_second,
+            upload_rates: passgo_control::rate::catalog(config.upload_bytes_per_second),
             adaptive_upload: config.adaptive_upload,
             bulk_bytes_per_second: self.budget.bulk_bytes_per_second(),
             persistent_configuration: self.store.is_some(),

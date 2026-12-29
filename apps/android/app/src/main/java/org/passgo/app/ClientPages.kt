@@ -1,6 +1,9 @@
 package org.passgo.app
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
@@ -41,17 +44,22 @@ private val tools = listOf(ClientPage.NETWORK, ClientPage.MEASUREMENT, ClientPag
 private fun ClientNavigation(tab: ClientTab, wide: Boolean, select: (ClientTab) -> Unit) {
     if (wide) {
         NavigationRail {
-            ClientTab.entries.forEach { entry ->
-                NavigationRailItem(selected = tab == entry, onClick = { select(entry) },
-                    icon = { Icon(entry.icon, contentDescription = null) }, label = { Text(entry.title) })
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                ClientTab.entries.forEach { entry ->
+                    NavigationRailItem(selected = tab == entry, onClick = { select(entry) },
+                        icon = { Icon(entry.icon, contentDescription = null) }, label = { Text(entry.title) })
+                }
             }
         }
         return
     }
+    val config = LocalConfiguration.current
+    val labels = config.screenWidthDp / config.fontScale >= 260
     NavigationBar {
         ClientTab.entries.forEach { entry ->
             NavigationBarItem(selected = tab == entry, onClick = { select(entry) },
-                icon = { Icon(entry.icon, contentDescription = null) }, label = { Text(entry.title) })
+                icon = { Icon(entry.icon, contentDescription = if (labels) null else entry.title) },
+                label = if (labels) ({ Text(entry.title, maxLines = 1) }) else null)
         }
     }
 }
@@ -64,13 +72,14 @@ internal fun ClientScaffold(connectionsOpen: Boolean, showConnections: (Boolean)
     var tool by rememberSaveable { mutableStateOf(ClientPage.NETWORK) }
     val page = if (connectionsOpen) ClientPage.CONNECTIONS else tab.page ?: tool
     val config = LocalConfiguration.current
-    val wide = config.screenWidthDp >= 600 && config.screenHeightDp >= 420 * config.fontScale.coerceAtLeast(1f)
-    val compact = config.screenHeightDp < 500 || config.screenWidthDp < 380
+    val wide = config.screenWidthDp >= 600
+    val short = config.screenHeightDp / config.fontScale < 420
+    val compact = short || config.screenWidthDp / config.fontScale < 380
     val stateHolder = rememberSaveableStateHolder()
     BackHandler(connectionsOpen) { showConnections(false) }
     Scaffold(
         topBar = {
-            TopAppBar(title = { Text(when (page) {
+            if (!short || connectionsOpen) TopAppBar(title = { Text(when (page) {
                 ClientPage.DASHBOARD -> "PassGo"
                 ClientPage.CONNECTIONS -> page.title
                 else -> tab.title
@@ -89,7 +98,7 @@ internal fun ClientScaffold(connectionsOpen: Boolean, showConnections: (Boolean)
                     Segments(tools, tool, true, ClientPage::title) { tool = it }
                 }
                 stateHolder.SaveableStateProvider(page.name) {
-                    Surface(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(8.dp),
+                    Surface(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(if (compact) 2.dp else 8.dp),
                         shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.surface) {
                         LazyColumn(Modifier.fillMaxSize(), state = rememberLazyListState(),
                             contentPadding = PaddingValues(if (compact) 12.dp else 20.dp),
@@ -125,8 +134,9 @@ internal fun DiagnosticGroup(title: String, details: () -> String) {
 @Composable
 internal fun <T> Segments(options: List<T>, selected: T, enabled: Boolean, label: (T) -> String, select: (T) -> Unit) {
     val config = LocalConfiguration.current
-    if (config.screenWidthDp / config.fontScale < 280) {
-        Column(Modifier.fillMaxWidth()) {
+    if (config.screenWidthDp / config.fontScale < 300) {
+        Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             options.forEach { option ->
                 FilterChip(selected = option == selected, enabled = enabled,
                     onClick = { if (option != selected) select(option) },
@@ -149,11 +159,15 @@ internal fun <T> Segments(options: List<T>, selected: T, enabled: Boolean, label
 internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map<String, Any>) -> Unit) {
     val nodes = Diagnostics.nodes(state)
     val order = Diagnostics.protocols(state)
-    val strategies = listOf("manual", "fallback", "urltest", "auto")
+    val catalog = state?.optJSONArray("strategy_catalog")
+    val entries = (0 until (catalog?.length() ?: 0)).mapNotNull { catalog?.optJSONObject(it) }
+    val strategies = entries.filter { it.isNull("unavailable") }.map { it.getString("key") }
+    val labels = entries.associate { it.getString("key") to it.getString("label") }
+    val label: (String) -> String = { labels[it] ?: it }
     val groups = state?.optJSONArray("proxy_groups")
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         SectionTitle("默认节点")
-        Choice("策略", state?.optString("node_strategy").orEmpty(), strategies, enabled && nodes.isNotEmpty(), Diagnostics::label) {
+        Choice("策略", state?.optString("node_strategy").orEmpty(), strategies, enabled && nodes.isNotEmpty(), label) {
             send("select_node", mapOf("name" to nodes.first(), "strategy" to it))
         }
         Choice("手动指定", nodes.firstOrNull().orEmpty(), nodes, enabled) {
@@ -173,17 +187,20 @@ internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map
                 Choice(name, nodes.getOrNull(group.optInt("selected_index", -1)).orEmpty(), values, enabled) {
                     send("select_group", mapOf("group" to name, "member" to it))
                 }
-            } else Text("$name · ${Diagnostics.label(strategy)}\n${values.joinToString(" → ")}")
+            } else Text("$name · ${label(strategy)}\n${values.joinToString(" → ")}")
         }
         HorizontalDivider()
         SectionTitle("默认协议")
-        Choice("策略", state?.optString("protocol_strategy").orEmpty(), strategies, enabled && order.isNotEmpty(), Diagnostics::label) {
+        Choice("策略", state?.optString("protocol_strategy").orEmpty(), strategies, enabled && order.isNotEmpty(), label) {
             send("select", mapOf("protocol" to order.first(), "strategy" to it))
         }
         Choice("手动指定", order.firstOrNull().orEmpty(), Protocols.keys, enabled, Protocols::label) {
             send("select", mapOf("protocol" to it, "strategy" to "manual"))
         }
-        Text(state?.optString("selection_policy").orEmpty(), style = MaterialTheme.typography.bodySmall)
+        entries.filterNot { it.isNull("unavailable") }.forEach { entry ->
+            Text(entry.getString("label") + " · " + entry.getString("unavailable"), style = MaterialTheme.typography.bodySmall)
+        }
+        DiagnosticGroup("选路依据") { state?.optString("selection_policy").orEmpty() }
         var notes by rememberSaveable {mutableStateOf(false)}
         TextButton(onClick={notes=!notes}) {Text(if(notes) "收起协议说明" else "协议能力说明")}
         if(notes) {
@@ -219,10 +236,11 @@ internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit:
     items(visible, key = { "$instance:${it.getLong("id")}" }) { flow ->
         val id = flow.getLong("id")
         var expanded by rememberSaveable(instance, id) { mutableStateOf(false) }
-        ListItem(headlineContent = { Text("#$id · ${flow.optString("node")}") },
+        ListItem(content = { Text("#$id · ${flow.optString("node")}") },
             supportingContent = { Text("${flow.optString("protocol")} / ${flow.optString("carrier")}\n↑ ${Diagnostics.traffic(flow,"application_upload_bytes")}   ↓ ${Diagnostics.traffic(flow,"application_download_bytes")}") },
             trailingContent = { TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "详情") } })
         if (expanded) {
+                Text("配置版本 ${flow.opt("configuration_generation") ?: "未知"} · 网络版本 ${flow.opt("network_generation") ?: "未知"}")
             Text("到节点 ${flow.optString("node_family")} · 到目标 ${flow.optString("target_family")}")
             if (!flow.isNull("node_port")) Text("入口端口 ${flow.opt("node_port")} · 下行端口 ${if (flow.isNull("download_port")) "未知" else flow.opt("download_port")}")
             if (!flow.isNull("negotiated_window")) Text("协商窗口上界 ${flow.optLong("negotiated_window")} B（按进展增长）")

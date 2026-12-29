@@ -1,6 +1,7 @@
 use passgo_control::{Command, Request, Response, VERSION, ipc};
 use std::{sync::mpsc, time::Duration};
 pub mod outbox;
+pub(crate) mod owned;
 mod reads;
 use reads::periodic as passive_read;
 
@@ -8,13 +9,20 @@ pub enum Work {
     Backup(std::path::PathBuf, std::path::PathBuf, u64),
     Scan(std::path::PathBuf, FileContext),
     Control(Command),
+    Reconcile,
     Launch(String),
     Wake,
-    Profile(std::path::PathBuf, passgo_control::profile::Action, u64),
+    Profile(
+        std::path::PathBuf,
+        Box<passgo_control::profile::Action>,
+        u64,
+        Option<owned::Owner>,
+    ),
     Import(std::path::PathBuf, crate::profile::ImportSource, u64),
     Logs(u64),
 }
 pub struct Reply {
+    pub reconcile: bool,
     pub operation: bool,
     pub measurement: bool,
     pub passive: bool,
@@ -34,7 +42,12 @@ pub enum Event {
 enum FileWork {
     Backup(std::path::PathBuf, std::path::PathBuf, u64),
     Scan(std::path::PathBuf, FileContext),
-    Profile(std::path::PathBuf, passgo_control::profile::Action, u64),
+    Profile(
+        std::path::PathBuf,
+        Box<passgo_control::profile::Action>,
+        u64,
+        Option<owned::Session>,
+    ),
     Import(std::path::PathBuf, crate::profile::ImportSource, u64),
     Logs(u64),
 }
@@ -49,6 +62,7 @@ enum Kind {
     Read,
     Operation,
     Measurement,
+    Reconcile,
 }
 pub struct Handle {
     pub commands: tokio::sync::mpsc::Sender<Work>,
@@ -133,13 +147,14 @@ fn run_with_page(
                     ticket,
                 ),
                 FileWork::Scan(path, context) => Event::Scan(context, crate::profile::scan(&path)),
-                FileWork::Profile(path, action, ticket) => Event::Profile(
+                FileWork::Profile(path, action, ticket, owner) => Event::Profile(
                     path.clone(),
                     Box::new(crate::profile::exchange(
                         &mut session,
                         &path,
-                        action,
+                        *action,
                         &file_stop,
+                        owner.as_ref(),
                     )),
                     ticket,
                 ),
@@ -170,7 +185,7 @@ fn run_with_page(
             // At most one read, mutation and measurement. A slow probe cannot
             // block a stop or refresh; mutations retain their original CAS.
             let mut jobs = tokio::task::JoinSet::new();
-            let mut busy = [false; 3];
+            let mut busy = [false; 4];
             let mut revision = 0u64;
             let mut refresh = true;
             let mut pending_reads = reads::Reads::default();
@@ -206,7 +221,7 @@ fn run_with_page(
                             }
                             // A read begun before a completed mutation may describe
                             // the old daemon instance. Reconcile instead of publishing it.
-                            if kind != Kind::Read || observed == revision {
+                            if !matches!(kind, Kind::Read | Kind::Reconcile) || observed == revision {
                                 if let Ok(response) = &result {
                                     if let Some(health) = &response.health && passive {
                                         let stamp = (health.instance.clone(), health.generation, health.network_generation, health.sequence, health.running);
@@ -236,7 +251,7 @@ fn run_with_page(
                             for kind in [Kind::Operation, Kind::Measurement] {
                                 if busy[kind as usize] { publish(&tx, Err("控制任务中断，请核对状态".into()), kind, false); }
                             }
-                            busy = [false; 3];
+                            busy = [false; 4];
                             refresh = true;
                         }
                         continue;
@@ -249,7 +264,13 @@ fn run_with_page(
                         continue;
                     }
                     Work::Wake => { idle_stamp = None; refresh = visibility.load(std::sync::atomic::Ordering::Acquire); continue; }
-                    Work::Profile(path,action,ticket)=>{if files.try_send(FileWork::Profile(path.clone(),action,ticket)).is_err(){notify(&tx,Event::Profile(path,Box::new(Err("文件任务繁忙，本次未执行".into())),ticket));}continue;}
+                    Work::Profile(path, action, ticket, owner) => {
+                        let session = owner.map(|owner| owned::Session { endpoint: endpoint.clone(), runtime: tokio::runtime::Handle::current(), owner });
+                        if files.try_send(FileWork::Profile(path.clone(), action, ticket, session)).is_err() {
+                            notify(&tx, Event::Profile(path, Box::new(Err("文件任务繁忙，本次未执行".into())), ticket));
+                        }
+                        continue;
+                    }
                     Work::Import(path,source,ticket)=>{if files.try_send(FileWork::Import(path.clone(),source,ticket)).is_err(){notify(&tx,Event::Profile(path,Box::new(Err("文件任务繁忙，本次未执行".into())),ticket));}continue;}
                     Work::Logs(ticket)=>{if files.try_send(FileWork::Logs(ticket)).is_err(){notify(&tx,Event::Logs(ticket,Err("文件任务繁忙，本次未执行".into())));}continue;}
                     Work::Launch(path) => {
@@ -259,12 +280,14 @@ fn run_with_page(
                         jobs.spawn(async move { (Kind::Operation, revision, false, launch(&endpoint, &path).await) });
                         continue;
                     }
+                    Work::Reconcile => (Command::Snapshot, Kind::Reconcile),
                     Work::Control(command) => {
                         let kind = if command.read_only() { Kind::Read } else if matches!(command, Command::TestNode { .. }) { Kind::Measurement } else { Kind::Operation };
                         (command, kind)
                     }
                 };
                 if busy[kind as usize] {
+                    if kind == Kind::Reconcile { continue; }
                     if kind == Kind::Read {
                         if let Err(error) = pending_reads.defer(command) { publish(&tx, Err(error.into()), kind, false); }
                         refresh = true;
@@ -274,7 +297,7 @@ fn run_with_page(
                 }
                 busy[kind as usize] = true;
                 let endpoint = endpoint.clone();
-                let passive = passive_read(&command);
+                let passive = kind == Kind::Read && passive_read(&command);
                 jobs.spawn(async move { (kind, revision, passive, request(&endpoint, command).await) });
             }
         });
@@ -288,6 +311,7 @@ async fn launch(endpoint: &str, path: &str) -> Result<Response, String> {
             &source,
             passgo_control::profile::Action::Inspect {},
             &std::sync::atomic::AtomicBool::new(false),
+            None,
         )
     })
     .await
@@ -361,6 +385,7 @@ fn publish(tx: &outbox::Sender, result: Result<Response, String>, kind: Kind, pa
     notify(
         tx,
         Event::Core(Box::new(Reply {
+            reconcile: kind == Kind::Reconcile,
             operation: kind == Kind::Operation,
             measurement: kind == Kind::Measurement,
             passive,

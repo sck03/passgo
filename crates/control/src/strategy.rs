@@ -121,6 +121,46 @@ impl Strategy {
     }
 }
 
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StrategyView {
+    pub key: String,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+}
+
+pub type StrategyCatalog = std::sync::Arc<Vec<StrategyView>>;
+
+pub fn strategy_catalog(has_url_test: bool) -> StrategyCatalog {
+    use std::sync::LazyLock;
+    fn catalog(configured: bool) -> StrategyCatalog {
+        std::sync::Arc::new(
+            Strategy::ALL
+                .into_iter()
+                .map(|strategy| StrategyView {
+                    key: strategy.key().into(),
+                    label: match strategy {
+                        Strategy::Manual => "手动选择",
+                        Strategy::Fallback => "按顺序回退",
+                        Strategy::Auto => "自动选择",
+                        Strategy::UrlTest => "延迟优选",
+                    }
+                    .into(),
+                    unavailable: (strategy == Strategy::UrlTest && !configured)
+                        .then(|| "请先在配置中设置 URLTest 测速地址".into()),
+                })
+                .collect(),
+        )
+    }
+    static COMPLETE: LazyLock<StrategyCatalog> = LazyLock::new(|| catalog(true));
+    static BASIC: LazyLock<StrategyCatalog> = LazyLock::new(|| catalog(false));
+    if has_url_test {
+        COMPLETE.clone()
+    } else {
+        BASIC.clone()
+    }
+}
+
 impl FromStr for Strategy {
     type Err = &'static str;
 
@@ -148,6 +188,23 @@ pub fn selection_policy(node: Strategy, protocol: Strategy) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn availability_is_shared_and_follows_the_measuring_configuration() {
+        let basic = strategy_catalog(false);
+        assert_eq!(basic.len(), Strategy::ALL.len());
+        for item in basic.iter() {
+            assert_eq!(
+                item.unavailable.is_some(),
+                item.key == Strategy::UrlTest.key()
+            );
+        }
+        assert!(
+            strategy_catalog(true)
+                .iter()
+                .all(|item| item.unavailable.is_none())
+        );
+    }
 
     #[test]
     fn canonical_keys_round_trip_and_obsolete_aliases_are_rejected() {

@@ -42,7 +42,7 @@ fn confirmation(
             Ok(left) => ("pending", Some(left)),
             Err(_) => ("pending_unknown", None),
         },
-        ("stopped" | "blocked", _) => ("none", Some(0)),
+        ("uninitialized" | "stopped" | "blocked", _) => ("none", Some(0)),
         _ => ("unknown", None),
     }
 }
@@ -99,7 +99,24 @@ pub(super) async fn collect(endpoint: &str, state: &Path, summary: bool) -> serd
         )
     };
     let phase = super::read(&state.join("phase"), 32).unwrap_or_default();
+    let activating = file_state(Path::new("/etc/passgo/activation.pending"));
+    let restoring = file_state(Path::new("/etc/passgo/restore.pending"));
+    let preparing = file_state(&state.join("preparing"));
     let phase = match phase.trim() {
+        _ if restoring == Some(true) => "recovering",
+        _ if restoring.is_none() || preparing.is_none() || activating.is_none() => "unknown",
+        phase if preparing == Some(true) && phase != "starting" => "preparing",
+        phase if activating == Some(true) && !matches!(phase, "active" | "starting") => {
+            "recovering"
+        }
+        "" if core.is_null()
+            && file_state(Path::new(endpoint)) == Some(false)
+            && ["phase", "owner", "child", "activation", "confirmed"]
+                .iter()
+                .all(|name| file_state(&state.join(name)) == Some(false)) =>
+        {
+            "uninitialized"
+        }
         "active" => "active",
         "blocked" => "blocked",
         "starting" => "starting",

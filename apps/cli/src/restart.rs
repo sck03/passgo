@@ -1,100 +1,109 @@
-//! Daemon-owned listener restart; UI never kills processes or modifies network state.
-use passgo_control::{Command, Response};
+//! Pre-bind the whole replacement while the old instance still serves. Equal
+//! endpoints share their sockets across the handoff, never two accept loops.
+use passgo_control::Command;
 use passgo_core::client::Client;
-use std::{
-    path::PathBuf,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
-type Replacement = (PathBuf, Arc<Client>);
-pub async fn command(
-    client: Arc<Client>,
-    command: Command,
-    tx: tokio::sync::mpsc::Sender<Replacement>,
-    pending: Arc<AtomicBool>,
-) -> Response {
-    if matches!(command, Command::RestartFile { .. }) {
-        // Once admitted, IPC cancellation must not strand the daemon in a pending/stopped state.
-        tokio::spawn(execute(client, command, tx, pending))
-            .await
-            .unwrap_or_else(|_| Response::error("RESTART_FAILED"))
-    } else {
-        execute(client, command, tx, pending).await
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use tokio::net::{TcpListener, UdpSocket};
+
+#[derive(Clone)]
+pub struct Dns {
+    address: SocketAddr,
+    pub udp: Arc<UdpSocket>,
+    pub tcp: Arc<TcpListener>,
+}
+
+#[derive(Default)]
+pub struct Listeners {
+    pub ingress: Vec<(SocketAddr, Arc<TcpListener>)>,
+    pub dns: Option<Dns>,
+}
+
+impl Listeners {
+    pub async fn prepare(&self, client: &Client) -> std::io::Result<Self> {
+        let config = client.config();
+        let mut ingress = Vec::with_capacity(config.listen.len());
+        for addr in config.listen {
+            let socket = match self
+                .ingress
+                .iter()
+                .find(|(key, _)| *key == addr && addr.port() != 0)
+            {
+                Some((_, socket)) => socket.clone(),
+                None => Arc::new(TcpListener::bind(addr).await?),
+            };
+            ingress.push((addr, socket));
+        }
+        let dns = if let Some(config) = config.dns {
+            let address = config.listen;
+            if let Some(previous) = self
+                .dns
+                .as_ref()
+                .filter(|d| d.address == address && address.port() != 0)
+            {
+                Some(previous.clone())
+            } else {
+                let (udp, tcp) = passgo_core::dns::bind_listeners(address)?;
+                Some(Dns {
+                    address,
+                    udp: Arc::new(udp),
+                    tcp: Arc::new(tcp),
+                })
+            }
+        } else {
+            None
+        };
+        Ok(Self { ingress, dns })
     }
 }
-async fn execute(
-    client: Arc<Client>,
+
+pub struct Replacement {
+    pub path: PathBuf,
+    pub client: Arc<Client>,
+    pub listeners: Listeners,
+}
+
+/// No listener or lifecycle change is allowed until all fallible preparation
+/// has completed. Failed binds drop only the newly reserved sockets.
+pub async fn prepare(
+    current: &Arc<Client>,
+    listeners: &Listeners,
     command: Command,
-    tx: tokio::sync::mpsc::Sender<Replacement>,
-    pending: Arc<AtomicBool>,
-) -> Response {
-    if pending.load(Ordering::Acquire)
-        && !matches!(
-            command,
-            Command::Health | Command::Snapshot | Command::Watch { .. }
-        )
-    {
-        return Response::error("RESTART_PENDING");
-    }
+) -> Result<Replacement, String> {
     let Command::RestartFile {
         expected_instance,
         expected_generation,
         path,
+        active_revision,
+        source_revision,
     } = command
     else {
-        return client.command(command).await;
+        return Err("REQUEST".into());
     };
-    let state = client.snapshot();
+    let state = current.snapshot();
     if state.instance != expected_instance {
-        return Response::error("INSTANCE_CONFLICT");
+        return Err("INSTANCE_CONFLICT".into());
     }
     if state.generation != expected_generation {
-        return Response::error("CONFLICT");
+        return Err("CONFLICT".into());
     }
-    if passgo_socket::managed() || client.config().tun.is_some() {
-        return Response::error("RESTART_VIA_NETWORK_OWNER");
+    if state.active_revision != active_revision {
+        return Err("ACTIVE_REVISION_CONFLICT".into());
     }
-    if pending.swap(true, Ordering::AcqRel) {
-        return Response::error("RESTART_PENDING");
+    let old = current.config();
+    if passgo_socket::managed() || old.tun.is_some() {
+        return Err("RESTART_VIA_NETWORK_OWNER".into());
     }
-    let result = prepare(&client, PathBuf::from(path)).await;
-    let (path, next) = match result {
-        Ok(value) => value,
-        Err(code) => {
-            pending.store(false, Ordering::Release);
-            return Response::error(code);
-        }
-    };
-    let stopped = client
-        .command(Command::Stop {
-            expected_instance,
-            expected_generation,
-        })
-        .await;
-    if stopped.error.is_some() {
-        pending.store(false, Ordering::Release);
-        return stopped;
-    }
-    // A lost response is reconciled by reading the daemon instance, never by replay.
-    tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        let _ = tx.send((path, next)).await;
-    });
-    let mut snapshot = client.snapshot();
-    snapshot.status = "正在重启，等待新实例确认".into();
-    snapshot.reason = "RESTART_REQUESTED".into();
-    Response::ok(snapshot)
-}
-async fn prepare(client: &Arc<Client>, path: PathBuf) -> Result<Replacement, &'static str> {
-    let old = client.config();
-    let previous = client.clone();
-    tokio::task::spawn_blocking(move || {
-        let path = path.canonicalize().map_err(|_| "INVALID_CONFIG_FILE")?;
+    let previous = current.clone();
+    let (path, client) = tokio::task::spawn_blocking(move || {
+        let path = PathBuf::from(path)
+            .canonicalize()
+            .map_err(|_| "INVALID_CONFIG_FILE")?;
         let next = previous
             .replacement_from_file(&path)
             .map_err(|_| "INVALID_OR_OWNED_CONFIG")?;
+        if next.snapshot().active_revision != source_revision {
+            return Err("SOURCE_REVISION_CONFLICT");
+        }
         let config = next.config();
         if config.tun.is_some() {
             return Err("RESTART_VIA_NETWORK_OWNER");
@@ -105,5 +114,30 @@ async fn prepare(client: &Arc<Client>, path: PathBuf) -> Result<Replacement, &'s
         Ok((path, next))
     })
     .await
-    .map_err(|_| "RESTART_FAILED")?
+    .map_err(|_| "RESTART_FAILED")??;
+    let listeners = listeners
+        .prepare(&client)
+        .await
+        .map_err(|_| "LISTENER_BIND_FAILED")?;
+    let candidate = client.clone();
+    if !matches!(
+        tokio::task::spawn_blocking(move || candidate.configuration_changed()).await,
+        Ok(Ok(false))
+    ) {
+        return Err("SOURCE_REVISION_CONFLICT".into());
+    }
+    let stopped = current
+        .command(Command::Stop {
+            expected_instance,
+            expected_generation,
+        })
+        .await;
+    if let Some(error) = stopped.error {
+        return Err(error);
+    }
+    Ok(Replacement {
+        path,
+        client,
+        listeners,
+    })
 }

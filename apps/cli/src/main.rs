@@ -484,12 +484,10 @@ async fn request(endpoint: &str, command: ControlCommand) -> Result<passgo_contr
         },
     )
     .await?;
-    response.snapshot.ok_or_else(|| {
-        response
-            .error
-            .unwrap_or_else(|| "missing snapshot".into())
-            .into()
-    })
+    if let Some(error) = response.error {
+        return Err(error.into());
+    }
+    response.snapshot.ok_or_else(|| "missing snapshot".into())
 }
 #[cfg(feature = "client")]
 async fn control(
@@ -522,6 +520,13 @@ async fn control(
         }
         _ => {}
     }
+    let active_revision = if matches!(&action, Control::Apply { .. } | Control::Restart { .. }) {
+        request(endpoint, ControlCommand::Snapshot)
+            .await?
+            .active_revision
+    } else {
+        String::new()
+    };
     let (expected_instance, expected_generation) = match (expected_instance, expected_generation) {
         (Some(instance), Some(generation)) => (instance, generation),
         (instance, generation) => {
@@ -661,11 +666,15 @@ async fn control(
         Control::Restart { config } => ControlCommand::RestartFile {
             expected_instance,
             expected_generation,
+            source_revision: passgo_core::config::file_revision(&config)?,
+            active_revision,
             path: config.canonicalize()?.to_string_lossy().into_owned(),
         },
         Control::Apply { config } => ControlCommand::ApplyFile {
             expected_instance,
             expected_generation,
+            source_revision: passgo_core::config::file_revision(&config)?,
+            active_revision,
             path: config.canonicalize()?.to_string_lossy().into_owned(),
         },
     };

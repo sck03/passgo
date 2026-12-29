@@ -1,4 +1,5 @@
 use super::*;
+mod files;
 mod health;
 mod memory;
 
@@ -176,60 +177,8 @@ impl Client {
             self.event(Some(flow_id), "CANCEL_REQUESTED");
             return Response::ok(self.snapshot());
         }
-        let expected = match &command {
-            Command::Start {
-                expected_generation,
-                ..
-            }
-            | Command::Stop {
-                expected_generation,
-                ..
-            }
-            | Command::Select {
-                expected_generation,
-                ..
-            }
-            | Command::Apply {
-                expected_generation,
-                ..
-            }
-            | Command::ApplyFile {
-                expected_generation,
-                ..
-            }
-            | Command::SelectGroup {
-                expected_generation,
-                ..
-            }
-            | Command::SelectNode {
-                expected_generation,
-                ..
-            }
-            | Command::Family {
-                expected_generation,
-                ..
-            }
-            | Command::UploadLimit {
-                expected_generation,
-                ..
-            }
-            | Command::Routing {
-                expected_generation,
-                ..
-            }
-            | Command::OutboundMode {
-                expected_generation,
-                ..
-            }
-            | Command::AdaptiveUpload {
-                expected_generation,
-                ..
-            }
-            | Command::NetworkChanged {
-                expected_generation,
-                ..
-            } => *expected_generation,
-            _ => 0,
+        let Some((_, expected)) = command.precondition() else {
+            return Response::error("REQUEST");
         };
         let mut next = self.state();
         if expected != next.generation {
@@ -241,57 +190,36 @@ impl Client {
                 Err(_) => Response::error("GENERATION_EXHAUSTED"),
             };
         }
-        let mut imported = None;
-        let command = if let Command::ApplyFile {
-            expected_instance,
-            expected_generation,
-            path,
+        if let Command::SaveProfile {
+            active_revision,
+            ticket,
+            ..
         } = command
         {
-            let loaded = tokio::task::spawn_blocking(move || -> Result<_> {
-                use sha2::Digest;
-                let path = std::path::Path::new(&path).canonicalize()?;
-                let bytes = crate::config::read_bytes(&path)?;
-                let digest: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-                let c = ClientConfig::parse(
-                    &bytes,
-                    path.parent().unwrap_or(std::path::Path::new(".")),
-                )?;
-                let text = crate::config::document::encode(&c)
-                    .map_err(|_| Error::Config("invalid configuration"))?;
-                Ok((path, digest, text))
-            })
-            .await;
-            match loaded {
-                Ok(Ok((path, digest, configuration))) => {
-                    if self.store.as_ref().is_some_and(|s| s.path() == path) {
-                        imported = Some(digest);
-                    }
-                    Command::Apply {
-                        expected_instance,
-                        expected_generation,
-                        configuration,
-                    }
-                }
-                _ => return Response::error("INVALID_CONFIG_FILE"),
-            }
-        } else {
-            command
-        };
+            return self.save_profile(next, active_revision, ticket).await;
+        }
+        let mut imported = None;
         let persistent = !matches!(command, Command::Start { .. } | Command::Stop { .. });
         let preserve_paths = crate::config::impact::preserves_paths(&command);
         let mut clear_pool = false;
         match command {
             Command::AdaptiveUpload { enabled, .. } => {
+                if next.config.adaptive_upload == enabled {
+                    return Response::ok(self.snapshot());
+                }
                 Arc::make_mut(&mut next.config).adaptive_upload = enabled;
             }
             Command::Start { .. } => {
-                if !next.running {
-                    next.cancel = CancellationToken::new();
-                    next.running = true;
+                if next.running {
+                    return Response::ok(self.snapshot());
                 }
+                next.cancel = CancellationToken::new();
+                next.running = true;
             }
             Command::Stop { .. } => {
+                if !next.running {
+                    return Response::ok(self.snapshot());
+                }
                 next.running = false;
                 clear_pool = true;
             }
@@ -304,6 +232,11 @@ impl Client {
                 let Ok(strategy) = strategy.parse() else {
                     return Response::error("STRATEGY");
                 };
+                if next.config.protocols.first() == Some(&p)
+                    && next.config.protocol_strategy == strategy
+                {
+                    return Response::ok(self.snapshot());
+                }
                 let c = Arc::make_mut(&mut next.config);
                 c.protocols.retain(|v| *v != p);
                 c.protocols.insert(0, p);
@@ -317,6 +250,9 @@ impl Client {
                 if group.strategy != Strategy::Manual || !group.proxies.contains(&member) {
                     return Response::error("GROUP_MEMBER");
                 }
+                if group.selected.as_ref() == Some(&member) {
+                    return Response::ok(self.snapshot());
+                }
                 group.selected = Some(member);
             }
             Command::SelectNode { name, strategy, .. } => {
@@ -327,6 +263,9 @@ impl Client {
                 let Some(index) = config.nodes.iter().position(|n| n.name == name) else {
                     return Response::error("NODE");
                 };
+                if index == 0 && config.node_strategy == strategy {
+                    return Response::ok(self.snapshot());
+                }
                 let node = config.nodes.remove(index);
                 config.nodes.insert(0, node);
                 config.node_strategy = strategy;
@@ -338,16 +277,23 @@ impl Client {
                     "ipv6-only" => Family::Ipv6Only,
                     _ => return Response::error("FAMILY"),
                 };
+                if next.config.family == family {
+                    return Response::ok(self.snapshot());
+                }
                 Arc::make_mut(&mut next.config).family = family;
                 clear_pool = true;
             }
             Command::OutboundMode { mode, .. } => {
-                Arc::make_mut(&mut next.config).routing.mode = match mode.as_str() {
+                let mode = match mode.as_str() {
                     "rule" => route::OutboundMode::Rule,
                     "global" => route::OutboundMode::Global,
                     "direct" => route::OutboundMode::Direct,
                     _ => return Response::error("OUTBOUND_MODE"),
                 };
+                if next.config.routing.mode == mode {
+                    return Response::ok(self.snapshot());
+                }
+                Arc::make_mut(&mut next.config).routing.mode = mode;
             }
             Command::Routing { profile, .. } => {
                 let Ok(profile) = route::Profile::parse(&profile) else {
@@ -356,6 +302,9 @@ impl Client {
                 let config = &next.config;
                 if profile == route::Profile::BypassCn && !config.routing.has("cn") {
                     return Response::error("CN_RULE_SET_REQUIRED");
+                }
+                if config.routing.profile == profile {
+                    return Response::ok(self.snapshot());
                 }
                 let mut routing = config.routing.clone();
                 routing.profile = profile;
@@ -367,44 +316,24 @@ impl Client {
             Command::UploadLimit {
                 bytes_per_second, ..
             } => {
+                if next.config.upload_bytes_per_second == bytes_per_second {
+                    return Response::ok(self.snapshot());
+                }
                 let config = Arc::make_mut(&mut next.config);
                 config.upload_bytes_per_second = bytes_per_second;
                 if config.validate().is_err() {
                     return Response::error("UPLOAD_LIMIT");
                 }
             }
-            Command::Apply { configuration, .. } => {
-                let credentials = self.credentials.clone();
-                let root = self
-                    .store
-                    .as_ref()
-                    .and_then(|s| s.path().parent())
-                    .unwrap_or(std::path::Path::new("."))
-                    .to_path_buf();
-                let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
-                    let config = ClientConfig::parse(configuration.as_bytes(), &root)?;
-                    config.validate_runtime(passgo_socket::managed())?;
-                    validate_secrets(&config, &credentials)?;
-                    Ok(config)
-                })
-                .await;
-                let config = match prepared {
-                    Ok(Ok(c)) => c,
-                    _ => return Response::error("INVALID_CONFIG"),
+            Command::Apply { .. } | Command::ApplyFile { .. } => {
+                let (config, reviewed) = match self.prepare_apply(command, &next).await {
+                    Ok(result) => result,
+                    Err(code) => return Response::error(code),
                 };
-                let old = &next.config;
-                if config.listen != old.listen
-                    || config.resources != old.resources
-                    || config.dns.as_ref().map(|d| d.fake_ip_range)
-                        != old.dns.as_ref().map(|d| d.fake_ip_range)
-                    || config.tun != old.tun
-                    || config.control != old.control
-                    || config.dns.as_ref().map(|d| d.listen) != old.dns.as_ref().map(|d| d.listen)
-                    || config.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())
-                        != old.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())
-                {
+                if crate::config::impact::restart_required(&next.config, &config) {
                     return Response::error("LISTENER_RESTART_REQUIRED");
-                };
+                }
+                imported = reviewed;
                 next.process_identity = config_needs_process(&config);
                 next.config = Arc::new(config);
                 clear_pool = true;
@@ -418,15 +347,22 @@ impl Client {
             return Response::error("GENERATION_EXHAUSTED");
         };
         if persistent && let Some(store) = &self.store {
-            let store = store.clone();
+            let writer = store.clone();
             let config = next.config.clone();
-            match tokio::task::spawn_blocking(move || store.save(&config, imported)).await {
+            match tokio::task::spawn_blocking(move || match imported {
+                Some(digest) => writer.adopt(digest),
+                None => writer.save(&config),
+            })
+            .await
+            {
                 Ok(Ok(())) => {}
                 Ok(Err(Error::Config("configuration changed on disk"))) => {
                     return Response::error("CONFIG_FILE_CONFLICT");
                 }
                 _ => return Response::error("CONFIG_SAVE_FAILED"),
             }
+            next.active_revision = store.revision().into();
+            next.pending_revision = None;
         }
         if clear_pool && !preserve_paths {
             self.clear_connections().await;
@@ -445,7 +381,11 @@ impl Client {
         self.budget
             .set_adaptive(next.config.adaptive_upload, next.network_generation);
         self.budget.set_memory_active(next.running);
+        let reschedule = periodic::settings(&old) != periodic::settings(&next);
         *self.state.write().expect("state lock") = next;
+        if reschedule {
+            self.schedule.send_replace(());
+        }
         self.event(
             None,
             if persistent {

@@ -17,17 +17,25 @@ pub(super) fn destination(path: &Path) -> Result<PathBuf> {
 }
 pub fn preview(path: &Path, data: &[u8]) -> Result<serde_json::Value> {
     let path = destination(path)?;
+    let current = store::revision(&path)?;
+    let digest = hex::encode(Sha256::digest(data));
+    prepare(&path, data, current, &digest).map(|(preview, _)| preview)
+}
+fn prepare(
+    path: &Path,
+    data: &[u8],
+    current: Option<[u8; 32]>,
+    digest: &str,
+) -> Result<(serde_json::Value, Option<ClientConfig>)> {
     let root = path.parent().ok_or(Error::Config("PROFILE_IMPORT_PATH"))?;
-    let raw = super::document::decode(data)?;
+    let mut raw = super::document::decode(data)?;
     if raw.nodes.len() > 16 || raw.routing.rule_sets.len() > 8 {
         return Err(Error::Config("PROFILE_IMPORT_LIMIT"));
     }
     let dependencies = super::dependencies::inspect(&raw, root);
-    let revision = store::revision(&path)?
-        .map(hex::encode)
-        .unwrap_or_else(|| "absent".into());
-    let config = match ClientConfig::parse(data, root) {
-        Ok(config) => config,
+    let revision = current.map(hex::encode).unwrap_or_else(|| "absent".into());
+    let config = match raw.resolve(root) {
+        Ok(()) => raw,
         Err(_)
             if dependencies["entries"].as_array().is_some_and(|entries| {
                 entries.iter().any(|entry| {
@@ -35,29 +43,33 @@ pub fn preview(path: &Path, data: &[u8]) -> Result<serde_json::Value> {
                 })
             }) =>
         {
-            return Ok(json!({"version":1,"valid":false,"revision":revision,
-                "candidate_sha256":hex::encode(Sha256::digest(data)),
+            return Ok((
+                json!({"version":1,"valid":false,"revision":revision,
+                "candidate_sha256":digest,
                 "nodes":raw.nodes.iter().map(|node| &node.name).collect::<Vec<_>>(),
                 "rules":raw.rules.len(),"dns_rules":raw.dns.as_ref().map_or(0, |dns| dns.rules.len()),
                 "dns":raw.dns.is_some(),"tun":raw.tun.is_some(),"dependencies":dependencies,
                 "impact":{"note":format!("未通过校验，不能提交。{}", dependencies["note"].as_str().unwrap_or(""))},
-                "validation_error":"PROFILE_DEPENDENCIES_MISSING"}));
+                "validation_error":"PROFILE_DEPENDENCIES_MISSING"}),
+                None,
+            ));
         }
         Err(error) => return Err(error),
     };
-    let old = ClientConfig::load(&path).ok();
+    let old = ClientConfig::load(path).ok();
     let mut impact = super::impact::compare(old.as_ref(), &config);
     impact["note"] = json!(format!(
         "{}\n{}",
         impact["note"].as_str().unwrap_or(""),
         dependencies["note"].as_str().unwrap_or("")
     ));
-    Ok(
-        json!({"version":1,"valid":true,"revision":revision,"candidate_sha256":hex::encode(Sha256::digest(data)),
+    Ok((
+        json!({"version":1,"valid":true,"revision":revision,"candidate_sha256":digest,
         "nodes":config.nodes.iter().map(|n| &n.name).collect::<Vec<_>>(),"rules":config.rules.len(),
         "dns_rules":config.dns.as_ref().map_or(0, |d| d.rules.len()),"dns":config.dns.is_some(),"tun":config.tun.is_some(),
         "impact":impact,"dependencies":dependencies,"note":"确认后替换配置；最多保留八份历史配置。完整配置可包含节点认证信息，外部文件依赖见检查结果。导入后启动生效"}),
-    )
+        Some(config),
+    ))
 }
 pub fn commit(
     path: &Path,
@@ -65,9 +77,6 @@ pub fn commit(
     expected: &str,
     candidate: &str,
 ) -> Result<serde_json::Value> {
-    if data.len() > MAX_CONFIG || hex::encode(Sha256::digest(data)) != candidate {
-        return Err(Error::Config("PROFILE_IMPORT_CHANGED"));
-    }
     let path = destination(path)?;
     let _owner = store::acquire_owner(&path)?;
     commit_owned(&path, data, expected, candidate)
@@ -86,14 +95,8 @@ pub(super) fn commit_owned(
     if current.map(hex::encode).unwrap_or_else(|| "absent".into()) != expected {
         return Err(Error::Config("PROFILE_CONFLICT"));
     }
-    let mut result = preview(path, data)?;
-    if result["valid"] != true {
-        return Err(Error::Config("PROFILE_DEPENDENCIES_MISSING"));
-    }
-    let config = ClientConfig::parse(
-        data,
-        path.parent().ok_or(Error::Config("PROFILE_IMPORT_PATH"))?,
-    )?;
+    let (mut result, config) = prepare(path, data, current, candidate)?;
+    let config = config.ok_or(Error::Config("PROFILE_DEPENDENCIES_MISSING"))?;
     let text = super::document::encode_for_path(path, &config)?;
     store::replace(path, text.as_bytes(), current)?;
     result["revision"] = json!(hex::encode(Sha256::digest(text.as_bytes())));

@@ -5,14 +5,15 @@ pub use protocols::{ProtocolCatalog, ProtocolView, protocol_catalog};
 #[cfg(feature = "ipc")]
 pub mod ipc;
 pub mod profile;
+pub mod rate;
 mod strategy;
 mod validation;
 pub use capabilities::ingress_capabilities;
 use serde::{Deserialize, Serialize};
 pub use strategy::{
     AUTO_COST_RATIO, AUTO_LATENCY_TOLERANCE_MS, AUTO_MIN_SAMPLES, AUTO_SAMPLE_TTL_SECS,
-    AUTO_SLOW_KIB_PER_SEC, AUTO_TRIAL_KIB_PER_SEC, Strategy, selection_explanation,
-    selection_policy, selection_reasons,
+    AUTO_SLOW_KIB_PER_SEC, AUTO_TRIAL_KIB_PER_SEC, Strategy, StrategyCatalog, StrategyView,
+    selection_explanation, selection_policy, selection_reasons, strategy_catalog,
 };
 pub use validation::{OperationKind, operation_kind};
 pub const VERSION: u16 = 2;
@@ -332,11 +333,19 @@ pub struct NodeGroupView {
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct Snapshot {
+    /// Opaque canonical file identity and the exact bytes loaded into this instance.
+    #[serde(default)]
+    pub profile_id: String,
+    #[serde(default)]
+    pub active_revision: String,
+    #[serde(default)]
+    pub pending_revision: Option<String>,
     /// Local process identity; permits a launcher to confirm its own daemon.
     #[serde(default)]
     pub process_id: u32,
     #[serde(default)]
     pub protocol_catalog: ProtocolCatalog,
+    pub strategy_catalog: StrategyCatalog,
     /// Explicit diagnostics only; omitted from periodic snapshots.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backpressure: Option<BackpressureView>,
@@ -382,6 +391,7 @@ pub struct Snapshot {
     pub upload_bytes: u64,
     #[serde(default)]
     pub upload_bytes_per_second: u64,
+    pub upload_rates: Vec<rate::DisplayRate>,
     #[serde(default)]
     pub adaptive_upload: bool,
     #[serde(default)]
@@ -536,15 +546,26 @@ pub enum Command {
         expected_instance: String,
         expected_generation: u64,
     },
+    /// Commit a private, digest-bound local edit without applying it.
+    SaveProfile {
+        expected_instance: String,
+        expected_generation: u64,
+        active_revision: String,
+        ticket: String,
+    },
     RestartFile {
         expected_instance: String,
         expected_generation: u64,
         path: String,
+        source_revision: String,
+        active_revision: String,
     },
     ApplyFile {
         expected_instance: String,
         expected_generation: u64,
         path: String,
+        source_revision: String,
+        active_revision: String,
     },
     Apply {
         expected_instance: String,
@@ -665,6 +686,11 @@ impl Command {
                 ..
             }
             | Self::UpdateSubscription {
+                expected_instance,
+                expected_generation,
+                ..
+            }
+            | Self::SaveProfile {
                 expected_instance,
                 expected_generation,
                 ..

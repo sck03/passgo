@@ -2,7 +2,7 @@
 use super::*;
 
 pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -> Result<View> {
-    let json = serde_json::json!({"transport":{"udp_mode":config.default_udp_mode,"congestion":config.resources.congestion},"inbound":{"listen":config.listen},"dns": config.dns, "tun": config.tun, "url_test": config.url_test,
+    let json = serde_json::json!({"transport":{"udp_mode":config.default_udp_mode,"congestion":config.resources.congestion},"inbound":{"listen":config.listen, "control":config.control},"dns": config.dns, "tun": config.tun, "url_test": config.url_test,
             "profile_source":config.profile_source,"subscription":config.subscription,"updates":config.routing.updates,"resources":config.resources});
     let fields: Vec<Field> = FIELDS
         .iter()
@@ -119,6 +119,7 @@ pub(in crate::config::editor) fn view(config: &ClientConfig, revision: String) -
     super::nodes::append_fields(config, &mut fields);
     super::super::groups::fields(config, &mut fields);
     Ok(View {
+        profile_id: String::new(),
         control: config.control.clone(),
         offset: 0,
         total: fields.len(),

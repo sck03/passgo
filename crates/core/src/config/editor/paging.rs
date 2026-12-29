@@ -90,6 +90,7 @@ fn page_ref(view: &View, offset: usize) -> Result<View> {
         count += 1;
     }
     let view = View {
+        profile_id: view.profile_id.clone(),
         control: view.control.clone(),
         revision: view.revision.clone(),
         nodes: view.nodes.clone(),

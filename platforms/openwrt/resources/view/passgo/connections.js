@@ -7,23 +7,27 @@ return view.extend({
     render:function(data){
         var current=data.core, instance='', rows=new Map(), events=E('div'), priorEvents;
         var status=E('span',{'class':'pg-count',role:'status'}), count=E('span',{'class':'pg-count'});
-        var sequence=0, writing=false;
+        var sequence=0, writing=false, paging=false, reading=false;
         var path=pg.select([['','全部路径'],['direct','核心直连'],['proxy','代理']],'');
         var family=pg.select([['','全部地址族'],['IPv4','IPv4'],['IPv6','IPv6'],['未验证','目标未验证']],'');
         var sort=pg.select([['id','编号'],['application_download_bytes','下载量'],['application_upload_bytes','上传量']],'id');
         var empty=E('p',{'class':'pg-empty'});
         sort.onchange=path.onchange=family.onchange=function(){draw({core:current});};
         function refresh(){
-            if(document.hidden || writing)return Promise.resolve();
+            if(document.hidden || writing || paging || reading)return Promise.resolve();
+            reading=true;
             var ticket=++sequence;
             var request=current && current.flows_after!=null ? pg.call('flow_page',[String(current.flows_after),current.instance,String(current.generation)],['after','instance','generation']).then(core=>({core:core})) : pg.status();
-            return request.then(function(v){if(ticket===sequence)draw(v);},function(){if(ticket===sequence)draw({});});
+            return request.then(function(v){if(ticket===sequence)draw(v);},function(){if(ticket===sequence)draw({});}).finally(function(){reading=false;});
         }
         async function page(after){
-            if(!current || writing)return;
+            if(!current || writing || paging)return;
             var observed=current, ticket=++sequence;
-            var next=await pg.call('flow_page',[after==null?'':String(after),observed.instance,String(observed.generation)],['after','instance','generation']);
-            if(ticket===sequence && next.instance===observed.instance)draw({core:next});
+            paging=true;
+            try {
+                var next=await pg.call('flow_page',[after==null?'':String(after),observed.instance,String(observed.generation)],['after','instance','generation']);
+                if(ticket===sequence && next.instance===observed.instance && next.generation===observed.generation)draw({core:next});
+            } finally {paging=false;}
         }
         var first=pg.button('首页',()=>page(null),'pg-action',()=>!!current);
         var next=pg.button('下一页',()=>page(current.flows_next),'pg-action',()=>!!current && current.flows_next!=null);
@@ -64,7 +68,7 @@ return view.extend({
                     row.children[6].appendChild(pg.button('关闭连接 '+f.id,function(){if(rows.get(f.id)===row)return closeFlow(f.id);},'pg-action pg-danger pg-x'));
                     rows.set(f.id,row);table.appendChild(row);
                 }
-                var d=f.datagrams, packets=d ? '提交 '+d.sent+' / 匹配 '+d.received+' / 激活前丢弃 '+(d.inactive_dropped==null?'未知':d.inactive_dropped)+' / 队列丢弃 '+d.queue_dropped+' / 应用丢弃 '+d.application_dropped : '无观测';
+                var d=f.datagrams, packets=d ? '提交 '+d.sent+' / 匹配 '+d.received+' / 激活前丢弃 '+(d.inactive_dropped==null?'未知':d.inactive_dropped)+' / 队列丢弃 '+d.queue_dropped+' / 应用丢弃 '+d.application_dropped+' / 过大 '+(d.too_large ?? '未知')+' / 发送失败 '+(d.send_failed ?? '未知')+' / 等待 '+(d.send_wait_micros ?? '未知')+' μs' : '无观测';
                 packets+='；'+(f.mode || '未知')+' 协商载荷 '+(f.negotiated_payload==null?'不适用/未知':f.negotiated_payload+' B');
                 if(f.negotiated_window!=null)packets+='；协商窗口上界 '+f.negotiated_window+' B（按进展增长）';
                 if(f.download_carrier)packets+='；下行承载 '+f.download_carrier;
@@ -72,7 +76,7 @@ return view.extend({
                 if(f.download_quality){var q=f.download_quality;packets+='；下行 QUIC RTT '+q.rtt_ms+' ms，累计丢失/发送 '+q.lost_packets+'/'+q.sent_packets+'，载荷 MTU '+q.datagram_mtu+' B';}
                 if(f.profile)packets+='；交付配置 '+f.profile;
                 if(f.node_port!=null)packets+='；入口端口 '+f.node_port+'，下行端口 '+(f.download_port ?? '未知');
-                var detail=row.children[5].firstChild.children[1], note=pg.selection(f.selection_reason,c.selection_reasons)+'；'+packets;
+                var detail=row.children[5].firstChild.children[1], note='配置版本 '+(f.configuration_generation ?? '未知')+'；'+pg.selection(f.selection_reason,c.selection_reasons)+'；'+packets;
                 if(detail.textContent!==note)detail.textContent=note;
                 [f.id,f.node,f.protocol+' / '+f.carrier,familyLabel(f.node_family)+' / '+familyLabel(f.target_family),pg.bytes(f.application_upload_bytes)+' / '+pg.bytes(f.application_download_bytes)].forEach(function(text,i){text=String(text);if(row.children[i].textContent!==text)row.children[i].textContent=text;});
             });

@@ -16,10 +16,11 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 pub async fn serve(
-    listener: TcpListener,
+    listener: impl Into<Arc<TcpListener>>,
     client: Arc<Client>,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let listener = listener.into();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {

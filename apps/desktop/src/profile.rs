@@ -24,6 +24,7 @@ pub fn exchange(
     path: &Path,
     action: Action,
     cancel: &AtomicBool,
+    owner: Option<&crate::controller::owned::Session>,
 ) -> Result<Response, String> {
     let deadline = Instant::now() + Duration::from_secs(60);
     let session = session(cache, path)?;
@@ -34,9 +35,22 @@ pub fn exchange(
     let mut exchange = |action| {
         profile::transfer::exchange(action, |action| session.exchange(action, deadline, cancel))
     };
-    let mut result = exchange(action);
+    let output = match &action {
+        Action::Save {
+            output: Some(output),
+            ..
+        } => PathBuf::from(output),
+        _ => path.to_owned(),
+    };
+    let mut result =
+        if let Some(owner) = owner.filter(|owner| action.edits_in_place() && owner.owns(path)) {
+            owner.save(path, action, &mut exchange)
+        } else {
+            exchange(action)
+        };
     if let Some(upload) = upload
         && let Ok(receipt) = &mut result
+        && receipt.profile.is_none()
     {
         // Confirmation consumes the desktop preview. Release just that upload on
         // explicit rejection so the next download need not wait for its expiry.
@@ -64,6 +78,12 @@ pub fn exchange(
             receipt.notice = "配置已保存，回读未确认，请重新读取文件".into();
             return result;
         }
+    }
+    if let Ok(receipt) = &mut result
+        && let Some(view) = &mut receipt.profile
+        && let Ok(canonical) = output.canonicalize()
+    {
+        view.profile_id = profile::identity(&canonical);
     }
     // A late frame after timeout must never become the next operation's receipt.
     if result.is_err() {

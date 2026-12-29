@@ -1,6 +1,7 @@
 'use strict';
 'require rpc';
 'require ui';
+'require poll';
 'require baseclass';
 var reads = new Map();
 function readStatus(name) {
@@ -12,10 +13,15 @@ function readStatus(name) {
 }
 var fieldId = 0;
 function method(name, params) { return rpc.declare({ object: 'passgo', method: name, params: params || [], expect: {} }); }
+function transition(g) {
+    return ['pending','pending_unknown','expired'].includes(g?.confirmation) || ['preparing','starting','recovering','unknown'].includes(g?.phase) ||
+        (g?.phase==='active' && g.confirmation!=='confirmed');
+}
 async function prepareProfileWrite(action) {
-    function stopped(status) { return status.core?.running===false || (!status.core && ['stopped','blocked'].includes(status.gateway?.phase)); }
+    function stopped(status) { return status.core?.running===false || (!status.core && ['uninitialized','stopped','blocked'].includes(status.gateway?.phase)); }
     try {
         var status=await method('summary')().then(checked);
+        if(transition(status.gateway))throw new Error('接管尚未确认。请先确认或停止并恢复网络，草稿已保留。');
         if(stopped(status))return;
         if(action==='clear_fake_ip_cache')throw new Error('未确认核心已停止，已取消重置 Fake-IP 映射。');
         if(status.core?.running!==true)throw new Error('核心状态未能确认，未保存；请先核对运行状态。');
@@ -97,8 +103,8 @@ function profileRequest(action, transfer) {
     });
 }
 function checked(result) {
-    var reasons={STOP_BEFORE_IMPORT:'此操作需要先停止核心，请在运行状态停止后重试。',PROFILE_DOWNLOAD_OR_VALIDATION_FAILED:'完整配置下载或校验失败，原配置保留；请查看运行日志。'};
-    if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.message || reasons[result.code] || result.code || result.error));error.code=result.code;error.details=result;error.field=result.error_field;error.outcome=result.outcome;throw error; }
+    var reasons={CONFIRMATION_REQUIRED:'请先确认本次网关配置，或停止并恢复上次配置。',STOP_UNCONFIRMED:'停止或恢复未完成，请核对运行状态后重试。',BUSY:'正在处理其他操作，未提交，请稍后重试。',STOP_BEFORE_IMPORT:'此操作需要先停止核心，请在运行状态停止后重试。',PROFILE_DOWNLOAD_OR_VALIDATION_FAILED:'完整配置下载或校验失败，原配置保留；请查看运行日志。'};
+    if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.message || reasons[result.code] || result.code || result.error));error.code=result.code;error.details=result;error.field=result.error_field;error.outcome=['BUSY','CONFIRMATION_REQUIRED'].includes(result.code)?'not_committed':result.outcome;throw error; }
     return result;
 }
 async function stageImport(text) {
@@ -138,7 +144,23 @@ return baseclass.extend({
     stageImport: stageImport,
     profile: profileRequest,
     prepareProfileWrite: prepareProfileWrite,
-    page: function(title, description, sections, tools) {
+    transition: transition,
+    writeGate: function(initial) {
+        var pg=this, locked=transition(initial);
+        return {
+            blocked:()=>locked,
+            button:function(label,action,style,enabled){
+                return pg.button(label,action,(style || 'cbi-button-action')+' pg-write',()=>!locked && (!enabled || enabled()));
+            },
+            update:function(page,g){
+                var next=transition(g);
+                if(next===locked)return;
+                locked=next;
+                page?.querySelectorAll?.('button.pg-write').forEach(b=>b.pgSync?.());
+            }
+        };
+    },
+    page: function(title, description, sections, tools, embeddedApproval, onGateway) {
         ensureStyles();
         var prefix='pg-view-'+(++fieldId)+'-', tabs=[], panels=[], mounted=[];
         function activate(index, focus) {
@@ -174,6 +196,12 @@ return baseclass.extend({
         var header=E('div',{'class':'pg-page-header'},[E('h2',{},title)]);
         if(tools)header.appendChild(tools);
         var page=E('div',{'class':'pg-page'},[header]);
+        if(!embeddedApproval){
+            var approval=this.confirmation(true, onGateway);
+            page.appendChild(approval.element);
+            poll.add(approval.refresh,5);
+            approval.refresh();
+        }
         if(description)page.appendChild(E('p',{'class':'pg-page-intro'},description));
         if(sections.length>1)page.appendChild(E('div',{'class':'pg-tabs',role:'tablist','aria-label':title},tabs));
         panels.forEach(function(panel){page.appendChild(panel);});
@@ -201,7 +229,7 @@ return baseclass.extend({
     },
     status: function() { return readStatus('status'); },
     summary: function() { return readStatus('summary'); },
-    confirmation: function() {
+    confirmation: function(compact, onGateway) {
         var pg=this, id=null, expires=0, busy=false, serial=0, timer;
         var note=E('span',{'role':'status'});
         function available(){return !!id && !busy && performance.now()<expires && !document.hidden;}
@@ -217,14 +245,23 @@ return baseclass.extend({
                 busy=false;reads.clear();update({});await refresh();
             }
         },'cbi-button-positive',available);
+        var element=E('div',{'class':compact?'pg-approval pg-confirmation-banner':'pg-approval'},[note,button]);
+        function countdown(){
+            var left=Math.ceil((expires-performance.now())/1000);
+            if(left<=0){update({confirmation:'expired'});return;}
+            if(!document.hidden)note.textContent='待确认 · 剩余 '+left+' 秒';
+            timer=setTimeout(countdown,Math.min(1000,Math.max(1,expires-performance.now())));
+        }
         function update(g){
             ++serial;clearTimeout(timer);
             g=g || {};
+            if(onGateway && (g.phase || g.confirmation))onGateway(g);
             id=g.phase==='active' && g.confirmation==='pending' && Number.isInteger(g.pending) && g.pending>0 && g.pending<=90 && /^[a-f0-9]{32}$/.test(g.activation || '') ? g.activation : null;
             expires=id?performance.now()+1000*g.pending:0;
             button.disabled=!available();
             button.hidden=!id;
-            if(id)timer=setTimeout(function(){update({confirmation:'expired'});},1000*g.pending);
+            if(compact)element.hidden=!['pending','pending_unknown','expired'].includes(g.confirmation);
+            if(id)timer=setTimeout(countdown,1000);
             var text=id?'待确认 · 剩余 '+g.pending+' 秒':({confirmed:'已确认',expired:'确认已过期',none:'无待确认变更',pending_unknown:'确认期限未知'})[g.confirmation] || '确认状态未知';
             if(note.textContent!==text)note.textContent=text;
             note.setAttribute('data-state',id?'pending':g.confirmation || 'unknown');
@@ -235,7 +272,7 @@ return baseclass.extend({
             return pg.summary().then(function(v){if(ticket===serial)update(v.gateway);},function(){if(ticket===serial)update({});});
         }
         update({});
-        return {element:E('div',{'class':'pg-approval'},[note,button]),update:update,refresh:refresh};
+        return {element:element,update:update,refresh:refresh};
     },
     call: function(name, args, params) {
         if(name==='fetch_profile')return fetchProfile(args,params);
@@ -247,12 +284,16 @@ return baseclass.extend({
         }).finally(function(){reads.clear();});
     },
     button: function(label, action, style, enabled) {
-        var element=E('button', { type:'button','class': 'cbi-button ' + (style || 'cbi-button-action'), 'click': function(ev) {
-            var button = ev.currentTarget; button.disabled = true;
+        var busy=false;
+        function available(){return !busy && (!enabled || enabled());}
+        var element=E('button', { type:'button','class': 'cbi-button ' + (style || 'cbi-button-action'), 'click': function() {
+            if(!available())return;
+            busy=true;element.pgSync();
             return Promise.resolve().then(function(){if(!enabled || enabled()) return action();}).catch(function(error) { ui.addNotification(null, E('p', {}, [error.message]), 'error'); })
-                .finally(function() { button.disabled = enabled ? !enabled() : false; });
+                .finally(function() { busy=false;element.pgSync(); });
         } }, [label]);
-        element.disabled=enabled ? !enabled() : false;
+        element.pgSync=function(){element.disabled=!available();};
+        element.pgSync();
         return element;
     },
     bytes: function(value) {
@@ -274,7 +315,18 @@ return baseclass.extend({
             }))
         ]);
     },
-    select: function(values, current) { return E('select', {'class':'cbi-input-select'}, values.map(function(v) { return E('option', {value:v[0], selected:v[0] === current ? '' : null}, [v[1]]); })); },
+    rateBytes:function(value, scale) {
+        if(!Number.isSafeInteger(scale) || scale<1 || !/^[0-9]{1,19}(?:\.[0-9]{1,10})?$/.test(value))return null;
+        var [whole,part='']=value.split('.');
+        var bytes=BigInt(whole+part)*BigInt(scale), power=BigInt(10)**BigInt(part.length);
+        if(bytes%power!==BigInt(0) || bytes/power>BigInt("9223372036854775807"))return null;
+        return String(bytes/power);
+    },
+    select: function(values, current) {
+        return E('select', {'class':'cbi-input-select'}, values.map(function(v) {
+            return E('option', {value:v[0],selected:v[0]===current?'':null,disabled:v[2]?'':null,title:v[2] || null}, [v[1]]);
+        }));
+    },
     strategyKey: function(value) {
         return ['manual','fallback','urltest','auto'].includes(value)?value:'';
     },

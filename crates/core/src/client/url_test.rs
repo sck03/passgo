@@ -349,6 +349,13 @@ impl Client {
                 return Outcome::Unavailable("RULE_CONSTRAINT");
             }
         }
+        let Ok(bridge) = self.pipe() else {
+            return Outcome::Unavailable("GLOBAL_LIMIT");
+        };
+        options.window_bytes = state
+            .config
+            .resources
+            .window_limit(self.slots.buffer_limit());
         let started = Instant::now();
         // Only preparation errors can skip a candidate on the strength of a failed dial.
         let prepare = async {
@@ -403,7 +410,7 @@ impl Client {
             Ok(Err(error)) => return Outcome::Terminal(session::reason(&error)),
             Err(_) => return Outcome::Terminal(Reject::Timeout),
         };
-        let result = measure_head(&mut link, config, started).await;
+        let result = measure_head(&mut link, config, started, bridge).await;
         if result.is_err() {
             // A failed probe must also release any outstanding Anchor lease.
             let reset = link.bound("RESET", vec![V::from("EXPIRED")]);
@@ -424,8 +431,8 @@ async fn measure_head(
     link: &mut Link,
     config: &UrlTestConfig,
     started: Instant,
+    (mut http, pipe): (pipe::End, pipe::End),
 ) -> Result<Duration> {
-    let (mut http, pipe) = tokio::io::duplex(4096);
     let mut state = session::tcp::TcpState::new(Box::new(pipe), link)?;
     let drive = async {
         while !state.finished() {

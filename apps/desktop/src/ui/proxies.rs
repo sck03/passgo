@@ -1,13 +1,6 @@
 use super::*;
 use passgo_control::Command;
 
-const STRATEGIES: [(&str, &str); 4] = [
-    ("manual", "手动"),
-    ("fallback", "有序回退"),
-    ("urltest", "延迟优选"),
-    ("auto", "自动"),
-];
-
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let s = view.snapshot.as_ref();
     let Some(snapshot) = s else {
@@ -26,12 +19,13 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             h_flex()
                 .flex_wrap()
                 .gap_2()
-                .children(STRATEGIES.map(|(strategy, label)| {
+                .children(snapshot.strategy_catalog.iter().map(|entry| {
+                    let strategy = entry.key.as_str();
                     dashboard::action(
                         view,
                         id("node-strategy", strategy),
-                        label,
-                        s.and_then(|s| {
+                        entry.label.clone(),
+                        s.filter(|_| entry.unavailable.is_none()).and_then(|s| {
                             s.nodes.first().map(|name| Command::SelectNode {
                                 expected_instance: s.instance.clone(),
                                 expected_generation: s.generation,
@@ -49,12 +43,13 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             h_flex()
                 .flex_wrap()
                 .gap_2()
-                .children(STRATEGIES.map(|(strategy, label)| {
+                .children(snapshot.strategy_catalog.iter().map(|entry| {
+                    let strategy = entry.key.as_str();
                     dashboard::action(
                         view,
                         id("protocol-strategy", strategy),
-                        label,
-                        s.and_then(|s| {
+                        entry.label.clone(),
+                        s.filter(|_| entry.unavailable.is_none()).and_then(|s| {
                             s.protocol_order.first().map(|protocol| Command::Select {
                                 expected_instance: s.instance.clone(),
                                 expected_generation: s.generation,
@@ -67,6 +62,11 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     .selected(s.is_some_and(|s| s.protocol_strategy == strategy))
                 })),
         )
+        .children(snapshot.strategy_catalog.iter().filter_map(|item| {
+            item.unavailable
+                .as_ref()
+                .map(|reason| div().text_sm().child(format!("{} · {reason}", item.label)))
+        }))
         .child(div().text_sm().child("规则模板（作用于新流）"))
         .child(
             h_flex().flex_wrap().gap_2().children(
@@ -264,6 +264,17 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 ))
             }))
         });
+    let quality = snapshot
+        .paths
+        .iter()
+        .filter_map(|path| {
+            let q = path.quality.as_ref()?;
+            Some(div().text_sm().child(format!(
+                "{} / {} · RTT {} ms · 丢失 / 已发 {} / {} · 载荷 MTU {} B",
+                path.node, path.carrier, q.rtt_ms, q.lost_packets, q.sent_packets, q.datagram_mtu
+            )))
+        })
+        .collect::<Vec<_>>();
     let policy = v_flex()
         .gap_3()
         .child(card(view.dark, "新流选择", strategies))
@@ -284,6 +295,13 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             nodes,
         ))
         .children(measurements.map(|rows| card(view.dark, "测量记录", rows)))
+        .when(!quality.is_empty(), |col| {
+            col.child(card(
+                view.dark,
+                "QUIC 路径 · 连接累计计数",
+                v_flex().gap_2().children(quality),
+            ))
+        })
         .child(card(view.dark, "协议与能力", protocol_rows));
     columns(view.content_width >= 820., policy, members).into_any_element()
 }

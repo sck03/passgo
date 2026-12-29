@@ -351,11 +351,12 @@ async fn late_answer_after_cache_clear_cannot_replace_a_fresh_answer() {
 }
 
 #[tokio::test]
-async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configuration() {
+async fn positive_cache_tracks_network_and_paths_but_not_budget_edits() {
     let f = support::Fixture::new(false).await;
     let sensor = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let template = configured(&f, sensor.local_addr().unwrap());
     let mut config = template.config();
+    config.family = passgo_core::config::Family::Auto;
     config.dns.as_mut().unwrap().cache_capacity = 8;
     let token = f.token.clone();
     let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
@@ -369,7 +370,7 @@ async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configura
             sensor.send_to(&reply, peer).await.unwrap();
         }
     });
-    for step in 0..5 {
+    for step in 0..6 {
         if step == 2 {
             assert!(
                 client
@@ -396,6 +397,20 @@ async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configura
             );
         }
         if step == 4 {
+            let before = client.snapshot();
+            assert!(
+                client
+                    .command(passgo_control::Command::Family {
+                        expected_instance: before.instance,
+                        expected_generation: before.generation,
+                        family: "ipv4-only".into(),
+                    })
+                    .await
+                    .error
+                    .is_none()
+            );
+        }
+        if step == 5 {
             let before = client.snapshot();
             for (instance, generation, error) in [
                 ("stale".into(), before.generation, "INSTANCE_CONFLICT"),
@@ -442,7 +457,7 @@ async fn positive_cache_rewrites_ids_and_is_invalidated_by_network_and_configura
         assert_eq!(&answer[answer.len() - 4..], &[1, 2, 3, 4]);
         assert_eq!(
             observed.load(std::sync::atomic::Ordering::Relaxed),
-            [1, 1, 2, 3, 4][step as usize]
+            [1, 1, 2, 2, 3, 4][step as usize]
         );
     }
     echo.await.unwrap();

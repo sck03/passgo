@@ -302,7 +302,9 @@ pub async fn run(manager: &Manager, action: Option<Action>) -> Result<()> {
                 let direct_dns = resolver("直连 DNS（IP:端口，留空保留）: ")?;
                 let proxy_dns = resolver("代理 DNS（IP:端口，留空保留）: ")?;
                 let test_url = prompt("测速 HTTP(S) 地址（留空保留）: ")?;
-                let rate = prompt("客户端上传上限（字节/秒；0 不限；留空保留）: ")?;
+                let rate = prompt(
+                    "客户端上传上限（默认 Mbps，可加 MB/s、KiB/s、B/s；0 不限；留空保留）: ",
+                )?;
                 let buffer = prompt("共享缓冲预算（字节；0 自动；留空保留）: ")?;
                 let window = prompt("每流窗口上界（字节；0 自动；留空保留）: ")?;
                 let congestion = prompt("H3 拥塞控制（cubic / bbr / new-reno；留空保留）: ")?;
@@ -315,7 +317,7 @@ pub async fn run(manager: &Manager, action: Option<Action>) -> Result<()> {
                     upload_limit: if rate.is_empty() {
                         None
                     } else {
-                        Some(rate.parse()?)
+                        Some(passgo_control::rate::admin_input(&rate)?)
                     },
                     buffer_bytes: if buffer.is_empty() {
                         None

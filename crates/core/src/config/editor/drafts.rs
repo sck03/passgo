@@ -47,6 +47,14 @@ fn fields(
         Ok(view(config, revision)?.fields)
     }
 }
+fn writable_fields(fields: &[Field]) -> std::collections::HashSet<&str> {
+    fields
+        .iter()
+        .filter(|field| !field.sensitive)
+        .map(|field| field.key.as_str())
+        .collect()
+}
+
 pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
     let (slot, action, rule) = match action {
         Action::SaveRuleDraft {
@@ -96,7 +104,8 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
             }
             let draft: Draft =
                 serde_json::from_slice(&bytes).map_err(|_| Error::Config("DRAFT_INVALID"))?;
-            if draft.version != 1 || draft.saved_at > now() || now() - draft.saved_at > TTL {
+            let now = now();
+            if draft.version != 1 || draft.saved_at > now || now - draft.saved_at > TTL {
                 response.explanation = Some(serde_json::json!({"state":"expired"}));
                 return Ok(response);
             }
@@ -105,12 +114,12 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
                 return Err(Error::Config("DRAFT_INVALID"));
             }
             let fields = fields(&config, revision.clone(), draft.rule.as_ref())?;
-            if draft.values.keys().any(|key| {
-                fields
-                    .iter()
-                    .find(|field| &field.key == key)
-                    .is_none_or(|field| field.sensitive)
-            }) {
+            let allowed = writable_fields(&fields);
+            if draft
+                .values
+                .keys()
+                .any(|key| !allowed.contains(key.as_str()))
+            {
                 return Err(Error::Config("DRAFT_SENSITIVE_FIELDS_DISCARD_REQUIRED"));
             }
             response.explanation = Some(
@@ -125,10 +134,11 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
             }
             let (config, current) = load(path)?;
             let schema_fields = fields(&config, current, rule.as_ref())?;
+            let allowed = writable_fields(&schema_fields);
             if values.len() > 1024
-                || values.iter().any(|(k, v)| {
-                    v.len() > 8192 || !schema_fields.iter().any(|f| &f.key == k && !f.sensitive)
-                })
+                || values
+                    .iter()
+                    .any(|(k, v)| v.len() > 8192 || !allowed.contains(k.as_str()))
             {
                 return Err(Error::Config("DRAFT_FIELDS_INVALID"));
             }

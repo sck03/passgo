@@ -13,7 +13,7 @@ impl Desktop {
                 self.submitted_limit = None;
                 self.uncertain = true;
                 self.notice = "回执积压，结果须只读核对；草稿保留".into();
-                let _ = self.controller.send(Work::Control(Command::Snapshot));
+                let _ = self.controller.send(Work::Reconcile);
             }
             Event::Core(reply) => {
                 let confirmed_limit = if reply.operation {
@@ -52,6 +52,11 @@ impl Desktop {
                             return changed;
                         }
                         if let Some(mut next) = response.snapshot {
+                            if reply.reconcile {
+                                // Only a matching, post-mutation barrier may end uncertainty.
+                                self.uncertain = false;
+                                self.notice = "已读取操作后的核心状态，请核对结果".into();
+                            }
                             if self.snapshot.as_ref().is_some_and(|old| {
                                 old.instance == next.instance && old.sequence > next.sequence
                             }) {
@@ -91,8 +96,16 @@ impl Desktop {
                                 self.limit_dirty = false;
                                 self.limit_base = None;
                             }
-                            if !self.limit_dirty {
-                                self.pending_limit = Some(next.upload_bytes_per_second.to_string());
+                            if !self.limit_dirty
+                                && (confirmed_limit.is_some()
+                                    || self.snapshot.as_ref().is_none_or(|old| {
+                                        old.upload_bytes_per_second != next.upload_bytes_per_second
+                                    }))
+                            {
+                                self.pending_limit = Some(passgo_control::rate::format(
+                                    next.upload_bytes_per_second,
+                                    self.limit_scale(),
+                                ));
                             }
                             if self
                                 .snapshot
@@ -102,7 +115,6 @@ impl Desktop {
                                 self.logs.set_events(&next.events);
                             }
                             self.snapshot = Some(next);
-                            self.uncertain = false;
                             if self.notice == "正在连接独立核心…"
                                 || self.notice == "正在连接新的本机控制地址"
                                 || self.notice == "无法连接后台核心"
@@ -131,7 +143,15 @@ impl Desktop {
                         self.notice = response
                             .error
                             .unwrap_or_else(|| "回执缺失，结果待核对".into());
-                        self.uncertain = reply.operation;
+                        if reply.operation
+                            && matches!(
+                                self.notice.as_str(),
+                                "CONTROL_FAILED" | "SYSTEM_PROXY_RESTORE_UNCONFIRMED"
+                            )
+                        {
+                            self.uncertain = true;
+                            let _ = self.controller.send(Work::Reconcile);
+                        }
                     }
                     Err(error) => {
                         if reply.passive {
@@ -149,6 +169,7 @@ impl Desktop {
                         self.notice = error;
                         if reply.operation {
                             self.uncertain = true;
+                            let _ = self.controller.send(Work::Reconcile);
                         }
                     }
                 }
@@ -176,8 +197,19 @@ impl Desktop {
                 }
                 self.file_pending = false;
                 match *result {
-                    Ok(response) if response.error.is_none() => {
+                    Ok(mut response) if response.error.is_none() => {
+                        if let Some(view) = &mut response.profile
+                            && view.revision == "absent"
+                            && let Some(field) =
+                                view.fields.iter_mut().find(|f| f.key == "inbound.control")
+                        {
+                            field.value = self.endpoint.clone();
+                        }
                         if response.outcome == "saved" {
+                            self.explanation = None;
+                            self.rule_page = None;
+                            self.history = None;
+                            let _ = self.controller.send(Work::Wake);
                             if let Some(path) = self.result_output.take()
                                 && self.draft_epoch == self.submitted_epoch
                             {
@@ -186,16 +218,24 @@ impl Desktop {
                             }
                             if self.saving_rule && self.draft_epoch == self.submitted_epoch {
                                 self.rule = None;
+                                self.rule_fields.clear();
+                                self.rule_subscriptions.clear();
+                                if response.profile.is_none() {
+                                    self.profile = None;
+                                    self.fields.clear();
+                                    self.field_subscriptions.clear();
+                                }
                             }
                         }
-                        self.file_uncertain = !matches!(
-                            response.outcome.as_str(),
-                            "saved"
-                                | "read_only"
-                                | "not_committed"
-                                | "validation_failed"
-                                | "read_failed"
-                        );
+                        if response.profile.is_some()
+                            || response.outcome == "saved"
+                            || response
+                                .explanation
+                                .as_ref()
+                                .is_some_and(|v| v["verification"] == true)
+                        {
+                            self.file_uncertain = false;
+                        }
                         if response
                             .explanation
                             .as_ref()
@@ -214,7 +254,6 @@ impl Desktop {
                             self.profile_node = 0;
                             self.rule_page = None;
                             self.history = None;
-                            self.export = None;
                             self.fields.clear();
                             self.field_subscriptions.clear();
                         }
@@ -233,6 +272,16 @@ impl Desktop {
                             }
                         }
                         if let Some(rule) = response.rule {
+                            if self.rule.is_none()
+                                && rule.index.is_some()
+                                && self
+                                    .rule_page
+                                    .as_ref()
+                                    .is_some_and(|p| p.revision != rule.revision)
+                            {
+                                self.notice = "规则列表已变化，请重新读取".into();
+                                return true;
+                            }
                             if self.draft_epoch == self.submitted_epoch {
                                 self.rule = Some(rule);
                                 self.rule_fields.clear();
@@ -246,11 +295,20 @@ impl Desktop {
                             self.rule_page = Some(page);
                         }
                         if let Some(explanation) = response.explanation {
-                            if explanation.is_array() {
-                                self.history = Some(explanation.clone());
+                            if explanation.get("state").is_some() {
+                                self.notice = self
+                                    .restore_draft(explanation)
+                                    .unwrap_or_else(|message| message)
+                                    .into();
+                                return true;
                             }
-                            if let Some(text) = explanation["text"].as_str() {
-                                self.export = Some(text.to_owned());
+                            if explanation["offline"] == true {
+                                self.show_explanation(&explanation, cx);
+                                return true;
+                            }
+                            if explanation.is_array() {
+                                self.history = Some(explanation);
+                                return true;
                             }
                             if explanation.get("preview").is_some() {
                                 let p = &explanation["preview"];
@@ -299,7 +357,20 @@ impl Desktop {
                                     );
                                 }
                             } else if let Some(action) = self.next_commit.take() {
-                                if explanation["valid"] == false {
+                                if let Action::ImportCa { ref node, .. } = action {
+                                    if let Some(digest) =
+                                        explanation["sha256"].as_str().filter(|d| {
+                                            d.len() == 64
+                                                && d.bytes().all(|b| b.is_ascii_hexdigit())
+                                        })
+                                        && self.draft_epoch == self.submitted_epoch
+                                        && self.import_ready(cx)
+                                    {
+                                        self.review_action(format!("替换节点 {node} 的证书"), &format!("请核对原始文件 SHA-256\n{}\n{}\n仅更改此节点的信任，保存后须另行应用。",&digest[..32],&digest[32..]),action,cx);
+                                    } else {
+                                        self.notice = "证书预览已失效，请重新选择文件".into();
+                                    }
+                                } else if explanation["valid"] == false {
                                     self.notice = explanation["impact"]
                                         .as_str()
                                         .unwrap_or("预览未通过")
@@ -329,11 +400,14 @@ impl Desktop {
                         self.result_output = None;
                         self.file_uncertain |= self.file_operation && response.outcome == "unknown";
                         self.notice = match response.error.as_deref() {
-                            Some("PROFILE_CONFLICT") => {
-                                "本地配置已更改，未覆盖。请重新读取后再预览".into()
-                            }
+                            Some(
+                                "PROFILE_CONFLICT"
+                                | "CONFIG_FILE_CONFLICT"
+                                | "ACTIVE_REVISION_CONFLICT"
+                                | "CONFLICT",
+                            ) => "本地配置已更改，未覆盖。请重新读取后再预览".into(),
                             Some("configuration already owned") => {
-                                "配置正在使用，未保存。请先停止占用该文件的核心，再重新预览".into()
+                                "配置由其他核心持有，请连接对应控制地址或另存为新文件".into()
                             }
                             Some("PROFILE_UPLOAD_CONFLICT") => {
                                 "导入预览已失效，请重新下载或粘贴配置".into()

@@ -32,7 +32,7 @@ internal fun LazyListScope.measurementHistory(measurements: JSONObject) {
         val sample = samples.optJSONObject(index) ?: return@items
         val status = if (sample.optBoolean("fresh")) "有效" else "已过期或未测量"
         ListItem(
-            headlineContent = { Text("${sample.optString("node")} / ${sample.optString("protocol")} / ${sample.optString("carrier")}") },
+            content = { Text("${sample.optString("node")} / ${sample.optString("protocol")} / ${sample.optString("carrier")}") },
             supportingContent = {
                 Text("$status · ${sample.optString("age_ms", "未知")} ms 前\n${sample.optString("reason")} · 来源：${sample.optString("source", "未知")}")
             },

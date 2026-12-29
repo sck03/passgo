@@ -38,6 +38,9 @@
 #ifndef PG_CREDENTIALS
 #define PG_CREDENTIALS "/etc/passgo/environment"
 #endif
+#ifndef PG_PROFILE_DIR
+#define PG_PROFILE_DIR "/etc/passgo"
+#endif
 #ifndef PASSGO_BUILD_LABEL
 #define PASSGO_BUILD_LABEL "development"
 #endif
@@ -162,7 +165,7 @@ static bool wait_socket(int fd, short events, int64_t deadline) {
         return result > 0 && (p.revents & events);
     }
 }
-static ssize_t health(char *out, pid_t *peer) {
+static ssize_t health(char *out, pid_t *peer, bool *missing) {
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return -1;
     struct sockaddr_un address = {0};
@@ -171,6 +174,7 @@ static ssize_t health(char *out, pid_t *peer) {
     memcpy(address.sun_path, PG_CONTROL, strlen(PG_CONTROL) + 1);
     int64_t deadline = milliseconds() + 3000;
     if (connect(fd, (struct sockaddr *)&address, sizeof(address))) {
+        *missing = errno == ENOENT;
         if (errno != EINPROGRESS || !wait_socket(fd, POLLOUT, deadline)) { close(fd); return -1; }
         int error = 0; socklen_t size = sizeof(error);
         if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &size) || error) { close(fd); return -1; }
@@ -266,7 +270,7 @@ unknown: printf("null");
 }
 static const char *confirmation(const char *phase, int confirmed, uint64_t *pending, bool *known) {
     *pending = 0; *known = false;
-    if (!strcmp(phase, "stopped") || !strcmp(phase, "blocked")) { *known = true; return "none"; }
+    if (!strcmp(phase, "uninitialized") || !strcmp(phase, "stopped") || !strcmp(phase, "blocked")) { *known = true; return "none"; }
     if (strcmp(phase, "active")) return "unknown";
     if (confirmed == 1) { *known = true; return "confirmed"; }
     if (confirmed < 0) return "unknown";
@@ -286,7 +290,8 @@ int main(int argc, char **argv) {
     if (file_text(PG_STATE "/activation", before, 33) >= 0) trim(before);
     uint64_t pid = 0, birth = 0; bool owned = child(&pid, &birth);
     char json[MESSAGE_LIMIT + 2]; jsmntok_t tokens[TOKEN_LIMIT]; pid_t peer = 0;
-    ssize_t length = health(json, &peer); int core = -1;
+    bool missing = false;
+    ssize_t length = health(json, &peer, &missing); int core = -1;
     if (length >= 0 && owned && (uint64_t)peer == pid) {
         jsmn_parser parser; jsmn_init(&parser);
         int count = jsmn_parse(&parser, json, (size_t)length, tokens, TOKEN_LIMIT);
@@ -294,6 +299,23 @@ int main(int argc, char **argv) {
     }
     if (file_text(PG_STATE "/phase", phase, 32) >= 0) trim(phase);
     if (strcmp(phase, "active") && strcmp(phase, "starting") && strcmp(phase, "stopped") && strcmp(phase, "blocked")) strcpy(phase, "unknown");
+    int activating = presence(PG_PROFILE_DIR "/activation.pending");
+    int restoring = presence(PG_PROFILE_DIR "/restore.pending");
+    int preparing = presence(PG_STATE "/preparing");
+    if (restoring == 1) {
+        strcpy(phase, "recovering");
+    } else if (restoring < 0 || preparing < 0 || activating < 0) {
+        strcpy(phase, "unknown");
+    } else if (preparing && strcmp(phase, "starting")) {
+        strcpy(phase, "preparing");
+    } else if (activating && strcmp(phase, "active") && strcmp(phase, "starting")) {
+        strcpy(phase, "recovering");
+    } else if (missing && !owned && !activating && !preparing &&
+               presence(PG_CONTROL) == 0 && presence(PG_STATE "/phase") == 0 &&
+               presence(PG_STATE "/owner") == 0 && presence(PG_STATE "/child") == 0 &&
+               presence(PG_STATE "/activation") == 0 && presence(PG_STATE "/confirmed") == 0) {
+        strcpy(phase, "uninitialized");
+    }
     if (file_text(PG_STATE "/activation", after, 33) >= 0) trim(after);
     bool same_activation = hex_id(before) && !strcmp(before, after) && !strcmp(phase, "active");
     if (hex_id(before) && hex_id(after) && strcmp(before, after)) core = -1;

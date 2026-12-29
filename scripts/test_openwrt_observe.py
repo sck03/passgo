@@ -44,7 +44,7 @@ class Observer(unittest.TestCase):
         self.endpoint = self.root / 'control.sock'
         self.binary = self.root / 'observe'
         definitions = {'PG_STATE': self.state, 'PG_PROC': self.proc, 'PG_CONTROL': self.endpoint,
-                       'PG_CONFIG': self.root / 'config', 'PG_CREDENTIALS': self.root / 'credentials'}
+                       'PG_PROFILE_DIR': self.root, 'PG_CONFIG': self.root / 'config', 'PG_CREDENTIALS': self.root / 'credentials'}
         flags = [f'-D{key}="{value}"' for key, value in definitions.items()]
         instrumentation = ['-fsanitize=address,undefined', '-fno-omit-frame-pointer'] if os.environ.get('PASSGO_OBSERVER_SANITIZE') == '1' else []
         subprocess.run(['cc', '-std=c11', '-Os', '-Wall', '-Wextra', '-Werror', *instrumentation, *flags,
@@ -87,6 +87,29 @@ class Observer(unittest.TestCase):
         if errors: raise errors[0]
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
+    def test_uninitialized_requires_absence_of_all_runtime_state(self):
+        def phase():
+            return json.loads(subprocess.check_output([self.binary]))['gateway']['phase']
+        for name in ('child', 'phase', 'activation', 'confirmed'):
+            (self.state / name).unlink()
+        self.assertEqual(phase(), 'uninitialized')
+        fence = self.state / 'preparing'
+        fence.touch()
+        self.assertEqual(phase(), 'preparing')
+        (self.state / 'phase').write_text('stopped\n')
+        self.assertEqual(phase(), 'preparing')
+        (self.root / 'activation.pending').touch()
+        fence.unlink()
+        self.assertEqual(phase(), 'recovering')
+        (self.root / 'activation.pending').unlink()
+        (self.state / 'phase').unlink()
+        self.assertEqual(phase(), 'uninitialized')
+        for marker in (self.state / 'owner', self.state / 'child', self.state / 'phase',
+                       self.endpoint, self.root / 'activation.pending', self.root / 'restore.pending'):
+            marker.touch()
+            self.assertNotEqual(phase(), 'uninitialized')
+            marker.unlink()
+
     def test_actual_peer_short_reads_and_process_counters(self):
         result = self.run_peer(chunked=True)
         self.assertTrue(result['core']['running'])

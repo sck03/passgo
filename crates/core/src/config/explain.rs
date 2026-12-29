@@ -93,12 +93,45 @@ pub fn evaluate(
     let truncated = trace.len() >= 128
         || config.rules.len() > 32
         || query_type.is_some() && config.dns.as_ref().is_some_and(|d| d.rules.len() > 32);
-    Ok(
-        json!({"version":1,"offline":true,"revision":revision,"host":target.host,
+    let mut result = json!({"version":1,"offline":true,"revision":revision,"host":target.host,
         "port":query_type.is_none().then_some(port),"network":query_type.is_none().then_some(network),
         "rule":rule.map_or("default-proxy",|r|r.name.as_str()),"action":action,
         "node_pin":rule.and_then(|r|r.node.as_deref()),"protocol_pin":rule.and_then(|r|r.protocol),
         "dns":dns,"trace":trace,"trace_truncated":truncated,
-        "note":"只使用给定元数据；未解析 DNS，未验证实际节点或最终出口。追踪最多各 32 条路由/DNS 规则、共 128 条件；最终决策仍使用完整配置。"}),
-    )
+              "note":"只使用给定元数据，未解析 DNS，未验证实际节点或最终出口。路径最多各 32 条路由和 DNS 规则、共 128 条件，最终决策使用完整配置。"});
+    result["summary"] = Value::String(summary(&result));
+    Ok(result)
+}
+
+fn summary(value: &Value) -> String {
+    let field = |name: &str| value[name].as_str().unwrap_or("自动");
+    let target = if value["dns"].is_object() {
+        format!(
+            "DNS {} · {}",
+            value["dns"]["query_type"].as_str().unwrap_or_default(),
+            field("host")
+        )
+    } else {
+        format!(
+            "{} · {} · 端口 {}",
+            field("network").to_uppercase(),
+            field("host"),
+            value["port"]
+        )
+    };
+    let mut summary = format!(
+        "{target}\n命中规则 {} · 出站 {}\n节点 {} · 协议 {}",
+        field("rule"),
+        field("action"),
+        field("node_pin"),
+        field("protocol_pin")
+    );
+    if let Some(dns) = value["dns"].as_object() {
+        summary.push_str(&format!(
+            "\nDNS 应答 {} · 解析路径 {}",
+            dns["answer"].as_str().unwrap_or("默认"),
+            dns["resolver"].as_str().unwrap_or("默认")
+        ));
+    }
+    summary
 }

@@ -89,8 +89,9 @@ async fn every_stale_mutation_is_rejected_across_daemon_restart_before_side_effe
         json!({"type":"test_node","name":"fixture","protocol":"quota"}),
         json!({"type":"update_rules"}),
         json!({"type":"update_subscription"}),
-        json!({"type":"apply_file","path":"missing.toml"}),
-        json!({"type":"restart_file","path":"missing.toml"}),
+        json!({"type":"apply_file","path":"missing.toml","source_revision":"x","active_revision":"y"}),
+        json!({"type":"restart_file","path":"missing.toml","source_revision":"x","active_revision":"y"}),
+        json!({"type":"save_profile","ticket":"x","active_revision":"y"}),
         json!({"type":"apply","configuration":"invalid"}),
     ] {
         value["expected_generation"] = json!(old.snapshot().generation);

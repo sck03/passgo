@@ -33,6 +33,8 @@ class TunnelService : VpnService() {
     private val networkQueued=AtomicBoolean()
     @Volatile private var lastStartId = 0
     private var packets = Executors.newFixedThreadPool(2)
+    // Only the lifecycle executor updates this, even when a start is cancelled.
+    private var releaseNotice: String? = null
     private val main = Handler(Looper.getMainLooper())
     private val changed = Runnable {
         val id=ownedHandle
@@ -57,8 +59,9 @@ class TunnelService : VpnService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         lastStartId = startId
         if (intent?.action == "stop") { stopCore(); return START_NOT_STICKY }
+        if (owner === this && (state.value == "正在连接" ||
+                (handle != 0L && state.value != "正在断开"))) return START_NOT_STICKY
         owner = this
-        if (handle != 0L && state.value != "正在断开") return START_NOT_STICKY
         val request = generation.incrementAndGet()
         state.value = "正在连接"
         val notifications = getSystemService(NotificationManager::class.java)
@@ -68,6 +71,7 @@ class TunnelService : VpnService() {
             .setSmallIcon(android.R.drawable.stat_sys_upload_done).setContentIntent(pending).build())
         lifecycle.execute {
             if (generation.get() != request || handle != 0L || owner !== this) return@execute
+            releaseNotice = null
             if (packets.isShutdown) packets = Executors.newFixedThreadPool(2)
             var id = 0L
             try {
@@ -108,21 +112,15 @@ class TunnelService : VpnService() {
                 }
                 main.post { if (generation.get() == request && owner === this) state.value = "运行中" }
             } catch (_: Exception) {
-                if (handle == id) handle = 0
-                ownedHandle = 0; runCatching { tunnel?.close() }; tunnel = null
-                if (monitoring) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback) }
-                monitoring = false
-                packets.shutdownNow()
-                if (id > 0) Native.stop(id)
-                main.post { if (generation.get() == request && owner === this) {
-                    state.value = "连接失败，请检查配置、凭据和 VPN 授权"
-                    stopSelfResult(startId)
-                } }
+                releaseCore(id)
+                val failure = releaseNotice ?: if (id == -2L) "上一个核心仍在释放资源，请稍后重试"
+                    else "连接失败，请检查配置、凭据和 VPN 授权"
+                main.post { if (generation.get() == request && owner === this) finishService(failure) }
             }
         }
         return START_NOT_STICKY
     }
-    override fun onRevoke() { state.value = "VPN 授权已撤销"; stopCore() }
+    override fun onRevoke() { stopCore(reason = "VPN 授权已撤销") }
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         val pressure=when(level) {
@@ -144,33 +142,53 @@ class TunnelService : VpnService() {
         }
     }
     override fun onLowMemory() { super.onLowMemory();onTrimMemory(TRIM_MEMORY_COMPLETE) }
-    private fun stopCore(expected: Long? = null) {
+    private fun releaseCore(id: Long) {
+        ownedHandle = 0
+        if (id > 0 && handle == id) handle = 0
+        val unregistered = !monitoring || runCatching {
+            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback)
+        }.isSuccess
+        monitoring = false
+        val closed = runCatching { tunnel?.close() }.isSuccess
+        tunnel = null
+        packets.shutdownNow()
+        // BUSY transfers cleanup to the last in-flight native call. Never retry stop.
+        val stopped = if (id > 0) Native.stop(id) else 0
+        releaseNotice = when {
+            !closed || !unregistered -> "VPN 或网络监听释放结果待核对"
+            stopped == -2 -> "VPN 已关闭，核心仍在释放资源"
+            stopped != 0 -> "VPN 已关闭，核心停止状态待核对"
+            else -> releaseNotice
+        }
+    }
+
+    private fun finishService(status: String) {
+        if (owner === this) {
+            state.value = status
+            owner = null
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelfResult(lastStartId)
+    }
+
+    private fun stopCore(expected: Long? = null, reason: String = "已断开") {
         // Packet readers can fail together. Serialize their generation checks
         // with Service commands so only the current lifecycle can request stop.
-        if (Looper.myLooper() != main.looper) { main.post { stopCore(expected) }; return }
+        if (Looper.myLooper() != main.looper) { main.post { stopCore(expected, reason) }; return }
         if (expected != null && (ownedHandle != expected || ownedGeneration != generation.get())) return
-        val requestStart = lastStartId
+        if (owner === this && state.value == "正在断开") return
         val request = generation.incrementAndGet()
         if (owner === this) state.value = "正在断开"
         main.removeCallbacks(changed)
         pendingNetwork.set(null);pendingPressure.set(null)
         lifecycle.execute {
-            if (expected != null && ownedHandle != expected) return@execute
-            if (monitoring) runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback) }
-            monitoring = false
-            val id = ownedHandle; ownedHandle = 0
-            if (handle == id) handle = 0
-            runCatching { tunnel?.close() }; tunnel = null
-            packets.shutdownNow()
-            if (id > 0) Native.stop(id)
-            main.post { if (lastStartId == requestStart && generation.get() == request && ownedHandle == 0L) {
-                if (owner === this) { state.value = "已断开"; owner = null }
-                stopForeground(STOP_FOREGROUND_REMOVE); stopSelfResult(requestStart)
-            } }
+            releaseCore(ownedHandle)
+            val status = releaseNotice ?: reason
+            main.post { if (generation.get() == request) finishService(status) }
         }
     }
     override fun onDestroy() {
-        stopCore()
+        if (owner === this || ownedHandle > 0) stopCore()
         super.onDestroy()
     }
 }

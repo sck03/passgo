@@ -2,6 +2,8 @@ package org.passgo.app
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -21,7 +23,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.collect
+import androidx.compose.runtime.saveable.rememberSaveable
 import org.json.JSONObject
 import java.security.MessageDigest
 
@@ -42,25 +44,30 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     var staged by session.staged
     var preview by session.preview
     var pendingDraft by session.pendingDraft
-    var draftStatus by session.draftStatus
+    val writer = session.writer
     var errorField by session.errorField
     var reloading by remember { mutableStateOf(false) }
-    var category by remember { mutableStateOf("DNS") }
-    var selectedNode by remember { mutableStateOf(0) }
+    var category by rememberSaveable { mutableStateOf("DNS") }
+    var selectedNode by rememberSaveable { mutableStateOf(0) }
     var clearingCache by remember { mutableStateOf(false) }
     val categories=ProfileFields.categories
-    fun shown(field:JSONObject) = ProfileFields.category(field.getString("section")) == category &&
-        (category != "节点" || field.getString("key").split('.')[1] == selectedNode.toString())
-    fun overlay() = ProfileFields.overlay(profile, values)
-    LaunchedEffect(Unit) {
-        snapshotFlow { Triple(profile?.optString("revision"), values.toMap(), busy) }.collect {
-            delay(600)
-            val revision = profile?.optString("revision")
-            val changed = overlay()
-            if (!busy && revision != null && changed.isNotEmpty()) {
-                try { ProfileApi.request(store, JSONObject().put("type","save_draft").put("revision",revision).put("values",JSONObject(changed))); draftStatus="私有草稿已保留 24 小时（最多 48 KiB），重启后须手动恢复" }
-                catch (e: Exception) { draftStatus="草稿未落盘：${e.message}" }
-            }
+    val schema = remember(profile) { ProfileFields.fields(profile) }
+    val fields = remember(schema, category, selectedNode) {
+        schema.filter { field ->
+            ProfileFields.category(field.getString("section")) == category &&
+                (category != "节点" || field.getString("key").startsWith("nodes.$selectedNode."))
+        }
+    }
+    val clean by remember(schema) {
+        derivedStateOf { schema.all { values[it.getString("key")] == it.getString("value") } }
+    }
+    fun change(key: String, value: String) {
+        values[key] = value
+        val revision = profile?.getString("revision") ?: return
+        writer.schedule(scope, store) {
+            val changes = ProfileFields.overlay(profile, values)
+            if (changes.isEmpty()) null else JSONObject().put("type", "save_draft")
+                .put("revision", revision).put("values", JSONObject(changes))
         }
     }
     fun verify() {
@@ -78,18 +85,20 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         busy = true
         scope.launch {
             try {
+                if (action.getString("type") == "inspect") writer.beforeReload()
                 val response = ProfileApi.request(store, action)
                 val next = response.getJSONObject("profile")
                 profile = next; values.clear()
                 val fields = next.getJSONArray("fields")
                 for (i in 0 until fields.length()) { val f = fields.getJSONObject(i); values[f.getString("key")] = f.getString("value") }
                 errorField=null
+                selectedNode = selectedNode.coerceAtMost((next.optJSONArray("nodes")?.length() ?: 0).coerceAtMost(15))
                 if(action.getString("type")=="inspect") {
                     status="读取完成；本地文件已核对，核心应用与系统接管状态请在连接页查看"
                     pendingDraft=ProfileApi.request(store,JSONObject().put("type","read_draft")).optJSONObject("explanation")?.takeIf { it.optString("state")=="available" }
                 } else {
                     status=response.optString("notice", "文件已保存；核心尚未应用；系统接管须另行确认。下次连接生效。")
-                    try { ProfileApi.request(store,JSONObject().put("type","clear_draft")); draftStatus="" } catch(_:Exception) { draftStatus="保存成功；旧草稿未清理，请手动丢弃" }
+                    try { writer.clear(store) } catch (_: Exception) { status += " 旧草稿未清理，请手动丢弃。" }
                 }
             } catch (e: Exception) {
                 errorField=(e as? ProfileFailure)?.field
@@ -125,43 +134,43 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
         Text("配置设置")
     }
     if (visible) Dialog(onDismissRequest = { if (!busy) visible = false }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Surface(Modifier.fillMaxSize().safeDrawingPadding()) {
-            Column(Modifier.padding(16.dp)) {
-                Text("配置设置", style = MaterialTheme.typography.headlineSmall, modifier = Modifier.semantics { heading() })
-                ScrollableTabRow(selectedTabIndex=categories.indexOf(category)) {
+        Surface(Modifier.fillMaxSize().safeDrawingPadding().imePadding()) {
+            Box(contentAlignment = androidx.compose.ui.Alignment.TopCenter) {
+            Column(Modifier.widthIn(max = 760.dp).fillMaxHeight().padding(horizontal = 16.dp)) {
+                PrimaryScrollableTabRow(selectedTabIndex=categories.indexOf(category)) {
                     categories.forEach { name -> Tab(selected=category==name,onClick={category=name},text={Text(name)}) }
                 }
+                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                item {
                 if(category=="节点") {
                     val nodes=profile?.optJSONArray("nodes")
-                    Row {
-                        for(index in 0 until (nodes?.length() ?: 0)) TextButton(onClick={selectedNode=index}) {
+                    Row(Modifier.horizontalScroll(rememberScrollState())) {
+                        for(index in 0 until (nodes?.length() ?: 0)) FilterChip(selected = selectedNode == index, onClick = { selectedNode = index }, label = {
                             Text(nodes!!.getJSONObject(index).getString("name"))
-                        }
+                        })
                         if((nodes?.length() ?: 0)<16) TextButton(onClick={selectedNode=nodes?.length() ?: 0}) {Text("添加节点")}
                     }
                 }
                 Text(status, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                Text(draftStatus, style=MaterialTheme.typography.bodySmall)
-                Text("字段 1–${profile?.getJSONArray("fields")?.length() ?: 0} / ${profile?.optInt("total") ?: 0}（完整分页已拼装）")
-                Row { TextButton(onClick={verify()},enabled=!busy){Text("只读核对")}
-                    TextButton(onClick={busy=true;scope.launch { try { ProfileApi.request(store,JSONObject().put("type","clear_draft"));pendingDraft=null;draftStatus="磁盘草稿已丢弃" } catch(e:Exception){status=e.message ?: "草稿清理失败"} finally{busy=false} }},enabled=!busy){Text("丢弃磁盘草稿")} }
+                if (writer.status.isNotEmpty()) Text(writer.status, style=MaterialTheme.typography.bodySmall)
+                Row(Modifier.horizontalScroll(rememberScrollState())) { TextButton(onClick={verify()},enabled=!busy){Text("只读核对")}
+                    TextButton(onClick={busy=true;scope.launch { try { writer.clear(store,"磁盘草稿已丢弃");pendingDraft=null } catch(e:Exception){status=e.message ?: "草稿清理失败"} finally{busy=false} }},enabled=!busy){Text("丢弃磁盘草稿")} }
                 if (!enabled) Text("请先断开。活动配置受核心文件锁保护。")
                 if(category=="DNS") TextButton(onClick={clearingCache=true},enabled=enabled && !busy && profile!=null){Text("清理 Fake-IP 缓存")}
-                LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    val fields = profile?.getJSONArray("fields")
-                    items((0 until (fields?.length() ?: 0)).filter { shown(fields!!.getJSONObject(it)) }) { index ->
-                        val f = fields!!.getJSONObject(index)
+                }
+                items(fields.size, key = { fields[it].getString("key") }) { index ->
+                        val f = fields[index]
                         val key = f.getString("key"); val label = f.getString("label")
-                        if (index == 0 || f.getString("group") != fields.getJSONObject(index - 1).getString("group"))
+                        if (index == 0 || f.getString("group") != fields[index - 1].getString("group"))
                             Text(f.getString("group"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
                         if (f.getBoolean("boolean")) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                             Text(label, Modifier.weight(1f))
-                            Switch(values[key] == "true", onCheckedChange = { values[key] = it.toString() }, enabled = enabled && !busy,
+                            Switch(values[key] == "true", onCheckedChange = { change(key, it.toString()) }, enabled = enabled && !busy,
                                 modifier = Modifier.semantics { contentDescription = label })
                         } else if ((f.optJSONArray("choices")?.length() ?: 0) > 0) {
                             val choices=f.getJSONArray("choices")
-                            Choice(label,values[key].orEmpty(),List(choices.length()){choices.getString(it)},enabled && !busy) {values[key]=it}
-                        } else OutlinedTextField(value = values[key] ?: "", onValueChange = { if (it.length <= 8192) values[key] = it },
+                            Choice(label,values[key].orEmpty(),List(choices.length()){choices.getString(it)},enabled && !busy) {change(key, it)}
+                        } else OutlinedTextField(value = values[key] ?: "", onValueChange = { if (it.length <= 8192) change(key, it) },
                             keyboardOptions = KeyboardOptions(keyboardType = when (f.optString("input")) {
                                 "number" -> KeyboardType.Number
                                 "password" -> KeyboardType.Password
@@ -172,23 +181,25 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                             singleLine = f.optString("input") != "lines", maxLines = if (f.optString("input") == "lines") 5 else 1)
                         if (f.optString("hint").isNotEmpty()) Text(f.optString("hint"), style = MaterialTheme.typography.bodySmall)
                     }
+                    if(category=="节点" && selectedNode < (profile?.optJSONArray("nodes")?.length() ?: 0)) {
                     item { Text("节点私有 CA", style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() }) }
                     item { Text("证书仅供所选节点验证 TLS；不会安装到系统信任库。请先保存字段草稿，再导入证书。") }
-                    val nodes = profile?.getJSONArray("nodes")
-                    items(nodes?.length() ?: 0) { index ->
-                        val n = nodes!!.getJSONObject(index); val name = n.getString("name")
+                    item {
+                        val n = profile!!.getJSONArray("nodes").getJSONObject(selectedNode)
+                        val name = n.getString("name")
                         Text(name + if (n.getBoolean("private_ca")) " · 私有 CA" else " · 公共信任库")
                         OutlinedButton(onClick = { node = name; picker.launch(arrayOf("*/*")) }, enabled = enabled && !busy &&
-                            (0 until (fields?.length() ?: 0)).all { val f = fields!!.getJSONObject(it); values[f.getString("key")] == f.getString("value") }) {
+                            clean) {
                             Text("为 $name 导入证书")
                         }
                         if (n.getBoolean("private_ca")) TextButton(onClick = { removing = name }, enabled = enabled && !busy &&
-                            (0 until (fields?.length() ?: 0)).all { val f = fields!!.getJSONObject(it); values[f.getString("key")] == f.getString("value") }) {
+                            clean) {
                             Text("移除 $name 的私有 CA")
                         }
                     }
+                    }
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Button(onClick = {
                         val sections = ProfileFields.removals(profile,values)
                         if(sections.isEmpty()) save() else removeSections=sections
@@ -197,6 +208,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
                     TextButton(onClick = { visible = false }, enabled = !busy) { Text("关闭") }
                 }
             }
+        }
         }
     }
     if(clearingCache) AlertDialog(onDismissRequest={clearingCache=false},title={Text("清理 Fake-IP 缓存")},text={Text("请先停止核心并结束旧连接。清理后设备需要重新解析域名；当前表单草稿保留。")},confirmButton={TextButton(onClick={
@@ -215,7 +227,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     pendingDraft?.let { draft ->
         AlertDialog(onDismissRequest={pendingDraft=null},title={Text("发现进程退出前的私有草稿")},
             text={Text(if(draft.optBoolean("stale")) "文件版本已改变。草稿仍保留，不能自动套用；请先核对已保存配置。" else "草稿不会自动提交或连接。是否恢复到表单继续编辑？")},
-            confirmButton={TextButton(onClick={ val overlay=draft.getJSONObject("values");overlay.keys().forEach { key-> if(values.containsKey(key)) values[key]=overlay.getString(key) };pendingDraft=null;status="已恢复草稿，尚未提交" },enabled=!draft.optBoolean("stale")){Text("恢复到表单")}},
+            confirmButton={TextButton(onClick={ writer.recovered();val overlay=draft.getJSONObject("values");overlay.keys().forEach { key-> if(values.containsKey(key)) values[key]=overlay.getString(key) };pendingDraft=null;status="已恢复草稿，尚未提交" },enabled=!draft.optBoolean("stale") && draft.optString("revision")==profile?.optString("revision")){Text("恢复到表单")}},
             dismissButton={TextButton(onClick={pendingDraft=null}){Text("暂不恢复")}})
     }
     certificate?.let { bytes ->
@@ -244,7 +256,7 @@ internal class NetworkEditorState : ViewModel() {
     val profile = mutableStateOf<JSONObject?>(null)
     val busy = mutableStateOf(false)
     val status = mutableStateOf("")
-    val draftStatus=mutableStateOf("")
+    val writer = DraftWriter()
     val pendingDraft=mutableStateOf<JSONObject?>(null)
     val errorField=mutableStateOf<String?>(null)
     val node = mutableStateOf("")

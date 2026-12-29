@@ -66,6 +66,62 @@ pub(super) fn profile_fields<'a>(
         }))
 }
 
+pub(super) fn disk_drafts(
+    view: &Desktop,
+    rules: bool,
+    cx: &mut Context<Desktop>,
+) -> impl IntoElement {
+    let blocked =
+        view.preview_blocked() || view.path_changed(cx) || view.path.as_os_str().is_empty();
+    let editing = if rules {
+        view.rule.is_some()
+    } else {
+        !view.drafts.is_empty()
+    };
+    h_flex()
+        .flex_wrap()
+        .gap_2()
+        .child(
+            Button::new("draft-save")
+                .label("保存私有草稿")
+                .disabled(blocked || !editing)
+                .on_click(cx.listener(move |this, _, _, cx| this.save_draft(rules, cx))),
+        )
+        .child(
+            Button::new("draft-read")
+                .label("恢复磁盘草稿")
+                .disabled(blocked || editing)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.file(
+                        if rules {
+                            Action::ReadRuleDraft {}
+                        } else {
+                            Action::ReadDraft {}
+                        },
+                        cx,
+                    )
+                })),
+        )
+        .child(
+            Button::new("draft-clear")
+                .label("清除磁盘草稿")
+                .disabled(blocked)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.review_action(
+                        "清除磁盘草稿",
+                        "仅清除此文件对应的磁盘草稿，表单保持不变。",
+                        if rules {
+                            Action::ClearRuleDraft {}
+                        } else {
+                            Action::ClearDraft {}
+                        },
+                        cx,
+                    )
+                })),
+        )
+        .child(div().text_xs().child("有效期 24 小时，排除敏感字段"))
+}
+
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let busy = view.preview_blocked();
     let blocked =
@@ -73,6 +129,17 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let path_changed = view.path_changed(cx);
     let apply_disabled =
         blocked || path_changed || view.pending || view.uncertain || view.snapshot.is_none();
+    let same_file = view
+        .snapshot
+        .as_ref()
+        .zip(view.profile.as_ref())
+        .is_some_and(|(s, p)| !s.profile_id.is_empty() && s.profile_id == p.profile_id);
+    let restart_disabled = apply_disabled
+        || view.profile.as_ref().is_none_or(|p| p.revision == "absent")
+        || view
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.tun_configured || s.egress_managed);
     let file = card(
         view.dark,
         "本地配置",
@@ -106,13 +173,15 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     row.child(
                         Button::new("apply-profile")
                             .label("应用至核心")
-                            .disabled(apply_disabled)
+                            .disabled(apply_disabled || !same_file)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(s) = &this.snapshot {
+                                if let (Some(s), Some(profile)) = (&this.snapshot, &this.profile) {
                                     this.control(
                                         Command::ApplyFile {
                                             expected_instance: s.instance.clone(),
                                             expected_generation: s.generation,
+                                            source_revision: profile.revision.clone(),
+                                            active_revision: s.active_revision.clone(),
                                             path: this.path.to_string_lossy().into_owned(),
                                         },
                                         cx,
@@ -122,14 +191,20 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     )
                     .child(
                         Button::new("restart-profile")
-                            .label("重启加载配置")
-                            .disabled(apply_disabled)
+                            .label(if same_file {
+                                "重启加载配置"
+                            } else {
+                                "切换文件并重启"
+                            })
+                            .disabled(restart_disabled)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(s) = &this.snapshot {
+                                if let (Some(s), Some(profile)) = (&this.snapshot, &this.profile) {
                                     this.control(
                                         Command::RestartFile {
                                             expected_instance: s.instance.clone(),
                                             expected_generation: s.generation,
+                                            source_revision: profile.revision.clone(),
+                                            active_revision: s.active_revision.clone(),
                                             path: this.path.to_string_lossy().into_owned(),
                                         },
                                         cx,
@@ -199,7 +274,11 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     cx.notify();
                 }))
         }));
-    let mut content = v_flex().gap_3().child(file).child(tabs);
+    let mut content = v_flex()
+        .gap_3()
+        .child(file)
+        .child(disk_drafts(view, false, cx))
+        .child(tabs);
     if view.section == "nodes" {
         let names = profile
             .nodes
@@ -217,6 +296,31 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     }))
             },
         )));
+        if let Some(node) = profile.nodes.get(view.profile_node) {
+            let name = node.name.clone();
+            let revision = profile.revision.clone();
+            content = content.child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("ca-import")
+                            .label("导入节点证书")
+                            .disabled(blocked || path_changed)
+                            .on_click(cx.listener(|this, _, _, cx| this.choose_ca(cx))),
+                    )
+                    .child(
+                        Button::new("ca-clear")
+                            .label("移除私有证书")
+                            .disabled(!node.private_ca || blocked || path_changed)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.review_action(format!("移除节点 {name} 的私有信任"),
+                        "此节点将改用内置公信根，仍校验证书。保留可能被其他配置引用的证书文件。",
+                        Action::ClearCa {revision:revision.clone(),node:name.clone()},cx)
+                            })),
+                    ),
+            );
+        }
     }
     let mut fields = profile
         .fields

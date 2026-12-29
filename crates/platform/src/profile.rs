@@ -35,10 +35,10 @@ pub unsafe extern "C" fn pg_fetch_profile(
             return BUSY;
         }
         let _guard = FetchGuard;
-        let current = ENGINE
-            .lock()
-            .ok()
-            .and_then(|s| s.as_ref().map(|(_, e)| Arc::clone(e)));
+        let current = match lifecycle::for_fetch() {
+            Ok(current) => current,
+            Err(code) => return code,
+        };
         let result = if let Some(engine) = current {
             engine.runtime.block_on(async { tokio::select! {
                 _ = engine.cancel.cancelled() => Err(passgo_core::Error::Config("PLATFORM_STOPPED")),

@@ -157,6 +157,8 @@ async fn disk_conflict_and_write_failure_preserve_live_state_until_explicit_relo
         .command(Command::ApplyFile {
             expected_instance: client.snapshot().instance,
             expected_generation: 1,
+            source_revision: passgo_core::config::file_revision(&path).unwrap(),
+            active_revision: client.snapshot().active_revision,
             path: path.to_string_lossy().into_owned(),
         })
         .await;

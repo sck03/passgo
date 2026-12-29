@@ -439,7 +439,7 @@ fn chunked_import_is_inert_bounded_and_requires_one_confirmed_commit() {
     let original = passgo_core::config::document::decode(original.as_bytes()).unwrap();
     assert!(ClientConfig::load(&path).unwrap().nodes == original.nodes);
     assert!(call(&path, commit()).error.is_some());
-    assert!(!path.with_extension("passgo-upload").exists());
+    assert!(!path.with_added_extension("passgo-upload").exists());
 }
 
 #[tokio::test]
@@ -460,7 +460,7 @@ async fn active_profile_can_stage_and_abort_but_cannot_commit_an_import() {
     assert!(call(&path, commit()).error.is_some());
     assert_eq!(std::fs::read(&path).unwrap(), original);
     assert!(call(&path, Action::AbortImport { upload }).error.is_none());
-    assert!(!path.with_extension("passgo-upload").exists());
+    assert!(!path.with_added_extension("passgo-upload").exists());
     drop(active);
     let staged = editor::stage_import(&path, std::str::from_utf8(&original).unwrap()).unwrap();
     let staged = staged.explanation.unwrap();
@@ -511,7 +511,7 @@ fn chunked_import_rejects_expiry_conflict_oversize_and_invalid_toml() {
         .error
         .is_some()
     );
-    assert!(!path.with_extension("passgo-upload").exists());
+    assert!(!path.with_added_extension("passgo-upload").exists());
     let stage = call(
         &path,
         Action::ImportChunk {
@@ -538,7 +538,7 @@ fn chunked_import_rejects_expiry_conflict_oversize_and_invalid_toml() {
         .error
         .is_some()
     );
-    let staged = path.with_extension("passgo-upload");
+    let staged = path.with_added_extension("passgo-upload");
     let text = std::fs::read_to_string(&staged).unwrap();
     let (header, body) = text.split_once('\n').unwrap();
     let mut header: serde_json::Value = serde_json::from_str(header).unwrap();
@@ -1140,7 +1140,12 @@ fn structured_nodes_urltest_first_profile_and_history_restore_are_transactional(
     assert_ne!(std::fs::read(&fresh).unwrap(), first);
     let client =
         Client::from_file_with_credentials(&fresh, Arc::new(|_| Some("11".repeat(32)))).unwrap();
-    assert!(passgo_core::config::history::restore(&fresh, id, None).is_err());
+    let owned = std::fs::read(&fresh).unwrap();
+    let preview = passgo_core::config::history::restore(&fresh, id, None).unwrap();
+    let current = preview["revision"].as_str().unwrap();
+    assert_eq!(current, inspect(&fresh).revision);
+    assert!(passgo_core::config::history::restore(&fresh, id, Some(current)).is_err());
+    assert_eq!(std::fs::read(&fresh).unwrap(), owned);
     drop(client);
 }
 

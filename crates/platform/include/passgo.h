@@ -16,8 +16,6 @@ intptr_t pg_import_profile(const uint8_t *path, size_t path_len, const uint8_t *
  * Stop OS packet capture before pg_stop; stop must succeed before restart. */
 int64_t pg_start(const uint8_t *path, size_t path_len, const uint8_t *credentials, size_t credentials_len);
 intptr_t pg_stop(uint64_t handle);
-intptr_t pg_input(uint64_t handle, const uint8_t *packet, size_t len);
-intptr_t pg_output(uint64_t handle, uint8_t *packet, size_t capacity);
 /* Up to 16 packets / 65536 bytes, each prefixed by a big-endian uint16 length.
  * Input returns consumed bytes, including queue-pressure drops; never replay.
  * Output capacity must be 9002..65536. */

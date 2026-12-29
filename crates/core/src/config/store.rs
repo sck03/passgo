@@ -6,28 +6,47 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 
 pub(crate) struct Store {
     path: PathBuf,
     digest: Mutex<[u8; 32]>,
-    _owner: File,
+    owner: Mutex<Option<Arc<File>>>,
 }
 impl Store {
     pub fn open(path: &Path) -> Result<(Self, ClientConfig)> {
+        Self::open_for(path, None)
+    }
+    pub fn open_for(path: &Path, owner: Option<&Store>) -> Result<(Self, ClientConfig)> {
         let path = path.canonicalize()?;
-        let owner = acquire_owner(&path)?;
+        let owner = Self::owner_for(&path, owner)?;
         let bytes = read_bytes(&path)?;
         let config = ClientConfig::parse(&bytes, path.parent().unwrap_or(Path::new(".")))?;
         Ok((
             Self {
                 path,
                 digest: Mutex::new(Sha256::digest(bytes).into()),
-                _owner: owner,
+                owner: Mutex::new(Some(owner)),
             },
             config,
         ))
+    }
+    pub(super) fn owner_for(path: &Path, owner: Option<&Store>) -> Result<Arc<File>> {
+        if let Some(current) = owner.filter(|current| current.path == path) {
+            return current
+                .owner
+                .lock()
+                .expect("configuration owner")
+                .clone()
+                .ok_or(Error::Config("retired configuration"));
+        }
+        Ok(Arc::new(acquire_owner(path)?))
+    }
+    /// Long polls and draining flows must not keep an inactive file locked.
+    #[cfg(feature = "client")]
+    pub fn retire(&self) {
+        self.owner.lock().expect("configuration owner").take();
     }
     pub fn path(&self) -> &Path {
         &self.path
@@ -42,18 +61,29 @@ impl Store {
         // A concurrent save wins; the periodic watcher can retry next tick.
         Ok(current != digest && digest == *self.digest.lock().expect("configuration digest"))
     }
-    pub fn save(&self, config: &ClientConfig, imported: Option<[u8; 32]>) -> Result<()> {
-        let mut digest = self.digest.lock().expect("configuration digest");
-        let expected = imported.unwrap_or(*digest);
-        let text = crate::config::document::encode_for_path(&self.path, config)
+    #[cfg(feature = "client")]
+    pub fn save(&self, config: &ClientConfig) -> Result<()> {
+        let text = super::document::encode_for_path(&self.path, config)
             .map_err(|_| Error::Config("cannot encode configuration"))?;
+        self.save_text(&text)
+    }
+    pub fn save_text(&self, text: &str) -> Result<()> {
+        let _guard = Self::owner_for(&self.path, Some(self))?;
+        let expected = *self.digest.lock().expect("configuration digest");
         replace(&self.path, text.as_bytes(), Some(expected))?;
-        *digest = Sha256::digest(text.as_bytes()).into();
+        *self.digest.lock().expect("configuration digest") = Sha256::digest(text.as_bytes()).into();
+        Ok(())
+    }
+    /// The caller has parsed and validated these bytes. Never rewrite an external edit.
+    #[cfg(feature = "client")]
+    pub fn adopt(&self, reviewed: [u8; 32]) -> Result<()> {
+        check_revision(&self.path, Some(reviewed))?;
+        *self.digest.lock().expect("configuration digest") = reviewed;
         Ok(())
     }
 }
 pub(super) fn acquire_owner(path: &Path) -> Result<File> {
-    let lock = path.with_extension("passgo-lock");
+    let lock = path.with_added_extension("passgo-lock");
     acquire_lock(&lock)
 }
 pub(super) fn acquire_lock(lock: &Path) -> Result<File> {
@@ -86,6 +116,11 @@ pub(super) fn replace(path: &Path, data: &[u8], expected: Option<[u8; 32]>) -> R
         return Err(Error::Config("configuration too large"));
     }
     check_revision(path, expected)?;
+    // The CAS above still rejects stale editors. Preserve timestamps and
+    // history when the caller submits exactly the bytes already on disk.
+    if expected.is_some_and(|hash| hash == <[u8; 32]>::from(Sha256::digest(data))) {
+        return Ok(());
+    }
     let staged = Staged(path.with_extension(format!("passgo-{:032x}.tmp", rand::random::<u128>())));
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);

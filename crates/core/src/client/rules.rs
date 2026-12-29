@@ -136,25 +136,6 @@ impl Client {
             .map_err(|_| Error::Cancelled)?;
         Ok(())
     }
-    /// Shared by every daemon frontend. No updater runs unless explicitly configured.
-    pub async fn run_rule_updates(self: Arc<Self>, stop: CancellationToken) {
-        let mut next = Instant::now() + Duration::from_secs(30);
-        let mut timer = tokio::time::interval(Duration::from_secs(60));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = stop.cancelled() => return,
-                _ = timer.tick() => {
-                    let state = self.state();
-                    let hours = state.config.routing.updates.interval_hours;
-                    if hours != 0 && Instant::now() >= next && state.running {
-                        next = Instant::now() + Duration::from_secs(u64::from(hours) * 3600);
-                        let _ = self.start_rule_update(state.generation).await;
-                    }
-                }
-            }
-        }
-    }
 }
 
 fn update_failure(error: &Error) -> &'static str {

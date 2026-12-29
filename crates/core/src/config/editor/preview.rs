@@ -46,7 +46,12 @@ pub(super) fn prepare(
         }
     };
     let after = view(&next, current.clone())?;
-    let bounded = |text: &str| {
+    let bounded = |key: &str, text: &str| {
+        if !text.is_empty()
+            && (key.ends_with(".url") || key.ends_with(".token") || text.starts_with("https://"))
+        {
+            return "已设置（内容隐藏）".to_string();
+        }
         let mut end = text.len().min(128);
         while !text.is_char_boundary(end) {
             end -= 1;
@@ -58,19 +63,20 @@ pub(super) fn prepare(
         }
     };
     let mut changes = Vec::new();
+    let mut remaining: BTreeMap<_, _> = after
+        .fields
+        .iter()
+        .map(|f| (f.key.as_str(), f.value.as_str()))
+        .collect();
     for old in &before.fields {
-        let new = after
-            .fields
-            .iter()
-            .find(|new| new.key == old.key)
-            .map_or("", |f| f.value.as_str());
+        let new = remaining.remove(old.key.as_str()).unwrap_or("");
         if old.value != new {
-            changes.push(serde_json::json!({"key":old.key,"label":old.label,"before":bounded(&old.value),"after":bounded(new),"truncated":old.value.len()>128 || new.len()>128}));
+            changes.push(serde_json::json!({"key":old.key,"label":old.label,"before":bounded(&old.key, &old.value),"after":bounded(&old.key, new),"truncated":old.value.len()>128 || new.len()>128}));
         }
     }
     for new in &after.fields {
-        if !before.fields.iter().any(|old| old.key == new.key) && !new.value.is_empty() {
-            changes.push(serde_json::json!({"key":new.key,"label":new.label,"before":"","after":bounded(&new.value),"truncated":new.value.len()>128}));
+        if remaining.contains_key(new.key.as_str()) && !new.value.is_empty() {
+            changes.push(serde_json::json!({"key":new.key,"label":new.label,"before":"","after":bounded(&new.key, &new.value),"truncated":new.value.len()>128}));
         }
     }
     for (index, node) in next.nodes.iter().enumerate() {

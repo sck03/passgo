@@ -105,13 +105,6 @@ JNIEXPORT jlong JNICALL Java_org_passgo_app_Native_start(JNIEnv *env, jobject se
 JNIEXPORT jint JNICALL Java_org_passgo_app_Native_stop(JNIEnv *e, jobject s, jlong h) { (void)e; (void)s; return (jint)pg_stop((uint64_t)h); }
 JNIEXPORT jint JNICALL Java_org_passgo_app_Native_networkChanged(JNIEnv *e, jobject s, jlong h) { (void)e; (void)s; return (jint)pg_network_changed((uint64_t)h); }
 JNIEXPORT jint JNICALL Java_org_passgo_app_Native_memoryPressure(JNIEnv *e, jobject s, jlong h, jint level) { (void)e; (void)s; if(level<0 || level>2)return -1; return (jint)pg_memory_pressure((uint64_t)h,(uint8_t)level); }
-JNIEXPORT jint JNICALL Java_org_passgo_app_Native_input(JNIEnv *env, jobject self, jlong h, jbyteArray data, jint len) {
-    (void)self;
-    if (!data || len < 1 || len > 9000 || len > (*env)->GetArrayLength(env, data)) return -1;
-    uint8_t packet[9000];
-    (*env)->GetByteArrayRegion(env, data, 0, len, (jbyte *)packet);
-    return (jint)pg_input((uint64_t)h, packet, (size_t)len);
-}
 JNIEXPORT jint JNICALL Java_org_passgo_app_Native_inputBatch(JNIEnv *env, jobject self, jlong h, jbyteArray data, jint len) {
     (void)self;
     if (!data || len < 1 || len > 65536 || len > (*env)->GetArrayLength(env,data)) return -1;
@@ -126,15 +119,6 @@ JNIEXPORT jint JNICALL Java_org_passgo_app_Native_outputBatch(JNIEnv *env, jobje
     uint8_t packets[65536];
     intptr_t n=pg_output_batch((uint64_t)h,packets,sizeof(packets));
     if (n>0) (*env)->SetByteArrayRegion(env,output,0,(jsize)n,(jbyte*)packets);
-    return (*env)->ExceptionCheck(env) ? -1 : (jint)n;
-}
-JNIEXPORT jint JNICALL Java_org_passgo_app_Native_output(JNIEnv *env, jobject self, jlong h, jbyteArray output) {
-    (void)self; uint8_t packet[9000];
-    if (!output) return -1;
-    jsize capacity = (*env)->GetArrayLength(env, output);
-    if (capacity < 1 || capacity > 9000) return -1;
-    intptr_t n = pg_output((uint64_t)h, packet, (size_t)capacity);
-    if (n > 0) (*env)->SetByteArrayRegion(env, output, 0, (jsize)n, (const jbyte *)packet);
     return (*env)->ExceptionCheck(env) ? -1 : (jint)n;
 }
 JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_settings(JNIEnv *env, jobject self, jlong h) {

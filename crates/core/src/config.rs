@@ -13,7 +13,7 @@ pub mod document;
 pub mod groups;
 mod ports;
 mod resources;
-pub use ports::{PortStrategy, listener_group, parse_ports};
+pub use ports::{PortStrategy, listener_group, parse_ports, revise_listener_ports};
 mod validation;
 pub use groups::NodeGroup;
 pub use resources::{ClientResources, ServerResources};
@@ -243,17 +243,8 @@ impl ServerConfig {
             ));
         }
         check_common(&self.path, &self.protocols)?;
-        if self.listen.is_empty()
-            || self.listen.len() > 64
-            || self.devices.len() > 16
-            || self
-                .listen
-                .iter()
-                .map(|address| address.port())
-                .collect::<std::collections::HashSet<_>>()
-                .len()
-                > ports::MAX_PORTS
-        {
+        ports::check_listener_count(&self.listen)?;
+        if self.devices.len() > 16 {
             return Err(Error::Config("invalid listener/device count"));
         }
         validation::devices(&self.devices)?;
@@ -487,9 +478,14 @@ impl ClientConfig {
 fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
     parse(&read_bytes(path)?)
 }
+/// Hash the bounded source that the caller is asking the daemon to load.
+pub fn file_revision(path: &Path) -> Result<String> {
+    Ok(passgo_control::profile::digest(&read_bytes(path)?))
+}
 pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
     let file = std::fs::File::open(path)?;
-    if !file.metadata()?.is_file() || file.metadata()?.len() > MAX_CONFIG as u64 {
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.len() > MAX_CONFIG as u64 {
         return Err(Error::Config("configuration too large"));
     }
     let mut bytes = Vec::new();

@@ -155,7 +155,7 @@ async fn resolve(
         && query[10..12] == [0, 0]
     {
         let key = cache::Key {
-            generation: state.generation,
+            generation: state.path_generation,
             network: state.network_generation,
             query: query[2..].to_vec(),
         };
@@ -181,6 +181,7 @@ async fn resolve(
             let mut stream: crate::client::BoxIo = if action == Action::Direct {
                 Box::new(passgo_socket::tcp(resolver).await?)
             } else {
+                let (a, b) = client.pipe()?;
                 let tunnel = client
                     .open_proxy_tcp(
                         Target::new(resolver.ip().to_string(), resolver.port())?,
@@ -188,7 +189,6 @@ async fn resolve(
                         state.clone(),
                     )
                     .await?;
-                let (a, b) = tokio::io::duplex(65536);
                 let task = tokio::spawn(async move { tunnel.forward_io(Box::new(b)).await });
                 return tcp_dns_with_task(a, rewritten, task).await;
             };
@@ -262,7 +262,7 @@ fn answer_size(bytes: Vec<u8>, query: &[u8], q: &Question, tcp: bool) -> Bytes {
     }
 }
 async fn tcp_dns_with_task(
-    mut io: tokio::io::DuplexStream,
+    mut io: crate::client::pipe::End,
     query: Vec<u8>,
     task: tokio::task::JoinHandle<Result<()>>,
 ) -> Result<Bytes> {
@@ -283,7 +283,7 @@ async fn tcp_dns_with_task(
     io.read_exact(&mut b).await?;
     Ok(b.into())
 }
-fn bind_listeners(listen: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
+pub fn bind_listeners(listen: SocketAddr) -> std::io::Result<(UdpSocket, TcpListener)> {
     // DNS and HTTP/2+3 need the same paired reservation, including platforms
     // where UDP's ephemeral allocator can pick a TCP-excluded port.
     let (tcp, udp, _) = passgo_transport::tcp_udp_listeners(listen)?;
@@ -299,13 +299,14 @@ pub async fn serve(
     let (udp, tcp) = bind_listeners(config.listen)?;
     serve_bound(client, udp, tcp, cancel).await
 }
-async fn serve_bound(
+pub async fn serve_bound(
     client: Arc<Client>,
-    udp: UdpSocket,
-    tcp: TcpListener,
+    udp: impl Into<Arc<UdpSocket>>,
+    tcp: impl Into<Arc<TcpListener>>,
     cancel: CancellationToken,
 ) -> Result<()> {
-    let udp = Arc::new(udp);
+    let udp = udp.into();
+    let tcp = tcp.into();
     let slots = Arc::new(Semaphore::new(32));
     let mut tasks = tokio::task::JoinSet::new();
     let mut buffer = vec![0; 4097];

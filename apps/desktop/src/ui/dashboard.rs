@@ -70,7 +70,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     "启用系统代理"
                 }
             }),
-        s.filter(|s| s.system_proxy.is_some())
+        s.filter(|s| s.system_proxy.is_some_and(|active| active || s.running))
             .map(|s| Command::SystemProxy {
                 expected_instance: s.instance.clone(),
                 expected_generation: s.generation,

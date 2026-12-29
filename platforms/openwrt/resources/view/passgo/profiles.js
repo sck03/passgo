@@ -10,6 +10,7 @@ return view.extend({
         loaded=loaded || [];
         function received(index){return loaded[index]?.status==='fulfilled'?loaded[index].value:null;}
         var initial=received(0),readiness=received(1) || {},runtime=received(2)?.core || {};
+        var gate=pg.writeGate(received(2)?.gateway);
         var epoch=0,onlineEpoch=0,pending=false,base=initial?.profile?.revision || null;
         function field(key){return initial?.profile?.fields.find(f=>f.key===key)?.value || '';}
         var status=E('p',{'class':'pg-status-note',role:'status'},initial?'已载入设备配置，修改后保存，下次启动生效。':'配置读取失败，可重新导入完整配置或修复配置文件。');
@@ -27,7 +28,16 @@ return view.extend({
         if(!secretRows.length)credentials.appendChild(E('p',{'class':'pg-status-note'},(readiness.nodes || []).length?'认证信息已包含在配置中；编辑节点可更换。':'完整订阅会自动设置节点认证信息。'));
         var assignedSections=['inbound','dns','nodes','proxy_groups','tun','url_test','transport','resources','subscription','profile_source','updates'];
         function extraSection(section){return !assignedSections.includes(section);}
-        function form(groups,options){return initial?.profile?editor.render(initial,groups,options):E('p',{'class':'pg-empty'},'配置暂不可读取，请使用订阅导入或配置文件修复。');}
+        var forms=[];
+        function saved(next,source){
+            initial={profile:next};
+            forms.forEach(f=>{if(f!==source)f.pgRefresh(next);});
+        }
+        function form(groups,options){
+            if(!initial?.profile)return E('p',{'class':'pg-empty'},'配置暂不可读取，请使用订阅导入或配置文件修复。');
+            var result=editor.render(initial,groups,{...options,gate,saved});
+            forms.push(result);return result;
+        }
         var subscriptionStatus=E('div');
         var dnsEditor;
         async function clearDns(){
@@ -85,7 +95,9 @@ return view.extend({
                 if(!window.confirm('更新完整配置：'+preview.nodes.length+' 个节点。'+preview.impact.note+'\n当前未保存的设置不会被提交，之后须重新检查。保存后请在运行状态启动核心并确认接管。确认更新？')){onlineStatus.textContent='已取消保存，原配置与核心运行状态保留。';return;}
                 var saved=await pg.profile({type:'commit_import',upload:upload,revision:preview.revision,candidate:preview.candidate_sha256});
                 onlineStatus.textContent=saved.notice || '订阅配置已保存，正在重新载入页面…';
-                setTimeout(function(){window.location.reload();},0);
+                if(version===onlineEpoch && online.value.trim()===url && !epoch && !secretRows.some(r=>r.input.value) && !forms.some(f=>f.pgDirty?.()))
+                    setTimeout(function(){window.location.reload();},0);
+                else onlineStatus.textContent='配置已更新，未保存的编辑已保留。请核对后重新加载。';
             } catch(error) {
                 onlineStatus.textContent=error.message;
                 throw error;
@@ -122,28 +134,28 @@ return view.extend({
             if(raw.value && !window.confirm('用所选文件替换当前编辑内容？'))return;
             var version=++epoch;return file.text().then(function(text){if(version===epoch){raw.value=text;base=null;status.textContent='已载入文件，检查后保存。';}});
         }});
-        return pg.page('配置订阅',null,[
+        var page=pg.page('配置订阅',null,[
             pg.section('订阅管理',null,()=>[
                 E('div',{'class':'pg-source-grid'},[
                     E('section',{'class':'pg-source-panel'},[
                         E('h3',{},'完整配置'),E('p',{'class':'pg-status-note'},'更新会替换本地设置，请先核对来源。'),
                         pg.setting('完整配置订阅地址',online,'使用 VPS 的 OpenWrt 完整配置链接，自签链接请保留证书指纹部分。'),
-                        E('div',{'class':'pg-actions'},[pg.button('更新配置',updateOnline,'cbi-button cbi-button-apply pg-primary')]),onlineStatus
+                        E('div',{'class':'pg-actions'},[gate.button('更新配置',updateOnline,'cbi-button cbi-button-apply pg-primary')]),onlineStatus
                     ]),
                     E('section',{'class':'pg-source-panel'},[
                         E('h3',{},'节点自动更新'),E('p',{'class':'pg-status-note'},'使用 VPS 的 nodes.yaml 链接。更新会保留规则、DNS、TUN 和认证信息。'),
-                        form(s=>s==='subscription',{actions:[pg.button('更新节点',refreshNodes,'cbi-button cbi-button-apply')]}),subscriptionStatus
+                        form(s=>s==='subscription',{actions:[gate.button('更新节点',refreshNodes,'cbi-button cbi-button-apply')]}),subscriptionStatus
                     ])
                 ])
             ],'subscriptions'),
             pg.section('节点管理','订阅节点自动显示在列表中，按需编辑或添加。',()=>[form(s=>s==='nodes',{nodes:true,credentials:readiness.nodes}),E('h3',{},'认证信息'),credentials,
-                secretRows.length?E('div',{'class':'pg-actions'},[pg.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]):'',credentialStatus],'nodes'),
+                secretRows.length?E('div',{'class':'pg-actions'},[gate.button('保存认证信息',saveCredentials,'cbi-button cbi-button-save pg-primary')]):'',credentialStatus],'nodes'),
             pg.section('节点组','创建和编辑命名组；成员只引用现有节点，修改经核心预览后保存。',()=>form(s=>s==='proxy_groups'),'groups'),
             pg.section('DNS 设置',null,()=>[dnsEditor=form(s=>s==='dns',{cacheRows:{
                 'DNS':()=>[pg.setting('清理 DNS 缓存',pg.button('清理',clearDns,'cbi-button cbi-button-neutral'),
                     '无需停止核心。仅清除 DNS 解析结果，保留 Fake-IP 映射。DNS 缓存关闭时没有解析记录可清理。')],
                 'DNS 例外':()=>[E('details',{'class':'pg-fold'},[E('summary',{},'高级操作'),
-                    pg.setting('重置 Fake-IP 映射',pg.button('重置',resetFakeIp,'cbi-button cbi-button-remove'),
+                    pg.setting('重置 Fake-IP 映射',gate.button('重置',resetFakeIp,'cbi-button cbi-button-remove'),
                         '仅在停止核心后使用。删除持久映射，终端需要重新解析域名。')])]
             }})],'dns'),
             pg.section('入站与 TUN','混合代理使用本机回环监听；接管接口和设备范围请在网络设置中配置。',()=>form(s=>['inbound','tun'].includes(s)),'tun'),
@@ -152,8 +164,9 @@ return view.extend({
             ...(initial?.profile?.fields.some(f=>extraSection(f.section))?
                 [pg.section('其他设置','新增配置节仍由核心解释和校验。',()=>form(extraSection),'other')]:[]),
             pg.section('配置文件',null,function(){readRaw().catch(function(error){status.textContent=error.message;});return [pg.setting('上传配置',upload),status,pg.field('配置内容',raw,'BEGIN CERTIFICATE 是用于验证服务器的公开证书，服务器私钥不应出现在客户端配置中。'),E('div',{'class':'pg-actions'},[
-                pg.button('保存配置',saveRaw,'cbi-button cbi-button-save pg-primary'),pg.button('重新加载',readRaw,'cbi-button cbi-button-reset'),pg.button('导出配置',exportRaw,'cbi-button cbi-button-neutral')
+                gate.button('保存配置',saveRaw,'cbi-button cbi-button-save pg-primary'),pg.button('重新加载',readRaw,'cbi-button cbi-button-reset'),pg.button('导出配置',exportRaw,'cbi-button cbi-button-neutral')
             ])];},'file')
-        ]);
+        ],null,false,g=>gate.update(page,g));
+        return page;
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

@@ -116,9 +116,9 @@ class TunnelLifecycleTest {
             val isolated = try { Native.start(store.profile.path, secrets) } finally { secrets.fill(0) }
             assertTrue(isolated > 0)
             try {
-                val reused = ByteArray(9000)
-                repeat(2) { assertEquals(0, Native.output(isolated, reused)) }
-                assertTrue(Native.output(isolated, ByteArray(1)) < 0)
+                val reused = ByteArray(65536)
+                repeat(2) { assertEquals(0, Native.outputBatch(isolated, reused)) }
+                assertTrue(Native.outputBatch(isolated, ByteArray(1)) < 0)
             } finally { Native.stop(isolated) }
             context.startForegroundService(Intent(context, TunnelService::class.java))
             until("restart") { TunnelService.handle > 0 && TunnelService.state.value == "运行中" }

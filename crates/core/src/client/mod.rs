@@ -2,10 +2,13 @@ mod admission;
 mod capabilities;
 mod connections;
 mod control;
+mod direct;
 mod flows;
 mod ingress;
 pub use ingress::{IngressDrop, UdpAssociations, UdpInbox};
 mod bindings;
+mod periodic;
+pub(crate) mod pipe;
 mod quality;
 mod rules;
 mod selection;
@@ -54,6 +57,8 @@ pub type TokenProvider = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 pub(crate) struct ClientState {
     pub(crate) config: Arc<ClientConfig>,
     pub(crate) generation: u64,
+    active_revision: Arc<str>,
+    pending_revision: Option<Arc<str>>,
     /// Changes only when path/observation semantics change; CAS uses generation.
     pub(crate) path_generation: u64,
     pub(crate) running: bool,
@@ -67,6 +72,7 @@ pub struct Client {
     credentials: TokenProvider,
     state: RwLock<ClientState>,
     sequence: watch::Sender<u64>,
+    schedule: watch::Sender<()>,
     pub budget: Arc<Budget>,
     pool: Mutex<Pool>,
     warm: Arc<Mutex<BTreeMap<connections::PoolKey, connections::retention::Warm>>>,
@@ -79,6 +85,7 @@ pub struct Client {
     control_lock: Mutex<()>,
     control_slots: Arc<Semaphore>,
     store: Option<Arc<crate::config::store::Store>>,
+    profile_id: String,
     instance: String,
     next_flow: AtomicU64,
     network_monitor: std::sync::atomic::AtomicBool,
@@ -191,7 +198,7 @@ impl Client {
     /// Prepare a daemon replacement without opening the same persistent FakeIP journal twice.
     /// The caller owns listener shutdown/startup; neither instance gains a second journal writer.
     pub fn replacement_from_file(&self, path: &std::path::Path) -> Result<Arc<Self>> {
-        let (store, config) = crate::config::store::Store::open(path)?;
+        let (store, config) = crate::config::store::Store::open_for(path, self.store.as_deref())?;
         let old = self.config();
         let same_store = old.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())
             == config.dns.as_ref().and_then(|d| d.fake_ip_store.as_ref())
@@ -244,11 +251,21 @@ impl Client {
         let slots = crate::resources::Pool::client(&config.resources);
         budget.bind_resources(slots.clone());
         Ok(Arc::new(Self {
+            profile_id: store
+                .as_ref()
+                .map(|s| passgo_control::profile::identity(s.path()))
+                .unwrap_or_default(),
             credentials,
             budget,
             state: RwLock::new(ClientState {
                 config: Arc::new(config),
                 generation: 1,
+                active_revision: store
+                    .as_ref()
+                    .map(|s| s.revision())
+                    .unwrap_or_default()
+                    .into(),
+                pending_revision: None,
                 path_generation: 1,
                 running: true,
                 process_identity,
@@ -258,6 +275,7 @@ impl Client {
                 url_tests: Default::default(),
             }),
             sequence,
+            schedule: watch::Sender::new(()),
             pool: Mutex::new(HashMap::new()),
             warm: Arc::new(Mutex::new(BTreeMap::new())),
             pool_epoch: AtomicU64::new(0),
@@ -298,6 +316,14 @@ impl Client {
     }
     pub fn needs_process_identity(&self) -> bool {
         self.state.read().expect("state lock").process_identity
+    }
+    /// The daemon calls this only after stopping listeners and committing the handoff.
+    pub async fn retire(&self) {
+        let _serial = self.control_lock.lock().await;
+        if let Some(store) = &self.store {
+            store.retire();
+        }
+        self.changed();
     }
     pub fn configuration_changed(&self) -> Result<bool> {
         self.store
@@ -379,7 +405,19 @@ impl Client {
                 .map_err(|_| Reject::Timeout)??;
                 log.stage = "forward";
                 let guard = self.track_direct(permit, "tcp", socket.peer_addr()?, &state, *log);
-                Ok(TcpTunnel::direct(socket, guard, options.class))
+                let limit = state
+                    .config
+                    .resources
+                    .window_limit(self.slots.buffer_limit());
+                Ok(TcpTunnel::direct(
+                    socket,
+                    guard,
+                    options.class,
+                    direct::Capacity {
+                        initial: options.window_bytes,
+                        limit,
+                    },
+                ))
             }
             admission::Path::Proxy(node, protocol) => {
                 let ready = self

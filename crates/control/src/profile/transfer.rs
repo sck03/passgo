@@ -1,6 +1,5 @@
 //! Bounded offline transfer assembly. No sockets, files, runtime or platform APIs.
 use super::*;
-use sha2::{Digest, Sha256};
 fn invalid() -> String {
     "PROFILE_TRANSFER_INVALID".into()
 }
@@ -102,10 +101,7 @@ pub fn export(
         expected = Some(total);
         text.push_str(chunk);
         if next == total {
-            let actual: String = Sha256::digest(text.as_bytes())
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect();
+            let actual = super::digest(text.as_bytes());
             if actual != digest {
                 return Err(invalid());
             }
@@ -121,6 +117,7 @@ mod tests {
     use super::*;
     fn view() -> View {
         View {
+            profile_id: String::new(),
             control: None,
             revision: "same".into(),
             fields: vec![Field {

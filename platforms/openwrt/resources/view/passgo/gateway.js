@@ -128,7 +128,9 @@ return view.extend({
         ];
         var recovery=select('failure','核心故障后',[['bypass','恢复原网络路径'],['block','阻止选中设备公网访问，保留 LAN 管理']],'bypass','主动停止始终恢复网络；未确认的接管变更在 90 秒后回滚到上次确认配置。');
 
-        var confirmation=pg.confirmation();
+        var gate=pg.writeGate();
+        this.gate=gate;
+        var confirmation=pg.confirmation(false,g=>gate.update(page,g));
         this.confirmation=confirmation;
         poll.add(confirmation.refresh,3);
         confirmation.refresh();
@@ -141,36 +143,41 @@ return view.extend({
             return JSON.stringify({values:{main:main}});
         };
         this.revision=data.revision;
-        var page=pg.page('网络设置',null,[
+        var page=pg.page('网关设置',null,[
             pg.section('设备控制',null,[pg.setting('仅接管指定设备',modes,'按 IP、网段或 MAC 地址匹配设备。排除列表始终生效。'),
                 E('div',{'class':'pg-device-grid'},[include.element,exclude.element])]),
             pg.section('网络选项',null,[
                 pg.setting('LAN 接口',interfaceMode,data.lan_device?'当前接口：'+data.lan_device:null),interfaces.element,interfaceStatus,
                 ...dns,recovery,E('details',{'class':'pg-fold'},[E('summary',{},'内核直连例外'),
                     E('p',{'class':'pg-help'},'仅支持静态目的 IP 或网段。命中后不进入 TUN，不计核心上行预算或流量统计。'),bypass.element])])
-        ],confirmation.element);
+        ],confirmation.element,true);
+        page.appendChild(E('div',{'class':'pg-actions'},[
+            gate.button('保存并应用',()=>this.save(true),'cbi-button-apply pg-primary'),
+            gate.button('只保存',()=>this.save(false),'cbi-button-save')
+        ]));
         suggestions(page,Array.isArray(settings.interfaces)?settings.interfaces:settings.interfaces?[settings.interfaces]:[],interfaceStatus);
         return page;
     },
     save:async function(apply){
         if(this.saving) return;
+        if(this.gate.blocked())throw new Error('当前接管尚未确认，请先确认或停止并恢复网络。');
         var fields=this.fields, revision=this.revision, draft=this.draft;
         var text=draft();
         this.saving=true;
         try {
             var plan=await pg.call('preview_gateway',[text,revision],['text','revision']);
             if(plan.revision!==revision || typeof plan.preview!=='string' || !plan.preview) throw new Error('未取得候选网关计划，未提交。');
-            if(this.fields!==fields || this.revision!==revision || draft()!==text) throw new Error('草稿已改变，请重新预览；未提交。');
+            if(this.gate.blocked() || this.fields!==fields || this.revision!==revision || draft()!==text) throw new Error('草稿已改变，请重新预览；未提交。');
             if(!window.confirm(plan.preview+'\n\n'+(apply?'保存并请求启动？启动后仍须确认接管。':'只保存配置，不改变当前接管？'))) return;
             var result=await pg.call('save_gateway',[text,String(apply),revision],['text','apply','revision']);
             if(!/^[a-f0-9]{64}$/.test(result.revision || '')) throw new Error('未取得本次保存的版本，请重新读取核对，不要重复提交。');
             if(this.fields===fields && this.revision===revision) this.revision=result.revision;
-            if(apply)this.confirmation.update({});
+            if(apply){this.confirmation.update({phase:'starting'});await this.confirmation.refresh();}
             pg.notice(result.code==='SAVED_RESTART_FAILED'?'配置文件已保存，但启动请求失败；请核对网关状态。':apply?'文件已保存并已请求启动；核验网络后请在 90 秒内确认。':'网关文件已保存；运行中的接管设置保持到下次应用。');
         } catch(e) {
             if(e.message==='GATEWAY_CONFLICT') throw new Error('网关配置已被其他编辑者更改；草稿保留，请核对后重新载入，未覆盖新版本。');
             throw e;
         } finally { this.saving=false; }
     },
-    handleSave:function(){return this.save(false);},handleSaveApply:function(){return this.save(true);},handleReset:null
+    handleSave:null,handleSaveApply:null,handleReset:null
 });

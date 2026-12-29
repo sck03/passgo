@@ -1,5 +1,6 @@
 //! Confirmed state, drafts and request coordination shared by all desktop platforms.
 mod control;
+mod editing;
 mod events;
 mod fields;
 mod files;
@@ -54,6 +55,10 @@ pub struct Desktop {
     pub rule: Option<profile::rules::Draft>,
     pub rule_page: Option<profile::rules::Page>,
     pub rule_kind: profile::rules::Kind,
+    pub explain_host: Entity<InputState>,
+    pub explain_port: Entity<InputState>,
+    pub explain_type: &'static str,
+    pub explanation: Option<SharedString>,
     pending_url: Option<String>,
     pending_path: Option<PathBuf>,
     pub review: Option<Review>,
@@ -65,7 +70,6 @@ pub struct Desktop {
     replace_profile: bool,
     review_epoch: u64,
     pub history: Option<serde_json::Value>,
-    pub export: Option<String>,
     pub save_output: Option<String>,
     result_output: Option<PathBuf>,
     saving_rule: bool,
@@ -76,7 +80,8 @@ pub struct Desktop {
     pub input_raw: Entity<TextareaState>,
     pub input_endpoint: Entity<InputState>,
     pub input_limit: Entity<InputState>,
-    limit_dirty: bool,
+    pub limit_unit: usize,
+    pub limit_dirty: bool,
     limit_base: Option<(String, u64)>,
     submitted_limit: Option<u64>,
     pending_limit: Option<String>,
@@ -126,15 +131,25 @@ impl Desktop {
         let input_raw =
             cx.new(|cx| TextareaState::new(window, cx).placeholder("粘贴完整配置，先预览后保存"));
         let input_endpoint = input(window, cx, &endpoint, "本机控制地址", 4096);
-        let input_limit = input(window, cx, "0", "上传字节/秒，0不固定限速", 32);
+        let input_limit = input(window, cx, "0", "0 表示不限速", 32);
         let input_filter = input(window, cx, "", "筛选节点、协议与原因", 256);
         let input_log_filter = input(window, cx, "", "筛选日志级别与原因", 256);
+        let explain_host = input(window, cx, "", "域名或 IP", 253);
+        let explain_port = input(window, cx, "443", "端口 1–65535", 5);
         let mut subscriptions =
             vec![
                 cx.subscribe_in(&input_filter, window, |_, _, _: &InputEvent, _, cx| {
                     cx.notify()
                 }),
             ];
+        for field in [&explain_host, &explain_port] {
+            subscriptions.push(
+                cx.subscribe_in(field, window, |this, _, _: &InputEvent, _, cx| {
+                    this.explanation = None;
+                    cx.notify();
+                }),
+            );
+        }
         subscriptions.push(cx.subscribe_in(
             &input_path,
             window,
@@ -188,13 +203,19 @@ impl Desktop {
             |this, input, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.submitted_limit = None;
-                    this.limit_base = this
+                    let value =
+                        passgo_control::rate::parse(&input.read(cx).value(), this.limit_scale());
+                    let dirty = this
                         .snapshot
                         .as_ref()
-                        .map(|s| (s.instance.clone(), s.generation));
-                    this.limit_dirty = this.snapshot.as_ref().is_none_or(|s| {
-                        input.read(cx).value().as_ref() != s.upload_bytes_per_second.to_string()
-                    });
+                        .is_none_or(|s| value != Ok(s.upload_bytes_per_second));
+                    if !this.limit_dirty && dirty {
+                        this.limit_base = this
+                            .snapshot
+                            .as_ref()
+                            .map(|s| (s.instance.clone(), s.generation));
+                    }
+                    this.limit_dirty = dirty;
                     cx.notify();
                 }
             },
@@ -264,6 +285,10 @@ impl Desktop {
             rule: None,
             rule_page: None,
             rule_kind: profile::rules::Kind::Route,
+            explain_host,
+            explain_port,
+            explain_type: "tcp",
+            explanation: None,
             pending_url: None,
             pending_path: None,
             review: None,
@@ -275,7 +300,6 @@ impl Desktop {
             replace_profile: true,
             review_epoch: 0,
             history: None,
-            export: None,
             save_output: None,
             result_output: None,
             saving_rule: false,
@@ -286,6 +310,7 @@ impl Desktop {
             input_raw,
             input_endpoint,
             input_limit,
+            limit_unit: 0,
             limit_dirty: false,
             limit_base: None,
             submitted_limit: None,
@@ -321,6 +346,16 @@ impl Desktop {
             }
         })
     }
+    pub fn limit_scale(&self) -> u32 {
+        passgo_control::rate::UNITS[self.limit_unit].1
+    }
+    pub fn change_unit(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.limit_dirty || self.pending {
+            return;
+        }
+        self.limit_unit = index;
+        self.discard_limit(cx);
+    }
     pub fn stale_limit(&self) -> bool {
         self.limit_dirty
             && !matches!((&self.limit_base, &self.snapshot),
@@ -330,7 +365,7 @@ impl Desktop {
         self.pending_limit = self
             .snapshot
             .as_ref()
-            .map(|s| s.upload_bytes_per_second.to_string());
+            .map(|s| passgo_control::rate::format(s.upload_bytes_per_second, self.limit_scale()));
         self.limit_dirty = false;
         self.limit_base = None;
         cx.notify();
@@ -338,7 +373,9 @@ impl Desktop {
 }
 impl Render for Desktop {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if let Some(limit) = self.pending_limit.take().filter(|_| !self.limit_dirty) {
+        if let Some(limit) = self.pending_limit.take().filter(|v| {
+            !self.limit_dirty && self.input_limit.read(cx).value().as_ref() != v.as_str()
+        }) {
             self.input_limit
                 .update(cx, |input, cx| input.set_value(limit, window, cx));
             self.limit_dirty = false;

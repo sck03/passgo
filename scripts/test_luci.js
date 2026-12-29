@@ -21,9 +21,12 @@ function schema(profile) {
   return profile;
 }
 let current={instance:'a'.repeat(32),generation:1,running:false,node_strategy:'fallback',protocol_strategy:'urltest',nodes:['one'],protocol_order:['quota'],protocol_catalog:['anchor','quota','folio','weave','mosaic'].map(key=>({key,label:key.toUpperCase()})),flows:[],events:[]};
+current.strategy_catalog=[['manual','手动选择'],['fallback','按顺序回退'],['urltest','延迟优选','请先配置 URLTest'],['auto','自动选择']].map(([key,label,unavailable])=>({key,label,unavailable}));
+current.upload_rates=[{unit:'Mbps',value:'20',scale:125000},{unit:'KiB/s',value:'2441.40625',scale:1024}];
 let failStatus=false;
 const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
 const ui={addNotification:()=>{}};
+global.poll={add() {}};
 const pg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(rpc,ui,{extend:x=>x},E);
 const styleLinks=[];
 global.L={resource:path=>'/luci-static/resources/'+path,url:(...paths)=>'/cgi-bin/luci/'+paths.join('/')};
@@ -139,10 +142,22 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.deepEqual(JSON.parse(gateway.draft()).values.main.bypass_destination,['203.0.113.0/24']);
   const proxies=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/proxies.js','utf8'))(view,poll,pg,E);
   const page=proxies.render({core:current});
+  assert.equal(pg.rateBytes('0.000008',125000),'1');
+  assert.equal(pg.rateBytes('0.000001',125000),null);
+  assert.equal(pg.rateBytes('1.5',1024),'1536');
+  assert.equal(pg.rateBytes('9223372036854775807',1),'9223372036854775807');
+  assert.equal(pg.rateBytes('9223372036854775808',1),null);
+  const lockedPage=proxies.render({core:current,gateway:{phase:'active',confirmation:'pending'}});
+  assert.equal(walk(lockedPage,n=>n.tagName==='BUTTON' && n.textContent==='应用').disabled,true);
+  walk(page,n=>n.attrs.role==='tab' && n.textContent==='协议与网络').attrs.click();
+  const unit=walk(page,n=>n.attrs['aria-label']==='上行限额单位');
+  unit.value='KiB/s';unit.onchange();
+  assert.equal(walk(page,n=>n.attrs.inputmode==='decimal').value,'2441.40625');
   assert.ok(walk(page,n=>n.textContent==='协议与网络'),'proxy controls are grouped by purpose');
   assert.ok(walk(page,n=>n.textContent==='按顺序回退'),'strategy options use plain-language labels');
   const nodeStrategy=walk(page,n=>n.tagName==='SELECT' && n.attrs['aria-label']==='节点选择策略');
   assert.ok(nodeStrategy,'secondary strategy controls have accessible names');
+assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disabled,'','the core can disable an unavailable strategy');
   const nodeLabel=walk(page,n=>n.tagName==='LABEL' && n.textContent==='默认节点');
   assert.equal(nodeLabel.attrs.for,walk(page,n=>n.tagName==='SELECT' && n.id===nodeLabel.attrs.for).id,'setting labels are associated with their primary control');
   const apply=walk(page,n=>n.tagName==='BUTTON' && n.textContent==='应用');
@@ -231,6 +246,9 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     assert.ok(walk(pane,n=>n.textContent==='8 秒超时'));
     assert.ok(walk(pane,n=>n.textContent.includes('国内 0/2 · 国外 0/2')));
   }
+  const firstBoot=overview.render({core:null,gateway:{phase:'uninitialized',confirmation:'none'}});
+  assert.equal(walk(firstBoot,n=>n.tagName==='BUTTON' && n.textContent==='启动').disabled,false);
+  assert.equal(cell(firstBoot,'核心状态'),'尚未初始化');
   const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
   assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'累计上传'),'0 B');assert.equal(cell(known,'累计下载'),'0 B');assert.equal(cell(known,'活动连接'),'0');
   assert.equal(pg.bytes(1572864),'1.5 MiB');assert.equal(pg.bytes(null),'状态未知');
@@ -331,6 +349,9 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(calls.length,beforeMeasurement,'unavailable measurement must not send RPC');
   assert.equal(unavailable.disabled,true,'completion must preserve capability gating');
   const savedCore=current;
+  current={...current,running:true,paths:[{node:'one',carrier:'h3',quality:{rtt_ms:47}}]};
+  await click(page,'读取当前策略与路径');
+  assert.ok(walk(page,n=>n.textContent==='47 ms'),'passive QUIC readings survive without URLTest');
   current={...current,running:true,url_test:{samples:[{node:'one',protocol:'anchor',carrier:'h2',delay_ms:17}],total:1}};
   await click(page,'读取当前策略与路径');
   assert.equal(unavailable.disabled,false);
@@ -429,6 +450,19 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.equal(stops,0,'a restart during reset confirmation must never stop the new core');
   await livePg.prepareProfileWrite();assert.equal(stops,1);
   await livePg.prepareProfileWrite();assert.equal(stops,1,'a stopped core does not need another stop');
+  for(const [phase,confirmation] of [['uninitialized','none'],['uninitialized','pending'],['unknown','none'],
+    ['active','pending'],['preparing','unknown'],['recovering','unknown']]){
+    const stateRpc={declare:({method})=>async()=>{
+      assert.equal(method,'summary');
+      return {core:phase==='active'?{running:true}:null,gateway:{phase,confirmation}};
+    }};
+    const statePg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(stateRpc,ui,view,E);
+    if(phase==='uninitialized' && confirmation==='none')await statePg.prepareProfileWrite();
+    else {
+      assert.equal(statePg.transition({phase,confirmation}),true);
+      await assert.rejects(statePg.prepareProfileWrite(),/尚未确认|未能确认/);
+    }
+  }
   let starts=0,polls=0;
   const downloadRpc={declare:({method})=>async()=>{
     if(method==='fetch_profile'){starts++;return {ok:true,running:true,job:'e'.repeat(32)};}
@@ -573,6 +607,21 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   order.value='application_download_bytes';order.onchange();
   assert.equal(walk(table,n=>n.tagName==='TABLE').children[1].firstChild.textContent,'2');
   assert.equal(walk(table,n=>n.attrs.type==='search'),undefined,'unnecessary connection search is removed');
+  {
+    let finish, reads=0;
+    const active={...current,flows_next:2};
+    const pages=connections.render.call({}, {core:active});
+    const before=pg.call;
+    pg.call=()=>new Promise(ok=>{reads++;finish=ok;});
+    const moving=click(pages,'下一页');
+    await Promise.resolve();await poll.tick();
+    assert.equal(reads,1);
+    finish({...active,flows_after:2,flows_next:null,flows:[{...flow,id:3,configuration_generation:17}]});
+    await moving;
+    assert.ok(walk(pages,n=>n.textContent==='关闭连接 3'));
+    assert.ok(walk(pages,n=>n.textContent.includes('配置版本 17')));
+    pg.call=before;
+  }
   const missingReceipt=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))({declare:({method})=>async()=>method==='summary'?{core:{running:false}}:{version:1}},ui,view,E);
   await assert.rejects(missingReceipt.profile({type:'save'}),/结果未知/);
   await assert.rejects(missingReceipt.call('credentials'),/未取得操作回执/);
@@ -624,6 +673,44 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   global.window.confirm=()=>true;await save.attrs.click({currentTarget:save});
   assert.deepEqual(edits.map(e=>e.type),['preview','preview','save']);
   assert.equal(Object.keys(edits[2].values).length,1);assert.equal(edits[2].revision,'original');assert.equal(edits[2].values['dns.cache_capacity'],'42');
+{
+const draftActions=[];
+let draftData,certificateNote;
+const privateEditor=loadEditor(view,{...pg,profile:async action=>{
+ draftActions.push(action);
+ switch(action.type){
+ case 'read_draft':return {explanation:draftData};
+ case 'save_draft':draftData={...action,state:'available'};return {outcome:'draft_saved'};
+ case 'clear_draft':draftData=null;return {outcome:'draft_cleared'};
+ case 'preview_ca':return {explanation:{sha256:receipt}};
+ default:return {profile:nodeProfile};
+ }
+}},E);
+const draftProfile=schema({revision:'original',fields:[...profile.fields,{key:'dns.secret',label:'密钥',value:'',input:'password',group:'DNS'}]});
+const diskForm=privateEditor.render({profile:draftProfile});
+walk(diskForm,cache).value='256';
+walk(diskForm,n=>n.id?.endsWith('-dns.secret')).value='private';
+await click(diskForm,'暂存本组');assert.deepEqual(draftData.values,{'dns.cache_capacity':'256'});
+const recovered=privateEditor.render({profile:draftProfile});
+draftData.stale=true;await click(recovered,'恢复本组');assert.equal(walk(recovered,cache).value,'0');
+draftData.stale=false;await click(recovered,'恢复本组');assert.equal(walk(recovered,cache).value,'256');
+walk(recovered,cache).value='42';await click(recovered,'恢复本组');assert.equal(walk(recovered,cache).value,'42');
+await click(recovered,'清除配置草稿');assert.equal(draftData,null);assert.equal(walk(recovered,cache).value,'42');
+const nodeProfile=schema({revision:base,fields:[{key:'nodes.0.name',label:'名称',group:'节点',value:'node-A'}]});
+const nodeForm=privateEditor.render({profile:nodeProfile},s=>s==='nodes',{nodes:true});
+await click(nodeForm,'编辑');
+const nodeFile=walk(nodeForm,n=>n.attrs['aria-label']==='节点公开证书');
+nodeFile.files=[{size:16385}];await click(nodeForm,'导入证书');
+assert.equal(draftActions.at(-1).type,'clear_draft');
+nodeFile.files=[{size:2,arrayBuffer:async()=>new Uint8Array([1,255]).buffer}];
+window.confirm=note=>{certificateNote=note;return true;};
+await click(nodeForm,'导入证书');
+assert.ok(certificateNote.includes(receipt) && certificateNote.includes('node-A'));
+assert.deepEqual(draftActions.at(-1),{type:'import_ca',revision:base,node:'node-A',certificate:'01ff'});
+await click(nodeForm,'清除证书');
+assert.deepEqual(draftActions.at(-1),{type:'clear_ca',revision:base,node:'node-A'});
+window.confirm=()=>true;
+}
   const ownForm=loadEditor(view,{...pg,profile:async action=>action.type==='preview'?{explanation:{valid:true,impact:'preview',changes:[]}}:{profile:{...profile,revision:'saved'}}},E).render({profile:schema({...profile})});
   walk(ownForm,cache).value='42';await click(ownForm,'保存配置');
   assert.equal(ownForm.pgRevision(),'saved','cache clearing uses the editor-confirmed revision after its own save');

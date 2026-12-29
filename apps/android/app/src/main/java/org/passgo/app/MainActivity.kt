@@ -34,10 +34,10 @@ class MainActivity : ComponentActivity() {
         val error = controller.error
         var credentials by remember { mutableStateOf("") }
         var uploadLimit by rememberSaveable { mutableStateOf("") }
+        var uploadUnit by rememberSaveable { mutableStateOf("Mbps") }
         var limitBase by rememberSaveable { mutableStateOf("") }
         fun limitRevision() = state?.let { "${it.optString("instance")}:${it.optLong("generation")}" }.orEmpty()
         val pending = controller.pending
-        val reading = controller.reading
         var savingSecrets by remember { mutableStateOf(false) }
         val measuring = controller.measuring
         var testNode by rememberSaveable { mutableStateOf("") }
@@ -51,9 +51,9 @@ class MainActivity : ComponentActivity() {
             if (type == "upload_limit" && limitBase != limitRevision()) {
                 controller.error = "核心版本已变化，请核对上限草稿"; return
             }
-            val submitted = uploadLimit
+            val submitted = uploadLimit to uploadUnit
             controller.send(type, values) {
-                if (type == "upload_limit" && uploadLimit == submitted) { uploadLimit="";limitBase="" }
+                if (type == "upload_limit" && (uploadLimit to uploadUnit) == submitted) { uploadLimit="";limitBase="" }
             }
         }
         suspend fun refresh(full: Boolean, manual: Boolean = false) = controller.refresh(full, manual)
@@ -87,7 +87,7 @@ class MainActivity : ComponentActivity() {
         ClientScaffold(connectionsOpen, { connectionsOpen = it }) { page, openConnections ->
             if (!fresh && TunnelService.handle > 0) item(key = "reconcile") {
                 Text("核心状态未知待核对；保留上次确认的数据与草稿。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                TextButton(onClick = { scope.launch { refresh(true, true) } }, enabled = !reading && !pending) { Text("只读核对") }
+                TextButton(onClick = { scope.launch { refresh(true, true) } }, enabled = !pending) { Text("只读核对") }
             }
             if (error.isNotEmpty()) item(key = "feedback") {
                 Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -101,7 +101,7 @@ class MainActivity : ComponentActivity() {
                 ClientPage.PROFILES -> {
                     item { SectionTitle("订阅与配置文件") }
                     item { Text("订阅更新："+(state?.optString("subscription_update_status") ?: "未连接")) }
-                    item { Button(onClick = { send("update_subscription") }, enabled = writable && state?.optBoolean("subscription_configured") == true && state?.optBoolean("subscription_update_running") != true) { Text("刷新订阅节点") } }
+                    item { Button(onClick = { send("update_subscription") }, enabled = writable && state.optBoolean("subscription_configured") && !state.optBoolean("subscription_update_running")) { Text("刷新订阅节点") } }
                     item(key = "import") { ProfileImport(store, enabled = editable) }
                     item { HorizontalDivider(); SectionTitle("节点与规则") }
                     item(key = "profile") { ProfileEditor(store, enabled = editable) }
@@ -128,28 +128,39 @@ class MainActivity : ComponentActivity() {
                 }
                 ClientPage.NETWORK -> {
                     item { SectionTitle("网络与带宽") }
-                    item { Choice("中国大陆流量",state?.optString("routing_profile").orEmpty(),listOf("bypass-cn","proxy-all","balanced"),writable && state?.has("routing_profile")==true,Diagnostics::label) {send("routing",mapOf("profile" to it))} }
+                    item { Choice("中国大陆流量",state?.optString("routing_profile").orEmpty(),listOf("bypass-cn","proxy-all","balanced"),writable && state.has("routing_profile"),Diagnostics::label) {send("routing",mapOf("profile" to it))} }
                     item { Choice("到节点地址族", state?.optString("node_family").orEmpty(), listOf("auto", "ipv4-only", "ipv6-only"), writable, Diagnostics::label) { send("family", mapOf("family" to it)) } }
-                    item { Text("共享上限 · ${Diagnostics.traffic(state, "upload_bytes_per_second", true)}\n大流有效上限 · ${Diagnostics.traffic(state, "bulk_bytes_per_second", true)}\n网络监视 · ${Diagnostics.monitor(state)}\n已计预算 · ${Diagnostics.traffic(state, "upload_bytes")}") }
+                    val catalog = state?.optJSONArray("upload_rates")
+                    val rates = (0 until (catalog?.length() ?: 0)).mapNotNull { catalog?.optJSONObject(it) }
+                    val rate = rates.firstOrNull { it.optString("unit") == uploadUnit }
+                    val current = when (val value = rate?.optString("value")) {
+                        null -> "未知"
+                        "0" -> "不限速"
+                        else -> "$value $uploadUnit"
+                    }
+                    item { Text("共享上限 · $current\n大流有效上限 · ${Diagnostics.traffic(state, "bulk_bytes_per_second", true)}\n网络监视 · ${Diagnostics.monitor(state)}\n已计预算 · ${Diagnostics.traffic(state, "upload_bytes")}") }
+                    item { Choice("限速单位", uploadUnit, rates.map { it.getString("unit") }, !pending && uploadLimit.isEmpty()) { uploadUnit = it } }
+                    val bytes = Diagnostics.uploadBytes(uploadLimit, rate?.optInt("scale") ?: 0)
                     val conflict = uploadLimit.isNotEmpty() && limitBase != limitRevision()
                     item(key = "upload-limit") { OutlinedTextField(uploadLimit, {
-                        if (it.length <= 12 && it.all { c -> c.isDigit() || c == '.' }) {
+                        if (it.length <= 30 && it.all { c -> c in '0'..'9' || c == '.' }) {
                             if (uploadLimit.isEmpty()) limitBase = limitRevision()
                             uploadLimit = it
                         }
-                    }, isError = conflict, label = { Text("新共享上限 Mbit/s") }, modifier = Modifier.fillMaxWidth(), singleLine = true) }
+                    }, isError = conflict || (uploadLimit.isNotEmpty() && bytes == null),
+                        label = { Text("新共享上限 $uploadUnit") }, supportingText = { Text("0 不限速，须可换算为整数 B/s；清空后可切换单位") },
+                        modifier = Modifier.fillMaxWidth(), singleLine = true) }
                     if (conflict) item { TextButton(onClick = { uploadLimit = ""; limitBase = "" }) { Text("版本已变化，放弃上限草稿") } }
                     item {
-                        val bytes = Diagnostics.uploadBytes(uploadLimit)
                         Button(onClick = { bytes?.let { send("upload_limit", mapOf("bytes_per_second" to it)) } },
                             enabled = writable && !conflict && bytes != null) { Text("应用共享上限") }
                     }
-                    item { ListItem(headlineContent = { Text("大流退让") }, trailingContent = {
-                        Switch(checked = state?.optBoolean("adaptive_upload") == true, enabled = writable && state?.has("adaptive_upload") == true,
+                    item { ListItem(content = { Text("大流退让") }, trailingContent = {
+                        Switch(checked = state?.optBoolean("adaptive_upload") == true, enabled = writable && state.has("adaptive_upload"),
                             onCheckedChange = { send("adaptive_upload",mapOf("enabled" to it)) })
                     }) }
                     item { OutlinedButton(onClick = { send("update_rules") },
-                        enabled = writable && state?.optBoolean("rule_update_running") != true) { Text("更新规则") } }
+                        enabled = writable && !state.optBoolean("rule_update_running")) { Text("更新规则") } }
                     item { Text("规则更新："+(state?.optString("rule_update_status") ?: "未知")) }
                 }
                 ClientPage.MEASUREMENT -> {
@@ -158,7 +169,7 @@ class MainActivity : ComponentActivity() {
                     val measurements = state?.optJSONObject("url_test")
                     item {
                         OutlinedButton(onClick = { send("test_node", mapOf("name" to testNode, "protocol" to testProtocol)) },
-                            enabled = writable && state?.optBoolean("running") == true && measurements != null && !measuring && Diagnostics.containsNode(state, testNode)
+                            enabled = writable && state.optBoolean("running") && measurements != null && !measuring && Diagnostics.containsNode(state, testNode)
                                 && testProtocol in Diagnostics.protocols(state)) {
                             Text(if (measuring) "正在测量" else "测试所选节点与协议")
                         }

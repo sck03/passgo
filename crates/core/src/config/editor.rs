@@ -52,6 +52,7 @@ pub fn stage_import(path: &Path, text: &str) -> Result<Response> {
                     total: text.len(),
                     text: text[offset..end].into(),
                 },
+                None,
             )?;
             let value = response.explanation.as_ref().ok_or_else(invalid)?;
             id = Some(value["upload"].as_str().ok_or_else(invalid)?.to_owned());
@@ -64,7 +65,7 @@ pub fn stage_import(path: &Path, text: &str) -> Result<Response> {
     if result.is_err()
         && let Some(upload) = id
     {
-        let _ = upload::execute(path, Action::AbortImport { upload });
+        let _ = upload::execute(path, Action::AbortImport { upload }, None);
     }
     result
 }
@@ -121,7 +122,16 @@ pub(super) fn create_file(path: &Path, bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-fn execute(path: &Path, action: Action) -> Result<View> {
+fn decode_certificate(encoded: &str) -> Result<(Vec<u8>, String)> {
+    if encoded.is_empty() || encoded.len() > 32768 {
+        return Err(invalid());
+    }
+    let bytes = hex::decode(encoded).map_err(|_| invalid())?;
+    let pem = passgo_transport::tls::import_certificate(&bytes)?;
+    Ok((pem, passgo_control::profile::digest(&bytes)))
+}
+
+fn execute(path: &Path, action: Action, owner: Option<&Store>) -> Result<View> {
     if matches!(action, Action::Inspect {}) {
         return paging::inspect(path, None, 0);
     }
@@ -185,7 +195,7 @@ fn execute(path: &Path, action: Action) -> Result<View> {
         }
         return Err(invalid());
     }
-    let (store, mut config) = Store::open(path)?;
+    let (store, mut config) = Store::open_for(path, owner)?;
     let (revision, node, certificate) = match action {
         Action::Save {
             revision,
@@ -202,9 +212,9 @@ fn execute(path: &Path, action: Action) -> Result<View> {
                 store.path().parent().ok_or_else(invalid)?,
                 &confirm_remove,
             )?;
-            let response =
-                paging::prepared(&config, &super::document::encode_for_path(path, &config)?)?;
-            store.save(&config, None)?;
+            let text = super::document::encode_for_path(path, &config)?;
+            let response = paging::prepared(&config, &text)?;
+            store.save_text(&text)?;
             return Ok(response);
         }
         Action::ImportCa {
@@ -224,14 +234,16 @@ fn execute(path: &Path, action: Action) -> Result<View> {
         .iter_mut()
         .find(|n| n.name == node)
         .ok_or_else(invalid)?;
+    // Sibling profiles share content-addressed files. Keep a failed import
+    // from removing a new CA while another import is adopting it.
+    let _ca_owner = certificate
+        .as_ref()
+        .map(|_| super::store::acquire_lock(&store.path().with_file_name(".passgo-ca-lock")))
+        .transpose()?;
     let mut created = None;
     node.ca_pem = None;
-    node.ca_file = if let Some(certificate) = certificate {
-        if certificate.len() > 32768 {
-            return Err(invalid());
-        }
-        let bytes = hex::decode(certificate).map_err(|_| invalid())?;
-        let pem = passgo_transport::tls::import_certificate(&bytes)?;
+    node.ca_file = if let Some(encoded) = certificate {
+        let (pem, _) = decode_certificate(&encoded)?;
         let hash = hex::encode(Sha256::digest(&pem));
         // Content-addressed immutable files live beside the app's own profile,
         // including Apple's shared container. Never persist an external URI.
@@ -256,23 +268,152 @@ fn execute(path: &Path, action: Action) -> Result<View> {
     } else {
         None
     };
-    let response =
-        match paging::prepared(&config, &super::document::encode_for_path(path, &config)?) {
-            Ok(response) => response,
-            Err(error) => {
-                if let Some(path) = created {
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(error);
-            }
-        };
-    if let Err(error) = store.save(&config, None) {
-        if let Some(path) = created {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(error);
+    let result = (|| {
+        let text = super::document::encode_for_path(path, &config)?;
+        let response = paging::prepared(&config, &text)?;
+        store.save_text(&text)?;
+        Ok(response)
+    })();
+    if result.is_err()
+        && let Some(path) = created
+    {
+        let _ = std::fs::remove_file(path);
     }
-    Ok(response)
+    result
+}
+
+/// A local editor stages one private request. Only its digest travels over control IPC.
+#[cfg(feature = "client")]
+pub(crate) fn commit_ticket(store: &Store, ticket: &str) -> Result<String> {
+    if ticket.len() != 64 || !ticket.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let path = store
+        .path()
+        .with_added_extension(format!("passgo-edit-{ticket}"));
+    let meta = std::fs::symlink_metadata(&path)?;
+    if !meta.is_file() || meta.len() > MAX_MESSAGE as u64 {
+        return Err(invalid());
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(MAX_MESSAGE as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_MESSAGE || passgo_control::profile::digest(&bytes) != ticket {
+        return Err(invalid());
+    }
+    // Consume verified tickets even if the request is malformed or unsupported.
+    std::fs::remove_file(&path)?;
+    let request: Request = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if request.version != VERSION || !request.action.edits_in_place() {
+        return Err(invalid());
+    }
+    let result = dispatch(store.path(), request.action, Some(store))?;
+    result
+        .profile
+        .map(|p| p.revision)
+        .or_else(|| result.rules.map(|p| p.revision))
+        .or_else(|| {
+            result
+                .explanation?
+                .get("revision")?
+                .as_str()
+                .map(str::to_owned)
+        })
+        .ok_or_else(invalid)
+}
+
+fn dispatch(path: &Path, action: Action, owner: Option<&Store>) -> Result<Response> {
+    match action {
+        Action::PreviewCa { certificate } => {
+            let (_, sha256) = decode_certificate(&certificate)?;
+            Ok(Response {
+                explanation: Some(serde_json::json!({"sha256": sha256})),
+                ..Response::empty()
+            })
+        }
+        Action::ClearFakeIpCache { revision } => {
+            let (store, config) = Store::open(path)?;
+            if store.revision() != revision {
+                return Err(Error::Config("PROFILE_CONFLICT"));
+            }
+            let cleared = match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
+                Some(path) => crate::dns::FakeIp::clear_persistent(path)?,
+                None => false,
+            };
+            Ok(Response {
+                outcome: "saved".into(),
+                notice: if cleared {
+                    "Fake-IP 缓存已清空，下次启动将重新生成。"
+                } else {
+                    "没有已保存的 Fake-IP 缓存。"
+                }
+                .into(),
+                explanation: Some(serde_json::json!({"cleared":cleared})),
+                ..Response::empty()
+            })
+        }
+        action @ (Action::ImportChunk { .. }
+        | Action::CommitImport { .. }
+        | Action::AbortImport { .. }) => upload::execute(path, action, owner),
+        Action::Verify { revision } => {
+            let (_, current) = load(path)?;
+            Ok(Response {
+                explanation: Some(
+                    serde_json::json!({"verification":true,"unchanged":revision==current,"revision":current,"note":if revision==current {"文件版本未改变；草稿保留。"} else {"文件版本已改变；草稿保留，请读取并核对差异，勿重复提交。"}}),
+                ),
+                ..Response::empty()
+            })
+        }
+        action @ (Action::SaveDraft { .. }
+        | Action::ReadDraft {}
+        | Action::ClearDraft {}
+        | Action::SaveRuleDraft { .. }
+        | Action::ReadRuleDraft {}
+        | Action::ClearRuleDraft {}) => drafts::execute(path, action),
+        Action::InspectPage { revision, offset } => Ok(Response {
+            profile: Some(paging::inspect(path, Some(&revision), offset)?),
+            ..Response::empty()
+        }),
+        Action::ExportChunk { revision, offset } => {
+            paging::export(path, revision.as_deref(), offset)
+        }
+        Action::Preview {
+            revision,
+            values,
+            confirm_remove,
+        } => Ok(Response {
+            explanation: Some(preview::prepare(path, &revision, values, &confirm_remove)?),
+            ..Response::empty()
+        }),
+        Action::History {} => Ok(Response {
+            explanation: Some(super::history::list(path)?),
+            ..Response::empty()
+        }),
+        Action::Restore {
+            revision,
+            expected_revision,
+        } => Ok(Response {
+            explanation: Some(super::history::restore_for(
+                path,
+                &revision,
+                expected_revision.as_deref(),
+                owner,
+            )?),
+            ..Response::empty()
+        }),
+        action @ (Action::Inspect {}
+        | Action::Save { .. }
+        | Action::ImportCa { .. }
+        | Action::ClearCa { .. }) => {
+            let profile = execute(path, action, owner)?;
+            Ok(Response {
+                profile: Some(profile),
+                ..Response::empty()
+            })
+        }
+        action => super::rule_editor::execute(path, action, owner),
+    }
 }
 
 pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
@@ -285,103 +426,8 @@ pub fn request(path: &Path, bytes: &[u8]) -> Vec<u8> {
         if request.version != VERSION {
             return Err(Error::Config("VERSION"));
         }
-        mutation = matches!(
-            &request.action,
-            Action::Save { .. }
-                | Action::CommitImport { .. }
-                | Action::ImportCa { .. }
-                | Action::ClearCa { .. }
-                | Action::ClearFakeIpCache { .. }
-                | Action::Restore {
-                    expected_revision: Some(_),
-                    ..
-                }
-                | Action::PutRule { .. }
-                | Action::MoveRule { .. }
-                | Action::RemoveRule { .. }
-        );
-        match request.action {
-            Action::ClearFakeIpCache { revision } => {
-                let (store, config) = Store::open(path)?;
-                if store.revision() != revision {
-                    return Err(Error::Config("PROFILE_CONFLICT"));
-                }
-                let cleared = match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
-                    Some(path) => crate::dns::FakeIp::clear_persistent(path)?,
-                    None => false,
-                };
-                Ok(Response {
-                    outcome: "saved".into(),
-                    notice: if cleared {
-                        "Fake-IP 缓存已清空，下次启动将重新生成。"
-                    } else {
-                        "没有已保存的 Fake-IP 缓存。"
-                    }
-                    .into(),
-                    explanation: Some(serde_json::json!({"cleared":cleared})),
-                    ..Response::empty()
-                })
-            }
-            action @ (Action::ImportChunk { .. }
-            | Action::CommitImport { .. }
-            | Action::AbortImport { .. }) => upload::execute(path, action),
-            Action::Verify { revision } => {
-                let (_, current) = load(path)?;
-                Ok(Response {
-                    explanation: Some(
-                        serde_json::json!({"verification":true,"unchanged":revision==current,"revision":current,"note":if revision==current {"文件版本未改变；草稿保留。"} else {"文件版本已改变；草稿保留，请读取并核对差异，勿重复提交。"}}),
-                    ),
-                    ..Response::empty()
-                })
-            }
-            action @ (Action::SaveDraft { .. }
-            | Action::ReadDraft {}
-            | Action::ClearDraft {}
-            | Action::SaveRuleDraft { .. }
-            | Action::ReadRuleDraft {}
-            | Action::ClearRuleDraft {}) => drafts::execute(path, action),
-            Action::InspectPage { revision, offset } => Ok(Response {
-                profile: Some(paging::inspect(path, Some(&revision), offset)?),
-                ..Response::empty()
-            }),
-            Action::ExportChunk { revision, offset } => {
-                paging::export(path, revision.as_deref(), offset)
-            }
-            Action::Preview {
-                revision,
-                values,
-                confirm_remove,
-            } => Ok(Response {
-                explanation: Some(preview::prepare(path, &revision, values, &confirm_remove)?),
-                ..Response::empty()
-            }),
-            Action::History {} => Ok(Response {
-                explanation: Some(super::history::list(path)?),
-                ..Response::empty()
-            }),
-            Action::Restore {
-                revision,
-                expected_revision,
-            } => Ok(Response {
-                explanation: Some(super::history::restore(
-                    path,
-                    &revision,
-                    expected_revision.as_deref(),
-                )?),
-                ..Response::empty()
-            }),
-            action @ (Action::Inspect {}
-            | Action::Save { .. }
-            | Action::ImportCa { .. }
-            | Action::ClearCa { .. }) => {
-                let profile = execute(path, action)?;
-                Ok(Response {
-                    profile: Some(profile),
-                    ..Response::empty()
-                })
-            }
-            action => super::rule_editor::execute(path, action),
-        }
+        mutation = request.action.writes_profile();
+        dispatch(path, request.action, None)
     })();
     let mut response = match result {
         Ok(mut response) => {

@@ -66,7 +66,7 @@ internal class CoreControl : ControlTransport {
             val value = health.opt(source) as? Number ?: return
             if (value.toLong() == current.optLong(key, -1)) return
             if (update == null) update = JSONObject(current, current.keys().asSequence().toList().toTypedArray())
-            update?.put(key, value)
+            update.put(key, value)
         }
         count("active_flows", "flows_total")
         count("application_upload_bytes")

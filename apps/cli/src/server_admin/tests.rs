@@ -870,7 +870,7 @@ fn common_settings_keep_identity_and_active_profile_until_confirmed_commit() {
         .iter()
         .map(|d| (d.id.clone(), d.token_sha256.clone()))
         .collect();
-    config.listen = super::settings::listeners(24443, 8443, true).unwrap();
+    config.listen = passgo_core::config::listener_group(&[24443, 8443], true).unwrap();
     config.upload_bytes_per_second = 2 * 1024 * 1024;
     super::settings::write_candidate(&draft.join("server.toml"), &config).unwrap();
     let candidate: passgo_core::config::ServerConfig =

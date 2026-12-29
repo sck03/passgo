@@ -88,6 +88,7 @@ fn page(config: &ClientConfig, revision: String, kind: Kind, offset: usize) -> R
 }
 fn commit(
     path: &Path,
+    owner: Option<&Store>,
     revision: &str,
     output: Option<String>,
     kind: Kind,
@@ -97,7 +98,7 @@ fn commit(
         let (c, r) = editor::load(path)?;
         (None, c, r)
     } else {
-        let (s, c) = Store::open(path)?;
+        let (s, c) = Store::open_for(path, owner)?;
         let r = s.revision();
         (Some(s), c, r)
     };
@@ -138,21 +139,29 @@ fn commit(
         }
         editor::create_file(Path::new(&output), text.as_bytes())?;
     } else {
-        store.ok_or_else(invalid)?.save(&config, None)?;
+        store.ok_or_else(invalid)?.save_text(&text)?;
     }
     Ok(response)
 }
-pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
+pub(super) fn execute(path: &Path, action: Action, owner: Option<&Store>) -> Result<Response> {
     match action {
         Action::Draft {
+            revision,
+            index,
             kind,
             document,
             selection,
             edit,
-        } => Ok(Response {
-            rule: Some(rules::present(kind, document, selection, edit).map_err(Error::Config)?),
-            ..Response::empty()
-        }),
+        } => {
+            let mut rule =
+                rules::present(kind, document, selection, edit).map_err(Error::Config)?;
+            rule.revision = revision;
+            rule.index = index;
+            Ok(Response {
+                rule: Some(rule),
+                ..Response::empty()
+            })
+        }
         Action::Rules { kind, offset } => {
             let (c, r) = editor::load_display(path)?;
             page(&c, r, kind, offset)
@@ -183,7 +192,7 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
             index,
             document,
             output,
-        } => commit(path, &revision, output, kind, |docs| {
+        } => commit(path, owner, &revision, output, kind, |docs| {
             if let Some(index) = index {
                 *docs.get_mut(index).ok_or_else(invalid)? = document;
             } else {
@@ -196,7 +205,7 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
             kind,
             index,
             output,
-        } => commit(path, &revision, output, kind, |docs| {
+        } => commit(path, owner, &revision, output, kind, |docs| {
             if index >= docs.len() {
                 return Err(invalid());
             }
@@ -209,7 +218,7 @@ pub(super) fn execute(path: &Path, action: Action) -> Result<Response> {
             from,
             to,
             output,
-        } => commit(path, &revision, output, kind, |docs| {
+        } => commit(path, owner, &revision, output, kind, |docs| {
             if from >= docs.len() || to >= docs.len() {
                 return Err(invalid());
             }

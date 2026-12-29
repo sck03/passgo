@@ -78,8 +78,8 @@ pub(super) fn summary(manager: &Manager) -> Result<()> {
         );
     }
     println!(
-        "共享上行: {} KiB/秒 · 配置文件已保存（配置向导与参数 → 手动编辑）",
-        config.upload_bytes_per_second / 1024
+        "共享上行: {} · 配置文件已保存（配置向导与参数 → 手动编辑）",
+        passgo_control::rate::describe(config.upload_bytes_per_second)
     );
     println!(
         "订阅: {}（订阅链接与客户端）",

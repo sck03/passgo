@@ -2,47 +2,60 @@ use super::*;
 pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>) -> AnyElement {
     let p = crate::palette::colors(view.dark);
     window.set_rem_size(px(14. * view.zoom));
-    let width = window.viewport_size().width.as_f32() / view.zoom;
-    view.viewport_height = window.viewport_size().height.as_f32() / view.zoom;
-    let compact = width < 1000. || view.collapsed;
-    let drawer = width < 640.;
-    let rail = if compact { 64. } else { 184. };
-    view.content_width = width - if drawer { 0. } else { rail } - 32.;
-    let navigation = v_flex()
-        .w(px(rail * view.zoom))
-        .h_full()
-        .flex_shrink_0()
-        .p_2()
-        .gap_2()
-        .bg(rgb(p.rail))
-        .when(!cfg!(windows), |nav| {
-            nav.child(div().h_10().px_2().font_semibold().child(if compact {
-                "PG"
-            } else {
-                "PassGo"
+    let shell = crate::layout::Shell::measure(
+        window.viewport_size(),
+        view.zoom,
+        cfg!(windows) && !window.is_fullscreen(),
+        view.collapsed,
+    );
+    let crate::layout::Shell {
+        width,
+        height,
+        strip,
+        compact,
+        rail,
+    } = shell;
+    view.viewport_height = height;
+    view.content_width = width - rail - if strip { 14. } else { 28. };
+    let navigation = (!strip).then(|| {
+        v_flex()
+            .id("page-rail")
+            .overflow_y_scroll()
+            .w(px(rail * view.zoom))
+            .h_full()
+            .flex_shrink_0()
+            .p_2()
+            .gap_2()
+            .bg(rgb(p.rail))
+            .when(!cfg!(windows), |nav| {
+                nav.child(div().h_10().px_2().font_semibold().child(if compact {
+                    "PG"
+                } else {
+                    "PassGo"
+                }))
+            })
+            .children(Page::ALL.map(|page| {
+                Button::new(id("page", page as usize))
+                    .ghost()
+                    .icon(page.icon())
+                    .w_full()
+                    .selected(view.page == page)
+                    .when(view.page == page, |button| {
+                        button
+                            .bg(rgb(p.nav))
+                            .border_l_2()
+                            .border_color(rgb(p.accent))
+                            .font_semibold()
+                    })
+                    .when(!compact, |button| button.label(page.label()))
+                    .tooltip(page.label())
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
             }))
-        })
-        .children(Page::ALL.map(|page| {
-            Button::new(id("page", page as usize))
-                .ghost()
-                .icon(page.icon())
-                .w_full()
-                .selected(view.page == page)
-                .when(view.page == page, |button| {
-                    button
-                        .bg(rgb(p.nav))
-                        .border_l_2()
-                        .border_color(rgb(p.accent))
-                        .font_semibold()
-                })
-                .when(!compact, |button| button.label(page.label()))
-                .tooltip(page.label())
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate(page, cx)))
-        }))
-        .child(div().flex_1())
-        .when(!compact, |nav| {
-            nav.child(div().text_xs().px_2().child(env!("PASSGO_LABEL")))
-        });
+            .child(div().flex_1())
+            .when(!compact, |nav| {
+                nav.child(div().text_xs().px_2().child(env!("PASSGO_LABEL")))
+            })
+    });
     let content = match view.page {
         Page::Overview => dashboard::render(view, cx),
         Page::Proxies => proxies::render(view, cx),
@@ -83,18 +96,26 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
         .flex_shrink_0()
         .border_t_1()
         .border_color(rgb(p.border))
-        .px_4()
-        .py_2()
-        .gap_2()
+        .when(strip, |footer| {
+            footer.flex_row().items_center().px_2().py_1().gap_1()
+        })
+        .when(!strip, |footer| footer.px_4().py_2().gap_2())
         .when(editing && view.review.is_none(), |footer| {
             footer.child(
                 h_flex()
-                    .flex_wrap()
-                    .gap_2()
+                    .flex_shrink_0()
+                    .gap_1()
                     .child(
                         Button::new("pinned-save")
                             .primary()
-                            .label(if view.page == Page::Profiles {
+                            .when(strip, |b| b.small())
+                            .label(if strip {
+                                if view.page == Page::Profiles {
+                                    "预览"
+                                } else {
+                                    "保存"
+                                }
+                            } else if view.page == Page::Profiles {
                                 "预览并保存"
                             } else {
                                 "保存规则"
@@ -129,7 +150,8 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                     )
                     .child(
                         Button::new("pinned-discard")
-                            .label("丢弃草稿")
+                            .when(strip, |b| b.small())
+                            .label(if strip { "丢弃" } else { "丢弃草稿" })
                             .disabled(view.file_pending)
                             .on_click(cx.listener(|this, _, _, cx| this.discard_drafts(cx))),
                     ),
@@ -138,7 +160,9 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
         .child(
             div()
                 .id("status-notice")
-                .text_sm()
+                .min_w_0()
+                .when(strip, |status| status.flex_1().text_xs())
+                .when(!strip, |status| status.text_sm())
                 .text_color(rgb(if view.uncertain || view.file_uncertain {
                     p.attention
                 } else {
@@ -158,7 +182,7 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
         .bg(rgb(p.background))
         .text_color(rgb(p.ink))
         .text_size(px(14. * view.zoom))
-        .when(!drawer, |root| root.child(navigation))
+        .children(navigation)
         .child(
             v_flex()
                 .flex_1()
@@ -168,36 +192,65 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                 .child(
                     h_flex()
                         .flex_shrink_0()
-                        .px_4()
-                        .py_2()
-                        .gap_2()
-                        .when(width >= 1000., |header| {
-                            header.child(
-                                Button::new("toggle-navigation")
-                                    .ghost()
-                                    .icon(IconName::PanelLeft)
-                                    .tooltip(if compact {
-                                        "展开导航"
-                                    } else {
-                                        "收起导航"
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.collapsed = !this.collapsed;
-                                        cx.notify();
+                        .gap_1()
+                        .when(strip, |header| {
+                            header.px_2().py_1().child(
+                                h_flex()
+                                    .id("page-strip")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .overflow_x_scroll()
+                                    .children(Page::ALL.map(|page| {
+                                        Button::new(id("compact-page", page as usize))
+                                            .small()
+                                            .ghost()
+                                            .flex_shrink_0()
+                                            .when(width < 490., |b| {
+                                                b.icon(page.icon()).w(px(31. * view.zoom))
+                                            })
+                                            .when(width >= 490., |b| b.label(page.label()))
+                                            .tooltip(page.label())
+                                            .selected(view.page == page)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.navigate(page, cx)
+                                            }))
                                     })),
                             )
                         })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_lg()
-                                .font_semibold()
-                                .child(view.page.label()),
-                        )
+                        .when(!strip, |header| {
+                            header
+                                .px_4()
+                                .py_2()
+                                .when(width >= 1000., |header| {
+                                    header.child(
+                                        Button::new("toggle-navigation")
+                                            .ghost()
+                                            .icon(IconName::PanelLeft)
+                                            .tooltip(if compact {
+                                                "展开导航"
+                                            } else {
+                                                "收起导航"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.collapsed = !this.collapsed;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_lg()
+                                        .font_semibold()
+                                        .child(view.page.label()),
+                                )
+                        })
                         .child(
                             Button::new("refresh")
                                 .ghost()
+                                .when(strip, |b| b.small())
                                 .icon(IconName::RefreshCw)
                                 .tooltip("只读刷新")
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -205,24 +258,6 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                                 })),
                         ),
                 )
-                .when(drawer, |body| {
-                    body.child(
-                        h_flex()
-                            .flex_shrink_0()
-                            .flex_wrap()
-                            .px_2()
-                            .gap_1()
-                            .children(Page::ALL.map(|page| {
-                                Button::new(id("compact-page", page as usize))
-                                    .small()
-                                    .label(page.label())
-                                    .selected(view.page == page)
-                                    .on_click(
-                                        cx.listener(move |this, _, _, cx| this.navigate(page, cx)),
-                                    )
-                            })),
-                    )
-                })
                 .child(
                     v_flex()
                         .id(id("page-scroll", view.page as usize))
@@ -231,8 +266,8 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                         .min_h_0()
                         .min_w_0()
                         .overflow_y_scroll()
-                        .p_4()
-                        .gap_4()
+                        .when(strip, |body| body.p_2().gap_2())
+                        .when(!strip, |body| body.p_4().gap_4())
                         .children(review)
                         .child(content)
                         .child(div().h_4().flex_shrink_0()),
@@ -245,7 +280,15 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
         .text_color(rgb(p.ink));
     #[cfg(windows)]
     let root = root.when(!window.is_fullscreen(), |root| {
-        root.child(caption(window, p))
+        root.child(caption(
+            window,
+            p,
+            if strip {
+                "PassGo · ".to_owned() + view.page.label()
+            } else {
+                "PassGo".into()
+            },
+        ))
     });
     root.child(body).into_any_element()
 }
@@ -253,7 +296,7 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
 // GPUI's Windows zoom_window only maximizes. Keep the native toggle hit
 // area free of click handlers so both press and release reach the platform.
 #[cfg(windows)]
-fn caption(window: &Window, p: crate::palette::Palette) -> Div {
+fn caption(window: &Window, p: crate::palette::Palette, title: String) -> Div {
     let maximized = window.is_maximized();
     let control = |id: &'static str, icon, hint: &'static str| {
         Button::new(id)
@@ -278,7 +321,7 @@ fn caption(window: &Window, p: crate::palette::Palette) -> Div {
                 .window_control_area(WindowControlArea::Drag)
                 .text_size(px(13.))
                 .font_semibold()
-                .child("PassGo"),
+                .child(title),
         )
         .child(
             control("window-min", IconName::WindowMinimize, "最小化")

@@ -7,8 +7,6 @@ object Native {
     init { System.loadLibrary("passgo_android") }
     external fun start(path: String, secrets: ByteArray): Long
     external fun stop(handle: Long): Int
-    external fun input(handle: Long, packet: ByteArray, length: Int): Int
-    external fun output(handle: Long, buffer: ByteArray): Int
     external fun inputBatch(handle: Long, packets: ByteArray, length: Int): Int
     external fun outputBatch(handle: Long, buffer: ByteArray): Int
     external fun settings(handle: Long): ByteArray

@@ -69,11 +69,15 @@ fn dns_editor_exposes_only_fields_accepted_by_the_dns_validator() {
     });
     let document = base["rule"]["document"].clone();
     let presented = profile.call(Action::Draft {
+        revision: "test-revision".to_string(),
+        index: Some(9),
         kind: passgo_control::profile::rules::Kind::Dns,
         document: document.clone(),
         selection: vec!["match".into()],
         edit: None,
     });
+    assert_eq!(presented["rule"]["revision"], "test-revision");
+    assert_eq!(presented["rule"]["index"], 9);
     let keys: Vec<_> = presented["rule"]["fields"]
         .as_array()
         .expect("fields")
@@ -100,6 +104,8 @@ fn dns_editor_exposes_only_fields_accepted_by_the_dns_validator() {
         "network",
     ] {
         let rejected = profile.call(Action::Draft {
+            revision: "absent".to_string(),
+            index: None,
             kind: passgo_control::profile::rules::Kind::Dns,
             document: document.clone(),
             selection: vec!["match".into()],

@@ -89,6 +89,23 @@ sync() {{ step; }}
                 self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(encoding='utf-8'), 'old-toml')
                 self.assertFalse((self.root / 'etc/passgo/restore.pending').exists())
 
+    def test_confirmed_restart_fences_writes_until_preparation_finishes(self):
+        self.run_shell('uci() { echo 1; }; begin_activation; [ "$startup_pending" = 0 ]; [ -f "$STATE/preparing" ]')
+        self.assertFalse((self.root / 'etc/passgo/activation.pending').exists())
+        self.run_shell('resume_pending')
+        self.assertFalse((self.root / 'var/run/passgo-owned/preparing').exists())
+
+
+    def test_manual_stop_finishes_rollback_before_next_offline_save(self):
+        self.candidate('unconfirmed')
+        (self.root / 'etc/passgo/activation.pending').touch()
+        self.run_shell('resume_pending deactivate')
+        self.assertTrue((self.root / 'var/run/passgo-owned/disabled').exists())
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'old-toml')
+        self.candidate('offline')
+        self.run_shell('resume_pending')
+        self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(), 'offline-toml')
+
     def test_power_loss_or_upgrade_discards_unconfirmed_generation(self):
         self.candidate('candidate')
         (self.root / 'etc/passgo/activation.pending').touch()

@@ -37,6 +37,21 @@ impl Response {
             .as_ref()
             .filter(|s| !s.instance.is_empty())
             .ok_or("控制回执不完整，请只读核对")?;
+        if let Command::RestartFile {
+            expected_instance,
+            source_revision,
+            ..
+        } = command
+        {
+            return if snapshot.instance != *expected_instance
+                && snapshot.running
+                && snapshot.active_revision == *source_revision
+            {
+                Ok(())
+            } else {
+                Err("新实例或加载的文件版本未确认，请只读核对")
+            };
+        }
         if let Some((instance, generation)) = command.precondition()
             && (snapshot.instance != instance || snapshot.generation < generation)
         {

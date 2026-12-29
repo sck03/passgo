@@ -74,6 +74,11 @@ pub(super) fn edit(
         ));
     }
     json["resources"]["congestion"] = serde_json::json!(congestion);
+    let endpoint = values["inbound.control"].trim();
+    if endpoint.len() > 4096 || endpoint.chars().any(char::is_control) {
+        return Err(field_error("inbound.control", "控制地址无效"));
+    }
+    json["control"] = serde_json::json!((!endpoint.is_empty()).then_some(endpoint));
     let mut listeners = Vec::new();
     for line in values["inbound.listen"]
         .lines()

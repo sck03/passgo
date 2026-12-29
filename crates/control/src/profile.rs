@@ -8,6 +8,23 @@ pub mod transfer;
 pub const VERSION: u16 = 1;
 pub const MAX_MESSAGE: usize = 65536;
 
+/// Callers canonicalize before hashing, so snapshots never disclose file paths.
+pub fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    encode_hex(&Sha256::digest(bytes))
+}
+pub fn encode_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(out, "{byte:02x}").expect("string writer");
+    }
+    out
+}
+pub fn identity(path: &std::path::Path) -> String {
+    digest(path.as_os_str().as_encoded_bytes())
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
@@ -80,6 +97,10 @@ pub enum Action {
         #[serde(default)]
         confirm_remove: Vec<String>,
     },
+    /// Validate the file and display its original fingerprint before confirmation.
+    PreviewCa {
+        certificate: String,
+    },
     ImportCa {
         revision: String,
         node: String,
@@ -103,6 +124,8 @@ pub enum Action {
         index: Option<usize>,
     },
     Draft {
+        revision: String,
+        index: Option<usize>,
         kind: rules::Kind,
         document: serde_json::Value,
         #[serde(default)]
@@ -135,6 +158,44 @@ pub enum Action {
         network: String,
         query_type: Option<String>,
     },
+}
+
+impl Action {
+    pub fn writes_profile(&self) -> bool {
+        matches!(
+            self,
+            Self::Save { .. }
+                | Self::CommitImport { .. }
+                | Self::ImportCa { .. }
+                | Self::ClearCa { .. }
+                | Self::ClearFakeIpCache { .. }
+                | Self::Restore {
+                    expected_revision: Some(_),
+                    ..
+                }
+                | Self::PutRule { .. }
+                | Self::MoveRule { .. }
+                | Self::RemoveRule { .. }
+        )
+    }
+
+    /// Only these operations may borrow the active profile's owner lock.
+    pub fn edits_in_place(&self) -> bool {
+        matches!(
+            self,
+            Self::Save { output: None, .. }
+                | Self::CommitImport { .. }
+                | Self::ImportCa { .. }
+                | Self::ClearCa { .. }
+                | Self::Restore {
+                    expected_revision: Some(_),
+                    ..
+                }
+                | Self::PutRule { output: None, .. }
+                | Self::MoveRule { output: None, .. }
+                | Self::RemoveRule { output: None, .. }
+        )
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -204,6 +265,8 @@ pub struct Node {
 }
 #[derive(Clone, Deserialize, Serialize)]
 pub struct View {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub profile_id: String,
     /// Explicit offline inspection only; used to verify a daemon's launch endpoint.
     #[serde(default)]
     pub control: Option<String>,
@@ -259,6 +322,8 @@ pub fn outcome_notice(outcome: &str) -> &'static str {
         "saved" => {
             "文件已保存；核心尚未应用。下次启动生效，需要重启的监听或接管变更由后台管理器执行；系统接管须另行确认。"
         }
+        "draft_saved" => "私有草稿已保存，24 小时内可恢复。未改变配置和运行状态。",
+        "draft_cleared" => "磁盘草稿已清除，当前表单与配置保持不变。",
         "not_committed" | "validation_failed" => "未提交；草稿保留，请修正提示后重新预览。",
         "read_failed" => "读取失败；不改变已确认状态与草稿，可再次只读核对。",
         "read_only" => "只读结果；未改变文件、核心或系统接管。",

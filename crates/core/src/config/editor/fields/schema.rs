@@ -54,6 +54,12 @@ pub(super) const FIELDS: &[(&str, &str, &str, bool)] = &[
         "入站监听",
         false,
     ),
+    (
+        "inbound.control",
+        "本机控制地址（留空关闭）",
+        "入站监听",
+        false,
+    ),
     ("dns.enabled", "启用 DNS", "DNS", true),
     ("dns.listen", "监听地址（本机 IP:端口）", "DNS", false),
     ("dns.direct_resolver", "直连解析器（IP:端口）", "DNS", false),

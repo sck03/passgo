@@ -146,6 +146,14 @@ async fn forward(
     ) else {
         return response(StatusCode::BAD_REQUEST);
     };
+    let bridge = if connect {
+        None
+    } else {
+        match client.pipe() {
+            Ok(pair) => Some(pair),
+            Err(_) => return response(StatusCode::SERVICE_UNAVAILABLE),
+        }
+    };
     let tunnel = match tokio::time::timeout(
         Duration::from_secs(30),
         client.open_tcp(
@@ -161,7 +169,7 @@ async fn forward(
         }
         _ => return response(StatusCode::BAD_GATEWAY),
     };
-    if connect {
+    let Some((app, pipe)) = bridge else {
         // OPEN is already confirmed. Upgraded bytes are never replayed.
         tokio::spawn(async move {
             if let Ok(Ok(upgraded)) =
@@ -171,7 +179,7 @@ async fn forward(
             }
         });
         return response(StatusCode::OK);
-    }
+    };
     let path = request
         .uri()
         .path_and_query()
@@ -189,7 +197,6 @@ async fn forward(
             Err(_) => return response(StatusCode::BAD_REQUEST),
         },
     );
-    let (app, pipe) = tokio::io::duplex(16384);
     let mut transfer = tokio::spawn(tunnel.forward_io(Box::new(pipe)));
     let abort_transfer = Abort(Some(transfer.abort_handle()));
     let (app, writes) = progress::ProgressIo::new(app);

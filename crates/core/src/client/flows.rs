@@ -8,8 +8,15 @@ use tokio::net::TcpStream;
 
 #[allow(clippy::large_enum_variant)]
 enum TcpInner {
-    Proxy { link: Link, context: Context },
-    Direct(TcpStream, passgo_protocol::quota::Class),
+    Proxy {
+        link: Link,
+        context: Context,
+    },
+    Direct(
+        TcpStream,
+        passgo_protocol::quota::Class,
+        super::direct::Capacity,
+    ),
 }
 /// Per-flow payload credit, independent of HTTP and socket buffering.
 #[derive(Debug)]
@@ -129,9 +136,10 @@ impl TcpTunnel {
         socket: TcpStream,
         guard: FlowGuard,
         class: passgo_protocol::quota::Class,
+        capacity: super::direct::Capacity,
     ) -> Self {
         Self {
-            inner: TcpInner::Direct(socket, class),
+            inner: TcpInner::Direct(socket, class, capacity),
             guard,
         }
     }
@@ -145,28 +153,13 @@ impl TcpTunnel {
     /// Direct TCP has no protocol credit, so it returns None.
     pub async fn forward_io_with_windows(self, io: BoxIo) -> Result<Option<TcpWindows>> {
         let Self { inner, mut guard } = self;
-        let mut io = guard.meter(io);
+        let io = guard.meter(io);
         let result = tokio::select! { biased;
             _ = guard.cancel.cancelled() => Err(Error::Cancelled),
             result = async {
                 match inner {
-                    TcpInner::Direct(mut socket, class) => {
-                        let budget = &guard.client.budget;
-                        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                        let (mut read, mut write) = tokio::io::split(&mut io);
-                        let (mut remote_read, mut remote_write) = socket.split();
-                        let up = async {
-                            let mut buffer = budget.buffer();
-                            loop {
-                                let n = read.read(&mut buffer).await?;
-                                if n == 0 { break; }
-                                budget.acquire_for(n, crate::budget::local_owner(), class.into()).await;
-                                remote_write.write_all(&buffer[..n]).await?;
-                            }
-                            remote_write.shutdown().await
-                        };
-                        let down = async { tokio::io::copy(&mut remote_read, &mut write).await?; write.shutdown().await };
-                        tokio::try_join!(up, down)?;
+                    TcpInner::Direct(socket, class, capacity) => {
+                        super::direct::forward(io, socket, &guard.client, class, capacity).await?;
                         Ok(None)
                     }
                     TcpInner::Proxy { link, context } => forward_proxy(io, link, context, &guard).await.map(Some),

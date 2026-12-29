@@ -238,9 +238,9 @@ dns_hijack = true
         let settings: serde_json::Value =
             serde_json::from_slice(&out[..size as usize]).expect("settings");
         assert_eq!(settings["dns6"], "fd00:7061:7373::2");
-        assert_eq!(pg_input(id, out.as_ptr(), 9001), -1);
-        assert_eq!(pg_input(id, std::ptr::null(), 1), -1);
-        assert_eq!(pg_output(id, out.as_mut_ptr(), 2), -3);
+        assert_eq!(pg_input_batch(id, out.as_ptr(), 9001), ERROR);
+        assert_eq!(pg_input_batch(id, std::ptr::null(), 1), ERROR);
+        assert_eq!(pg_output_batch(id, out.as_mut_ptr(), 2), TOO_SMALL);
         let snapshot = br#"{"version":2,"command":{"type":"snapshot"}}"#;
         let n = pg_command(
             id,
@@ -266,8 +266,8 @@ dns_hijack = true
         assert_eq!(state.generation, 1);
         assert_eq!(state.network_generation, 2);
         let read = std::thread::spawn(move || {
-            let mut output = [0; 9000];
-            pg_output(id, output.as_mut_ptr(), output.len())
+            let mut output = [0; MAX_MESSAGE];
+            pg_output_batch(id, output.as_mut_ptr(), output.len())
         });
         assert_eq!(pg_stop(id), 0);
         assert!(std::net::TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
@@ -280,7 +280,7 @@ dns_hijack = true
             credentials.len(),
         );
         assert!(next > id as i64);
-        assert_eq!(pg_input(id, out.as_ptr(), 40), -1);
+        assert_eq!(pg_input_batch(id, out.as_ptr(), 40), -1);
         // Simulate an ABI caller descheduled beyond the bounded stop wait.
         let held = engine(next as u64).expect("in-flight ABI call");
         assert_eq!(stop(next as u64, Duration::ZERO), BUSY);
@@ -298,7 +298,7 @@ dns_hijack = true
         drop(held);
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
-            if ENGINE.lock().expect("engine lock").is_none() {
+            if lifecycle::idle() {
                 break;
             }
             assert!(

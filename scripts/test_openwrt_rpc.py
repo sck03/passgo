@@ -174,7 +174,7 @@ CORE=core
             mocks = r'''
 flock() { [[ "$*" != '-n 7' || -z "$BUSY_COMMIT" ]]; }
 load_input() { :; }
-json_get_var() { case "$2" in revision) printf -v "$1" %s "$BASE";; apply) printf -v "$1" true;; *) printf -v "$1" fixture;; esac; }
+json_get_var() { case "$2" in output) printf -v "$1" %s "";; type) printf -v "$1" %s save;; revision) printf -v "$1" %s "$BASE";; apply) printf -v "$1" true;; *) printf -v "$1" fixture;; esac; }
 json_init() { :; }; json_dump() { :; }; json_load() { :; }; json_select() { :; }; json_get_keys() { keys=''; }
 json_add_string() { printf '%s=%s\n' "$1" "$2"; }; json_add_boolean() { json_add_string "$@"; }
 supervisor() { if [ "$1" = preview ]; then printf planned; fi; }
@@ -196,6 +196,16 @@ restart() { printf later > "$LIVE"; return 1; }
             intent.touch()
             self.assertEqual(request('save_gateway', b'original')['code'], 'BUSY')
             intent.unlink()
+            activation = intent.with_name('activation.pending')
+            activation.touch()
+            for method in ['save_gateway', 'start', 'apply', 'set', 'update_rules', 'update_subscription', 'credentials', 'profile_editor']:
+                self.assertEqual(request(method, b'original')['code'], 'CONFIRMATION_REQUIRED', method)
+            activation.unlink()
+            preparing = directory / 'passgo-owned' / 'preparing'
+            preparing.parent.mkdir()
+            preparing.touch()
+            self.assertEqual(request('save_gateway', b'original')['code'], 'BUSY')
+            preparing.unlink()
             self.assertEqual(live.read_bytes(), b'original')
             saved = request('save_gateway', b'original')
             self.assertEqual(saved['code'], 'SAVED_RESTART_FAILED')

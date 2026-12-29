@@ -9,6 +9,23 @@ import NetworkExtension
     @Published var busy = false
     @Published var measuring = false
     @Published var limitDraft = ""
+    @Published var limitUnit = "Mbps"
+    var rates: [[String: Any]] { snapshot["upload_rates"] as? [[String: Any]] ?? [] }
+    private var rate: [String: Any]? { rates.first { $0["unit"] as? String == limitUnit } }
+    var limitText: String {
+        guard let value = rate?["value"] as? String else { return "未知" }
+        return value == "0" ? "不限速" : value + " " + limitUnit
+    }
+    var limitBytes: Int64? {
+        let parts = limitDraft.split(separator: ".", omittingEmptySubsequences: false)
+        guard let scale = rate?["scale"] as? Int, scale > 0, (1...2).contains(parts.count),
+              (1...19).contains(parts[0].count), parts.count == 1 || (1...10).contains(parts[1].count),
+              let amount = Decimal(string: limitDraft, locale: Locale(identifier: "en_US_POSIX")) else { return nil }
+        let bytes = amount * Decimal(scale)
+        guard bytes >= 0, bytes <= Decimal(Int64.max) else { return nil }
+        let exact = NSDecimalNumber(decimal: bytes).int64Value
+        return Decimal(exact) == bytes ? exact : nil
+    }
     private var limitBase: String?
     private var configKey: String? {
         guard let id = snapshot["instance"] as? String, let version = snapshot["generation"] as? NSNumber else { return nil }
@@ -16,15 +33,37 @@ import NetworkExtension
     }
     var limitConflict: Bool { !limitDraft.isEmpty && limitBase != configKey }
     func editLimit(_ text: String) {
-        guard text.count <= 20, text.allSatisfy({ $0.isNumber }) else { return }
+        guard text.count <= 30, text.allSatisfy({ $0 == "." || ($0 >= "0" && $0 <= "9") }) else { return }
         if limitDraft.isEmpty { limitBase = configKey }
         limitDraft = text
     }
     func applyLimit() async {
-        guard !limitConflict, let value = UInt64(limitDraft) else { return }
+        guard !limitConflict, let value = limitBytes else { return }
         await command("upload_limit", values: ["bytes_per_second":value])
     }
     private var readingRevision: UInt64?
+    private struct RequestedRead {
+        let type: String
+        let values: [String:Any]
+        let instance: String?
+        let generation: NSNumber?
+    }
+    private var queuedReads: [RequestedRead] = []
+    private func finishRead(_ observedWrite: UInt64) {
+        guard readingRevision == observedWrite else { return }
+        readingRevision = nil
+        while !queuedReads.isEmpty {
+            let next = queuedReads.removeFirst()
+            guard next.instance == snapshot["instance"] as? String,
+                  next.generation == snapshot["generation"] as? NSNumber else { continue }
+            let connection = connectionRevision
+            Task { @MainActor in
+                guard self.writeRevision == observedWrite, self.connectionRevision == connection else { return }
+                await self.command(next.type, values: next.values)
+            }
+            break
+        }
+    }
     private var writeRevision: UInt64 = 0
     @Published var probe = "未测量"
     private var manager: NETunnelProviderManager?
@@ -51,6 +90,7 @@ import NetworkExtension
     }
     private func refreshStatus() {
         connectionRevision &+= 1
+        queuedReads.removeAll()
         confirmed = false
         switch manager?.connection.status {
         case .connected: status = "VPN 已连接，核心状态待确认"
@@ -78,31 +118,39 @@ import NetworkExtension
     private var lastSnapshot = Date.distantPast
     func poll(connections: Bool, first: Bool) async {
         if connections && !first && confirmed, let after = snapshot["flows_after"] as? NSNumber {
-            await command("flow_page", values: ["after":after])
+            await command("flow_page", values: ["after":after], automatic: true)
         } else {
             let full = first || connections || !confirmed || snapshot.isEmpty ||
                 snapshot["flows_after"] is NSNumber || Date().timeIntervalSince(lastSnapshot) >= 5
-            await command(full ? "snapshot" : "health")
+            await command(full ? "snapshot" : "health", automatic: true)
         }
     }
-    func command(_ type: String, values: [String: Any] = [:]) async {
+    func command(_ type: String, values: [String: Any] = [:], automatic: Bool = false) async {
         guard let session = manager?.connection as? NETunnelProviderSession, connected else { return }
         let kind = ControlContract.kind(type)
         let measurement = kind == 2
-        let submittedLimit = limitDraft
+        let submittedLimit = (limitDraft, limitUnit)
         let read = kind == 1
         let mutation = !measurement && !read
         let reconcile = type == "snapshot" && !confirmed
-        guard !busy || reconcile, !(measurement && measuring), !(read && readingRevision == writeRevision) else { return }
+        guard !busy || reconcile, !(measurement && measuring) else { return }
+        if read && readingRevision == writeRevision {
+            if !automatic {
+                queuedReads.removeAll { $0.type == type }
+                queuedReads.append(RequestedRead(type: type, values: values,
+                    instance: snapshot["instance"] as? String, generation: snapshot["generation"] as? NSNumber))
+            }
+            return
+        }
         if !read && (!confirmed || snapshot.isEmpty) { error = "核心状态未知待核对；表单保留，请先只读刷新"; return }
-        if mutation { busy = true; writeRevision &+= 1 }
+        if mutation { queuedReads.removeAll(); busy = true; writeRevision &+= 1 }
         if measurement { measuring = true }
         if read { readingRevision = writeRevision }
         let observedWrite = writeRevision
         defer {
             if mutation { busy = false }
             if measurement { measuring = false }
-            if read && readingRevision == observedWrite { readingRevision = nil }
+            if read { finishRead(observedWrite) }
         }
         let revision = connectionRevision
         let observedSequence = (snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0
@@ -125,7 +173,7 @@ import NetworkExtension
                 }
                 if !unchanged {
                     readingRevision = nil
-                    await self.command("snapshot")
+                    await self.command("snapshot", automatic: automatic)
                 } else if type == "health" {
                     var update: [String:Any] = [:]
                     for field in ["active_flows", "application_upload_bytes", "application_download_bytes"] {
@@ -161,7 +209,7 @@ import NetworkExtension
                 }
             }
             snapshot = next
-            if type == "upload_limit" && limitDraft == submittedLimit { limitDraft = ""; limitBase = nil }
+            if type == "upload_limit" && (limitDraft, limitUnit) == submittedLimit { limitDraft = ""; limitBase = nil }
             confirmed = true
             lastSnapshot = Date()
             status = next["running"] as? Bool == true ? "运行中" : "已停止"

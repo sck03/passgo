@@ -187,23 +187,35 @@ pub(super) fn render(
                         }
                     ))
                 }))
-                .child(div().text_sm().child(s.map_or(
-                    "已生效上传限额：未知".into(),
-                    |s| {
-                        if s.upload_bytes_per_second == 0 {
-                            "已生效上传限额：不固定限速".into()
-                        } else {
-                            format!("已生效上传限额：{} B/s", s.upload_bytes_per_second)
-                        }
-                    },
-                )))
-                .child(Input::new(&view.input_limit))
-                .when(view.stale_limit(), |body| {
-                    body.child(
-                        div()
-                            .text_color(rgb(p.attention))
-                            .child("实例或配置已变化。请核对后重新编辑，或恢复当前值。"),
+                .child(div().text_sm().child(format!(
+                    "已生效上传限额：{} · 输入 0 不限速",
+                    s.map_or_else(
+                        || "未知".into(),
+                        |s| passgo_control::rate::describe(s.upload_bytes_per_second)
                     )
+                )))
+                .child(h_flex().flex_wrap().gap_2().children(
+                    passgo_control::rate::UNITS.into_iter().enumerate().map(
+                        |(index, (unit, _))| {
+                            Button::new(id("rate-unit", unit))
+                                .label(unit)
+                                .selected(view.limit_unit == index)
+                                .disabled(view.pending || view.limit_dirty)
+                                .on_click(
+                                    cx.listener(move |this, _, _, cx| this.change_unit(index, cx)),
+                                )
+                        },
+                    ),
+                ))
+                .child(Input::new(&view.input_limit))
+                .when(view.limit_dirty, |body| {
+                    body.when(view.stale_limit(), |body| {
+                        body.child(
+                            div()
+                                .text_color(rgb(p.attention))
+                                .child("实例或配置已变化，请恢复当前值后重新编辑。"),
+                        )
+                    })
                     .child(
                         Button::new("discard-limit")
                             .label("恢复当前值")
@@ -220,26 +232,31 @@ pub(super) fn render(
                                 || view.stale_limit()
                                 || view.snapshot.is_none(),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            match this.input_limit.read(cx).value().parse::<u64>() {
-                                Ok(bytes) => {
-                                    if let Some(s) = &this.snapshot {
-                                        this.control(
-                                            Command::UploadLimit {
-                                                expected_instance: s.instance.clone(),
-                                                expected_generation: s.generation,
-                                                bytes_per_second: bytes,
-                                            },
-                                            cx,
-                                        );
+                        .on_click(
+                            cx.listener(|this, _, _, cx| {
+                                match passgo_control::rate::parse(
+                                    &this.input_limit.read(cx).value(),
+                                    this.limit_scale(),
+                                ) {
+                                    Ok(bytes) => {
+                                        if let Some(s) = &this.snapshot {
+                                            this.control(
+                                                Command::UploadLimit {
+                                                    expected_instance: s.instance.clone(),
+                                                    expected_generation: s.generation,
+                                                    bytes_per_second: bytes,
+                                                },
+                                                cx,
+                                            );
+                                        }
+                                    }
+                                    Err(message) => {
+                                        this.notice = message.into();
+                                        cx.notify();
                                     }
                                 }
-                                Err(_) => {
-                                    this.notice = "请输入有效的字节/秒整数".into();
-                                    cx.notify();
-                                }
-                            }
-                        })),
+                            }),
+                        ),
                 ),
         ))
         .child(card(

@@ -29,7 +29,7 @@ internal object Diagnostics {
     }
     fun resources(state: JSONObject?): String = state?.optJSONObject("resources")?.let {
         "业务 ${it.optInt("flows_used")} 条（含建连，可选配额 ${if(it.optInt("flows_limit")==0) "未设置" else it.optInt("flows_limit")}），缓冲预留 ${traffic(it,"flow_buffer_used")}/${traffic(it,"flow_buffer_limit")}（独立于 RSS），测速 ${it.optInt("measurements_used")}/${it.optInt("measurements_limit")}，配置操作 ${it.optInt("commands_used")}/${it.optInt("commands_limit")}" +
-        "\n等待连接 ${it.opt("pending_used") ?: "未知"}/${it.opt("pending_limit") ?: "未知"}；底层承载 ${it.opt("connections_used") ?: "未知"} 条（含建立中），单条复用 ${if(it.isNull("streams_per_connection")) "协商额度" else it.opt("streams_per_connection").toString()+" 条业务"}" +
+        "\n等待连接 ${it.opt("pending_used") ?: "未知"}/${it.opt("pending_limit") ?: "未知"}；底层承载 ${it.opt("connections_used") ?: "未知"} 条（含建立中），单条复用 ${it.optInt("streams_per_connection").takeIf { n -> n > 0 }?.let { n -> "$n 条业务" } ?: "协商额度"}" +
         (it.optJSONObject("remote")?.let remote@ { r ->
             val c = r.optJSONObject("capacity") ?: return@remote null
             val global = c.optInt("global_limit").takeIf { n -> n > 0 }?.toString() ?: "未设置"
@@ -62,8 +62,10 @@ internal object Diagnostics {
         "bypass-cn" -> "大陆直连"; "proxy-all" -> "全部代理"; "balanced" -> "默认规则"
         else -> key
     }
-    fun uploadBytes(value: String): Long? = value.toBigDecimalOrNull()?.multiply(java.math.BigDecimal(125000))?.let {
-        runCatching { it.longValueExact() }.getOrNull()?.takeIf { bytes -> bytes >= 0 }
+    private val ratePattern = Regex("[0-9]{1,19}(?:\\.[0-9]{1,10})?")
+    fun uploadBytes(value: String, scale: Int): Long? {
+        if (scale <= 0 || !ratePattern.matches(value)) return null
+        return runCatching { value.toBigDecimal().multiply(scale.toBigDecimal()).longValueExact() }.getOrNull()
     }
     fun budget(state:JSONObject?) = state?.optJSONObject("budget")?.let {b ->
         listOf("encoded_data_bytes" to "编码数据","control_bytes" to "控制","repair_bytes" to "可靠补洞","redundancy_bytes" to "校验","recovery_control_bytes" to "恢复控制").joinToString("\n"){(key,label)->"$label · ${traffic(b,key)}"} +
@@ -74,9 +76,10 @@ internal object Diagnostics {
             "\n实际写入 ${traffic(b,"tcp_socket_written_bytes")}；待写高水位 ${traffic(b,"tcp_pending_peak_bytes")}\n累计等待可能重叠，不能相加；只代表上次主动读取。"
     } ?: "尚未主动读取"
     fun datagrams(value: JSONObject?) = value?.let {
-        val inactive = if (it.isNull("inactive_dropped")) "未知" else it.optString("inactive_dropped")
-        "原生数据报：提交 ${it.optLong("sent")}，匹配 ${it.optLong("received")}，激活前丢弃 $inactive，" +
-            "队列丢弃 ${it.optLong("queue_dropped")}，应用丢弃 ${it.optLong("application_dropped")}，超限 ${it.optLong("too_large")}。未测量链路丢包率。"
+        fun count(key: String) = if (it.isNull(key)) "未知" else it.optString(key)
+        "UDP 提交 ${count("sent")}，匹配 ${count("received")}，激活前丢弃 ${count("inactive_dropped")}，" +
+            "队列丢弃 ${count("queue_dropped")}，应用丢弃 ${count("application_dropped")}，超限 ${count("too_large")}，" +
+            "发送失败 ${count("send_failed")}，发送等待 ${count("send_wait_micros")} μs。未测量链路丢包率。"
     } ?: "此连接无原生数据报观测"
     fun matches(flow: JSONObject, query: String): Boolean {
         if (query.isBlank()) return true

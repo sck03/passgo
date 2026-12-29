@@ -15,10 +15,30 @@ internal class ClientController(
     var fresh by mutableStateOf(false); private set
     var error by mutableStateOf("")
     var pending by mutableStateOf(false); private set
-    var reading by mutableStateOf(false); private set
+    private var reading = false
     var measuring by mutableStateOf(false); private set
     private val revision = ControlRevision()
-    fun disconnected() { state=null;fresh=false;revision.advance() }
+    // One latest user request per read kind. Periodic polls never join this queue.
+    private val waiting = linkedMapOf<String, () -> Unit>()
+    private fun requestRead(kind: String, action: () -> Unit) {
+        val ticket = revision.capture(handle())
+        val instance = state?.optString("instance")
+        val generation = state?.optLong("generation")
+        waiting[kind] = {
+            if (!pending && revision.belongsToWrite(ticket, handle()) &&
+                instance == state?.optString("instance") && generation == state?.optLong("generation")) action()
+        }
+    }
+    private fun finishRead() {
+        reading = false
+        while (!reading && waiting.isNotEmpty()) waiting.remove(waiting.keys.first())?.invoke()
+    }
+    fun disconnected() {
+        waiting.clear()
+        state = null
+        fresh = false
+        revision.advance()
+    }
     private fun publish(next: JSONObject): Boolean {
         val previous = state
         if (previous != null && previous.optString("instance") == next.optString("instance") &&
@@ -43,9 +63,14 @@ internal class ClientController(
         val kind = operationKind(type)
         val probe = kind == 2
         val read = kind == 1
-        if (if (read) reading else if (probe) measuring || pending else pending) return
+        if (pending || (probe && measuring)) return
+        if (read && reading) {
+            requestRead(type) { send(type, values, confirmed) }
+            return
+        }
         if (read) reading = true else if (probe) measuring = true else {
             pending = true
+            waiting.clear()
             revision.advance()
         }
         val instance = state?.optString("instance") ?: ""
@@ -84,11 +109,17 @@ internal class ClientController(
                         // Keep the original failure and require a fresh snapshot.
                     }
                 }
-            } finally { if (read) reading = false else if (probe) measuring = false else pending = false }
+            } finally { if (read) finishRead() else if (probe) measuring = false else pending = false }
         }
     }
     suspend fun refresh(full: Boolean, manual: Boolean = false, connections: Boolean = false) {
-        if (reading || pending || handle() <= 0) return
+        if (pending || handle() <= 0) return
+        if (reading) {
+            if (manual) requestRead("snapshot") {
+                scope.launch(start = CoroutineStart.UNDISPATCHED) { refresh(full, true, connections) }
+            }
+            return
+        }
         val ticket = revision.capture(handle())
         reading = true
         try {
@@ -106,6 +137,6 @@ internal class ClientController(
                 revision.advance()
                 if (manual) error = "只读核对失败，草稿保留"
             }
-        } finally { reading = false }
+        } finally { finishRead() }
     }
 }

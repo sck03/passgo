@@ -48,6 +48,7 @@ return baseclass.extend({
         options=options || {};
         var profile=data.profile, inputs={},prefix='pg-editor-'+(++editorId)+'-', output=E('div'), message=E('p',{'class':'pg-status-note',role:'status'}), history=E('div',{'class':'pg-actions'});
         var draft={},selected=null,nodeTable=E('div');
+        var gate=options.gate || pg.writeGate(), byKey=new Map();
         var pending=false, sections=[];
         var sourceKeys=['updates.source_url','updates.sites_url','updates.ip_url','updates.sites_sha256','updates.ip_sha256','updates.verify_sha256'];
         var sourceMode=pg.select([['official','官方默认地址更新'],['custom','自定义地址更新']],
@@ -64,7 +65,7 @@ return baseclass.extend({
             sourceKeys.forEach(function(key){
                 var input=inputs[key];if(!input)return;
                 if(sourceMode.value==='official'){
-                    customSources[key]=valueOf(profile.fields.find(f=>f.key===key));
+                    customSources[key]=valueOf(byKey.get(key));
                     if(input.type==='checkbox')input.checked=false;else input.value='';
                 } else if(customSources[key]!=null){
                     if(input.type==='checkbox')input.checked=customSources[key]==='true';else input.value=customSources[key];
@@ -78,7 +79,80 @@ return baseclass.extend({
             sources();
         }
         function valueOf(f){var input=inputs[f.key];return input?f.boolean?String(input.checked):input.value:(draft[f.key] ?? f.value);}
-        function capture(){var values={};profile.fields.forEach(function(f){values[f.key]=valueOf(f);});return JSON.stringify(values);}
+        function capture(){var values={};profile.fields.forEach(function(f){var value=valueOf(f);if(value!==f.value)values[f.key]=value;});return JSON.stringify(values);}
+        function dirty(){return profile.fields.some(f=>valueOf(f)!==f.value);}
+        function accept(next){
+            draft={};draw(next);
+            options.saved?.(next,form);
+        }
+        function localField(f){
+            return f && !f.sensitive && f.key!=='tun.wintun_dll' && (!visibleSection || visibleSection(f.section));
+        }
+        async function disk(action){
+            if(pending)return;
+            var before=capture(), values=JSON.parse(before);
+            pending=true;
+            try {
+                if(action==='read_draft'){
+                    var saved=(await request({type:action})).explanation;
+                    if(saved?.state!=='available'){message.textContent='暂无可恢复的配置草稿。';return;}
+                    if(saved.stale || saved.revision!==profile.revision){message.textContent='草稿版本已过期，请核对当前配置。';return;}
+                    if(before!==capture() || dirty()){message.textContent='当前有未保存的编辑，请先处理后恢复草稿。';return;}
+                    var entries=Object.entries(saved.values || {}).filter(([key])=>localField(byKey.get(key)));
+                    if(!entries.length){message.textContent='草稿中没有本组字段。';return;}
+                    draft=Object.fromEntries(entries);
+                    if(options.nodes)selected=Number(entries[0][0].split('.')[1]);
+                    if(options.datasets && sourceKeys.some(key=>draft[key]))sourceMode.value='custom';
+                    draw(profile);message.textContent='已恢复本组字段，请检查后保存。';
+                    return;
+                }
+                var save=action==='save_draft';
+                if(save){
+                    Object.keys(values).forEach(key=>{if(!localField(byKey.get(key)))delete values[key];});
+                    if(!Object.keys(values).length){message.textContent='没有可暂存的非敏感改动。';return;}
+                }
+                if(!window.confirm(save?'仅暂存本组非敏感改动，将替换设备上已有的配置草稿。继续？':'清除设备上的配置草稿？当前输入和规则草稿保持不变。'))return;
+                var response=await request(save?{type:action,revision:profile.revision,values:values}:{type:action});
+                if(response.outcome!==(save?'draft_saved':'draft_cleared'))throw new Error('未取得草稿回执。');
+                message.textContent=save?'本组非敏感改动已暂存，未应用。':'配置草稿已清除。';
+                if(before!==capture())message.textContent+=' 之后的输入仍在编辑中。';
+            } finally {pending=false;}
+        }
+        async function certificate(node,file){
+            if(pending || gate.blocked())return;
+            if(dirty()){message.textContent='请先处理节点改动，再更换证书。';return;}
+            var revision=profile.revision,action={type:'clear_ca',node:node,revision:revision};
+            var note='清除节点 '+node+' 的自定义 CA，改用系统信任链？';
+            pending=true;
+            try {
+                if(file){
+                    if(!file.size || file.size>16384)throw new Error('公开证书大小须为 1 B 至 16 KiB。');
+                    var bytes=new Uint8Array(await file.arrayBuffer());
+                    var hex=Array.from(bytes,n=>n.toString(16).padStart(2,'0')).join('');
+                    var hash=(await request({type:'preview_ca',certificate:hex})).explanation?.sha256;
+                    if(!/^[a-f0-9]{64}$/.test(hash || ''))throw new Error('证书摘要无效。');
+                    action.type='import_ca';action.certificate=hex;
+                    note='为节点 '+node+' 导入自定义 CA？请核对文件 SHA-256：\n'+hash;
+                }
+                if(gate.blocked() || dirty() || profile.revision!==revision){message.textContent='节点或接管状态已改变，未提交证书。';return;}
+                if(!window.confirm(note))return;
+                var saved=await request(action);
+                if(dirty()){message.textContent='证书操作已确认；保留新编辑，请核对后重新加载。';return;}
+                accept(saved.profile);message.textContent='证书配置已保存，下次启动生效。';
+            } finally {pending=false;}
+        }
+        function certificateFields(){
+            var node=byKey.get('nodes.'+selected+'.name')?.value;
+            if(!node)return;
+            var file=E('input',{type:'file',accept:'.pem,.crt,.cer,.der','aria-label':'节点公开证书'});
+            output.appendChild(E('details',{'class':'pg-fold'},[
+                E('summary',{},'节点证书'),pg.setting('选择公开证书',file,'仅 PEM 或 DER，最大 16 KiB。请通过可信渠道核对文件摘要。'),
+                E('div',{'class':'pg-actions'},[
+                    gate.button('导入证书',function(){if(!file.files?.[0])throw new Error('请选择证书。');return certificate(node,file.files[0]);}),
+                    gate.button('清除证书',()=>certificate(node),'cbi-button-remove')
+                ])
+            ]));
+        }
         function editNode(index){draft=JSON.parse(capture());selected=index;draw(profile);}
         function nodes(){
             if(!options.nodes)return;
@@ -87,12 +161,12 @@ return baseclass.extend({
             var current=names.filter(f=>f.value),blank=names.find(f=>!f.value);
             var rows=current.map(function(f,index){
                 var number=Number(f.key.split('.')[1]),key='nodes.'+number+'.';
-                function saved(name){return profile.fields.find(f=>f.key===key+name)?.value || '';}
+                function saved(name){return byKey.get(key+name)?.value || '';}
                 var credential=options.credentials?.find(n=>n.index===number);
                 return [f.value,saved('host'),saved('port'),credential?.credential_configured===true?'已配置':credential?.credential_configured===false?'待配置':'状态未知',
                     E('div',{'class':'pg-row-actions'},[
                         pg.button('编辑',()=>editNode(number),'cbi-button cbi-button-edit'),
-                        pg.button('删除',function(){
+                        gate.button('删除',function(){
                             draft=JSON.parse(capture());draft[key+'remove']='true';return save();
                         },'cbi-button cbi-button-remove',()=>current.length>1)
                     ])];
@@ -105,6 +179,7 @@ return baseclass.extend({
         }
         function draw(next){
             profile=next;message.textContent='';inputs={};output.replaceChildren();
+            byKey=new Map(profile.fields.map(f=>[f.key,f]));
             nodes();
             var groups=new Map();sections=[];
             var fields=displayFields(profile.fields || []);
@@ -164,6 +239,7 @@ return baseclass.extend({
                 group.items.push({row:row,key:f.key});
                 group.panel.appendChild(row);
             });
+            if(options.nodes)certificateFields();
             if(options.cacheRows){
                 for(const [groupName,rows] of Object.entries(options.cacheRows)){
                     var group=groups.get(groupName);
@@ -185,7 +261,7 @@ return baseclass.extend({
                 committed=true;
                 var result=await request({type:'inspect'});
                 if(capture()!==before){message.textContent='历史已恢复；保留新草稿，请只读核对差异。';return;}
-                draft={};draw(result.profile);message.textContent='历史配置已恢复，下次启动生效。';
+                accept(result.profile);message.textContent='历史配置已恢复，下次启动生效。';
             } catch(error){
                 if(committed)message.textContent='历史已恢复，但回读失败。请只读核对，勿重复恢复。';
                 else throw error;
@@ -200,7 +276,8 @@ return baseclass.extend({
         function save(){
                 if(pending)return;
                 var submitted=capture();pending=true;
-                var values={},removed=[];profile.fields.forEach(function(f){var value=valueOf(f);if(value!==f.value)values[f.key]=value;if(f.removable && f.value==='true' && values[f.key]==='false')removed.push(f.section);});
+            var values=JSON.parse(submitted),removed=profile.fields.filter(f=>f.removable && f.value==='true' && values[f.key]==='false').map(f=>f.section);
+            if(!Object.keys(values).length){pending=false;message.textContent='配置没有改动。';return;}
                 if(removed.length && !window.confirm('停用将删除配置段 '+removed.join(', ')+'。确认？')){pending=false;return;}
                 var action={type:'save',revision:profile.revision,values:values,confirm_remove:removed};
                 return request(Object.assign({},action,{type:'preview'})).then(function(r){
@@ -209,19 +286,24 @@ return baseclass.extend({
                     if(p.valid===false){message.textContent=p.impact;if(p.error_field && inputs[p.error_field]){var field=inputs[p.error_field].dom || inputs[p.error_field];field.closest('.pg-setting-row').hidden=false;field.closest('details').open=true;field.focus();field.setAttribute('aria-invalid','true');}return;}
                     if(!window.confirm('来源：当前本地配置 + 字段草稿\n'+p.impact+'\n'+changes))return;
                     return request(action).then(function(saved){
-                        if(capture()===submitted){draft={};draw(saved.profile);message.textContent=saved.notice || '配置已保存，下次启动生效。';}
+                        if(capture()===submitted){accept(saved.profile);message.textContent=saved.notice || '配置已保存，下次启动生效。';}
                         else message.textContent='文件已保存；提交期间的新草稿和焦点已保留。请只读核对差异后重新读取，勿重复覆盖。';
                     });
                 }).finally(function(){pending=false;});
             }
-        var saveButton=pg.button('保存配置',save,'cbi-button cbi-button-save pg-primary');
+        var saveButton=gate.button('保存配置',save,'cbi-button cbi-button-save pg-primary');
         var form=E('div',{'class':'pg-form'},[message,options.datasets?pg.setting('更新来源',sourceMode):'',nodeTable,output,E('div',{'class':'pg-actions'},[
             saveButton,...(options.actions || []),pg.button('检查配置',function(){if(pending)return;pending=true;return request({type:'verify',revision:profile.revision}).then(function(r){message.textContent=r.explanation.note;}).finally(function(){pending=false;});},'cbi-button cbi-button-apply'),pg.button('重置',function(){
                 if(pending || !window.confirm('放弃当前草稿并读取已保存配置？'))return;
                 var before=capture();pending=true;
                 return request({type:'inspect'}).then(function(r){if(capture()===before){draft={};draw(r.profile);}else message.textContent='读取期间草稿已改变，保留字段和焦点；可只读核对。';}).finally(function(){pending=false;});
-            },'cbi-button cbi-button-reset'),pg.button('配置备份',function(){if(!pending)return showHistory();},'cbi-button cbi-button-neutral')]),history]);
-        form.pgDirty=function(){return profile.fields.some(f=>valueOf(f)!==f.value);};
+        },'cbi-button cbi-button-reset'),pg.button('配置备份',function(){if(!pending)return showHistory();},'cbi-button cbi-button-neutral')]),history,
+            E('details',{'class':'pg-fold'},[E('summary',{},'配置草稿'),E('div',{'class':'pg-actions'},[
+                pg.button('暂存本组',()=>disk('save_draft')),pg.button('恢复本组',()=>disk('read_draft')),
+                pg.button('清除配置草稿',()=>disk('clear_draft'),'cbi-button-remove')
+            ])])]);
+        form.pgDirty=dirty;
+        form.pgRefresh=function(next){if(!pending && !dirty())draw(next);else message.textContent='其他分组已更新文件，当前草稿保留，请核对版本。';};
         form.pgRevision=function(){return profile.revision;};
         return form;
     }

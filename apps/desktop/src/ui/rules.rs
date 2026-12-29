@@ -5,6 +5,7 @@ use passgo_control::profile::{Action, rules::Edit};
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let kinds =
         h_flex()
+            .flex_wrap()
             .gap_2()
             .children(
                 [
@@ -64,6 +65,8 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let mut body = v_flex()
         .gap_4()
         .child(kinds)
+        .child(super::profiles::disk_drafts(view, true, cx))
+        .child(offline(view, cx))
         .child(card(view.dark, "规则列表", list));
     if let Some(rule) = &view.rule {
         let tree = v_flex().gap_1().children(rule.rows.iter().map(|row| {
@@ -236,4 +239,40 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         );
     }
     body.into_any_element()
+}
+
+fn offline(view: &Desktop, cx: &mut Context<Desktop>) -> Div {
+    let mut controls = v_flex()
+        .gap_2()
+        .child(
+            h_flex()
+                .flex_wrap()
+                .gap_2()
+                .children(["tcp", "udp", "A", "AAAA"].map(|kind| {
+                    Button::new(id("offline", kind))
+                        .label(kind.to_uppercase())
+                        .selected(view.explain_type == kind)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.explain_type = kind;
+                            this.explanation = None;
+                            cx.notify();
+                        }))
+                })),
+        )
+        .child(Input::new(&view.explain_host))
+        .when(matches!(view.explain_type, "tcp" | "udp"), |row| {
+            row.child(Input::new(&view.explain_port))
+        })
+        .child(
+            Button::new("explain")
+                .label("解释匹配结果")
+                .disabled(
+                    view.file_pending || view.path_changed(cx) || view.path.as_os_str().is_empty(),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.explain(cx))),
+        );
+    if let Some(result) = &view.explanation {
+        controls = controls.child(div().text_sm().child(result.clone()));
+    }
+    card(view.dark, "离线试算 · 使用已保存配置，不联网", controls)
 }

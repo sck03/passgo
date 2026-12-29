@@ -7,7 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 EXE = ROOT / 'target/release' / ('passgo.exe' if os.name == 'nt' else 'passgo')
-request = {'version': 1, 'action': {'type': 'draft', 'kind': 'route', 'document': {
+request = {'version': 1, 'action': {'type': 'draft', 'revision': 'absent', 'index': None, 'kind': 'route', 'document': {
     'name': 'fixture', 'action': 'proxy', 'match': {'all': [
         {'domain_suffix': ['example.invalid']}, {'not': {'port': [80]}}]}},
     'selection': [], 'edit': None}}

@@ -9,6 +9,15 @@ STATE=/var/run/passgo-owned
 reply() { json_init; json_add_boolean ok "$1"; json_add_string code "${2:-}"; json_dump; }
 file_revision() { local sum; sum=$(sha256sum "$1") || return 1; printf '%s\n' "${sum%% *}"; }
 control() { "$CORE" control --endpoint "$ENDPOINT" "$@" 2>/dev/null; }
+# The supervisor owns fd 9 for the lifetime of a capture. Use its short
+# confirmation lock for publication only. Never hold it across procd calls.
+guard_write() {
+    exec 7>/var/run/passgo-confirmation.lock
+    flock -n 7 || { reply 0 BUSY; exit 0; }
+    [ ! -e /etc/passgo/restore.pending ] && [ ! -L /etc/passgo/restore.pending ] || { reply 0 BUSY; exit 0; }
+    [ ! -e /etc/passgo/activation.pending ] && [ ! -L /etc/passgo/activation.pending ] || { reply 0 CONFIRMATION_REQUIRED; exit 0; }
+	[ ! -e /var/run/passgo-owned/preparing ] && [ ! -L /var/run/passgo-owned/preparing ] || { reply 0 BUSY; exit 0; }
+}
 # Only check argument shape here. The core owns the protocol registry.
 valid_protocol_key() {
     case "$1" in ''|[!a-z]*|*[!a-z0-9_-]*) return 1 ;; esac
@@ -53,7 +62,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"fetch_profile_status":{"job":""},"preview_profile":{"text":""},"save_profile":{"text":"","revision":"","candidate":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"flow_page":{"after":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""},"clear_dns_cache":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"fetch_profile_status":{"job":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"flow_page":{"after":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""},"clear_dns_cache":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
@@ -125,6 +134,10 @@ call)
             *)
                 exec 8>/var/run/passgo-rpc.lock
                 flock -n 8 || { reply 0 BUSY; exit 0; }
+                    case "$action" in
+                        explain|draft|preview_ca|read_draft|read_rule_draft|save_draft|save_rule_draft|clear_draft|clear_rule_draft) ;;
+                        *) guard_write ;;
+                    esac
                 printf '%s' "$value" | "$CORE" edit-profile --config /etc/passgo/client.toml 2>/dev/null ;;
         esac ;;
     *)
@@ -139,6 +152,10 @@ call)
             exec 8>/var/run/passgo-rpc.lock
         fi
         flock -n 8 || { reply 0 BUSY; exit 0; }
+            case "$2" in
+                set|update_rules|update_subscription|credentials) guard_write ;;
+                start|apply|save_gateway) guard_write; exec 7>&- ;;
+            esac
         case "$2" in
         fetch_profile)
             load_input; json_get_var url url
@@ -197,9 +214,7 @@ call)
             committed=$(file_revision "$tmp/passgo")
             # The supervisor can restore the saved UCI file independently of rpcd.
             # Serialize only publication, never validation or the restart itself.
-            exec 7>/var/run/passgo-confirmation.lock
-            flock -n 7 || { reply 0 BUSY; exit 0; }
-            [ ! -e /etc/passgo/restore.pending ] && [ ! -L /etc/passgo/restore.pending ] || { reply 0 BUSY; exit 0; }
+                    guard_write
             staged=$(mktemp /etc/config/passgo.new.XXXXXX)
             cp "$tmp/passgo" "$staged"
             [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
@@ -214,7 +229,9 @@ call)
         start|apply)
             report=$(preflight_report); json_load "$report"; json_get_var ready ready
             if [ "$ready" != 1 ]; then startup_record "$report"; logger -p user.err -t passgo-supervisor 'Startup configuration check failed'; printf '%s\n' "$report"; exit 0; fi
-            uci set passgo.main.enabled=1; uci commit passgo
+                    guard_write
+                    uci set passgo.main.enabled=1; uci commit passgo
+                    exec 7>&-
             if ! /etc/init.d/passgo restart >/dev/null 2>&1; then
                 json_init; json_add_boolean ok 0; json_add_string code START_FAILED
                 json_add_string message '核心启动失败，请查看运行日志。'; report=$(json_dump)
@@ -223,26 +240,18 @@ call)
             rm -f /var/run/passgo-startup.json
             reply 1 START_REQUESTED ;;
         stop)
-            uci set passgo.main.enabled=0; uci commit passgo
-            /etc/init.d/passgo stop >/dev/null 2>&1
-            /usr/libexec/passgo-supervisor recover >/dev/null 2>&1 || true
-            reply 1 STOP_REQUESTED ;;
+                    # Hold the RPC writer lock until rollback and the final enable
+                    # flag are durable. The supervisor takes fd 9 before fd 7.
+                    /etc/init.d/passgo stop >/dev/null 2>&1 || true
+                    if /usr/libexec/passgo-supervisor deactivate >/dev/null 2>&1; then
+                        reply 1 STOPPED
+                    else
+                        reply 0 STOP_UNCONFIRMED
+                    fi ;;
         confirm)
             load_input; json_get_var activation activation
             [ "${#activation}" = 32 ] && printf '%s' "$activation" | grep -Eq '^[a-f0-9]{32}$' &&
                 /usr/libexec/passgo-supervisor confirm "$activation" >/dev/null 2>&1 && reply 1 || reply 0 CONFIRM_REJECTED ;;
-        preview_profile|save_profile)
-            load_input; json_get_var value text
-            [ "${#value}" -gt 0 ] && [ "${#value}" -le 65536 ] || exit 1
-            if [ "$2" = save_profile ] && control status >/dev/null 2>&1; then reply 0 STOP_BEFORE_IMPORT; exit 0; fi
-            mkdir -p /etc/passgo; chmod 700 /etc/passgo
-            if [ "$2" = preview_profile ]; then
-                printf '%s' "$value" | "$CORE" import-profile --config /etc/passgo/client.toml 2>/dev/null
-            else
-                json_get_var revision revision; json_get_var candidate candidate
-                [ -n "$revision" ] && [ "${#revision}" -le 64 ] && [ "${#candidate}" = 64 ] || { reply 0 PREVIEW_REQUIRED; exit 0; }
-                printf '%s' "$value" | "$CORE" import-profile --config /etc/passgo/client.toml --revision "$revision" --candidate "$candidate" 2>/dev/null
-            fi ;;
         credentials)
             load_input; json_get_var value text
             [ "${#value}" -le 16384 ] || exit 1
@@ -261,7 +270,7 @@ call)
             family) case "$value" in auto|ipv4-only|ipv6-only) mutate family "$value" ;; *) exit 1 ;; esac ;;
             mode) case "$value" in rule|global|direct) mutate mode "$value" ;; *) exit 1 ;; esac ;;
             routing) case "$value" in balanced|proxy-all|bypass-cn) mutate routing "$value" ;; *) exit 1 ;; esac ;;
-            limit) case "$value" in ''|*[!0-9]*) exit 1 ;; esac; [ "${#value}" -le 10 ] && mutate limit "$value" ;;
+            limit) case "$value" in ''|*[!0-9]*) exit 1 ;; esac; [ "${#value}" -le 19 ] && mutate limit "$value" ;;
             adaptive) case "$value" in true|false) mutate adaptive "$value" ;; *) exit 1 ;; esac ;;
             *) exit 1 ;; esac ;;
         close_flow)

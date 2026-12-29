@@ -1,6 +1,8 @@
 //! One paced, byte-charged scheduler shared by all protocols and address families.
 mod adaptive;
 mod metrics;
+mod pacing;
+use pacing::{Pacer, quantum};
 use std::{
     collections::VecDeque,
     sync::{
@@ -14,17 +16,11 @@ use tokio::{
     time::{Instant, sleep_until},
 };
 
+#[cfg(test)]
 const QUANTUM: usize = 1024;
 const MAX_WAITERS: usize = 256;
 const WEIGHTS: [usize; 4] = [1, 2, 4, 4];
 
-fn pacing_delay(bytes: usize, rate: u64) -> Duration {
-    if rate == 0 {
-        Duration::ZERO
-    } else {
-        Duration::from_secs_f64(bytes as f64 / rate as f64)
-    }
-}
 fn bulk_limit(rate: u64, permille: u64) -> u64 {
     if rate == 0 {
         0
@@ -66,6 +62,7 @@ struct Device {
     queues: [VecDeque<Job>; 4],
     deficit: [usize; 4],
     cursor: usize,
+    bulk_deferred: bool,
 }
 #[derive(Default)]
 struct Schedule(VecDeque<Device>);
@@ -88,6 +85,7 @@ impl Schedule {
                 queues: std::array::from_fn(|_| VecDeque::new()),
                 deficit: [0; 4],
                 cursor: 0,
+                bulk_deferred: false,
             };
             device.queues[job.class].push_back(job);
             self.0.push_back(device);
@@ -99,7 +97,7 @@ impl Schedule {
     }
     fn charge_with_quantum(&mut self, bulk_allowed: bool, quantum: usize) -> (usize, bool) {
         // Canceled middle entries are removed on insertion or when reaching the
-        // head. Do not scan every waiting job for each 1024-byte quantum.
+        // head. Do not scan every waiting job for each service turn.
         for device in &mut self.0 {
             for queue in &mut device.queues {
                 while queue.front().is_some_and(|job| job.done.is_closed()) {
@@ -125,8 +123,14 @@ impl Schedule {
         // Rotate devices every byte quantum. Opening more streams or requesting
         // interactive priority cannot increase a device's share of the exit.
         loop {
-            let i = device.cursor;
+            // When a bulk turn was skipped, resume it as soon as its own
+            // clock permits. Keep the other classes' place in the rotation.
+            let resume = bulk_allowed && device.bulk_deferred && !device.queues[0].is_empty();
+            let i = if resume { 0 } else { device.cursor };
             let queue = &mut device.queues[i];
+            if i == 0 {
+                device.bulk_deferred = !bulk_allowed && !queue.is_empty();
+            }
             if queue.is_empty() || i == 0 && !bulk_allowed {
                 device.deficit[i] = 0;
                 device.cursor = (i + 1) % 4;
@@ -146,7 +150,9 @@ impl Schedule {
             }
             if device.deficit[i] == 0 || queue.is_empty() {
                 device.deficit[i] = 0;
-                device.cursor = (i + 1) % 4;
+                if !resume {
+                    device.cursor = (i + 1) % 4;
+                }
             }
             if device.queues.iter().any(|q| !q.is_empty()) {
                 self.0.push_back(device);
@@ -270,44 +276,63 @@ impl Budget {
             // not require a runtime. The task exits when the owning Budget drops.
             tokio::spawn(async move {
                 let mut schedule = Schedule::default();
-                let mut last = Instant::now();
-                let mut cost = 0;
-                let mut last_bulk = last;
-                let mut bulk_cost = 0;
+                let mut total = Pacer::new(Instant::now());
+                let mut bulk = Pacer::new(Instant::now());
+                let mut turns = 0;
                 loop {
-                    let next = last + pacing_delay(cost, rate.load(Ordering::Relaxed));
-                    let bulk_at = last_bulk + pacing_delay(bulk_cost, bulk_rate.load(Ordering::Relaxed));
-                    let bulk_limited = bulk_rate.load(Ordering::Relaxed) < rate.load(Ordering::Relaxed);
-                    let other = schedule.0.iter().any(|d| d.queues[1..].iter().any(|q| !q.is_empty()));
-                    let ready = if bulk_limited && !other { next.max(bulk_at) } else { next };
-                    tokio::select! {
-                        job = rx.recv() => match job {
-                            Some(job) => schedule.push(job),
-                            None => break,
-                        },
-                        _ = changed.notified() => {},
-                        _ = async {
-                            // Do not round already-earned microsecond credit up
-                            // to the runtime/OS timer tick for every tiny record.
-                            if ready > Instant::now() {
-                                sleep_until(ready).await;
-                            }
-                        }, if !schedule.0.is_empty() => {
-                            let quantum=if rate.load(Ordering::Relaxed)==0 {passgo_protocol::DATA_CHUNK} else {QUANTUM};
-                            let (n, bulk) = schedule.charge_with_quantum(!bulk_limited || bulk_at <= Instant::now(),quantum);
-                            if n > 0 {
-                                // Catch up timer granularity, but bound idle/late wake bursts.
-                                let burst = pacing_delay(16_384, rate.load(Ordering::Relaxed));
-                                last = next.max(Instant::now() - burst);
-                                cost = n;
-                                charged.fetch_add(n as u64, Ordering::Relaxed);
-                                if bulk {
-                                    let burst = pacing_delay(16_384, bulk_rate.load(Ordering::Relaxed));
-                                    last_bulk = bulk_at.max(Instant::now() - burst);
-                                    bulk_cost = n;
-                                }
-                            }
-                        },
+                    if schedule.0.is_empty() {
+                        let Some(job) = rx.recv().await else { break };
+                        schedule.push(job);
+                    }
+                    // Admit competing devices even when a large transfer has
+                    // already earned enough credit to complete several frames.
+                    for _ in 0..8 {
+                        let Ok(job) = rx.try_recv() else { break };
+                        schedule.push(job);
+                    }
+                    let now = Instant::now();
+                    let limit = rate.load(Ordering::Relaxed);
+                    let bulk_limit = bulk_rate.load(Ordering::Relaxed);
+                    let mut wait = total.refresh(now, limit);
+                    let bulk_wait = bulk.refresh(now, bulk_limit);
+                    let bulk_allowed = bulk_limit >= limit || bulk_wait.is_zero();
+                    if !bulk_allowed
+                        && !schedule
+                            .0
+                            .iter()
+                            .any(|d| d.queues[1..].iter().any(|q| !q.is_empty()))
+                    {
+                        wait = wait.max(bulk_wait);
+                    }
+                    if !wait.is_zero() {
+                        turns = 0;
+                        tokio::select! {
+                            job = rx.recv() => match job {
+                                Some(job) => schedule.push(job),
+                                None => break,
+                            },
+                            _ = changed.notified() => {},
+                            _ = sleep_until(now + wait) => {},
+                        }
+                        continue;
+                    }
+                    // Use the same byte quantum across classes while bulk traffic
+                    // is competing, including turns skipped for its slower clock.
+                    let competing =
+                        bulk_limit < limit && schedule.0.iter().any(|d| !d.queues[0].is_empty());
+                    let chunk = quantum(if competing { bulk_limit } else { limit });
+                    let (n, is_bulk) = schedule.charge_with_quantum(bulk_allowed, chunk);
+                    if n != 0 {
+                        total.charge(n);
+                        if is_bulk {
+                            bulk.charge(n);
+                        }
+                        charged.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    turns += 1;
+                    if turns == 32 {
+                        tokio::task::yield_now().await;
+                        turns = 0;
                     }
                 }
             });
@@ -409,19 +434,23 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn pacing_rate_update_and_cancel_do_not_leak_budget() {
-        let budget = Budget::new(1024);
-        budget.acquire(1024).await;
+        let budget = Budget::new(1000);
         let start = Instant::now();
-        let pending = budget.acquire(65536);
+        budget.acquire(1000).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(950));
+        // Drop a request before its first turn. It must not consume a byte.
         assert!(
-            tokio::time::timeout(Duration::from_millis(100), pending)
+            tokio::time::timeout(Duration::from_millis(10), budget.acquire(65536))
                 .await
                 .is_err()
         );
-        budget.set_rate(2048);
-        budget.acquire(1024).await;
-        assert_eq!(start.elapsed(), Duration::from_millis(500));
-        assert_eq!(budget.charged.load(Ordering::Relaxed), 2048);
+        budget.set_rate(2000);
+        budget.acquire(100).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(980));
+        assert_eq!(budget.charged.load(Ordering::Relaxed), 1100);
+        budget.set_rate(0);
+        budget.acquire(8192).await;
+        assert_eq!(start.elapsed(), Duration::from_millis(980));
     }
     #[test]
     fn network_change_clears_backoff_and_skips_stale_or_disabled_samples() {
@@ -465,10 +494,16 @@ mod tests {
         budget
             .acquire_for(1024, Arc::from("a"), Traffic::Control)
             .await;
-        assert_eq!(start.elapsed(), Duration::from_secs(1));
+        assert!(
+            (Duration::from_millis(940)..=Duration::from_millis(1100)).contains(&start.elapsed())
+        );
         assert!(!bulk.is_finished());
         bulk.await.expect("bulk");
-        assert!(start.elapsed() >= Duration::from_secs(10));
+        assert!(
+            (Duration::from_millis(9900)..=Duration::from_millis(10300)).contains(&start.elapsed()),
+            "{:?}",
+            start.elapsed()
+        );
         assert_eq!(budget.charged.load(Ordering::Relaxed), 3072);
     }
 }

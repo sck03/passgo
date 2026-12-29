@@ -56,7 +56,6 @@ private struct ContentView: View {
             ConnectionsView(model: model, flowFilter: $flowFilter)
         }
         .formStyle(.grouped)
-        .frame(minWidth: 320, minHeight: 440)
         .tint(.indigo)
         .task { await model.load() }
         .task(id: scene == .active ? (showConnections ? 2 : 1) : 0) {
@@ -121,17 +120,29 @@ private struct ProxiesView: View {
         }
     }
     private var firstProtocol: String? { (model.snapshot["protocol_order"] as? [String])?.first }
+    private struct StrategyOption: Identifiable {
+        let id: String
+        let label: String
+        let reason: String?
+    }
+    private var choices: [StrategyOption] {
+        (model.snapshot["strategy_catalog"] as? [[String: Any]] ?? []).compactMap { entry in
+            guard let key = entry["key"] as? String, let label = entry["label"] as? String else { return nil }
+            return StrategyOption(id: key, label: label, reason: entry["unavailable"] as? String)
+        }
+    }
     private func strategyMenu(_ key: String, title: String, member: String?) -> some View {
         let strategy = model.snapshot[key + "_strategy"] as? String ?? ""
-        return Menu(title + " · " + (strategyLabels[strategy] ?? "未知")) {
-            ForEach(["manual", "fallback", "urltest", "auto"], id: \.self) { choice in
-                Button(strategyLabels[choice] ?? choice) {
+        return Menu(title + " · " + (choices.first { $0.id == strategy }?.label ?? "未知")) {
+            ForEach(choices) { entry in
+                Button(entry.label) {
+                    let choice = entry.id
                     guard let member else { return }
                     Task {
                         if key == "node" { await model.command("select_node", values: ["name":member, "strategy":choice]) }
                         else { await model.command("select", values: ["protocol":member, "strategy":choice]) }
                     }
-                }
+                }.disabled(entry.reason != nil)
             }
         }.disabled(member == nil)
     }
@@ -139,6 +150,9 @@ private struct ProxiesView: View {
         Form {
             nodeSection
             protocolSection
+            ForEach(choices) { entry in
+                if let reason = entry.reason { Text(entry.label + " · " + reason).font(.footnote) }
+            }
             ForEach(groups) { group in groupSection(group) }
         }.formStyle(.grouped).disabled(!model.connected || !model.confirmed || model.busy)
     }
@@ -191,15 +205,20 @@ private struct ToolsView: View {
     @Binding var selection: ToolSelection
     @ObservedObject var model: Model
     let openConnections: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var category: some View {
+        Picker("工具分类", selection: $selection.panel) {
+            Text("网络").tag(0)
+            Text("测量").tag(1)
+            Text("诊断").tag(2)
+        }
+    }
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
     private var protocols: [String] { (model.snapshot["protocol_order"] as? [String] ?? []).map { $0.lowercased() } }
     var body: some View {
         Form {
-            Picker("工具分类", selection: $selection.panel) {
-                Text("网络").tag(0)
-                Text("测量").tag(1)
-                Text("诊断").tag(2)
-            }.pickerStyle(.segmented)
+            if typeSize.isAccessibilitySize { category.pickerStyle(.menu) }
+            else { category.pickerStyle(.segmented) }
             switch selection.panel {
             case 0: network
             case 1: Section("按需测量") { measurement }.disabled(!model.confirmed || model.busy)
@@ -226,14 +245,21 @@ private struct ToolsView: View {
                     Button(families[family] ?? family) { Task { await model.command("family", values: ["family": family]) } }
                 }
             }
-            LabeledContent("共享上限", value: trafficText(model.snapshot, "upload_bytes_per_second", rate: true))
+            LabeledContent("共享上限", value: model.limitText)
             LabeledContent("大流有效上限", value: trafficText(model.snapshot, "bulk_bytes_per_second", rate: true))
             LabeledContent("网络监视", value: (model.snapshot["network_monitor_active"] as? Bool).map { $0 ? "运行中" : "未启用" } ?? "未知")
             LabeledContent("已计预算", value: trafficText(model.snapshot, "upload_bytes"))
-            TextField("新共享上限 B/s", text: Binding(get: { model.limitDraft }, set: model.editLimit))
+            let units = model.rates.compactMap { $0["unit"] as? String }
+            if !units.isEmpty {
+                Picker("限速单位", selection: $model.limitUnit) {
+                    ForEach(units, id: \.self) { Text($0) }
+                }.disabled(!model.limitDraft.isEmpty)
+            }
+            TextField("新共享上限 " + model.limitUnit, text: Binding(get: { model.limitDraft }, set: model.editLimit))
+            Text("0 不限速，须可换算为整数 B/s；清空后可切换单位").font(.footnote)
             if model.limitConflict { Button("版本已变化，放弃草稿") { model.editLimit("") } }
             Button("应用共享上限") { Task { await model.applyLimit() } }
-                .disabled(model.limitConflict || UInt64(model.limitDraft) == nil)
+                .disabled(model.limitConflict || model.limitBytes == nil)
             if let enabled = model.snapshot["adaptive_upload"] as? Bool {
                 Toggle("大流退让", isOn: Binding(get: { enabled }, set: { value in
                     Task { await model.command("adaptive_upload", values: ["enabled": value]) }
@@ -260,7 +286,7 @@ private struct ConnectionsView: View {
                     Button("首页") { Task { await model.command("flow_page", values: ["after":NSNull()]) } }
                     Button("下一页") { Task { await model.command("flow_page", values: ["after":model.snapshot["flows_next"] ?? NSNull()]) } }
                         .disabled(!(model.snapshot["flows_next"] is NSNumber))
-                }.disabled(!model.confirmed)
+                }.buttonStyle(.borderless).disabled(!model.confirmed || model.busy)
                 if !model.confirmed { Text("核心状态待核对") }
                 else if visible.isEmpty { Text(flowFilter.isEmpty ? "暂无活动连接" : "无匹配连接") }
                 ForEach(visible) { item in
@@ -277,7 +303,7 @@ private struct ConnectionsView: View {
             }.searchable(text: $flowFilter, prompt: "路径、节点、协议或地址族")
             .navigationTitle("活动连接")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
-        }.frame(minWidth: 300, minHeight: 360)
+        }
     }
     private struct Connection: Identifiable {
         let instance: String
@@ -311,9 +337,13 @@ private struct ConnectionsView: View {
         let carrier = flow["carrier"] as? String ?? "未知"
         return "\(protocolName) / \(carrier) · \(node) → \(target)"
     }
+    private func udpCount(_ counters: [String: Any], _ key: String) -> String {
+        (counters[key] as? NSNumber)?.stringValue ?? "未知"
+    }
     @ViewBuilder private func connectionRow(_ item: Connection) -> some View {
         let flow = item.flow
         Text(description(flow))
+        Text("配置版本 \(flow["configuration_generation"] ?? "未知") · 网络版本 \(flow["network_generation"] ?? "未知")")
         if let port=flow["node_port"] as? NSNumber {Text("入口端口 \(port) · 下行端口 \(flow["download_port"] ?? "未知")")}
         if let window=flow["negotiated_window"] as? NSNumber {Text("协商窗口上界 \(window) B（按进展增长）")}
         if let carrier=flow["download_carrier"] as? String, !carrier.isEmpty {Text("下行承载 \(carrier)")}
@@ -325,8 +355,9 @@ private struct ConnectionsView: View {
             Text("\(flow["mode"] ?? "未知") 协商载荷上限 \(payload) B")
         }
         if let d = flow["datagrams"] as? [String: Any] {
-            Text("提交 \(d["sent"] ?? 0) · 匹配 \(d["received"] ?? 0) · 激活前丢弃 \(d["inactive_dropped"] ?? "未知")")
-            Text("队列丢弃 \(d["queue_dropped"] ?? 0) · 应用丢弃 \(d["application_dropped"] ?? 0)")
+            Text("提交 \(udpCount(d, "sent")) · 匹配 \(udpCount(d, "received")) · 激活前丢弃 \(udpCount(d, "inactive_dropped"))")
+            Text("队列丢弃 \(udpCount(d, "queue_dropped")) · 应用丢弃 \(udpCount(d, "application_dropped")) · 超限 \(udpCount(d, "too_large"))")
+            Text("发送失败 \(udpCount(d, "send_failed")) · 发送等待 \(udpCount(d, "send_wait_micros")) μs")
         }
         Button("关闭连接") { Task {
             guard model.snapshot["instance"] as? String == item.instance else { return }

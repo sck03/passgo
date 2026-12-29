@@ -122,10 +122,21 @@ pub fn list(path: &Path) -> Result<Value> {
     Ok(json!(values))
 }
 pub fn restore(path: &Path, id: &str, expected: Option<&str>) -> Result<Value> {
+    restore_for(path, id, expected, None)
+}
+
+pub(super) fn restore_for(
+    path: &Path,
+    id: &str,
+    expected: Option<&str>,
+    owner: Option<&store::Store>,
+) -> Result<Value> {
     if !valid(id) {
         return Err(Error::Config("HISTORY_REVISION"));
     }
-    let _owner = store::acquire_owner(path)?;
+    let _owner = expected
+        .map(|_| store::Store::owner_for(path, owner))
+        .transpose()?;
     let target = directory(path)?.join(format!("{id}.toml"));
     if !entries(path)?.iter().any(|(p, _)| p == &target) {
         return Err(Error::Config("HISTORY_REVISION"));
@@ -134,7 +145,7 @@ pub fn restore(path: &Path, id: &str, expected: Option<&str>) -> Result<Value> {
     if hex::encode(Sha256::digest(&bytes)) != id {
         return Err(Error::Config("HISTORY_CONTENT"));
     }
-    let preview = import::preview(path, &bytes)?;
+    let mut preview = import::preview(path, &bytes)?;
     if let Some(expected) = expected {
         if preview["valid"] != true {
             return Err(Error::Config("PROFILE_DEPENDENCIES_MISSING"));
@@ -142,7 +153,12 @@ pub fn restore(path: &Path, id: &str, expected: Option<&str>) -> Result<Value> {
         if preview["revision"].as_str() != Some(expected) {
             return Err(Error::Config("PROFILE_CONFLICT"));
         }
-        store::replace(path, &bytes, store::revision(path)?)?;
+        let reviewed: [u8; 32] = hex::decode(expected)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or(Error::Config("PROFILE_CONFLICT"))?;
+        store::replace(path, &bytes, Some(reviewed))?;
+        preview["revision"] = json!(id);
     }
     Ok(preview)
 }

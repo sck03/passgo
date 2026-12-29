@@ -40,9 +40,56 @@ pub fn fit(window: &mut Window, cx: &App) {
     }
 }
 
+/// Logical space after the native caption. The content and all seven page
+/// selectors must stay reachable even when the user zooms a short window.
+pub struct Shell {
+    pub width: f32,
+    pub height: f32,
+    pub strip: bool,
+    pub compact: bool,
+    pub rail: f32,
+}
+
+impl Shell {
+    pub fn measure(viewport: Size<Pixels>, zoom: f32, caption: bool, collapsed: bool) -> Self {
+        let width = viewport.width.as_f32() / zoom;
+        let height = (viewport.height.as_f32() - if caption { 36. } else { 0. }).max(0.) / zoom;
+        let strip = width < 640. || height < 360.;
+        let compact = width < 1000. || collapsed;
+        let rail = if strip {
+            0.
+        } else if compact {
+            64.
+        } else {
+            184.
+        };
+        Self {
+            width,
+            height,
+            strip,
+            compact,
+            rail,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_windows_use_one_scrollable_row_at_high_zoom() {
+        for width in [480., 496., 920., 1280.] {
+            let shell = Shell::measure(size(px(width), px(335.)), 1.4, true, false);
+            assert!(shell.strip);
+            assert_eq!(shell.rail, 0.);
+            assert!(shell.height > 210.);
+        }
+        let normal = size(px(1080.), px(700.));
+        assert_eq!(Shell::measure(normal, 1., true, false).rail, 184.);
+        assert_eq!(Shell::measure(normal, 1., true, true).rail, 64.);
+        assert_eq!(Shell::measure(normal, 1.4, true, false).rail, 64.);
+    }
+
     #[test]
     fn high_dpi_work_area_leaves_room_for_native_chrome() {
         for (width, height) in [(1280., 680.), (910., 480.), (640., 480.), (1920., 1040.)] {

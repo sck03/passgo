@@ -92,14 +92,16 @@ impl Client {
         };
         let config = Arc::new(config);
         if let Some(store) = &self.store {
-            let store = store.clone();
+            let writer = store.clone();
             let config = config.clone();
             if !matches!(
-                tokio::task::spawn_blocking(move || store.save(&config, None)).await,
+                tokio::task::spawn_blocking(move || writer.save(&config)).await,
                 Ok(Ok(()))
             ) {
                 return "SAVE_FAILED";
             }
+            next.active_revision = store.revision().into();
+            next.pending_revision = None;
         }
         self.clear_connections().await;
         self.clear_health().await;
@@ -111,25 +113,6 @@ impl Client {
         *self.state.write().expect("state lock") = next;
         self.event(None, "SUBSCRIPTION_APPLIED");
         "UPDATED"
-    }
-    /// Explicit opt-in management traffic, with at most one pending refresh.
-    pub async fn run_subscription_updates(self: Arc<Self>, stop: CancellationToken) {
-        let mut timer = tokio::time::interval(Duration::from_secs(60));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut next = Instant::now() + Duration::from_secs(30);
-        loop {
-            tokio::select! { biased;
-                _ = stop.cancelled() => return,
-                _ = timer.tick() => {
-                    let state = self.state();
-                    let hours = state.config.subscription.as_ref().map_or(0, |s| s.interval_hours);
-                    if state.running && hours != 0 && Instant::now() >= next {
-                        next = Instant::now() + Duration::from_secs(u64::from(hours) * 3600);
-                        let _ = self.start_subscription_update(state.generation).await;
-                    }
-                }
-            }
-        }
     }
 }
 

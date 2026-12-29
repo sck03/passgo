@@ -3,20 +3,6 @@ use super::{Manager, Result, confirm, files, offer_restart, prompt};
 use passgo_core::config::ServerConfig;
 use std::{net::SocketAddr, path::PathBuf};
 
-pub(super) fn listeners(primary: u16, backup: u16, dual: bool) -> Result<Vec<SocketAddr>> {
-    if primary == 0 || primary == backup {
-        return Err("主端口须为 1-65535；备用为 0 或不同的端口".into());
-    }
-    let mut result = Vec::new();
-    for port in [primary, backup].into_iter().filter(|p| *p != 0) {
-        result.push(format!("0.0.0.0:{port}").parse()?);
-        if dual {
-            result.push(format!("[::]:{port}").parse()?);
-        }
-    }
-    Ok(result)
-}
-
 fn value<T: std::str::FromStr>(label: &str, current: T) -> Result<T>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -66,8 +52,10 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
             .ok_or("未保存的配置副本缺少监听；请用高级编辑修复或丢弃未保存的配置副本")?
             .port();
         println!(
-            "当前监听：{:?}；共享上行 {} 字节/秒；路径 {}",
-            config.listen, config.upload_bytes_per_second, config.path
+            "当前监听：{:?}；共享上行 {}；路径 {}",
+            config.listen,
+            passgo_control::rate::describe(config.upload_bytes_per_second),
+            config.path
         );
         match choice.as_str() {
             "1" => {
@@ -78,21 +66,26 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                     .find(|p| p.port() != first_port)
                     .map_or(0, |p| p.port());
                 let backup = value("备用端口（空保留，0 关闭）: ", old_backup)?;
-                let text = prompt("启用 IPv6？[y/N，空保留当前]: ")?;
-                let dual = if text.is_empty() {
-                    config.listen.iter().any(SocketAddr::is_ipv6)
-                } else {
-                    text.eq_ignore_ascii_case("y")
+                let text =
+                    prompt("主备端口启用 IPv6？[y/n，空保留绑定；自定义地址请用高级编辑]: ")?;
+                let dual = match text.to_ascii_lowercase().as_str() {
+                    "" => None,
+                    "y" => Some(true),
+                    "n" => Some(false),
+                    _ => return Err("请输入 y、n 或留空".into()),
                 };
-                config.listen = listeners(primary, backup, dual)?;
+                config.listen = passgo_core::config::revise_listener_ports(
+                    &config.listen,
+                    primary,
+                    backup,
+                    dual,
+                )?;
             }
             "2" => {
-                let text = prompt("共享上行 KiB/秒（空保留，0 不设置固定限速）: ")?;
+                let text =
+                    prompt("共享上行（默认 Mbps，可加 MB/s、KiB/s、B/s；空保留，0 不限）: ")?;
                 if !text.is_empty() {
-                    config.upload_bytes_per_second = text
-                        .parse::<u64>()?
-                        .checked_mul(1024)
-                        .ok_or("上行数值过大")?;
+                    config.upload_bytes_per_second = passgo_control::rate::admin_input(&text)?;
                 }
             }
             "3" => {
@@ -168,8 +161,10 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
         // Validation failure keeps the typed candidate as a private draft, never live state.
         write_candidate(&path, &config)?;
         println!(
-            "候选监听：{:?}；共享上行 {} 字节/秒；路径 {}。节点端口/路径/证书变化须同步客户端。",
-            config.listen, config.upload_bytes_per_second, config.path
+            "候选监听：{:?}；共享上行 {}；路径 {}。节点端口/路径/证书变化须同步客户端。",
+            config.listen,
+            passgo_control::rate::describe(config.upload_bytes_per_second),
+            config.path
         );
         if confirm("SAVE", "检查并保存候选；其他输入保留未保存的配置副本。")?
         {
@@ -177,27 +172,5 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
             super::certificate_timer(manager)?;
             offer_restart(manager)?;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn bounded_main_backup_listeners_share_the_same_service() {
-        assert!(super::listeners(0, 0, false).is_err());
-        assert!(super::listeners(24443, 24443, true).is_err());
-        let addresses = super::listeners(24443, 8443, true).expect("listeners");
-        assert_eq!(addresses.len(), 4);
-        assert_eq!(
-            addresses
-                .iter()
-                .map(std::net::SocketAddr::port)
-                .collect::<Vec<_>>(),
-            [24443, 24443, 8443, 8443]
-        );
-        assert_eq!(
-            super::listeners(24443, 0, false).expect("listener").len(),
-            1
-        );
     }
 }

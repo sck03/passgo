@@ -6,7 +6,7 @@ pub(crate) mod direct;
 #[cfg(feature = "client")]
 mod runtime;
 #[cfg(feature = "client")]
-pub use runtime::{resolve_query, serve};
+pub use runtime::{bind_listeners, resolve_query, serve, serve_bound};
 mod fake_ip;
 pub mod rules;
 use crate::{Error, Result};

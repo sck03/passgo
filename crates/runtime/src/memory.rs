@@ -3,7 +3,7 @@ use std::{
     ops::{Deref, DerefMut},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -19,9 +19,19 @@ struct State {
     suppressed_until: Option<Instant>,
     trimming: bool,
 }
+impl State {
+    fn suppressed(&self) -> bool {
+        !self.active
+            || self
+                .suppressed_until
+                .is_some_and(|until| until > Instant::now())
+    }
+}
 pub struct Pool {
     state: Mutex<State>,
     used: AtomicUsize,
+    // Most transfers never see pressure. Skip the cache lock on that path.
+    suppressed: AtomicBool,
     cancel: CancellationToken,
 }
 impl Pool {
@@ -35,6 +45,7 @@ impl Pool {
                 trimming: false,
             }),
             used: AtomicUsize::new(0),
+            suppressed: AtomicBool::new(false),
             cancel: CancellationToken::new(),
         })
     }
@@ -54,6 +65,7 @@ impl Pool {
     pub fn set_active(&self, active: bool) {
         let mut state = self.state.lock().expect("buffer cache");
         state.active = active;
+        self.suppressed.store(state.suppressed(), Ordering::Release);
         if !active {
             state.free.clear();
         }
@@ -63,17 +75,22 @@ impl Pool {
         let mut state = self.state.lock().expect("buffer cache");
         state.suppressed_until =
             (level != 0).then(|| Instant::now() + Duration::from_secs(30 * u64::from(level)));
+        self.suppressed.store(state.suppressed(), Ordering::Release);
         if level != 0 {
             state.free.clear();
         }
     }
     #[cfg(any(feature = "client", test))]
     pub fn retention_suppressed(&self) -> bool {
+        if !self.suppressed.load(Ordering::Acquire) {
+            return false;
+        }
         let state = self.state.lock().expect("buffer cache");
-        !state.active
-            || state
-                .suppressed_until
-                .is_some_and(|until| until > Instant::now())
+        let suppressed = state.suppressed();
+        if !suppressed {
+            self.suppressed.store(false, Ordering::Release);
+        }
+        suppressed
     }
     #[cfg(any(feature = "client", test))]
     pub fn view(&self) -> passgo_control::MemoryView {
@@ -82,11 +99,7 @@ impl Pool {
             cached_bytes: state.as_ref().map(|s| (s.free.len() * BUFFER_BYTES) as u64),
             in_use_bytes: (self.used.load(Ordering::Relaxed) * BUFFER_BYTES) as u64,
             cache_limit_bytes: (CACHED_BUFFERS * BUFFER_BYTES) as u64,
-            retention_suppressed: state.as_ref().map(|s| {
-                !s.active
-                    || s.suppressed_until
-                        .is_some_and(|until| until > Instant::now())
-            }),
+            retention_suppressed: state.as_ref().map(|s| s.suppressed()),
         }
     }
     fn put(self: &Arc<Self>, mut bytes: Box<[u8]>) {
@@ -94,12 +107,7 @@ impl Pool {
         bytes.fill(0);
         let start = {
             let mut state = self.state.lock().expect("buffer cache");
-            if !state.active
-                || state.free.len() >= CACHED_BUFFERS
-                || state
-                    .suppressed_until
-                    .is_some_and(|until| until > Instant::now())
-            {
+            if state.free.len() >= CACHED_BUFFERS || state.suppressed() {
                 return;
             }
             state.free.push(bytes);

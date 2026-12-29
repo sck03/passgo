@@ -25,10 +25,12 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
     application_upload_bytes:12500*(i+1),application_download_bytes:920000*(i+1)}));
   const core={instance:'a'.repeat(32),generation:2,network_generation:1,running:true,nodes,flows,active_flows:3,
     protocol_catalog:protocols.map(key=>({key,label:key.toUpperCase(),description:key})),
+    strategy_catalog:[['manual','手动选择'],['fallback','按顺序回退'],['urltest','延迟优选'],['auto','自动选择']].map(([key,label])=>({key,label})),
     node_strategy:'manual',protocol_order:[protocols.at(-1),protocols[0]],protocol_strategy:'manual',outbound_mode:'rule',node_family:'auto',
     events:[{id:23,flow_id:3,reason:'FLOW_CLOSED'},{id:22,reason:'NETWORK_CHANGED'}],
     application_upload_bytes:24202555,application_download_bytes:391824312,adaptive_upload:true,
     subscription_configured:true,subscription_update_status:'未更新',upload_bytes_per_second:2500000,
+    upload_rates:[{unit:'Mbps',value:'20',scale:125000},{unit:'KiB/s',value:'2441.40625',scale:1024}],
     proxy_groups:[{name:'日常使用',strategy:'manual',member_indices:[0,1],selected_index:1},
       {name:'备用线路',strategy:'fallback',member_indices:[2,0]}],
     resources:{flows_used:3,flows_limit:128,measurements_used:0,measurements_limit:4,commands_used:0,commands_limit:4,
@@ -89,7 +91,7 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
     throw Error('unexpected RPC: '+method);
   }};
   const ui = {addNotification:(_, msg) => {throw new Error(msg.textContent);}};
-  const pg = new Function('rpc','ui','baseclass','E',common)(rpc,ui,base,E);
+  const pg = new Function('rpc','ui','baseclass','E','poll',common)(rpc,ui,base,E,{add(){}});
   const form = new Function('baseclass','pg','E',editor)(base,pg,E);
   const checks = new Function('baseclass','pg','E',checksSource)(base,pg,E);
   const dom = {content:(root,items) => root.replaceChildren(...items)};
@@ -173,6 +175,8 @@ def exercise(page, name, index):
             assert abs(save['y']-update['y'])<=2
     if name == 'profiles' and index == 1:
         page.get_by_role('button', name='编辑', exact=True).click()
+        page.get_by_text('节点证书', exact=True).click()
+        assert page.get_by_role('button', name='导入证书', exact=True).is_visible()
         page.get_by_label('节点名称').fill('草稿')
         assert not page.get_by_text('节点 2', exact=True).count()
     if name == 'profiles' and index == 3:
@@ -186,7 +190,7 @@ def exercise(page, name, index):
         assert page.get_by_label('混合监听', exact=True).is_visible()
         assert not page.get_by_label('按需样本有效期', exact=True).is_visible()
     if name == 'profiles' and index == 5:
-        assert page.locator('.pg-section:visible .pg-fold > summary').all_text_contents() == ['承载控制','UDP 传递','资源预算','资源限制','URLTest']
+        assert page.locator('.pg-section:visible .pg-fold > summary').all_text_contents() == ['承载控制','UDP 传递','资源预算','资源限制','URLTest','配置草稿']
         congestion = page.get_by_role('combobox', name='H3 拥塞控制', exact=True)
         assert congestion.is_visible() and congestion.locator('option').count() == 3
         assert page.get_by_text('仅影响本端新建 H3 发送；不是 BBRv3。', exact=True).is_visible()
@@ -256,6 +260,8 @@ def main():
     os.environ.update(TEMP=str(tmp), TMP=str(tmp), TMPDIR=str(tmp))
     menu = json.loads((ASSETS.parent / 'menu.json').read_text(encoding='utf-8'))
     views = {m['action']['path'].split('/')[-1]:m['title'] for m in menu.values() if m['action']['type'] == 'view'}
+    top = {path.rsplit('/',1)[-1]:item['title'] for path,item in menu.items() if path.count('/') == 3}
+    assert list(top) == ['overview','proxies','profiles','gateway','rules','maintenance']
     counts = dict(overview=1, gateway=2, proxies=3, profiles=7, rules=2, connections=2, logs=1, maintenance=3)
     assert views.keys() == counts.keys()
     parser = argparse.ArgumentParser()
@@ -293,7 +299,7 @@ def main():
             for name in views:
                 page.goto(origin)
                 page.evaluate('theme=>document.documentElement.dataset.theme=theme', theme)
-                page.evaluate(BOOT, dict(name=name,titles=views,protocols=PROTOCOLS,common=(ASSETS/'passgo.js').read_text(encoding='utf-8'),
+                page.evaluate(BOOT, dict(name=name,titles=top,protocols=PROTOCOLS,common=(ASSETS/'passgo.js').read_text(encoding='utf-8'),
                     editor=(ASSETS/'passgo_editor.js').read_text(encoding='utf-8'),
                     checksSource=(ASSETS/'passgo_checks.js').read_text(encoding='utf-8'),
                     source=(ASSETS/'view/passgo'/f'{name}.js').read_text(encoding='utf-8')))

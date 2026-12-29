@@ -15,24 +15,16 @@
     }
   },
   "admin/services/passgo/overview": {
-    "title": "运行状态",
+    "title": "运行概览",
     "order": 10,
     "action": {
       "type": "view",
       "path": "passgo/overview"
     }
   },
-  "admin/services/passgo/gateway": {
-    "title": "网络设置",
-    "order": 20,
-    "action": {
-      "type": "view",
-      "path": "passgo/gateway"
-    }
-  },
   "admin/services/passgo/proxies": {
-    "title": "代理设置",
-    "order": 30,
+    "title": "代理管理",
+    "order": 20,
     "action": {
       "type": "view",
       "path": "passgo/proxies"
@@ -40,42 +32,57 @@
   },
   "admin/services/passgo/profiles": {
     "title": "配置订阅",
-    "order": 40,
+    "order": 30,
     "action": {
       "type": "view",
       "path": "passgo/profiles"
     }
   },
+  "admin/services/passgo/gateway": {
+    "title": "网关设置",
+    "order": 40,
+    "action": {
+      "type": "view",
+      "path": "passgo/gateway"
+    }
+  },
   "admin/services/passgo/rules": {
-    "title": "规则设置",
-    "order": 45,
+    "title": "规则管理",
+    "order": 50,
     "action": {
       "type": "view",
       "path": "passgo/rules"
     }
   },
-  "admin/services/passgo/connections": {
+  "admin/services/passgo/maintenance": {
+    "title": "监控维护",
+    "order": 60,
+    "action": {
+      "type": "firstchild"
+    }
+  },
+  "admin/services/passgo/maintenance/status": {
+    "title": "资源与更新",
+    "order": 10,
+    "action": {
+      "type": "view",
+      "path": "passgo/maintenance"
+    }
+  },
+  "admin/services/passgo/maintenance/connections": {
     "title": "活动连接",
-    "order": 50,
+    "order": 20,
     "action": {
       "type": "view",
       "path": "passgo/connections"
     }
   },
-  "admin/services/passgo/logs": {
+  "admin/services/passgo/maintenance/logs": {
     "title": "运行日志",
-    "order": 55,
+    "order": 30,
     "action": {
       "type": "view",
       "path": "passgo/logs"
-    }
-  },
-  "admin/services/passgo/maintenance": {
-    "title": "更新管理",
-    "order": 60,
-    "action": {
-      "type": "view",
-      "path": "passgo/maintenance"
     }
   }
 }
