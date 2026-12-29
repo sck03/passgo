@@ -210,11 +210,15 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
                         0o600,
                     )?;
                 }
-                config.subscription = Some(Published {
-                    device_id: config.devices.first().ok_or("缺少授权设备")?.id.clone(),
-                    token_sha256: String::new(),
-                    profiles: BTreeMap::new(),
-                });
+                // Refresh reads per-platform limits and the authorized device
+                // from existing exports, including when rotating the link.
+                if config.subscription.is_none() {
+                    config.subscription = Some(Published {
+                        device_id: config.devices.first().ok_or("缺少授权设备")?.id.clone(),
+                        token_sha256: String::new(),
+                        profiles: BTreeMap::new(),
+                    });
+                }
             }
             files::atomic(
                 &draft.join("server.toml"),

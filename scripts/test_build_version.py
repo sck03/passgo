@@ -8,6 +8,7 @@ import json
 import zipfile
 from unittest.mock import patch
 import build_version
+import publish_release
 import package_luci
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -45,7 +46,7 @@ class BuildVersionTest(unittest.TestCase):
                     source = (assets / namespace / (name + '.js')).read_text(encoding='utf-8')
                     self.assertIn(f'require {namespace}.passgo as pg', source)
 
-    def test_draft_tags_sort_in_revision_order_across_digit_boundaries(self):
+    def test_release_tags_sort_in_revision_order_across_digit_boundaries(self):
         tags = []
         for build in (9, 10, 99, 100, 103):
             values = {
@@ -58,8 +59,73 @@ class BuildVersionTest(unittest.TestCase):
                     patch.object(build_version.os, 'environ', {**os.environ, 'GITHUB_ACTIONS': 'false'}):
                 identity = build_version.identity()
             self.assertEqual(f'0.2.0-r{build}', identity['PASSGO_PACKAGE'])
+            for platform in ('openwrt', 'vps'):
+                stable = build_version.release_metadata(identity, platform)
+                label = build_version.PLATFORMS[platform]
+                self.assertEqual(f'PassGo 0.2.0-r{build} · {label}', stable['PASSGO_RELEASE_TITLE'])
+                self.assertEqual(platform + '-' + identity['PASSGO_ARTIFACT'], stable['PASSGO_RELEASE_TAG'])
             tags.append(identity['PASSGO_ARTIFACT'])
         self.assertEqual(tags[::-1], sorted(tags, reverse=True))
+
+    def test_previews_never_claim_a_stable_tag(self):
+        version = {'PASSGO_PACKAGE': '0.2.0-r123', 'PASSGO_ARTIFACT': 'v0.2.0-r000123-2026-12-19-00000000'}
+        tags = set()
+        for platform, label in build_version.PLATFORMS.items():
+            preview = build_version.release_metadata(version, platform, preview=True)
+            tag = preview['PASSGO_RELEASE_TAG']
+            self.assertEqual(f'preview-{platform}-' + version['PASSGO_ARTIFACT'], tag)
+            self.assertEqual(f'PassGo 0.2.0-r123 · {label} · Preview', preview['PASSGO_RELEASE_TITLE'])
+            self.assertNotIn(tag, tags)
+            tags.add(tag)
+
+    def test_stable_promotion_checks_files_and_latest_without_touching_other_drafts(self):
+        version = {'PASSGO_PACKAGE': '0.2.0-r123', 'PASSGO_ARTIFACT': 'v0.2.0-r000123-2026-12-19-00000000',
+                   'PASSGO_COMMIT': '0' * 40}
+        current = {'object': {'sha': version['PASSGO_COMMIT']}}
+        other = {'id': 1, 'tag_name': 'old', 'draft': True}
+        results = {'git/ref/heads/main': current}
+        packages, drafts, public = {}, {}, {}
+        for index, platform in enumerate(('openwrt', 'vps'), 2):
+            meta = build_version.release_metadata(version, platform)
+            path = ROOT / f'scripts/install-{platform}.sh'
+            packages[platform] = {path.name: path}
+            item = {'state': 'uploaded', 'name': path.name, 'size': path.stat().st_size,
+                    'digest': 'sha256:' + publish_release.sha(path)}
+            release = {'id': index, 'tag_name': meta['PASSGO_RELEASE_TAG'], 'name': meta['PASSGO_RELEASE_TITLE'],
+                       'draft': True, 'prerelease': False, 'target_commitish': version['PASSGO_COMMIT'],
+                       'assets': [item], 'body': ''}
+            drafts[platform] = release
+            public[platform] = dict(release, draft=False)
+            results['git/ref/tags/' + release['tag_name']] = current
+            results[f'releases/{index}'] = public[platform]
+        results['releases/latest'] = public['vps']
+        results['releases?per_page=100'] = [other, *public.values()]
+        with patch.object(publish_release, 'git', side_effect=lambda *args: {
+                'branch': 'main', 'status': '', 'rev-parse': version['PASSGO_COMMIT']}[args[0]]), \
+             patch.object(publish_release, 'api', side_effect=results.__getitem__), \
+             patch.object(publish_release, 'gh') as gh, patch('builtins.print') as output:
+            gh.return_value = json.dumps([[other], list(drafts.values())])
+            self.assertEqual(public, publish_release.publish(version, packages, 'publish'))
+            self.assertIn('1 other drafts', output.call_args.args[0])
+            self.assertEqual(gh.call_count, 3)
+            for call, platform in zip(gh.call_args_list[1:], drafts):
+                self.assertEqual(call.args[:3], ('release', 'edit', drafts[platform]['tag_name']))
+                self.assertIn('--latest=' + ('true' if platform == 'vps' else 'false'), call.args)
+            gh.reset_mock()
+            with self.assertRaisesRegex(SystemExit, 'still a draft'):
+                publish_release.publish(version, packages, 'check')
+            self.assertEqual(gh.call_count, 1)
+            gh.reset_mock()
+            gh.return_value = json.dumps([[public['openwrt'], drafts['vps']]])
+            self.assertEqual(public, publish_release.publish(version, packages, 'publish'))
+            self.assertEqual(gh.call_count, 2)
+            self.assertIn('--latest=true', gh.call_args.args)
+            gh.reset_mock()
+            damaged = dict(drafts['vps'], assets=[dict(drafts['vps']['assets'][0], digest='sha256:' + '0' * 64)])
+            gh.return_value = json.dumps([[drafts['openwrt'], damaged]])
+            with self.assertRaisesRegex(SystemExit, 'asset mismatch'):
+                publish_release.publish(version, packages, 'publish')
+            self.assertEqual(gh.call_count, 1)
 
     def test_standalone_build_workflows(self):
         workflows = ROOT / '.github/workflows'
@@ -79,6 +145,11 @@ class BuildVersionTest(unittest.TestCase):
                 self.assertNotIn(f'scripts/build-{other}.', workflow)
             self.assertTrue((ROOT / script).is_file())
             self.assertIn("inputs.publish && github.ref == 'refs/heads/main'", workflow)
+            if platform in {'openwrt', 'vps'}:
+                self.assertIn('--github --preview ' + platform, workflow)
+                self.assertIn('--prerelease --latest=false', workflow)
+                self.assertIn('gh release create "$PASSGO_RELEASE_TAG"', workflow)
+                self.assertIn('--title "$PASSGO_RELEASE_TITLE"', workflow)
         self.assertEqual(targets, platforms)
 
     def test_release_bundles_verify_content_and_exact_source(self):

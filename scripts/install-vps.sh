@@ -23,6 +23,7 @@ if [[ -z $verify ]]; then
 command -v timeout >/dev/null || { echo 'Install coreutils (timeout) before running this installer.' >&2; exit 1; }
 command -v systemctl >/dev/null || { echo 'A complete systemd Linux installation is required.' >&2; exit 1; }
 missing=()
+if [[ -z $tag ]] && ! command -v python3 >/dev/null; then missing+=(python3); fi
 for command in curl tar sha256sum awk sed sort uniq grep getent runuser useradd chown; do command -v "$command" >/dev/null || missing+=("$command"); done
 if ((${#missing[@]})); then
     echo 'Installing the missing basic download/service tools (no network rules or other services are configured).'
@@ -55,19 +56,42 @@ else
 fi
 arch=$(uname -m)
 case "$arch" in x86_64|amd64) arch=x86_64 ;; aarch64|arm64) arch=aarch64 ;; *) echo 'Supported architectures: x86_64/aarch64' >&2; exit 1;; esac
-if [[ $tag == v[0-9]* ]]; then tag="vps-$tag"; fi
 if [[ -n $archive ]]; then
     [[ -z $verify && -n $tag && -f $archive && -f $archive.sha256 ]] || { echo '--archive requires a release tag and archive/.sha256 pair' >&2; exit 1; }
 fi
 work=$(mktemp -d "${TMPDIR:-/var/tmp}/passgo-install.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
-fetch() { curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --retry 2 --max-filesize "$3" "$1" -o "$2"; }
-if [[ -z $tag ]]; then
-    fetch 'https://api.github.com/repos/sck03/passgo/releases?per_page=20' "$work/releases.json" 1048576
-    tag=$(sed -nE 's/^[[:space:]]*"tag_name": "(vps-([0-9a-f]{12}|v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}))",?$/\1/p' "$work/releases.json" | sed -n '1p')
-    [[ -n $tag ]] || { echo 'No published VPS build; installation has not changed the system.' >&2; exit 1; }
-fi
-[[ $tag =~ ^vps-([0-9a-f]{12}|v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8})$ ]] || { echo 'Invalid immutable VPS release tag' >&2; exit 1; }
+fetch() { curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 300 --retry 2 --max-filesize "$3" "$1" -o "$2"; }
+release_tag() {
+    local tag=$1 page result more
+    if [[ -z $tag ]]; then
+        for page in {1..10}; do
+            fetch "https://api.github.com/repos/sck03/passgo/releases?per_page=20&page=$page" "$work/releases.json" 1048576 || return 1
+            result=$(python3 - "$work/releases.json" "$tag" <<'PY'
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as source:
+    releases = json.load(source)
+pattern = re.compile(r"vps-v[0-9]+\.[0-9]+\.[0-9]+-r([0-9]+)-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}")
+best = pattern.fullmatch(sys.argv[2])
+for release in releases:
+    if release["draft"] is False and release["prerelease"] is False:
+        match = pattern.fullmatch(release["tag_name"])
+        if match and (not best or int(match[1]) > int(best[1])):
+            best = match
+print("next" if len(releases) == 20 else "done", best[0] if best else "")
+PY
+            ) || return 1
+            read -r more tag <<< "$result"
+            [[ $more == next ]] || break
+        done
+        [[ -n $tag ]] || { echo 'No stable VPS release found. Use --version for a specific tag.' >&2; return 1; }
+    elif [[ $tag == v[0-9]* ]]; then
+        tag="vps-$tag"
+    fi
+    [[ $tag =~ ^(preview-)?vps-([0-9a-f]{12}|v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8})$ ]] || { echo 'Invalid immutable VPS release tag' >&2; return 1; }
+    printf '%s\n' "$tag"
+}
+tag=$(release_tag "$tag")
 asset="passgo-vps-$arch.tar.gz"
 url="https://github.com/sck03/passgo/releases/download/$tag"
 local_archive=${verify:-$archive}
@@ -90,7 +114,7 @@ timeout 30 tar -tzf "$work/$asset" | awk 'NR>2048 || !/^[A-Za-z0-9._\/+-]+$/ || 
 timeout 30 tar --numeric-owner -tvzf "$work/$asset" | awk 'substr($1,1,1)!="-" || $3!~/^[0-9]+$/ {exit 1} {total+=$3; if(total>268435456 || NR>2048) exit 1}'
 mkdir "$work/package"
 timeout 30 tar -xzf "$work/$asset" --no-same-owner --no-same-permissions -C "$work/package"
-revision=${tag#vps-}
+revision=${tag#*vps-}
 if [[ $revision == v* ]]; then revision=${revision##*-}; fi
 tail_length=$((40 - ${#revision}))
 grep -Eq '"commit": "'"$revision"'[a-f0-9]{'"$tail_length"'}"' "$work/package/BUILD.json" || { echo 'Release source revision mismatch' >&2; exit 1; }

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: Publish verified VPS installer assets from main
+        description: Publish a verified VPS preview from main
         type: boolean
         default: false
 permissions:
@@ -70,7 +70,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Identify source version and date
-        run: python scripts/build_version.py --github
+        run: python scripts/build_version.py --github --preview vps
       - uses: actions/download-artifact@v8.0.2
         with:
           pattern: vps-*-${{ env.PASSGO_ARTIFACT }}
@@ -88,5 +88,4 @@ jobs:
             echo 'Build verified; a newer main exists, so this revision is not published.'
             exit 0
           fi
-          tag="vps-${PASSGO_ARTIFACT}"
-          gh release create "$tag" --target "$GITHUB_SHA" --prerelease --title "PassGo VPS v${PASSGO_PACKAGE} · ${PASSGO_DATE} (UTC+8) · ${GITHUB_SHA:0:8}" --notes '' ./*.tar.gz ./*.sha256
+          gh release create "$PASSGO_RELEASE_TAG" --target "$GITHUB_SHA" --prerelease --latest=false --title "$PASSGO_RELEASE_TITLE" --notes '' ./*.tar.gz ./*.sha256

@@ -16,6 +16,11 @@ pub const TEMPLATES: [&str; 6] = [
 ];
 pub const MAX_PROFILE: usize = 16 * 1024;
 
+pub(super) fn export_path(path: &str) -> Option<(&str, &str)> {
+    let (token, template) = path.strip_prefix("/subscription/")?.split_once('/')?;
+    (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())).then_some((token, template))
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Published {
@@ -76,10 +81,7 @@ impl Published {
         Ok(())
     }
     pub(crate) fn download(&self, path: &str) -> Option<Bytes> {
-        let (token, template) = path.strip_prefix("/subscription/")?.split_once('/')?;
-        if token.len() != 64 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
+        let (token, template) = export_path(path)?;
         let token = hex::decode(token).ok()?;
         let expected = hex::decode(&self.token_sha256).ok()?;
         if !bool::from(Sha256::digest(token).as_slice().ct_eq(&expected)) {

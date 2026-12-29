@@ -94,12 +94,16 @@ impl Match {
             _ => Self::Yes,
         }
     }
-    fn or(self, rhs: Self) -> Self {
-        match (self, rhs) {
-            (Self::Yes, _) | (_, Self::Yes) => Self::Yes,
-            (Self::Unknown, _) | (_, Self::Unknown) => Self::Unknown,
-            _ => Self::No,
+    fn any(values: impl Iterator<Item = Self>) -> Self {
+        let mut result = Self::No;
+        for value in values {
+            match value {
+                Self::Yes => return Self::Yes,
+                Self::Unknown => result = Self::Unknown,
+                Self::No => {}
+            }
         }
+        result
     }
     fn invert(self) -> Self {
         match self {
@@ -348,20 +352,23 @@ impl Condition {
                 }));
             }
         }
-        if !self.rule_set.is_empty() {
-            result = result.and(self.rule_set.iter().fold(Match::No, |v, n| v.or(set(n, c))));
+        if result != Match::No && !self.rule_set.is_empty() {
+            result = result.and(Match::any(self.rule_set.iter().map(|name| set(name, c))));
         }
         for child in &self.all {
+            if result == Match::No {
+                return result;
+            }
             result = result.and(child.matches(c, set));
         }
-        if !self.any.is_empty() {
-            result = result.and(
-                self.any
-                    .iter()
-                    .fold(Match::No, |v, n| v.or(n.matches(c, set))),
-            );
+        if result != Match::No && !self.any.is_empty() {
+            result = result.and(Match::any(
+                self.any.iter().map(|child| child.matches(c, set)),
+            ));
         }
-        if let Some(child) = &self.not {
+        if result != Match::No
+            && let Some(child) = &self.not
+        {
             result = result.and(child.matches(c, set).invert());
         }
         result
@@ -408,6 +415,28 @@ mod identity_demand_tests {
 #[cfg(test)]
 mod metadata_tests {
     use super::*;
+    #[test]
+    fn categories_stop_after_a_match_and_preserve_unknown_under_not() {
+        let condition: Condition = serde_json::from_value(serde_json::json!({
+            "any":[{"rule_set":["unknown","no","yes","unused"]},{"rule_set":["unused"]}]
+        }))
+        .expect("categories");
+        let target = Target::new("example.invalid", 443).expect("target");
+        let context = Context::new(&target, Some(Kind::Tcp), false);
+        let set = |name: &str, _: &Context<'_>| match name {
+            "yes" => Match::Yes,
+            "no" => Match::No,
+            "unknown" => Match::Unknown,
+            _ => panic!("visited a category after a definite match"),
+        };
+        assert!(condition.matches(&context, &set) == Match::Yes);
+        let condition: Condition = serde_json::from_value(serde_json::json!({
+            "not":{"rule_set":["unknown","no"]}
+        }))
+        .expect("negated categories");
+        assert!(condition.matches(&context, &set) == Match::Unknown);
+    }
+
     #[test]
     fn local_identity_remains_unknown_under_not_and_matches_only_supplied_facts() {
         let condition:Condition=serde_json::from_value(serde_json::json!({"all":[{"ingress":["tun"]},{"source_ip_cidr":["10.0.0.0/8"]},{"not":{"application":["blocked.app"]}}]})).expect("condition");

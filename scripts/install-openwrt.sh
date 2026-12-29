@@ -1,6 +1,48 @@
 #!/bin/sh
 # Local verified package installer and public download/update entry.
 set -eu
+releases=https://api.github.com/repos/sck03/passgo/releases
+fetch() {
+    curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' \
+        --connect-timeout 15 --max-time "${5:-90}" --speed-limit 1024 --speed-time 60 --retry 2 \
+        --max-filesize "$3" -H "Accept: $4" "$1" -o "$2"
+}
+release_tag() {
+    tag=$1
+    stable=false
+    if [ -z "$tag" ]; then
+        stable=true
+        page=1
+        # A same-day older tag can sort ahead of the newest revision, even
+        # across a page boundary. Keep only tag names between requests.
+        : > "$work/tags"
+        while [ "$page" -le 10 ]; do
+            fetch "$releases?per_page=20&page=$page" "$work/releases.json" 1048576 application/vnd.github+json || return 1
+            jsonfilter -i "$work/releases.json" -e '@[@.draft=false && @.prerelease=false].tag_name' >> "$work/tags" || :
+            jsonfilter -i "$work/releases.json" -e '@[19].id' >/dev/null || break
+            page=$((page+1))
+        done
+        tag=$(sed -nE 's/^openwrt-v[0-9]+\.[0-9]+\.[0-9]+-r([0-9]+)-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}$/\1 &/p' "$work/tags" |
+            sort -rn | sed -n '1s/^[0-9]* //p')
+        [ -n "$tag" ] || { echo 'No stable OpenWrt release found. Use --version for a specific tag.' >&2; return 1; }
+    fi
+    case "$tag" in v[0-9]*) tag="openwrt-$tag" ;; esac
+    case "$tag" in *[!A-Za-z0-9._-]*) echo 'Invalid release tag.' >&2; return 1 ;; esac
+    printf '%s\n' "$tag" | grep -Eq '^(preview-)?openwrt-v[0-9]+\.[0-9]+\.[0-9]+-r[0-9]+-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{8}$' || { echo 'Invalid OpenWrt release tag.' >&2; return 1; }
+    fetch "$releases/tags/$tag" "$work/release.json" 262144 application/vnd.github+json || return 1
+    [ "$(jsonfilter -i "$work/release.json" -e '@.tag_name')" = "$tag" ] || return 1
+    [ "$(jsonfilter -i "$work/release.json" -e '@.draft')" = false ] || return 1
+    if [ "$stable" = true ]; then
+        [ "$(jsonfilter -i "$work/release.json" -e '@.prerelease')" = false ] || return 1
+    fi
+    printf '%s\n' "$tag"
+}
+fetch_asset() {
+    # Pin both downloads to the same release response, including during promotion.
+    asset_id=$(jsonfilter -i "$work/release.json" -e "@.assets[@.name=\"$1\"].id") || return 1
+    case "$asset_id" in ''|*[!0-9]*) echo 'Missing or ambiguous release asset.' >&2; return 1 ;; esac
+    fetch "$releases/assets/$asset_id" "$work/$1" "$2" application/octet-stream "${3:-90}"
+}
 verify_package() {
     carriage_return=$(printf '\r')
     verify_dir=$1
@@ -46,7 +88,6 @@ while [ "$#" -gt 0 ]; do
 done
 if [ -s /etc/apk/arch ]; then arch=$(sed -n '1p' /etc/apk/arch); else arch=$(apk --print-arch); fi
 case "$arch" in aarch64|aarch64_generic|x86_64|arm_cortex-a7_neon-vfpv4) ;; *) echo "Unsupported APK architecture: $arch" >&2; exit 1 ;; esac
-case "$tag" in v[0-9]*) tag="openwrt-$tag" ;; esac
 work=$(mktemp -d /tmp/passgo-install.XXXXXXXX)
 cleanup() {
     result=$?
@@ -70,17 +111,9 @@ if [ ! -s "$directory/SHA256SUMS" ]; then
     command -v jsonfilter >/dev/null || { echo 'Install the OpenWrt jsonfilter package first.' >&2; exit 1; }
     apk update
     if ! command -v curl >/dev/null; then apk add curl ca-bundle; fi
-    fetch() { curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --connect-timeout 15 --max-time 180 --retry 2 --max-filesize "$3" "$1" -o "$2"; }
-    if [ -z "$tag" ]; then
-        fetch 'https://api.github.com/repos/sck03/passgo/releases?per_page=30' "$work/releases.json" 1048576
-        jsonfilter -i "$work/releases.json" -e '@[*].tag_name' > "$work/tags"
-        while IFS= read -r candidate; do
-            case "$candidate" in openwrt-v[0-9]*) tag=$candidate; break ;; esac
-        done < "$work/tags"
-    fi
-    case "$tag" in openwrt-v[0-9]*) ;; *) echo 'No published OpenWrt build is available.' >&2; exit 1 ;; esac
-    case "$tag" in *[!A-Za-z0-9._-]*) echo 'Invalid release tag.' >&2; exit 1 ;; esac
-    fetch "https://github.com/sck03/passgo/releases/download/$tag/SHA256SUMS" "$work/SHA256SUMS" 8192
+    tag=$(release_tag "$tag")
+    echo "Downloading OpenWrt assets from $tag"
+    fetch_asset SHA256SUMS 8192
     directory=$work
     selected=''
     while read -r digest name extra; do
@@ -95,7 +128,7 @@ if [ ! -s "$directory/SHA256SUMS" ]; then
         ;; esac
     done < "$work/SHA256SUMS"
     [ -n "$selected" ] || { echo 'The release has no package for this architecture.' >&2; exit 1; }
-    fetch "https://github.com/sck03/passgo/releases/download/$tag/$selected" "$work/$selected" 67108864
+    fetch_asset "$selected" 67108864 1800
     cp "$work/selected.sha256" "$work/SHA256SUMS"
     verify_package "$work" "$arch"
 else

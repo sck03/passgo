@@ -1,11 +1,15 @@
 //! Client defaults and profile generation; no service or network side effects.
 use super::{Result, base, connection, files, pin_suffix};
 use passgo_core::config::{ClientConfig, ClientResources, PortStrategy, ServerConfig};
-use passgo_core::subscription::TEMPLATES;
+use passgo_core::route::{Profile, Routing, Rule};
+use passgo_core::subscription::{PUBLISHED_NODE, TEMPLATES};
 use passgo_transport::{Carrier, ProbeUrl};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, net::SocketAddr, path::Path};
+use serde_json::json;
+use std::{collections::BTreeMap, net::SocketAddr};
 
+const FIXED: &str = "固定 VPS";
+const AUTO: &str = "自动出口";
 const WEB: &[&str] = &[
     "google.com",
     "gstatic.com",
@@ -14,6 +18,56 @@ const WEB: &[&str] = &[
     "googlevideo.com",
     "ytimg.com",
 ];
+
+// Resolve all categories through the client's existing rule packs. Only the
+// node group is pinned. Keep specific matches ahead of the general web rules.
+fn rules() -> Result<Vec<Rule>> {
+    let fixed = |name: &str, condition: serde_json::Value| json!({"name": name, "action": "proxy", "node": FIXED, "match": condition});
+    let foreign = |sets: &[&str]| {
+        json!({
+            "rule_set": sets,
+            "not": {"any": [{"domain_suffix": ["cn"]}, {"rule_set": ["cn"]}]}
+        })
+    };
+    Ok(serde_json::from_value(json!([
+        {"name":"国内网站直连","action":"direct","match":{"domain_suffix":["baidu.com"]}},
+        fixed("社交与通信固定出口", foreign(&[
+            "sites:category-social-media-!cn", "sites:whatsapp", "sites:telegram",
+            "sites:signal", "sites:discord", "sites:reddit", "sites:tiktok",
+            "sites:pinterest", "sites:line", "sites:slack", "sites:protonmail"
+        ])),
+        fixed("账号与登录固定出口", json!({"domain_suffix":[
+            "meta.com", "messenger.com", "m.me", "snapchat.com",
+            "accounts.google.com", "myaccount.google.com", "oauth2.googleapis.com",
+            "accounts.googleapis.com", "identitytoolkit.googleapis.com", "securetoken.googleapis.com",
+            "mail.google.com", "gmail.com", "payments.google.com", "pay.google.com",
+            "login.live.com", "account.live.com", "account.microsoft.com",
+            "login.microsoftonline.com", "login.microsoft.com", "microsoftonline-p.com",
+            "msauth.net", "msftauth.net", "outlook.live.com", "outlook.office.com",
+            "appleid.apple.com", "account.apple.com", "idmsa.apple.com", "appleid.cdn-apple.com",
+            "signin.aws.amazon.com", "console.aws.amazon.com", "dash.cloudflare.com",
+            "login.yahoo.com", "mail.yahoo.com", "auth0.com", "okta.com"
+        ]})),
+        fixed("网上银行固定出口", json!({"domain_suffix":[
+            "revolut.com", "chase.com", "americanexpress.com", "bankofamerica.com"
+        ]})),
+        fixed("支付与交易固定出口", foreign(&[
+            "sites:paypal", "sites:stripe", "sites:wise", "sites:category-finance",
+            "sites:category-cryptocurrency"
+        ])),
+        fixed("AI 与开发服务固定出口", foreign(&[
+            "sites:category-ai-!cn", "sites:github-copilot", "sites:gitlab",
+            "sites:huggingface"
+        ])),
+        fixed("代码接口固定出口", json!({"domain_suffix":["api.github.com"]})),
+        {"name":"代码托管固定出口","action":"proxy","node":FIXED,
+            "match":{"domain_suffix":["github.com","githubusercontent.com","githubassets.com","ghcr.io"]},
+            "requirements":{"class":"bulk"}},
+        {"name":"视频下载自动选择","action":"proxy","node":AUTO,"match":{"domain_suffix":["youtube.com","googlevideo.com"]},"requirements":{"class":"bulk","udp_mode":"stream-dgram","udp_min_packet":1200}},
+        {"name":"浏览器 QUIC 可靠载包","action":"proxy","node":AUTO,"match":{"all":[{"network":["udp"],"port":[443]},{"domain_suffix":WEB}]},"requirements":{"udp_mode":"stream-dgram","udp_min_packet":1200}},
+        {"name":"网页与视频自动选择","action":"proxy","node":AUTO,"match":{"domain_suffix":WEB}}
+    ]))?)
+}
 
 #[derive(clap::Args, Default)]
 pub struct Options {
@@ -149,7 +203,7 @@ pub(in crate::server_admin) fn node(
     settings: &connection::Settings,
 ) -> Result<serde_json::Value> {
     let primary = server.listen.first().ok_or("缺少监听")?.port();
-    let mut node = serde_json::json!({"name":"my-vps","host":settings.host,"port":primary,"server_name":settings.server_name,"token_env":"PASSGO_TOKEN"});
+    let mut node = json!({"name":PUBLISHED_NODE,"host":settings.host,"port":primary,"server_name":settings.server_name,"token_env":"PASSGO_TOKEN"});
     let mut ports: Vec<_> = server
         .listen
         .iter()
@@ -159,8 +213,8 @@ pub(in crate::server_admin) fn node(
     ports.sort_unstable();
     ports.dedup();
     if !ports.is_empty() {
-        node["ports"] = serde_json::json!(ports);
-        node["port_strategy"] = serde_json::json!(settings.template.port_strategy);
+        node["ports"] = json!(ports);
+        node["port_strategy"] = json!(settings.template.port_strategy);
     }
     if settings.host.parse::<std::net::IpAddr>().is_err() {
         node["bootstrap_resolver"] = settings.template.bootstrap_dns.to_string().into();
@@ -182,14 +236,15 @@ pub(in crate::server_admin) fn templates(
     }
     let node = node(server, settings)?;
     let pin = pin_suffix(server, settings)?;
+    let rules = rules()?;
+    let routing = Routing::bundled(Profile::BypassCn, &rules)?;
     let mut profiles = BTreeMap::new();
     for (index, name) in TEMPLATES.iter().enumerate() {
         let mut node = node.clone();
         if index == 3 {
             node.as_object_mut().ok_or("节点对象无效")?.remove("ca_pem");
-            let config: ClientConfig = serde_json::from_value(
-                serde_json::json!({"listen":["127.0.0.1:1080"],"nodes":[node]}),
-            )?;
+            let config: ClientConfig =
+                serde_json::from_value(json!({"listen":["127.0.0.1:1080"],"nodes":[node]}))?;
             profiles.insert(
                 (*name).into(),
                 passgo_core::config::document::encode_nodes(&config.nodes)?,
@@ -203,26 +258,19 @@ pub(in crate::server_admin) fn templates(
             .and_then(|published| published.profiles.get(*name))
             .and_then(|yaml| passgo_core::config::document::decode(yaml.as_bytes()).ok())
             .map(|config| config.upload_bytes_per_second);
-        let mut raw = serde_json::json!({
+        let mut raw = json!({
             "listen":["127.0.0.1:1080"],"nodes":[node],"path":server.path,"protocols":server.protocols,
             "carriers":settings.template.carriers,"resources":settings.template.resources,
             "upload_bytes_per_second":settings.template.upload_limit.or(previous).unwrap_or(0),
             "node_strategy":"fallback","protocol_strategy":"auto","default_udp_mode":"stream-dgram",
-            "proxy_groups":[{"name":"自动出口","type":"auto","proxies":["my-vps"]},{"name":"固定 VPS","type":"select","proxies":["my-vps"],"selected":"my-vps"}],
-            "rules":[
-                {"name":"国内网站直连","action":"direct","match":{"domain_suffix":["baidu.com"]}},
-                {"name":"视频下载自动选择","action":"proxy","node":"自动出口","match":{"domain_suffix":["youtube.com","googlevideo.com"]},"requirements":{"class":"bulk","udp_mode":"stream-dgram","udp_min_packet":1200}},
-                {"name":"浏览器 QUIC 可靠载包","action":"proxy","node":"自动出口","match":{"all":[{"network":["udp"],"port":[443]},{"domain_suffix":WEB}]},"requirements":{"udp_mode":"stream-dgram","udp_min_packet":1200}},
-                {"name":"网页与视频自动选择","action":"proxy","node":"自动出口","match":{"domain_suffix":WEB}},
-                {"name":"代码接口固定出口","action":"proxy","node":"固定 VPS","match":{"domain_suffix":["api.github.com"]}},
-                {"name":"代码托管固定出口","action":"proxy","node":"固定 VPS","match":{"domain_suffix":["github.com","githubusercontent.com"]},"requirements":{"class":"bulk"}}
-            ],
-            "url_test":{"url":settings.template.test_url,"interval_secs":180,"tolerance_ms":50},"routing":{"profile":"bypass-cn"},
+            "proxy_groups":[{"name":AUTO,"type":"auto","proxies":[PUBLISHED_NODE]},
+                {"name":FIXED,"type":"select","proxies":[PUBLISHED_NODE],"selected":PUBLISHED_NODE}],
+            "url_test":{"url":settings.template.test_url,"interval_secs":180,"tolerance_ms":50},
             "dns":{"listen":"127.0.0.1:1053","direct_resolver":settings.template.direct_dns,"proxy_resolver":settings.template.proxy_dns,"fake_ip":true,"cache_capacity":0,"fake_ip_store":if index==2 {"/etc/passgo/fakeip.db"} else {"fakeip.db"},"real_ip_suffixes":["lan","local"]}
         });
         let managed = matches!(index, 1 | 2);
         if managed {
-            raw["tun"] = serde_json::json!({"name":"passgo0","ipv4":"172.19.0.1/30","ipv6":"fdfe:dcba:9876::1/126","mtu":1500,"dns_hijack":true});
+            raw["tun"] = json!({"name":"passgo0","ipv4":"172.19.0.1/30","ipv6":"fdfe:dcba:9876::1/126","mtu":1500,"dns_hijack":true});
         }
         if index == 2 {
             raw["control"] = "/var/run/passgo/control.sock".into();
@@ -234,15 +282,22 @@ pub(in crate::server_admin) fn templates(
         if let Some(secret) = secret {
             let root = format!("{}/subscription/{secret}", base(server, settings)?);
             raw["subscription"] =
-                serde_json::json!({"url":format!("{root}/nodes.yaml{pin}"),"interval_hours":24});
-            raw["profile_source"] = serde_json::json!({"url":format!("{root}/{name}{pin}")});
+                json!({"url":format!("{root}/nodes.yaml{pin}"),"interval_hours":24});
+            raw["profile_source"] = json!({"url":format!("{root}/{name}{pin}")});
         }
         let mut config: ClientConfig = serde_json::from_value(raw)?;
-        config.routing.load(Path::new("."))?;
-        config.routing.prepare(&config.rules, config.dns.as_ref())?;
+        config.rules = rules.clone();
+        config.routing = routing.clone();
         config.validate()?;
         config.validate_runtime(managed)?;
-        let notes = "# PassGo 通用模板：局域网及大陆直连；其他目标代理；仅使用服务端已启用的协议。\n# 固定 VPS 固定出口节点，协议仍由核心按新业务选择；代码接口与下载分开处理。\n# 默认可靠 UDP；浏览器 UDP/443 规则承载 1200 B Initial，可靠重传可能增加延迟。\n# Folio page-repair 与 Mosaic sliding-code 需要 H3；Mosaic 可分片，实际上限以协商为准。\n# Weave 分离上下行请求，原生 UDP 使用主路径；额外请求也占共享资源。\n# 缓冲/窗口 0 表示自动；上传 0 表示不设置固定限速，已明确的上限会保留。\n# DNS、测速地址与端口顺序可在服务端客户端默认参数中调整，不产生空闲测速。\n# 已包含节点认证信息；请私下保存配置与订阅链接。\n";
+        let notes = "# 局域网及大陆默认直连，其他目标默认代理。仅使用服务端已启用的协议。
+# Facebook、Instagram 等社交、登录、支付、AI 和开发服务共用「固定 VPS」。
+# 多台 VPS 使用不同节点名，加入两个组后只改「固定 VPS」的 selected。原订阅节点保留 my-vps。
+# 同一台的多个入口写入节点的 port 和 ports。协议、承载和端口可切换，所选节点不可用时不换机。
+# 需保留目标域名（如 FakeIP）。双栈或多出口 VPS 的公网 IPv4 和 IPv6 可能不同。
+# 默认可靠 UDP，重传可能增加延迟。Folio page-repair 和 Mosaic sliding-code 需要 H3。
+# 缓冲与窗口 0 表示自动，上传 0 表示不限速。已包含认证信息，请私下保存配置和订阅链接。
+";
         profiles.insert(
             (*name).into(),
             format!("{notes}{}", passgo_core::config::document::encode(&config)?),

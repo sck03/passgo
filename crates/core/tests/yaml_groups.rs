@@ -174,6 +174,65 @@ fn toml_and_yaml_share_compilation_and_preserve_destination_format() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_group_retries_ports_on_one_vps_but_never_uses_a_healthy_neighbor() {
+    let other = support::Fixture::new(false).await;
+    let pinned = support::Fixture::new(false).await;
+    let mut config = other.config(Protocol::Quota, Carrier::H2);
+    config.nodes[0].name = "A".into();
+    config.nodes[0].token = Some(other.token.clone());
+    let mut selected = pinned.config(Protocol::Quota, Carrier::H2).nodes.remove(0);
+    selected.name = "B".into();
+    selected.token = Some(pinned.token.clone());
+    selected.ports.push(selected.port);
+    let unused = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    selected.port = unused.local_addr().unwrap().port();
+    selected.port_strategy = passgo_core::config::PortStrategy::Ordered;
+    config.nodes.push(selected);
+    config.proxy_groups = vec![NodeGroup {
+        name: "fixed".into(),
+        strategy: Strategy::Manual,
+        proxies: vec!["A".into(), "B".into()],
+        selected: Some("B".into()),
+    }];
+    config.rules = vec![toml::from_str("name='sensitive'\naction='proxy'\nnode='fixed'").unwrap()];
+    config.protocol_strategy = Strategy::Auto;
+    config.protocols.push(Protocol::Anchor);
+    let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = Target::new("127.0.0.1", target.local_addr().unwrap().port()).unwrap();
+    drop(unused);
+    let connect = || Client::with_credentials(config.clone(), Arc::new(|_| None)).unwrap();
+    let client = connect();
+    let flow = client
+        .open_tcp(destination.clone(), FlowOptions::tcp())
+        .await
+        .unwrap();
+    let peer = target.accept().await.unwrap();
+    assert_eq!(client.snapshot().flows[0].node, "B");
+    drop((peer, flow, client));
+    pinned.server.shutdown().await;
+    let client = connect();
+    assert!(
+        client
+            .open_tcp(destination.clone(), FlowOptions::tcp())
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .open_udp(destination, FlowOptions::udp(false))
+            .await
+            .is_err()
+    );
+    assert!(client.snapshot().flows.is_empty());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), target.accept())
+            .await
+            .is_err()
+    );
+    other.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn named_fallback_recovers_preopen_failure_but_never_replays_denial() {
     let first = support::Fixture::new(false).await;
     let second = support::Fixture::new(false).await;

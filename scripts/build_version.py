@@ -9,6 +9,16 @@ import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+PLATFORMS = {'openwrt': 'OpenWrt', 'vps': 'VPS', 'windows': 'Windows', 'linux': 'Linux',
+             'macos': 'macOS', 'ios': 'iOS', 'android': 'Android'}
+
+
+def release_metadata(version, platform, preview=False):
+    # Keep the stable tag prefixes recognized by installed updaters.
+    prefix = f'preview-{platform}' if preview else platform
+    title = f'PassGo {version["PASSGO_PACKAGE"]} · {PLATFORMS[platform]}'
+    return {'PASSGO_RELEASE_TAG': f'{prefix}-{version["PASSGO_ARTIFACT"]}',
+            'PASSGO_RELEASE_TITLE': title + (' · Preview' if preview else '')}
 
 
 def git(*args):
@@ -31,8 +41,8 @@ def identity():
     package = f'{version}-r{build}'
     return {'PASSGO_VERSION': version, 'PASSGO_BUILD': str(build), 'PASSGO_PACKAGE': package,
             'PASSGO_LABEL': f'{package} ({date}, {revision})',
-            # GitHub's draft ordering compares the revision text; r99 used to
-            # precede r103. Pad the tag only, keeping the user-facing version.
+            # Keep textual tag order consistent across r99/r100. Installers
+            # compare numeric revisions separately for each platform.
             'PASSGO_ARTIFACT': f'v{version}-r{build:06d}-{date}-{revision}',
             'PASSGO_COMMIT': commit, 'PASSGO_DATE': date}
 
@@ -40,6 +50,7 @@ def identity():
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--github', action='store_true')
+    parser.add_argument('--preview', choices=PLATFORMS)
     parser.add_argument('--shell', action='store_true')
     parser.add_argument('--write-manifest', type=Path)
     args = parser.parse_args()
@@ -53,6 +64,8 @@ if __name__ == '__main__':
             'date': values['PASSGO_DATE'], 'timezone': 'UTC+8', 'label': values['PASSGO_LABEL'],
             'artifact': values['PASSGO_ARTIFACT']}) + '\n', encoding='utf-8')
     elif args.github:
+        if args.preview:
+            values.update(release_metadata(values, args.preview, preview=True))
         with open(os.environ['GITHUB_ENV'], 'a', encoding='utf-8') as env:
             for key, value in values.items():
                 print(f'{key}={value}', file=env)

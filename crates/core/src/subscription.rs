@@ -6,6 +6,9 @@ use serde::{Deserialize, Serialize};
 mod published;
 pub use published::{Published, TEMPLATES};
 
+/// The one node owned by a PassGo server's private nodes.yaml endpoint.
+pub const PUBLISHED_NODE: &str = "my-vps";
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Settings {
@@ -152,33 +155,41 @@ pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig
                 "subscription cannot introduce trust files or credentials",
             ));
         }
-        node.ca_file = current
-            .nodes
-            .iter()
-            .find(|n| n.name == node.name)
-            .and_then(|n| n.ca_file.clone());
-        node.ca_pem = current
-            .nodes
-            .iter()
-            .find(|n| n.name == node.name)
-            .and_then(|n| n.ca_pem.clone());
-        node.token = current
-            .nodes
-            .iter()
-            .find(|n| n.name == node.name)
+        let existing = current.nodes.iter().find(|n| n.name == node.name);
+        node.ca_file = existing.and_then(|n| n.ca_file.clone());
+        node.ca_pem = existing.and_then(|n| n.ca_pem.clone());
+        node.token = existing
             .or_else(|| current.nodes.iter().find(|n| n.token_env == node.token_env))
             .and_then(|n| n.token.clone());
     }
-    if current.node_strategy == Strategy::Manual {
-        let selected = &current.nodes[0].name;
-        let index = nodes
-            .iter()
-            .position(|n| &n.name == selected)
-            .ok_or(Error::Config("subscription removed selected node"))?;
-        nodes.swap(0, index);
-    }
     let mut next = current.clone();
-    next.nodes = nodes;
+    if let Some(settings) = &current.subscription
+        && let Some((_, "nodes.yaml")) = published::export_path(source(&settings.url)?.path())
+    {
+        // A PassGo server owns one node. Leave other VPSes, their order and
+        // the local group selection alone, even if they share a token_env.
+        if nodes.len() != 1 || nodes[0].name != PUBLISHED_NODE {
+            return Err(Error::Config("invalid private VPS subscription"));
+        }
+        let local = next
+            .nodes
+            .iter_mut()
+            .find(|n| n.name == PUBLISHED_NODE && n.token_env == nodes[0].token_env)
+            .ok_or(Error::Config(
+                "private VPS subscription does not match local node",
+            ))?;
+        *local = nodes.remove(0);
+    } else {
+        if current.node_strategy == Strategy::Manual {
+            let selected = &current.nodes[0].name;
+            let index = nodes
+                .iter()
+                .position(|n| &n.name == selected)
+                .ok_or(Error::Config("subscription removed selected node"))?;
+            nodes.swap(0, index);
+        }
+        next.nodes = nodes;
+    }
     next.validate()?;
     Ok(next)
 }
@@ -337,6 +348,51 @@ token_env = "TOKEN"
             .validate()
             .is_err()
         );
+    }
+    #[test]
+    fn private_node_refresh_preserves_other_vpses_order_secrets_and_group_selection() {
+        let mut current = config();
+        current.subscription.as_mut().expect("subscription").url = format!(
+            "https://example.com/subscription/{}/nodes.yaml#pin-sha256={}",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        );
+        current.node_strategy = Strategy::Manual;
+        for (name, byte) in [(PUBLISHED_NODE, "12"), ("third", "34")] {
+            let mut node = current.nodes[0].clone();
+            node.name = name.into();
+            node.token = Some(byte.repeat(32));
+            current.nodes.push(node);
+        }
+        current.nodes[0].token_env = "FIRST_TOKEN".into();
+        current.nodes[1].ca_file = Some("local.pem".into());
+        current.proxy_groups = vec![crate::config::NodeGroup {
+            name: "fixed".into(),
+            strategy: Strategy::Manual,
+            proxies: current.nodes.iter().map(|n| n.name.clone()).collect(),
+            selected: Some("third".into()),
+        }];
+        current.validate().expect("three VPSes");
+        let update = feed(PUBLISHED_NODE).replace("port = 443", "port = 8443\nports = [443]");
+        let next = merge(&current, update.as_bytes()).expect("private update");
+        let mut expected = current.clone();
+        expected.nodes[1].host = "2001:db8::2".into();
+        expected.nodes[1].port = 8443;
+        expected.nodes[1].ports = vec![443];
+        assert!(next.nodes == expected.nodes);
+        assert_eq!(next.proxy_groups[0].members(&next)[0].name, "third");
+        for invalid in [
+            feed("third"),
+            feed("unknown"),
+            feed(PUBLISHED_NODE) + &feed("third"),
+            update.replace("TOKEN", "FIRST_TOKEN"),
+            update + "token = 'invalid'",
+        ] {
+            assert!(merge(&current, invalid.as_bytes()).is_err());
+        }
+        current.nodes[1].name = "renamed".into();
+        current.proxy_groups[0].proxies[1] = "renamed".into();
+        assert!(merge(&current, feed(PUBLISHED_NODE).as_bytes()).is_err());
     }
     #[test]
     fn feeds_cannot_remove_named_group_members_or_change_local_selection() {

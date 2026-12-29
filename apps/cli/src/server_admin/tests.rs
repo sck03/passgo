@@ -254,6 +254,8 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
             assert!(!yaml.contains(&token));
             assert!(!yaml.contains("ca-pem"));
             assert!(!yaml.contains("routing:"));
+            assert!(!yaml.contains("proxy-groups:"));
+            assert!(!yaml.contains("rules:"));
             assert!(!yaml.contains("fake-ip-store"));
             continue;
         }
@@ -275,6 +277,7 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
             passgo_core::config::Strategy::Auto
         );
         assert_eq!(config.proxy_groups.len(), 2);
+        check_fixed_vps(&config);
         assert_eq!(
             config.default_udp_mode,
             Some(passgo_protocol::Mode::StreamDgram)
@@ -398,6 +401,132 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
     check_source_certificate_for_test(&profile, &settings);
 }
 
+fn check_fixed_vps(config: &passgo_core::config::ClientConfig) {
+    use passgo_core::{config::Strategy, route::Action};
+    use passgo_protocol::{Kind, Target};
+
+    let mut multi = config.clone();
+    for (name, address) in [("second", "192.0.2.2"), ("third", "192.0.2.3")] {
+        let mut node = multi.nodes[0].clone();
+        node.name = name.into();
+        node.host = address.into();
+        node.ports = vec![if node.port == 8443 { 9443 } else { 8443 }];
+        multi.nodes.push(node);
+        for group in &mut multi.proxy_groups {
+            group.proxies.push(name.into());
+            if group.name == "固定 VPS" {
+                assert_eq!(group.strategy, Strategy::Manual);
+                group.selected = Some(name.into());
+            }
+        }
+        multi.validate().unwrap();
+        for group in &multi.proxy_groups {
+            let members = group.members(&multi);
+            if group.name == "固定 VPS" {
+                assert_eq!(members.len(), 1);
+                assert_eq!(members[0].host, address);
+                assert_eq!(members[0].ports.len(), 1);
+            } else {
+                assert_eq!(group.strategy, Strategy::Auto);
+                assert_eq!(members.len(), multi.nodes.len());
+            }
+        }
+    }
+    let group = config
+        .proxy_groups
+        .iter()
+        .find(|g| g.name == "固定 VPS")
+        .unwrap();
+    assert_eq!(group.strategy, Strategy::Manual);
+    assert_eq!(group.selected.as_deref(), Some("my-vps"));
+    assert_eq!(group.members(config).len(), 1);
+    for host in [
+        "facebook.com",
+        "graph.facebook.com",
+        "static.xx.fbcdn.net",
+        "messenger.com",
+        "i.instagram.com",
+        "scontent.cdninstagram.com",
+        "threads.net",
+        "web.whatsapp.com",
+        "x.com",
+        "pbs.twimg.com",
+        "www.linkedin.com",
+        "web.telegram.org",
+        "discord.com",
+        "www.reddit.com",
+        "www.tiktok.com",
+        "accounts.google.com",
+        "oauth2.googleapis.com",
+        "login.microsoftonline.com",
+        "account.apple.com",
+        "login.paypal.com",
+        "checkout.stripe.com",
+        "wise.com",
+        "www.coinbase.com",
+        "api.openai.com",
+        "chatgpt.com",
+        "claude.ai",
+        "gemini.google.com",
+        "generativelanguage.googleapis.com",
+        "api.github.com",
+        "github.com",
+        "raw.githubusercontent.com",
+        "gitlab.com",
+        "proton.me",
+        "www.hsbc.co.uk",
+        "www.revolut.com",
+        "login.yahoo.com",
+        "accounts.google.com.",
+    ] {
+        for (kind, port) in [
+            (Kind::Tcp, 80),
+            (Kind::Udp, 443),
+            (Kind::Tcp, 8443),
+            (Kind::Udp, 3478),
+        ] {
+            let target = Target::new(host, port).unwrap();
+            let rule = config
+                .routing
+                .decide_flow(&config.rules, &target, kind)
+                .unwrap_or_else(|| panic!("missing fixed rule for {host}"));
+            assert_eq!(rule.action, Action::Proxy, "{host}");
+            assert_eq!(rule.node.as_deref(), Some("固定 VPS"), "{host}");
+            assert!(rule.protocol.is_none() && rule.ports.is_empty(), "{host}");
+            assert!(rule.requirements.udp_mode.is_none(), "{host}");
+        }
+    }
+    for host in ["www.google.com", "www.gstatic.com", "youtube.com"] {
+        let target = Target::new(host, 443).unwrap();
+        let rule = config
+            .routing
+            .decide_flow(&config.rules, &target, Kind::Udp)
+            .unwrap();
+        assert_eq!(rule.node.as_deref(), Some("自动出口"), "{host}");
+        assert_eq!(rule.requirements.udp_min_packet, 1200);
+    }
+    for host in [
+        "notfacebook.com",
+        "instagram.com.example.org",
+        "paypal.com.cn",
+        "linkedin.cn",
+        "example.cloudfront.net",
+        "example.org",
+        "www.hsbc.com.cn",
+        "www.alipay.com",
+    ] {
+        let target = Target::new(host, 443).unwrap();
+        assert_ne!(
+            config
+                .routing
+                .decide(&config.rules, &target)
+                .and_then(|r| r.node.as_deref()),
+            Some("固定 VPS"),
+            "{host}"
+        );
+    }
+}
+
 #[test]
 fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candidates() {
     let fixture = Fixture::new();
@@ -488,8 +617,12 @@ fn check_source_certificate_for_test(profile: &Path, settings: &connection::Sett
     let templates =
         subscription::templates(&server, settings, Some(&"ab".repeat(32)), &token).unwrap();
     let pin = passgo_transport::tls::certificate_pin(&pem).unwrap();
-    for name in ["desktop.yaml", "mobile.yaml", "openwrt.yaml"] {
+    for name in passgo_core::subscription::TEMPLATES {
+        if name == "nodes.yaml" {
+            continue;
+        }
         let config = passgo_core::config::document::decode(templates[name].as_bytes()).unwrap();
+        assert!(config.routing.updates.cache_dir.is_relative());
         assert!(
             config
                 .subscription

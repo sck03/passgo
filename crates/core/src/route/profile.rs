@@ -79,6 +79,18 @@ pub struct Routing {
     packs: Option<Arc<super::catalogs::Packs>>,
 }
 impl Routing {
+    /// Validate generated profiles against the shipped packs without resolving
+    /// a client's cache path on the machine exporting the profile.
+    pub fn bundled(profile: Profile, rules: &[Rule]) -> Result<Self> {
+        let mut routing = Self {
+            profile,
+            packs: Some(super::catalogs::Packs::bundled()),
+            ..Self::default()
+        };
+        routing.prepare_rules(rules)?;
+        Ok(routing)
+    }
+
     #[cfg(any(feature = "client", test))]
     pub(crate) fn encoded_packs(&self) -> (bytes::Bytes, bytes::Bytes) {
         let packs = self
