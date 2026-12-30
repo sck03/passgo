@@ -13,6 +13,8 @@ private struct ContentView: View {
     @StateObject private var model = Model()
     @Environment(\.scenePhase) private var scene
     @State private var secrets = ""
+    @State private var savingSecrets = false
+    @State private var secretsStatus = ""
     @State private var selection = 0
     @State private var showConnections = false
     @State private var flowFilter = ""
@@ -78,16 +80,33 @@ private struct ContentView: View {
             ProfileEditor(active: model.active)
             RuleEditor(active: model.active)
             Section("节点凭据") {
-                SecureField("节点认证信息（JSON）", text: $secrets)
+                SecureField("节点认证信息（JSON）", text: Binding(get: { secrets }, set: {
+                    if ProfileStore.acceptsSecrets($0) { secrets = $0 }
+                }))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
                 Text("完整 VPS 订阅已包含认证信息，无需另填。仅自建配置需要此项，名称须与节点的凭据标识一致。")
                     .font(.caption)
-                Button("保存凭据") {
-                    do { try ProfileStore.saveSecrets(secrets); secrets = ""; model.error = "凭据已保存" }
-                    catch { model.error = error.localizedDescription }
-                }.disabled(secrets.isEmpty)
+                Button(savingSecrets ? "正在保存凭据" : "保存凭据", action: saveSecrets)
+                    .disabled(secrets.isEmpty || savingSecrets)
+                if !secretsStatus.isEmpty { Text(secretsStatus).font(.footnote) }
             }.disabled(model.active)
             if !model.error.isEmpty { Text(model.error) }
         }.formStyle(.grouped)
+    }
+    @MainActor private func saveSecrets() {
+        guard !model.active, !savingSecrets, !secrets.isEmpty else { return }
+        let submitted = secrets
+        savingSecrets = true
+        secretsStatus = ""
+        Task {
+            defer { savingSecrets = false }
+            do {
+                try await Task.detached(priority: .userInitiated) { try ProfileStore.saveSecrets(submitted) }.value
+                if secrets == submitted { secrets = "" }
+                secretsStatus = "凭据已保存"
+            } catch { secretsStatus = error.localizedDescription }
+        }
     }
 }
 

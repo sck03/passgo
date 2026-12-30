@@ -199,7 +199,6 @@ struct ProfileEditor: View {
                 ForEach(profile?.groups(category, node: selectedNode) ?? []) { group in
                     Section(group.id) {
                         ForEach(group.fields) { field in
-                            if field.key == "tun.enabled", let hint = field.hint { Text(hint).font(.caption) }
                             if errorField == field.key { Text("此字段校验失败，请按约束修正；未提交").foregroundStyle(.red) }
                             if field.boolean {
                                 Toggle(field.label, isOn: Binding(get: { values[field.key] == "true" }, set: { values[field.key] = String($0) }))
@@ -220,6 +219,9 @@ struct ProfileEditor: View {
                                             .lineLimit(1...5)
                                     }
                                 }
+                            }
+                            if let hint = field.hint, !hint.isEmpty {
+                                Text(hint).font(.caption).foregroundStyle(.secondary)
                             }
                         }
                     }.disabled(active || busy)

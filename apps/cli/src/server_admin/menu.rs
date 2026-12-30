@@ -9,7 +9,7 @@ async fn group(manager: &Manager, category: &str) -> Result<()> {
             "{}",
             match category {
                 "1" =>
-                    "\n配置向导与参数\n 1. 首次配置\n 2. 修改常用参数\n 3. 手动编辑 / 继续上次修改\n 4. 检查配置（不保存）\n 5. 检查并保存修改\n 6. 放弃尚未保存的修改\n 0. 返回首页",
+                    "\n配置向导与参数\n 1. 首次配置\n 2. 修改常用参数\n 3. 手动编辑 / 继续上次修改\n 4. 检查配置（不保存）\n 5. 检查并保存修改\n 6. 放弃尚未保存的修改\n 7. Linux 网络优化与恢复\n 0. 返回首页",
                 "2" =>
                     "\n服务启停与状态\n 1. 启动 / 重启并设开机启动\n 2. 停止并关闭开机启动\n 3. 刷新详细状态\n 4. 查看日志与启动失败原因\n 0. 返回首页",
                 "4" =>
@@ -35,6 +35,7 @@ async fn group(manager: &Manager, category: &str) -> Result<()> {
             ("1", "6") if confirm("DISCARD", "放弃尚未保存的修改。")? => {
                 Some(Action::DiscardDraft)
             }
+            ("1", "7") => Some(Action::Network),
             ("2", "1") if confirm("YES", "启动 / 重启；会中断已有连接。")? => {
                 Some(Action::Start)
             }

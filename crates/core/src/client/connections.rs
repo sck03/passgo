@@ -6,8 +6,13 @@ pub(super) mod retention;
 mod reuse;
 mod setup;
 pub(super) use key::PoolKey;
-pub(super) fn pool_key(state: &ClientState, node: &Node, carrier: Carrier) -> PoolKey {
-    PoolKey::new(state, node, carrier)
+pub(super) fn pool_key(
+    state: &ClientState,
+    node: &Node,
+    carrier: Carrier,
+    protocol: Protocol,
+) -> PoolKey {
+    PoolKey::new(state, node, carrier, protocol)
 }
 use crate::selector::{Objective, Sample};
 #[derive(Clone, Copy)]
@@ -407,13 +412,14 @@ impl Client {
                 } else {
                     None
                 };
-                if failed_carriers.contains(&carrier) {
+                let carrier_scope = (carrier, (!node.protocol_ports.is_empty()).then_some(p));
+                if failed_carriers.contains(&carrier_scope) {
                     continue;
                 }
                 let Some(probe) = self.selector.lock().await.probe(&health, Instant::now()) else {
                     continue;
                 };
-                let key = pool_key(state, node, carrier);
+                let key = pool_key(state, node, carrier, p);
                 let log = log.map(|mut log| {
                     log.protocol = Some(p);
                     log.node = config
@@ -437,12 +443,13 @@ impl Client {
                     Err(e) if terminal_identity(&e) => return Err(e),
                     Err(e) => {
                         self.selector.lock().await.failure(health, Instant::now());
-                        failed_carriers.push(carrier);
+                        failed_carriers.push(carrier_scope);
                         last = e;
                         continue;
                     }
                 };
-                self.observe_capabilities(state, node, &conn, &caps).await;
+                self.observe_capabilities(state, node, &key, &conn, &caps)
+                    .await;
                 authenticated = true;
                 if !caps.supports(p, options)
                     || (options.needs_datagrams() && conn.native_limit().await <= 256)
@@ -497,7 +504,8 @@ impl Client {
                     if !caps.supports(p, options) {
                         break Err(passgo_transport::Error::Capability);
                     }
-                    self.observe_capabilities(state, node, &conn, &caps).await;
+                    self.observe_capabilities(state, node, &key, &conn, &caps)
+                        .await;
                 };
                 match opened {
                     Ok(stream) if !options.needs_datagrams() || stream.native_limit() > 256 => {

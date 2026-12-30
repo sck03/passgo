@@ -117,6 +117,29 @@ pub(super) fn append_fields(config: &ClientConfig, fields: &mut Vec<Field>) {
                 ..Field::default()
             }.with_metadata());
         }
+        for descriptor in passgo_protocol::registry::DESCRIPTORS {
+            fields.push(
+                Field {
+                    key: format!("nodes.{index}.protocol_ports.{}", descriptor.key),
+                    label: format!("{} 专用端口组（逗号/范围）", descriptor.label),
+                    group: group.clone(),
+                    value: node
+                        .and_then(|node| node.protocol_ports.get(&descriptor.id))
+                        .map(|ports| {
+                            ports
+                                .iter()
+                                .map(u16::to_string)
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        })
+                        .unwrap_or_default(),
+                    input: "text".into(),
+                    hint: "全部留空时共用上方端口；填写后须覆盖所有已启用协议，合计最多 32 个不同端口。只影响新连接，活动流不会跳端口。".into(),
+                    ..Field::default()
+                }
+                .with_metadata(),
+            );
+        }
     }
 }
 
@@ -127,7 +150,7 @@ pub(super) fn edit(
     let mut nodes = Vec::new();
     let mut movement = None;
     for index in 0..config.nodes.len().saturating_add(1).min(16) {
-        let field = |name| {
+        let field = |name: &str| {
             values
                 .get(&format!("nodes.{index}.{name}"))
                 .map(|s| s.trim())
@@ -196,7 +219,22 @@ pub(super) fn edit(
         }
         passgo_protocol::Target::new(field("host")?.to_string(), 1)
             .map_err(|_| field_error(&format!("nodes.{index}.host"), "应为有效数值 IP 或域名"))?;
+        let mut protocol_ports = BTreeMap::new();
+        for descriptor in passgo_protocol::registry::DESCRIPTORS {
+            let name = format!("protocol_ports.{}", descriptor.key);
+            let value = field(&name)?;
+            if !value.is_empty() {
+                let ports = crate::config::parse_ports(value).map_err(|_| {
+                    field_error(
+                        &format!("nodes.{index}.{name}"),
+                        "应为非零端口或范围，合计最多 32 个",
+                    )
+                })?;
+                protocol_ports.insert(descriptor.id, ports);
+            }
+        }
         nodes.push(crate::config::Node {
+            protocol_ports,
             ports: crate::config::parse_ports(field("ports")?).map_err(|_| {
                 field_error(
                     &format!("nodes.{index}.ports"),

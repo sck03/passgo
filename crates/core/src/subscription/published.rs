@@ -29,42 +29,6 @@ pub struct Published {
     pub profiles: BTreeMap<String, String>,
 }
 impl Published {
-    /// Older managed servers stored four exports. Derive only the two missing
-    /// desktop variants in memory, preserving the original files for rollback.
-    pub(crate) fn upgrade_legacy_desktops(&mut self) -> Result<()> {
-        let [windows, mobile, router, nodes, linux, macos] = TEMPLATES;
-        let legacy = [windows, mobile, router, nodes];
-        if self.profiles.len() != legacy.len()
-            || !legacy.iter().all(|name| self.profiles.contains_key(*name))
-        {
-            return Ok(()); // validate() still requires the exact current set.
-        }
-        let original = &self.profiles[windows];
-        if original.len() > MAX_PROFILE {
-            return Err(Error::Config("invalid published subscription"));
-        }
-        let mut desktop = crate::config::document::decode(original.as_bytes())?;
-        desktop.control = Some(passgo_control::DESKTOP_UNIX_SOCKET.into());
-        let source = desktop.profile_source.take();
-        for name in [linux, macos] {
-            if let Some(profile) = &source {
-                let mut url = super::source(&profile.url)?;
-                if !url.path().ends_with("/desktop.yaml") {
-                    return Err(Error::Config("invalid legacy desktop subscription source"));
-                }
-                url.path_segments_mut()
-                    .map_err(|_| Error::Config("invalid desktop subscription path"))?
-                    .pop()
-                    .push(name);
-                desktop.profile_source = Some(crate::config::ProfileSource { url: url.into() });
-            }
-            desktop.validate_fields()?;
-            self.profiles
-                .insert(name.into(), crate::config::document::encode(&desktop)?);
-        }
-        Ok(())
-    }
-
     pub fn validate(&self) -> Result<()> {
         if self.device_id.is_empty()
             || self.device_id.len() > 64

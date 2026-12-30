@@ -50,6 +50,7 @@ struct TcpSocketControl {
     recv_waker: Option<Waker>,
     recv_state: TcpSocketState,
     send_state: TcpSocketState,
+    abort_requested: bool,
 }
 
 struct TcpSocketCreation {
@@ -190,6 +191,7 @@ impl TcpListenerRunner {
                     recv_waker: None,
                     recv_state: TcpSocketState::Normal,
                     send_state: TcpSocketState::Normal,
+                    abort_requested: false,
                 }));
                 live.insert((src_addr, dst_addr), Arc::downgrade(&control));
 
@@ -226,10 +228,40 @@ impl TcpListenerRunner {
     ) -> std::io::Result<()> {
         let mut socket_set = SocketSet::new(vec![]);
         loop {
-            device.writable().await?;
             while let Ok(TcpSocketCreation { control, socket }) = socket_rx.try_recv() {
                 let handle = socket_set.add(socket);
                 sockets.insert(handle, control);
+            }
+
+            // Cancellation must release storage even if packet output is full.
+            // Give the stack one nonblocking poll to emit a best-effort reset.
+            let aborted: Vec<_> = sockets
+                .iter()
+                .filter_map(|(handle, control)| control.lock().abort_requested.then_some(*handle))
+                .collect();
+            if !aborted.is_empty() {
+                for handle in &aborted {
+                    socket_set.get_mut::<TcpSocket>(*handle).abort();
+                }
+                iface.poll(Instant::now(), &mut device, &mut socket_set);
+                for handle in aborted {
+                    if let Some(control) = sockets.remove(&handle) {
+                        let mut control = control.lock();
+                        control.send_state = TcpSocketState::Closed;
+                        control.recv_state = TcpSocketState::Closed;
+                        if let Some(waker) = control.send_waker.take() {
+                            waker.wake();
+                        }
+                        if let Some(waker) = control.recv_waker.take() {
+                            waker.wake();
+                        }
+                    }
+                    socket_set.remove(handle);
+                }
+            }
+            tokio::select! {
+                result = device.writable() => result?,
+                _ = notify.notified() => continue,
             }
 
             let before_poll = Instant::now();
@@ -278,7 +310,9 @@ impl TcpListenerRunner {
 
                     socket.close();
                     control.send_state = TcpSocketState::Closing;
-                    if let Some(waker) = control.send_waker.take() { waker.wake(); }
+                    if let Some(waker) = control.send_waker.take() {
+                        waker.wake();
+                    }
                 }
 
                 // Check if readable
@@ -492,6 +526,29 @@ pub struct TcpStream {
     control: SharedControl,
 }
 
+/// Cancels an abandoned forwarding task without discarding a successful TCP tail.
+/// Keep this guard outside the forwarding future, and complete it only on success.
+pub struct TcpStreamCompletion {
+    notify: SharedNotify,
+    control: Option<SharedControl>,
+}
+
+impl TcpStreamCompletion {
+    /// Leave the submitted bytes and FIN with the stack for orderly delivery.
+    pub fn complete(mut self) {
+        self.control = None;
+    }
+}
+
+impl Drop for TcpStreamCompletion {
+    fn drop(&mut self) {
+        if let Some(control) = self.control.take() {
+            control.lock().abort_requested = true;
+            self.notify.notify_one();
+        }
+    }
+}
+
 impl Drop for TcpStream {
     fn drop(&mut self) {
         let mut control = self.control.lock();
@@ -509,6 +566,13 @@ impl Drop for TcpStream {
 }
 
 impl TcpStream {
+    pub fn completion_guard(&self) -> TcpStreamCompletion {
+        TcpStreamCompletion {
+            notify: self.notify.clone(),
+            control: Some(self.control.clone()),
+        }
+    }
+
     pub fn local_addr(&self) -> &SocketAddr {
         &self.src_addr
     }

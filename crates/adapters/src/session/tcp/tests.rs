@@ -9,6 +9,158 @@ fn bytes(link: &Link, offset: u64, data: Bytes) -> Input {
     })
 }
 
+struct ShutdownGate {
+    ready: std::sync::atomic::AtomicBool,
+    waker: std::sync::Mutex<Option<std::task::Waker>>,
+}
+struct DelayedShutdown {
+    io: tokio::io::DuplexStream,
+    gate: std::sync::Arc<ShutdownGate>,
+}
+impl tokio::io::AsyncRead for DelayedShutdown {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_read(cx, buf)
+    }
+}
+impl tokio::io::AsyncWrite for DelayedShutdown {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.io).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.io).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        *self.gate.waker.lock().unwrap() = Some(cx.waker().clone());
+        if self.gate.ready.load(std::sync::atomic::Ordering::Acquire) {
+            std::pin::Pin::new(&mut self.io).poll_shutdown(cx)
+        } else {
+            std::task::Poll::Pending
+        }
+    }
+}
+
+#[tokio::test]
+async fn backpressured_shutdown_keeps_reverse_reads_and_delays_fin_ack() {
+    for protocol in Protocol::ALL {
+        let mut h = harness(protocol, session::Options::tcp()).await;
+        let (mut app, io) = tokio::io::duplex(32);
+        let gate = std::sync::Arc::new(ShutdownGate {
+            ready: false.into(),
+            waker: std::sync::Mutex::new(None),
+        });
+        let mut state = TcpState::new(
+            Box::new(DelayedShutdown {
+                io,
+                gate: gate.clone(),
+            }),
+            &h.link,
+        )
+        .unwrap();
+        let fin = Input::Wire(Event {
+            frame: h.link.bound("FIN", vec![V::U(0)]),
+            native: false,
+        });
+        tokio::time::timeout(Duration::from_secs(1), state.process(fin, &mut h.link))
+            .await
+            .expect("FIN processing cannot await the socket shutdown")
+            .unwrap();
+        assert!(state.rx.fin.is_none());
+        app.write_all(b"reverse").await.unwrap();
+        let input = tokio::time::timeout(Duration::from_secs(1), state.next(&mut h.link))
+            .await
+            .expect("reverse reads continue during shutdown")
+            .unwrap();
+        assert!(matches!(&input, Input::Data(data) if data.as_ref() == b"reverse"));
+        state.process(input, &mut h.link).await.unwrap();
+        assert_eq!(h.remote.recv().await.unwrap().frame.op, "BYTES");
+        assert!(state.rx.fin.is_none());
+        assert!(gate.waker.lock().unwrap().is_some());
+        gate.ready.store(true, std::sync::atomic::Ordering::Release);
+        gate.waker.lock().unwrap().take().unwrap().wake();
+        let input = state.next(&mut h.link).await.unwrap();
+        assert!(matches!(input, Input::Shutdown));
+        state.process(input, &mut h.link).await.unwrap();
+        assert_eq!(state.rx.fin, Some(0));
+        assert_eq!(h.remote.recv().await.unwrap().frame.op, "FIN_ACK");
+    }
+}
+
+#[tokio::test]
+async fn backpressured_shutdown_deadline_starts_once_and_cannot_be_extended() {
+    for protocol in Protocol::ALL {
+        let mut h = harness(protocol, session::Options::tcp()).await;
+        let (mut app, io) = tokio::io::duplex(32);
+        let gate = std::sync::Arc::new(ShutdownGate {
+            ready: false.into(),
+            waker: std::sync::Mutex::new(None),
+        });
+        let mut state = TcpState::new(Box::new(DelayedShutdown { io, gate }), &h.link).unwrap();
+        state.write_progress = tokio::time::Instant::now() - Duration::from_secs(31);
+        let fin = h.link.bound("FIN", vec![V::U(0)]);
+        state
+            .process(
+                Input::Wire(Event {
+                    frame: fin.clone(),
+                    native: false,
+                }),
+                &mut h.link,
+            )
+            .await
+            .unwrap();
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), state.next(&mut h.link))
+                .await
+                .is_err(),
+            "shutdown gets a fresh deadline after an idle write direction"
+        );
+        tokio::time::resume();
+        state
+            .process(
+                Input::Wire(Event {
+                    frame: fin,
+                    native: false,
+                }),
+                &mut h.link,
+            )
+            .await
+            .unwrap();
+        app.write_all(b"reverse").await.unwrap();
+        let input = state.next(&mut h.link).await.unwrap();
+        assert!(matches!(&input, Input::Data(data) if data.as_ref() == b"reverse"));
+        state.process(input, &mut h.link).await.unwrap();
+        assert_eq!(h.remote.recv().await.unwrap().frame.op, "BYTES");
+        tokio::time::pause();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(19), state.next(&mut h.link))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), state.next(&mut h.link))
+                .await
+                .expect("repeated FIN and reverse traffic cannot extend shutdown"),
+            Err(crate::Error::Protocol(Error::Timeout))
+        ));
+        assert!(state.rx.fin.is_none());
+        tokio::time::resume();
+    }
+}
+
 #[tokio::test]
 async fn peer_repair_symbols_can_exceed_the_local_transmit_mtu_without_false_acknowledgement() {
     let mut h = session::test_support::harness_on(

@@ -39,6 +39,7 @@ class MainActivity : ComponentActivity() {
         fun limitRevision() = state?.let { "${it.optString("instance")}:${it.optLong("generation")}" }.orEmpty()
         val pending = controller.pending
         var savingSecrets by remember { mutableStateOf(false) }
+        var secretsStatus by remember { mutableStateOf("") }
         val measuring = controller.measuring
         var testNode by rememberSaveable { mutableStateOf("") }
         var testProtocol by rememberSaveable { mutableStateOf("") }
@@ -122,22 +123,25 @@ class MainActivity : ComponentActivity() {
                     item(key = "apps") { AppRoutingEditor(enabled = editable) }
                     item { HorizontalDivider(); SectionTitle("节点凭据") }
                     item(key = "credentials") {
-                        OutlinedTextField(value = credentials, onValueChange = { if (it.length <= 16384) credentials = it },
+                        OutlinedTextField(value = credentials, onValueChange = { if (NodeCredentials.accepts(it)) credentials = it },
                             label = { Text("节点认证信息（JSON）") }, placeholder = { Text("{\"PASSGO_TOKEN\":\"64 位认证令牌\"}") }, visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth())
                     }
                     item { Text("完整 VPS 订阅已包含认证信息，无需另填。仅不含认证信息的自建配置需要此项，名称须与节点的凭据标识一致。") }
                     item { Button(onClick = {
+                        if (savingSecrets || !editable || credentials.isBlank()) return@Button
                         val submitted = credentials
                         savingSecrets = true
+                        secretsStatus = ""
                         scope.launch {
                             try {
                                 withContext(Dispatchers.IO) { store.saveSecrets(submitted) }
                                 if (submitted == credentials) credentials = ""
-                                controller.error = "凭据已保存"
-                            } catch (e: CancellationException) { throw e } catch (_: Exception) { controller.error = "凭据保存失败，请核对格式" } finally { savingSecrets = false }
+                                secretsStatus = "凭据已保存"
+                            } catch (e: CancellationException) { throw e } catch (_: Exception) { secretsStatus = "凭据保存失败，请核对格式" } finally { savingSecrets = false }
                         }
                     }, enabled = editable && !savingSecrets && credentials.isNotBlank()) { Text("保存凭据") } }
+                    if (secretsStatus.isNotEmpty()) item { Text(secretsStatus, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
                 }
                 ClientPage.NETWORK -> {
                     item { SectionTitle("网络与带宽") }

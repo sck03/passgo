@@ -46,6 +46,7 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
   const network={getDevices:async()=>['lo','br-lan'].map(n=>({getName:()=>n})),
     getHostHints:async()=>({getIPHints:()=>[['192.0.2.8','示例终端']],getMACHints:()=>[['02:00:00:00:00:08','示例终端']]})};
   const fields=[['节点 1','nodes.0.name','节点名称','示例节点 A'],['节点 1','nodes.0.host','服务器','example.invalid'],['节点 1','nodes.0.port','端口','443'],
+    ['节点 1','nodes.0.protocol_ports.'+protocols[0],'协议专用端口','8443,10000-10002'],
     ['入站监听','inbound.listen','混合监听','127.0.0.1:1080'],['DNS','dns.listen','DNS 监听','127.0.0.1:5353'],
     ['DNS','dns.cache_capacity','缓存容量','512'],['DNS','dns.fake_ip','启用 Fake-IP','true'],
     ['DNS','dns.fake_ip_store','保存 Fake-IP 缓存',''],['DNS','dns.fake_ip_range','Fake-IP IPv4 范围','198.18.0.0/15'],
@@ -157,6 +158,8 @@ def exercise(page, name, index):
         assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == ['br-lan']
     if name == 'overview':
         assert page.locator('.pg-traffic-card').count() == 3
+        assert page.get_by_label('接管与确认').is_visible()
+        assert page.locator('.pg-service-guidance').is_visible()
         assert page.get_by_text('新连接策略', exact=True).is_visible()
         assert not button('开始检查').is_visible()
         page.locator('.pg-overview-checks > summary').click()
@@ -180,6 +183,14 @@ def exercise(page, name, index):
         page.get_by_text('节点证书', exact=True).click()
         assert page.get_by_role('button', name='导入证书', exact=True).is_visible()
         page.get_by_label('节点名称').fill('草稿')
+        ports = page.get_by_label('协议专用端口', exact=True)
+        assert not ports.is_visible()
+        page.get_by_text('高级设置', exact=True).click()
+        ports.fill('8443,12000-12002')
+        page.get_by_role('tab', name='DNS 设置', exact=True).click()
+        page.get_by_role('tab', name='节点管理', exact=True).click()
+        assert page.get_by_label('节点名称').input_value() == '草稿'
+        assert ports.input_value() == '8443,12000-12002'
         assert not page.get_by_text('节点 2', exact=True).count()
     if name == 'profiles' and index == 3:
         page.get_by_label('DNS 监听').fill('127.0.0.1:5355')

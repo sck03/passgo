@@ -6,6 +6,8 @@ mod files;
 mod logs;
 mod manager;
 mod menu;
+mod network;
+mod network_settings;
 mod service;
 mod settings;
 mod subscription;
@@ -44,6 +46,8 @@ pub enum Action {
     Edit,
     /// Interactive common settings; keeps credentials and uses the owned draft transaction.
     Settings,
+    /// Inspect and manage owned Linux TCP congestion control and MTU probing.
+    Network,
     /// Configure or replace TLS through the owned draft transaction.
     Certificate,
     /// Copyable client configuration; secrets require an explicit flag.
@@ -245,7 +249,7 @@ async fn configure(manager: &Manager) -> Result<()> {
         addresses.push(format!("[::]:{port}"));
     }
     let value = format!(
-        "listen = {}\ncertificate = 'server.pem'\nprivate_key = 'server-key.pem'\nupload_bytes_per_second = 0\n{}\n[egress]\nrule_cache = {}\nupdate_interval_hours = 24\n",
+        "listen = {}\ncertificate = 'server.pem'\nprivate_key = 'server-key.pem'\nupload_bytes_per_second = 0\n{}\n[resources]\ncongestion = 'bbr'\n\n[egress]\nrule_cache = {}\nupdate_interval_hours = 24\n",
         serde_json::to_string(&addresses)?,
         files::text(&draft.join("device.toml"), 4096)?,
         serde_json::to_string(&manager.data.join("rules"))?
@@ -556,6 +560,7 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
         Action::Configure => configure(manager).await,
         Action::Edit => edit(manager),
         Action::Settings => settings::run(manager),
+        Action::Network => network_settings::run(manager),
         Action::Certificate => certificate(manager).await,
         Action::ConnectionInfo { show_token } => connection::show(manager, show_token),
         Action::Subscription { action } => subscription::run(manager, action).await,

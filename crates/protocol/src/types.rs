@@ -7,7 +7,7 @@ pub const MAX_OPEN: usize = 4096;
 pub const DATA_CHUNK: usize = 16_384;
 pub const WINDOW: usize = 65_536;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Protocol {
     Anchor,

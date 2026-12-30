@@ -251,12 +251,13 @@ pub async fn serve(
     gateway: Gateway,
     cancel: CancellationToken,
 ) -> Result<()> {
+    let local_port = endpoint.local_addr()?.port();
     let pending = gateway.pending.clone();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},incoming=endpoint.accept()=>{
          let Some(incoming)=incoming else{break};let Ok(permit)=pending.clone().try_acquire_owned()else{incoming.refuse();continue};let gateway=gateway.clone();let cancel=cancel.clone();
-         tasks.spawn(async move{tokio::select!{_ = cancel.cancelled()=>{},_ = handle(incoming,gateway,permit)=>{}}});
+         tasks.spawn(async move{tokio::select!{_ = cancel.cancelled()=>{},_ = handle(incoming,gateway,permit,local_port)=>{}}});
         }}
     }
     endpoint.close(0u32.into(), b"shutdown");
@@ -269,6 +270,7 @@ async fn handle(
     incoming: quinn::Incoming,
     gateway: Gateway,
     pending: tokio::sync::OwnedSemaphorePermit,
+    local_port: u16,
 ) -> Result<()> {
     let conn = tokio::time::timeout(Duration::from_secs(5), incoming)
         .await
@@ -325,6 +327,7 @@ async fn handle(
             driver.settings().enable_datagram(),
             peer,
             life.request(),
+            local_port,
         );
         if admission.exhausted() {
             // No further requests are admitted. Give the final 401 time to

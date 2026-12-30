@@ -1,8 +1,87 @@
 //! Explicit endpoint groups. Selection is before OPEN; established flows do not hop.
-use super::{Error, Node, Result};
+use super::{Error, Node, Result, ServerConfig};
+use passgo_protocol::Protocol;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 pub const MAX_PORTS: usize = 32;
+pub(super) fn check_protocol_ports(
+    groups: &std::collections::BTreeMap<Protocol, Vec<u16>>,
+    enabled: &[Protocol],
+) -> Result<()> {
+    if groups.is_empty() {
+        return Ok(());
+    }
+    let mut unique = std::collections::HashSet::new();
+    if enabled
+        .iter()
+        .any(|protocol| !groups.contains_key(protocol))
+        || groups.values().any(|ports| {
+            ports.is_empty()
+                || ports.len() > MAX_PORTS
+                || ports.iter().enumerate().any(|(index, port)| {
+                    unique.insert(*port);
+                    *port == 0 || ports[..index].contains(port)
+                })
+        })
+        || unique.len() > MAX_PORTS
+    {
+        return Err(Error::Config(
+            "protocol groups require every enabled protocol and at most 32 distinct nonzero ports",
+        ));
+    }
+    Ok(())
+}
+
+impl ServerConfig {
+    /// Keep protocol assignments in step with a quick edit of the first two ports.
+    /// An edit that would orphan a group leaves the original configuration intact.
+    pub fn revise_listener_ports(
+        &mut self,
+        primary: u16,
+        backup: u16,
+        dual: Option<bool>,
+    ) -> Result<()> {
+        let listen = revise_listener_ports(&self.listen, primary, backup, dual)?;
+        let first = self.listen[0].port();
+        let second = self
+            .listen
+            .iter()
+            .map(SocketAddr::port)
+            .find(|p| *p != first);
+        let mut candidate = self.clone();
+        candidate.listen = listen;
+        for ports in candidate.protocol_ports.values_mut() {
+            let uses_primary = ports.contains(&first);
+            ports.retain_mut(|port| {
+                if *port == first {
+                    *port = primary;
+                } else if Some(*port) == second {
+                    if backup == 0 {
+                        return false;
+                    }
+                    *port = backup;
+                }
+                true
+            });
+            if second.is_none() && backup != 0 && uses_primary {
+                ports.push(backup);
+            }
+        }
+        candidate.validate()?;
+        self.listen = candidate.listen;
+        self.protocol_ports = candidate.protocol_ports;
+        Ok(())
+    }
+
+    pub(crate) fn protocol_allowed_at(&self, protocol: Protocol, port: u16) -> bool {
+        self.protocols.contains(&protocol)
+            && (self.protocol_ports.is_empty()
+                || self
+                    .protocol_ports
+                    .get(&protocol)
+                    .is_some_and(|ports| ports.contains(&port)))
+    }
+}
 pub(super) fn check_listener_count(listen: &[SocketAddr]) -> Result<()> {
     if listen.is_empty()
         || listen.len() > MAX_PORTS * 2
@@ -136,11 +215,28 @@ impl Node {
         }
         ports
     }
+    pub(crate) fn protocol_endpoint_ports(
+        &self,
+        protocol: Option<Protocol>,
+        preferred: u16,
+    ) -> Vec<u16> {
+        let Some(ports) = protocol.and_then(|protocol| self.protocol_ports.get(&protocol)) else {
+            return self.endpoint_ports(preferred);
+        };
+        let mut result = ports.clone();
+        if let Some(index) = result.iter().position(|port| *port == preferred) {
+            result[..=index].rotate_right(1);
+        }
+        result
+    }
     #[cfg(feature = "client")]
-    pub(crate) fn preferred_port(&self) -> u16 {
-        let ports = self.endpoint_ports(self.port);
+    pub(crate) fn preferred_port(&self, protocol: Option<Protocol>) -> u16 {
+        let ports = protocol
+            .and_then(|protocol| self.protocol_ports.get(&protocol))
+            .cloned()
+            .unwrap_or_else(|| self.endpoint_ports(self.port));
         match self.port_strategy {
-            PortStrategy::Ordered => self.port,
+            PortStrategy::Ordered => ports[0],
             PortStrategy::Random => ports[rand::random_range(0..ports.len())],
         }
     }
@@ -195,5 +291,25 @@ mod tests {
         assert_eq!(dual.len(), 4);
         assert!(revise_listener_ports(&dual, 0, 8443, None).is_err());
         assert!(revise_listener_ports(&dual, 443, 443, None).is_err());
+    }
+
+    #[cfg(feature = "client")]
+    #[test]
+    fn dedicated_selection_preserves_declared_order_and_excludes_shared_ports() {
+        let mut node: Node = serde_json::from_value(serde_json::json!({
+            "name":"fixture", "host":"127.0.0.1", "port":443, "ports":[8443],
+            "server_name":"localhost", "port_strategy":"ordered",
+            "protocol_ports":{"anchor":[21001,443,21002],"quota":[22001,22002]}
+        }))
+        .expect("node");
+        assert_eq!(node.preferred_port(Some(Protocol::Anchor)), 21001);
+        assert_eq!(
+            node.protocol_endpoint_ports(Some(Protocol::Quota), 22002),
+            [22002, 22001]
+        );
+        node.port_strategy = PortStrategy::Random;
+        for _ in 0..64 {
+            assert!([22001, 22002].contains(&node.preferred_port(Some(Protocol::Quota))));
+        }
     }
 }

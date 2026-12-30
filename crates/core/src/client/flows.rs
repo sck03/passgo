@@ -32,16 +32,7 @@ pub struct TcpTunnel {
     guard: FlowGuard,
 }
 pub(super) fn lost(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Transport(
-            passgo_transport::Error::Closed
-                | passgo_transport::Error::Eof
-                | passgo_transport::Error::Io(_)
-                | passgo_transport::Error::Connect
-                | passgo_transport::Error::Timeout
-        )
-    )
+    matches!(e, Error::Transport(error) if error.is_connection_lost())
 }
 
 async fn forward_proxy(

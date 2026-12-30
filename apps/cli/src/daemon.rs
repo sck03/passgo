@@ -114,6 +114,7 @@ mod tests {
                 })
                 .expect("one listener owner");
             let config = ServerConfig {
+                protocol_ports: Default::default(),
                 resources: Default::default(),
                 udp_idle_secs: 120,
                 listen: vec![address],

@@ -242,7 +242,15 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         },
     )
     .unwrap();
-    let server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
+    let mut server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
+    let address = server.listen[0].ip();
+    server.listen.clear();
+    for (index, protocol) in server.protocols.iter().copied().enumerate() {
+        let port = 20_000 + u16::try_from(index).unwrap();
+        server.listen.push(std::net::SocketAddr::new(address, port));
+        server.protocol_ports.insert(protocol, vec![port]);
+    }
+    server.validate().unwrap();
     let settings = connection::read(&profile).unwrap().unwrap();
     let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
     let templates = subscription::templates(&server, &settings, None, &token).unwrap();
@@ -251,6 +259,8 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         let yaml = &templates[name];
         assert!(!yaml.contains("PRIVATE KEY"));
         if name == "nodes.yaml" {
+            let nodes = passgo_core::config::document::nodes(yaml.as_bytes()).unwrap();
+            assert_eq!(nodes[0].protocol_ports, server.protocol_ports);
             assert!(!yaml.contains(&token));
             assert!(!yaml.contains("ca-pem"));
             assert!(!yaml.contains("routing:"));
@@ -263,6 +273,7 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         files::atomic(&path, yaml.as_bytes(), 0o600).unwrap();
         let config = passgo_core::config::ClientConfig::load(&path).unwrap();
         assert_eq!(config.nodes[0].token.as_deref(), Some(token.as_str()));
+        assert_eq!(config.nodes[0].protocol_ports, server.protocol_ports);
         assert!(config.url_test.is_some());
         let dns = config.dns.as_ref().unwrap();
         assert!(dns.fake_ip);

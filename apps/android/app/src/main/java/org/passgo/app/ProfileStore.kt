@@ -12,9 +12,13 @@ import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
-import org.json.JSONObject
 
 class ProfileStore(private val context: Context) {
+    companion object {
+        // Activity recreation and the VPN service use separate store instances.
+        private val credentialsLock = Any()
+    }
+
     val profile get() = File(context.filesDir, "client.toml")
     private val encrypted get() = AtomicFile(File(context.filesDir, "credentials.bin"))
     private fun key(): SecretKey {
@@ -26,23 +30,22 @@ class ProfileStore(private val context: Context) {
         }.generateKey()
     }
     fun saveSecrets(text: String) {
-        require(text.toByteArray().size <= 16384)
-        val values = JSONObject(text)
-        require(values.length() in 1..16)
-        values.keys().forEach { require(it.length <= 128 && values.getString(it).matches(Regex("[a-fA-F0-9]{64}"))) }
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
-        val out = encrypted.startWrite()
-        try { out.write(cipher.iv); out.write(cipher.doFinal(text.toByteArray())); encrypted.finishWrite(out) }
-        catch (e: Exception) { encrypted.failWrite(out); throw e }
+        val bytes = NodeCredentials.encode(text)
+        synchronized(credentialsLock) {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key()) }
+            val out = encrypted.startWrite()
+            try { out.write(cipher.iv); out.write(cipher.doFinal(bytes)); encrypted.finishWrite(out) }
+            catch (e: Exception) { encrypted.failWrite(out); throw e }
+        }
     }
-    fun secrets(): ByteArray {
-        val bytes = try { encrypted.openRead().use { it.readLimited(16432) } }
+    fun secrets(): ByteArray = synchronized(credentialsLock) {
+        val bytes = try { encrypted.openRead().use { it.readLimited(NodeCredentials.MAX_BYTES + 28) } }
         catch (e: java.io.FileNotFoundException) {
             if (encrypted.baseFile.exists()) throw e
-            return "{}".toByteArray()
+            return@synchronized "{}".toByteArray()
         }
-        require(bytes.size in 29..16412)
-        return Cipher.getInstance("AES/GCM/NoPadding").apply {
+        require(bytes.size in 29..NodeCredentials.MAX_BYTES + 28)
+        Cipher.getInstance("AES/GCM/NoPadding").apply {
             init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
         }.doFinal(bytes.copyOfRange(12, bytes.size))
     }

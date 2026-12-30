@@ -631,9 +631,6 @@ impl Client {
         }
     }
 }
-fn authority(node: &Node) -> String {
-    authority_at(node, node.port)
-}
 fn authority_at(node: &Node, port: u16) -> String {
     if node.server_name.contains(':') {
         format!("[{}]:{}", node.server_name, port)

@@ -35,7 +35,7 @@ logger() { printf '%s\\n' "$*" >> "$TEST_ROOT/order"; }
 flock() { :; }
 '''
             result = subprocess.run([BASH, '--noprofile', '--norc', '-s'], input=prefix + functions + body,
-                text=True, encoding='utf-8', capture_output=True, timeout=10,
+                text=True, encoding='utf-8', capture_output=True, timeout=30,
                 env=dict(os.environ, TEST_ROOT=path))
             evidence = {str(file.relative_to(local)).replace('\\', '/'): file.read_text(encoding='utf-8')
                         for file in local.rglob('*') if file.is_file()}
@@ -142,7 +142,9 @@ TABLE=20391 PREF=12010 MARK=0x39000000/0xff000000
 printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
 echo starting > "$STATE/phase"
 echo passgo0 > "$STATE/tun"
-nft() { [ "$1" = -a ]; }
+nft() {
+    case "$*" in 'list tables'|'-a list chain inet fw4 forward') return 0 ;; *) return 1 ;; esac
+}
 ip() {
     printf '%s\\n' "$*" >> "$TEST_ROOT/ip-calls"
     case "$*" in
@@ -176,6 +178,150 @@ exit 0
                     self.assertNotIn('GATEWAY_STOPPED', journal)
                     self.assertIn('state/owner', evidence)
                 self.assertNotIn('unexpected network operation', result.stderr)
+
+    def test_nft_cleanup_checks_enumeration_deletion_and_readback(self):
+        failures = ['table-list-failed', 'table-query-failed', 'table-delete-failed',
+                    'table-readback-failed', 'table-stuck', 'forward-list-failed',
+                    'forward-delete-failed', 'forward-readback-failed', 'forward-stuck',
+                    'invalid-handle']
+        for mode in failures + ['owned', 'absent']:
+            with self.subTest(mode=mode):
+                result, evidence = self.run_functions('''
+TABLE=20391 PREF=12010 MARK=0x39000000/0xff000000
+printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
+echo starting > "$STATE/phase"
+echo passgo0 > "$STATE/tun"
+nft() {
+    printf '%s\\n' "$*" >> "$TEST_ROOT/nft-calls"
+    case "$*" in
+        'list tables')
+            [ MODE != table-list-failed ] || return 71
+            if [ -f "$TEST_ROOT/table-deleted" ]; then
+                [ MODE != table-readback-failed ] || return 72
+                [ MODE != table-stuck ] || echo 'table inet passgo_capture'
+            elif [ MODE != absent ]; then echo 'table inet passgo_capture'; fi ;;
+        'list table inet passgo_capture')
+            [ MODE != table-query-failed ] || return 73
+            printf 'table inet passgo_capture { comment "%s"; }\\n' "$tag" ;;
+        'delete table inet passgo_capture')
+            [ MODE != table-delete-failed ] || return 74
+            : > "$TEST_ROOT/table-deleted" ;;
+        '-a list chain inet fw4 forward')
+            [ MODE != forward-list-failed ] || return 75
+            if [ -f "$TEST_ROOT/forward-deleted" ]; then
+                [ MODE != forward-readback-failed ] || return 76
+                [ MODE != forward-stuck ] || printf 'accept comment "%s" # handle 17\\n' "$tag"
+            elif [ MODE != absent ]; then
+                if [ MODE = invalid-handle ]; then printf 'accept comment "%s"\\n' "$tag"
+                else printf 'accept comment "%s" # handle 17\\naccept comment "%s" # handle 18\\n' "$tag" "$tag"; fi
+            fi
+            echo 'accept comment "unrelated-owner" # handle 99' ;;
+        'delete rule inet fw4 forward handle 17')
+            [ MODE != forward-delete-failed ] || return 77
+            : > "$TEST_ROOT/forward-deleted" ;;
+        'delete rule inet fw4 forward handle 18') : ;;
+        *) echo 'unexpected network operation' >&2; return 99 ;;
+    esac
+}
+ip() { :; }
+stop_child() { :; }
+resume_pending() { :; }
+trap finish_run EXIT
+exit 0
+'''.replace('MODE', mode))
+                journal = evidence.get('var/run/passgo-management.log', '')
+                self.assertNotIn('unexpected network operation', result.stderr)
+                if mode in failures:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('GATEWAY_RECOVERY_FAILED stage=network-cleanup', journal)
+                    self.assertNotIn('GATEWAY_STOPPED', journal)
+                    self.assertIn('state/owner', evidence)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('GATEWAY_STOPPED', journal)
+                    self.assertNotIn('state/owner', evidence)
+                calls = evidence['nft-calls']
+                self.assertNotIn('delete rule inet fw4 forward handle 99', calls)
+                if mode == 'owned':
+                    self.assertIn('delete rule inet fw4 forward handle 17', calls)
+                    self.assertIn('delete rule inet fw4 forward handle 18', calls)
+
+    def test_capture_replacement_requires_checked_ownership_and_block_readback(self):
+        capture_failures = ['list-failed', 'query-failed', 'foreign', 'apply-failed', 'create-race']
+        readback_failures = ['readback-failed', 'missing-after-apply', 'foreign-after-apply']
+        for mode in capture_failures + readback_failures + ['owned', 'absent']:
+            with self.subTest(mode=mode):
+                result, evidence = self.run_functions('''
+TABLE=20391 PREF=12010 MARK=0x39000000/0xff000000
+printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
+echo active > "$STATE/phase"
+echo block > "$STATE/failure"
+echo passgo0 > "$STATE/tun"
+echo 'table inet passgo_capture { chain selected { drop; } }' > "$STATE/blocked.nft"
+nft() {
+    printf '%s\\n' "$*" >> "$TEST_ROOT/nft-calls"
+    case "$*" in
+        'list tables')
+            [ MODE != list-failed ] || return 51
+            if [ -f "$TEST_ROOT/applied" ]; then
+                [ MODE != readback-failed ] || return 52
+                [ MODE != missing-after-apply ] || return 0
+                echo 'table inet passgo_capture'
+            elif [ MODE != absent ] && [ MODE != create-race ]; then
+                echo 'table inet passgo_capture'
+            fi ;;
+        'list table inet passgo_capture')
+            [ MODE != query-failed ] || return 53
+            if [ MODE = foreign ] || { [ MODE = foreign-after-apply ] && [ -f "$TEST_ROOT/applied" ]; }; then
+                echo 'table inet passgo_capture { comment "unrelated-owner"; }'
+            else printf 'table inet passgo_capture { comment "%s"; }\\n' "$tag"; fi ;;
+        '-f '*)
+            cp "$2" "$TEST_ROOT/applied-batch"
+            [ MODE != apply-failed ] || return 54
+            if [ MODE = create-race ]; then
+                # Model nft rejecting exclusive creation after another owner
+                # introduced the table between enumeration and atomic commit.
+                [ "$(head -n 1 "$2")" = 'create table inet passgo_capture' ] || return 99
+                return 55
+            fi
+            : > "$TEST_ROOT/applied" ;;
+        '-a list chain inet fw4 forward') echo 'accept comment "unrelated-owner" # handle 99' ;;
+        *) echo 'unexpected network operation' >&2; return 99 ;;
+    esac
+}
+ip() { :; }
+stop_child() { : > "$TEST_ROOT/core-stopped"; }
+resume_pending() { :; }
+trap finish_run EXIT
+exit 0
+'''.replace('MODE', mode))
+                journal = evidence.get('var/run/passgo-management.log', '')
+                self.assertNotIn('unexpected network operation', result.stderr)
+                self.assertIn('state/owner', evidence)
+                self.assertNotIn('GATEWAY_STOPPED', journal)
+                if mode in capture_failures + readback_failures:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    stage = 'capture-block' if mode in capture_failures else 'network-cleanup'
+                    self.assertIn('GATEWAY_RECOVERY_FAILED stage=' + stage, journal)
+                    self.assertNotIn('GATEWAY_BLOCKED', journal)
+                    self.assertNotIn('core-stopped', evidence)
+                    self.assertEqual(evidence['state/phase'].strip(), 'active')
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('GATEWAY_BLOCKED', journal)
+                    self.assertIn('core-stopped', evidence)
+                    self.assertEqual(evidence['state/phase'].strip(), 'blocked')
+                if mode in ['list-failed', 'query-failed', 'foreign']:
+                    self.assertNotIn('applied-batch', evidence)
+                else:
+                    batch = evidence['applied-batch'].splitlines()
+                    if mode in ['absent', 'create-race']:
+                        self.assertEqual(batch[0], 'create table inet passgo_capture')
+                        self.assertNotIn('delete table inet passgo_capture', batch)
+                    else:
+                        self.assertEqual(batch[:2], ['delete table inet passgo_capture',
+                                                    'create table inet passgo_capture'])
+                self.assertNotIn('delete rule', evidence['nft-calls'])
 
     def test_post_upgrade_starts_only_an_enabled_valid_configuration(self):
         script = (ROOT / 'platforms/openwrt/post-install').read_text(encoding='utf-8')

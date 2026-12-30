@@ -166,6 +166,7 @@ impl PacketRunner {
                     Some(_) = flows.join_next(), if !flows.is_empty() => {},
                     connection = listener.next() => {
                         let Some((stream, source, target)) = connection else { return Ok(()) };
+                        let completion = stream.completion_guard();
                         let Some(permit) = c.try_admit_ingress() else { continue };
                         let client = c.clone();
                         flows.spawn(async move {
@@ -174,11 +175,15 @@ impl PacketRunner {
                                 metadata.process = passgo_socket::identity::tcp(source, target).await;
                             }
                             if hijack_dns && target.port() == 53 {
-                                let _ = tokio::time::timeout(Duration::from_secs(30), dns_stream(stream, client)).await;
+                                if matches!(tokio::time::timeout(Duration::from_secs(30), dns_stream(stream, client)).await, Ok(Ok(()))) {
+                                    completion.complete();
+                                }
                             } else if let Ok(target) = Target::new(target.ip().to_string(), target.port())
                                 && let Ok(flow) = client.open_tcp(target, FlowOptions::tcp().metadata(metadata)).await {
                                 drop(permit);
-                                let _ = flow.forward_io(Box::new(stream)).await;
+                                if flow.forward_io(Box::new(stream)).await.is_ok() {
+                                    completion.complete();
+                                }
                             }
                         });
                     }
@@ -204,7 +209,13 @@ async fn dns_stream<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
     client: Arc<Client>,
 ) -> io::Result<()> {
     loop {
-        let len = stream.read_u16().await? as usize;
+        let mut prefix = [0; 2];
+        if stream.read(&mut prefix[..1]).await? == 0 {
+            stream.shutdown().await?;
+            return Ok(());
+        }
+        stream.read_exact(&mut prefix[1..]).await?;
+        let len = u16::from_be_bytes(prefix) as usize;
         if len > 4096 {
             return Err(io::ErrorKind::InvalidData.into());
         }

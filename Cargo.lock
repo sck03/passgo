@@ -5435,6 +5435,7 @@ dependencies = [
  "futures-util",
  "hex",
  "netstack-smoltcp",
+ "passgo-control",
  "passgo-core",
  "passgo-protocol",
  "passgo-socket",

@@ -145,12 +145,22 @@ owner() {
     tag=$(cat "$STATE/owner")
     [ "${#tag}" = 39 ] && printf '%s' "$tag" | grep -Eq '^passgo-[0-9a-f]{32}$'
 }
-owned_table() { nft list table inet passgo_capture 2>/dev/null | grep -Fq "comment \"$tag\""; }
+owned_table() {
+    capture=$(nft list table inet passgo_capture 2>/dev/null) || return 1
+    printf '%s\n' "$capture" | grep -Fq "comment \"$tag\""
+}
 clear_network() {
     owner || return 0
-    if nft list table inet passgo_capture >/dev/null 2>&1; then
+    tables=$(nft list tables 2>/dev/null) || return 1
+    if printf '%s\n' "$tables" | grep -Fxq 'table inet passgo_capture'; then
         owned_table || return 1
-        [ "${1:-}" = keep_capture ] || nft delete table inet passgo_capture || return 1
+        if [ "${1:-}" != keep_capture ]; then
+            nft delete table inet passgo_capture || return 1
+            tables=$(nft list tables 2>/dev/null) || return 1
+            if printf '%s\n' "$tables" | grep -Fxq 'table inet passgo_capture'; then return 1; fi
+        fi
+    elif [ "${1:-}" = keep_capture ]; then
+        return 1
     fi
     tun=$(cat "$STATE/tun")
     valid_device "$tun" || return 1
@@ -177,15 +187,30 @@ clear_network() {
         ') || return 1
         [ -z "$remaining" ] || return 1
     done
-    nft -a list chain inet fw4 forward 2>/dev/null | grep -F "comment \"$tag\"" | sed -n 's/.*# handle \([0-9]*\).*/\1/p' | while read -r handle; do
-        nft delete rule inet fw4 forward handle "$handle" || exit 1
+    # POSIX pipelines do not propagate an earlier nft failure. Keep every
+    # kernel read checked, and retain ownership until readback proves cleanup.
+    forward=$(nft -a list chain inet fw4 forward 2>/dev/null) || return 1
+    handles=$(printf '%s\n' "$forward" | awk -v owner="$tag" '
+        index($0, "comment \"" owner "\"") {
+            if ($(NF - 2) != "#" || $(NF - 1) != "handle" || $NF !~ /^[0-9]+$/) exit 1
+            print $NF
+        }
+    ') || return 1
+    for handle in $handles; do
+        nft delete rule inet fw4 forward handle "$handle" || return 1
     done
+    forward=$(nft -a list chain inet fw4 forward 2>/dev/null) || return 1
+    if printf '%s\n' "$forward" | grep -Fq "comment \"$tag\""; then return 1; fi
 }
 capture_batch() {
-    if nft list table inet passgo_capture >/dev/null 2>&1; then
+    tables=$(nft list tables 2>/dev/null) || return 1
+    if printf '%s\n' "$tables" | grep -Fxq 'table inet passgo_capture'; then
         owned_table || return 1
         printf 'delete table inet passgo_capture\n'
     fi
+    # Reject a same-name table appearing after the checked absence query. A
+    # declarative table block alone could merge rules into an unowned table.
+    printf 'create table inet passgo_capture\n'
     cat "$1"
 }
 valid_device() {
@@ -225,7 +250,6 @@ recover() {
     if [ ! -f "$STATE/stop" ] && { [ "$phase" = active ] || [ "$phase" = blocked ]; } && [ "$(cat "$STATE/failure")" = block ]; then
         # Replace capture atomically, then remove forwarding state. A crash or
         # restart must not expose selected clients to a temporary bypass window.
-        if nft list table inet passgo_capture >/dev/null 2>&1; then owned_table || { recovery_failed recovery-ownership; return 1; }; fi
         capture_batch "$STATE/blocked.nft" > "$STATE/transition.nft" || { recovery_failed capture-block; return 1; }
         nft -f "$STATE/transition.nft" || { recovery_failed capture-block; return 1; }
         clear_network keep_capture || { recovery_failed network-cleanup; return 1; }
@@ -430,7 +454,8 @@ for family in 4 6; do
     [ -z "$(ip -"$family" route show table "$TABLE" 2>/dev/null || true)" ] || exit 1
     [ -z "$(ip -"$family" rule show priority "$PREF")" ] || exit 1
 done
-if nft list table inet passgo_capture >/dev/null 2>&1; then
+tables=$(nft list tables 2>/dev/null) || exit 1
+if printf '%s\n' "$tables" | grep -Fxq 'table inet passgo_capture'; then
     [ "$(cat "$STATE/phase")" = blocked ] && owned_table || exit 1
 fi
 echo "$tun" > "$STATE/tun"

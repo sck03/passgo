@@ -19,7 +19,7 @@ impl Client {
             .copied()
             .find(|carrier| *carrier != selected.carrier)
         {
-            let key = pool_key(state, node, carrier);
+            let key = pool_key(state, node, carrier, link.n.p);
             match self
                 .connection(
                     &key,

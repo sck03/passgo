@@ -53,6 +53,7 @@ pub(super) fn prepare<'a>(
     Ok(Reply::Tunnel(slot, identity, protocol, trace))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn respond(
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     reply: Reply<'_>,
@@ -61,6 +62,7 @@ pub(super) async fn respond(
     native: bool,
     peer: SocketAddr,
     active: crate::lifecycle::Active,
+    local_port: u16,
 ) -> Result<()> {
     let (response, body, tunnel) = match reply {
         Reply::Status(code) => (
@@ -107,6 +109,7 @@ pub(super) async fn respond(
         stream.activity = Some(active);
         stream.trace = trace;
         slot.send(Incoming {
+            local_port,
             identity,
             protocol,
             stream,

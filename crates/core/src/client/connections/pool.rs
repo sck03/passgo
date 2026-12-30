@@ -9,7 +9,8 @@ impl Client {
         carrier: Carrier,
     ) -> Result<passgo_transport::ClientTls> {
         let generation = self.tls_configs.generation();
-        let tls_key = key.at_port(0);
+        let mut tls_key = key.at_port(0);
+        tls_key.protocol = None;
         if let Some(tls) = self.tls_configs.get(&tls_key) {
             return Ok(tls);
         }
@@ -65,7 +66,10 @@ impl Client {
         let creation = {
             let mut pending = self.connecting.lock().await;
             pending.retain(|_, lock| lock.strong_count() > 0);
-            let creation_key = key.at_port(0);
+            let creation_key = match node.port_strategy {
+                crate::config::PortStrategy::Random => key.clone(),
+                crate::config::PortStrategy::Ordered => key.at_port(0),
+            };
             if let Some(lock) = pending.get(&creation_key).and_then(Weak::upgrade) {
                 lock
             } else {
@@ -77,9 +81,15 @@ impl Client {
         let _creating = setup.wait("pool-wait", creation.lock()).await?;
         let cached = {
             let mut pool = self.pool.lock().await;
-            // Randomization chooses a new dial, not a reason to ignore a live
-            // fallback transport. Only inspect this node's bounded port group.
-            let lookup = node.endpoint_ports(if key.port == 0 { node.port } else { key.port });
+            // A new flow chooses its endpoint before reuse. Looking across all
+            // ports here would pin random selection to the first live carrier.
+            let preferred = if key.port == 0 { node.port } else { key.port };
+            let lookup = match node.port_strategy {
+                crate::config::PortStrategy::Random => vec![preferred],
+                crate::config::PortStrategy::Ordered => {
+                    node.protocol_endpoint_ports(key.protocol, preferred)
+                }
+            };
             for port in &lookup {
                 let cache_key = key.at_port(*port);
                 if let Some(entries) = pool.get_mut(&cache_key) {
@@ -185,7 +195,7 @@ impl Client {
         }
         let ips: Vec<_> = addresses.iter().map(|address| address.ip()).collect();
         addresses = node
-            .endpoint_ports(key.port)
+            .protocol_endpoint_ports(key.protocol, key.port)
             .into_iter()
             .flat_map(|port| {
                 ips.iter()

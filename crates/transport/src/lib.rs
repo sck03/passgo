@@ -59,6 +59,15 @@ pub enum Error {
     #[error("I/O failure")]
     Io(#[from] std::io::Error),
 }
+impl Error {
+    /// Transport loss classification only. Callers still own replay/lease policy.
+    pub fn is_connection_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Closed | Self::Eof | Self::Io(_) | Self::Connect | Self::Timeout
+        )
+    }
+}
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -99,6 +108,8 @@ pub struct Identity {
     pub cancel: CancellationToken,
 }
 pub struct Incoming {
+    /// Actual ingress port, supplied by the listener rather than peer headers.
+    pub local_port: u16,
     pub identity: Identity,
     pub protocol: Protocol,
     pub stream: Stream,

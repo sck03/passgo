@@ -280,6 +280,7 @@ async fn handle(
     pending: tokio::sync::OwnedSemaphorePermit,
     parameters: Parameters,
 ) -> Result<()> {
+    let local_port = tcp.local_addr()?.port();
     let tls = tokio::time::timeout(Duration::from_secs(5), acceptor.accept(tcp))
         .await
         .map_err(|_| Error::Timeout)?
@@ -408,6 +409,7 @@ async fn handle(
             stream.activity = Some(life.request());
             stream.trace = trace;
             slot.send(Incoming {
+                local_port,
                 identity,
                 protocol,
                 stream,

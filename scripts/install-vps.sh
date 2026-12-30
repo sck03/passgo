@@ -24,7 +24,7 @@ command -v timeout >/dev/null || { echo 'Install coreutils (timeout) before runn
 command -v systemctl >/dev/null || { echo 'A complete systemd Linux installation is required.' >&2; exit 1; }
 missing=()
 if [[ -z $tag ]] && ! command -v python3 >/dev/null; then missing+=(python3); fi
-for command in curl tar sha256sum awk sed sort uniq grep getent runuser useradd chown; do command -v "$command" >/dev/null || missing+=("$command"); done
+for command in curl tar sha256sum awk sed sort uniq grep getent runuser useradd chown sysctl; do command -v "$command" >/dev/null || missing+=("$command"); done
 if ((${#missing[@]})); then
     echo 'Installing the missing basic download/service tools (no network rules or other services are configured).'
     packages=()
@@ -34,6 +34,7 @@ if ((${#missing[@]})); then
             awk) package=gawk ;;
             getent) if command -v apt-get >/dev/null; then package=libc-bin; else package=glibc-common; fi ;;
             runuser) package=util-linux ;;
+            sysctl) if command -v apt-get >/dev/null; then package=procps; else package=procps-ng; fi ;;
             useradd) if command -v apt-get >/dev/null; then package=passwd; else package=shadow-utils; fi ;;
             *) package=$command ;;
         esac
@@ -47,10 +48,10 @@ if ((${#missing[@]})); then
     elif command -v yum >/dev/null; then
         timeout 300 yum install -y "${packages[@]}"
     else
-        echo 'Install curl, CA certificates, tar, coreutils, awk, util-linux and shadow/passwd tools first.' >&2; exit 1
+        echo 'Install curl, CA certificates, tar, coreutils, awk, util-linux, procps/procps-ng and shadow/passwd tools first.' >&2; exit 1
     fi
 fi
-for command in curl tar sha256sum awk sed sort uniq grep getent runuser useradd chown systemctl timeout; do command -v "$command" >/dev/null || { echo "Missing after setup: $command" >&2; exit 1; }; done
+for command in curl tar sha256sum awk sed sort uniq grep getent runuser useradd chown sysctl systemctl timeout; do command -v "$command" >/dev/null || { echo "Missing after setup: $command" >&2; exit 1; }; done
 else
     [[ -n $tag && -f $verify && -f $verify.sha256 ]] || { echo 'Verification requires --version and archive with .sha256' >&2; exit 1; }
 fi

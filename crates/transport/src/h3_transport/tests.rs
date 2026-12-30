@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
+mod path_mtu;
 mod startup;
 
 #[tokio::test]

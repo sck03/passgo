@@ -39,6 +39,7 @@ fn endpoint_paths_and_tls_names_are_checked_before_use() {
 #[test]
 fn device_verifiers_are_unique_as_bytes_across_case_and_reload_inputs() {
     let mut config = ServerConfig {
+        protocol_ports: Default::default(),
         resources: Default::default(),
         udp_idle_secs: 120,
         listen: vec!["127.0.0.1:0".parse().expect("listener")],
@@ -65,4 +66,109 @@ fn device_verifiers_are_unique_as_bytes_across_case_and_reload_inputs() {
     config.validate().expect("distinct identities");
     config.devices[1].id = "one".into();
     assert!(config.validate().is_err());
+}
+
+fn grouped_server() -> ServerConfig {
+    serde_json::from_value(serde_json::json!({
+        "listen": ["127.0.0.1:21000", "127.0.0.1:21001"],
+        "certificate": "unused.pem", "private_key": "unused-key.pem", "devices": [],
+        "protocol_ports": {
+            "anchor": [21000, 21001], "quota": [21000], "folio": [21001],
+            "weave": [21000], "mosaic": [21001]
+        }
+    }))
+    .expect("grouped server")
+}
+
+#[test]
+fn protocol_groups_require_complete_nonzero_bounded_assignments() {
+    let server = grouped_server();
+    server.validate().expect("overlapping groups are supported");
+    let mut config = client();
+    config.nodes[0].protocol_ports = server.protocol_ports;
+    config
+        .validate()
+        .expect("dedicated ports need not include the primary port");
+    let encoded = passgo_core::config::document::encode(&config).expect("YAML");
+    assert!(encoded.contains("protocol-ports:"));
+    let decoded = passgo_core::config::document::decode(encoded.as_bytes()).expect("roundtrip");
+    assert!(decoded.nodes == config.nodes);
+    let original = config.nodes[0].protocol_ports.clone();
+    for invalid in [vec![], vec![0], vec![21000, 21000], (1..=33).collect()] {
+        config.nodes[0].protocol_ports = original.clone();
+        config.nodes[0]
+            .protocol_ports
+            .insert(Protocol::Anchor, invalid);
+        assert!(config.validate().is_err());
+    }
+    config.nodes[0].protocol_ports = original.clone();
+    config.nodes[0].protocol_ports.remove(&Protocol::Folio);
+    assert!(config.validate().is_err());
+    config.nodes[0].protocol_ports = Protocol::ALL
+        .into_iter()
+        .enumerate()
+        .map(|(i, protocol)| (protocol, (1 + i as u16 * 7..=7 + i as u16 * 7).collect()))
+        .collect();
+    assert!(
+        config.validate().is_err(),
+        "the union is bounded, not just each group"
+    );
+    config.nodes[0].protocol_ports = original;
+    config.protocols = vec![Protocol::Anchor];
+    config
+        .validate()
+        .expect("disabled protocols may have reserved groups");
+}
+
+#[test]
+fn protocol_groups_cover_only_fixed_server_listeners() {
+    let original = grouped_server();
+    for listen in [
+        vec!["127.0.0.1:21000"],
+        vec!["127.0.0.1:21000", "127.0.0.1:21001", "127.0.0.1:21002"],
+        vec!["127.0.0.1:21000", "127.0.0.1:0"],
+    ] {
+        let mut config = original.clone();
+        config.listen = listen
+            .into_iter()
+            .map(|s| s.parse().expect("listener fixture"))
+            .collect();
+        assert!(config.validate().is_err());
+    }
+    let mut shared = original;
+    shared.protocol_ports.clear();
+    shared.listen = vec!["127.0.0.1:0".parse().expect("ephemeral listener")];
+    shared
+        .validate()
+        .expect("shared ephemeral loopback remains available for tests");
+}
+
+#[test]
+fn quick_listener_edits_remap_groups_atomically() {
+    let mut config = grouped_server();
+    config
+        .revise_listener_ports(22000, 22001, None)
+        .expect("remap");
+    assert_eq!(config.protocol_ports[&Protocol::Anchor], [22000, 22001]);
+    assert_eq!(config.protocol_ports[&Protocol::Folio], [22001]);
+    assert!(
+        config.revise_listener_ports(23000, 0, None).is_err(),
+        "cannot empty a group"
+    );
+    assert_eq!(config.listen[0].port(), 22000);
+    assert_eq!(config.protocol_ports[&Protocol::Folio], [22001]);
+    let mut single = grouped_server();
+    single.listen.truncate(1);
+    for ports in single.protocol_ports.values_mut() {
+        *ports = vec![21000];
+    }
+    single
+        .revise_listener_ports(23000, 23001, None)
+        .expect("add backup");
+    assert!(
+        single
+            .protocol_ports
+            .values()
+            .all(|ports| ports == &[23000, 23001])
+    );
 }

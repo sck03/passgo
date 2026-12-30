@@ -241,18 +241,23 @@
 .pg-page :is(.pg-service-card,.pg-route-card,.pg-traffic-card) { border:1px solid var(--pg-line); border-radius:12px; padding:1.2rem; }
 .pg-page .pg-service-card { --pg-service-color:var(--text-color-medium,#7b879a); background:var(--pg-shade); }
 .pg-page .pg-service-card[data-state=running] { --pg-service-color:var(--pg-ok); }
+.pg-page .pg-service-card[data-state=fault] { --pg-service-color:var(--pg-danger); border-color:var(--pg-danger); }
 .pg-page .pg-service-main { display:flex; align-items:center; gap:1rem; }
 .pg-page .pg-service-symbol { display:flex; align-items:center; justify-content:center; flex:none; width:3.2rem; height:3.2rem; border:.25rem solid var(--pg-line); border-radius:50%; }
 .pg-page .pg-service-symbol::before { content:''; width:1.2rem; height:1.2rem; border-radius:50%; background:var(--pg-service-color); }
 .pg-page .pg-service-state { margin:.25rem 0 0; }
 .pg-page .pg-service-state dt { font-size:.88rem; opacity:.7; }
 .pg-page .pg-service-state dd { margin:0; color:var(--pg-service-color); font-size:1.6rem; font-weight:600; }
-.pg-page .pg-capture-state { display:flex; flex-wrap:wrap; gap:1rem 2rem; margin:1rem 0; }
+.pg-page .pg-capture-state { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.75rem; margin:1rem 0; }
+.pg-page .pg-capture-state > div { padding:.65rem .8rem; border:1px solid var(--pg-line); border-radius:7px; }
 .pg-page .pg-capture-state dt { font-size:.88rem; opacity:.75; }
 .pg-page .pg-capture-state dd { margin:.2rem 0 0; font-weight:500; }
 .pg-page .pg-capture-state [data-state=confirmed] { color:var(--pg-ok); }
 .pg-page .pg-capture-state :is([data-state=pending],[data-state=pending_unknown]) { color:var(--pg-warn); }
 .pg-page .pg-capture-state [data-state=blocked] { color:var(--pg-danger); }
+.pg-page .pg-service-guidance { margin:.7rem 0 0; padding:.65rem .8rem; border-inline-start:3px solid var(--pg-line); font-size:.92em; }
+.pg-page .pg-service-guidance[data-tone=warning] { border-color:var(--pg-warn); color:var(--pg-warn); background:#9955060a; }
+.pg-page .pg-service-guidance[data-tone=error] { border-color:var(--pg-danger); color:var(--pg-danger); background:#bd27440a; }
 .pg-page .pg-service-actions { margin-top:1rem; }
 .pg-page .pg-service-actions .cbi-button { min-height:2.6rem; }
 .pg-page .pg-route-card .pg-actions { padding:.25rem; border-radius:8px; background:var(--pg-shade); gap:.25rem; }

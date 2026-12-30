@@ -53,11 +53,150 @@ url="https://example.invalid/profile"
     fn view(&self) -> View {
         serde_json::from_value(self.call(Action::Inspect {})["profile"].clone()).unwrap()
     }
+    fn complete_view(&self) -> View {
+        passgo_control::profile::transfer::exchange(Action::Inspect {}, |action| {
+            Ok(serde_json::from_value(self.call(action)).unwrap())
+        })
+        .unwrap()
+        .profile
+        .unwrap()
+    }
 }
 impl Drop for Profile {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(self.0.parent().unwrap());
     }
+}
+
+#[test]
+fn maximum_node_protocol_port_schema_fits_the_complete_editor_transfer() {
+    let profile = Profile::new();
+    let mut config = passgo_core::config::ClientConfig::load(&profile.0).unwrap();
+    let template = config.nodes[0].clone();
+    config.nodes = (0..16)
+        .map(|index| {
+            let mut node = template.clone();
+            node.name = format!("node-{index}");
+            node.protocol_ports = passgo_protocol::registry::DESCRIPTORS
+                .iter()
+                .enumerate()
+                .map(|(protocol, descriptor)| {
+                    (descriptor.id, vec![10000 + index * 10 + protocol as u16])
+                })
+                .collect();
+            node
+        })
+        .collect();
+    std::fs::write(&profile.0, toml::to_string_pretty(&config).unwrap()).unwrap();
+    let first = profile.view();
+    assert!(first.total > first.fields.len());
+    let view = profile.complete_view();
+    assert_eq!(view.nodes.len(), 16);
+    assert_eq!(view.fields.len(), view.total);
+    assert!(view.total <= 1024, "{} fields", view.total);
+    for index in 0..16 {
+        for (protocol, descriptor) in passgo_protocol::registry::DESCRIPTORS.iter().enumerate() {
+            let key = format!("nodes.{index}.protocol_ports.{}", descriptor.key);
+            let field = view.fields.iter().find(|field| field.key == key).unwrap();
+            assert_eq!(field.section, "nodes");
+            assert_eq!(field.input, "text");
+            assert!(!field.sensitive);
+            assert_eq!(field.value, (10000 + index * 10 + protocol).to_string());
+        }
+    }
+}
+
+#[test]
+fn protocol_port_groups_preview_save_and_clear_roundtrip() {
+    let profile = Profile::new();
+    let before = profile.complete_view();
+    let original = std::fs::read(&profile.0).unwrap();
+    let mut values = BTreeMap::new();
+    let mut expected = BTreeMap::new();
+    for (index, descriptor) in passgo_protocol::registry::DESCRIPTORS.iter().enumerate() {
+        let port = 41000 + index as u16 * 10;
+        values.insert(
+            format!("nodes.0.protocol_ports.{}", descriptor.key),
+            format!("{port},{}-{}", port + 2, port + 3),
+        );
+        expected.insert(descriptor.id, vec![port, port + 2, port + 3]);
+    }
+    let preview = profile.call(Action::Preview {
+        revision: before.revision.clone(),
+        values: values.clone(),
+        confirm_remove: vec![],
+    });
+    assert_eq!(preview["explanation"]["valid"], true, "{preview}");
+    assert_eq!(
+        preview["explanation"]["change_count"].as_u64(),
+        Some(passgo_protocol::registry::DESCRIPTORS.len() as u64)
+    );
+    assert_eq!(std::fs::read(&profile.0).unwrap(), original);
+    let saved = profile.call(Action::Save {
+        revision: before.revision,
+        values: values.clone(),
+        output: None,
+        confirm_remove: vec![],
+    });
+    assert!(saved["error"].is_null(), "{saved}");
+    let config = passgo_core::config::ClientConfig::load(&profile.0).unwrap();
+    assert_eq!(config.nodes[0].protocol_ports, expected);
+    assert_eq!(config.nodes[0].port, 443);
+    let current = profile.complete_view();
+    for descriptor in passgo_protocol::registry::DESCRIPTORS {
+        let key = format!("nodes.0.protocol_ports.{}", descriptor.key);
+        let field = current
+            .fields
+            .iter()
+            .find(|field| field.key == key)
+            .unwrap();
+        assert_eq!(
+            field.value,
+            expected[&descriptor.id]
+                .iter()
+                .map(u16::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+    }
+    let bytes = std::fs::read(&profile.0).unwrap();
+    let invalid_key = "nodes.0.protocol_ports.anchor";
+    for value in ["0", "45000-44999", "45000-45032"] {
+        let invalid = BTreeMap::from([(invalid_key.into(), value.into())]);
+        let preview = profile.call(Action::Preview {
+            revision: current.revision.clone(),
+            values: invalid.clone(),
+            confirm_remove: vec![],
+        });
+        assert_eq!(preview["explanation"]["valid"], false, "{preview}");
+        assert_eq!(preview["explanation"]["error_field"], invalid_key);
+        let rejected = profile.call(Action::Save {
+            revision: current.revision.clone(),
+            values: invalid,
+            output: None,
+            confirm_remove: vec![],
+        });
+        assert_eq!(rejected["error_field"], invalid_key);
+        assert_eq!(std::fs::read(&profile.0).unwrap(), bytes);
+    }
+    let cleared = profile.call(Action::Save {
+        revision: current.revision,
+        values: values.into_keys().map(|key| (key, String::new())).collect(),
+        output: None,
+        confirm_remove: vec![],
+    });
+    assert!(cleared["error"].is_null(), "{cleared}");
+    let config = passgo_core::config::ClientConfig::load(&profile.0).unwrap();
+    assert!(config.nodes[0].protocol_ports.is_empty());
+    assert_eq!(config.nodes[0].port, 443);
+    assert!(
+        profile
+            .complete_view()
+            .fields
+            .iter()
+            .filter(|field| field.key.starts_with("nodes.0.protocol_ports."))
+            .all(|field| field.value.is_empty())
+    );
 }
 
 #[test]

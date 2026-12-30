@@ -1,5 +1,5 @@
 //! Client defaults and profile generation; no service or network side effects.
-use super::{Result, base, connection, files, pin_suffix};
+use super::{Result, Template, base, connection, files, pin_suffix};
 use passgo_core::config::{ClientConfig, ClientResources, PortStrategy, ServerConfig};
 use passgo_core::route::{Profile, Routing, Rule};
 use passgo_core::subscription::{PUBLISHED_NODE, TEMPLATES};
@@ -216,6 +216,10 @@ pub(in crate::server_admin) fn node(
         node["ports"] = json!(ports);
         node["port_strategy"] = json!(settings.template.port_strategy);
     }
+    if !server.protocol_ports.is_empty() {
+        node["protocol_ports"] = serde_json::to_value(&server.protocol_ports)?;
+        node["port_strategy"] = json!(settings.template.port_strategy);
+    }
     if settings.host.parse::<std::net::IpAddr>().is_err() {
         node["bootstrap_resolver"] = settings.template.bootstrap_dns.to_string().into();
     }
@@ -239,14 +243,15 @@ pub(in crate::server_admin) fn templates(
     let rules = rules()?;
     let routing = Routing::bundled(Profile::BypassCn, &rules)?;
     let mut profiles = BTreeMap::new();
-    for (index, name) in TEMPLATES.iter().enumerate() {
+    for name in TEMPLATES {
+        let platform = Template::from_name(name)?;
         let mut node = node.clone();
-        if index == 3 {
+        if platform == Template::Nodes {
             node.as_object_mut().ok_or("节点对象无效")?.remove("ca_pem");
             let config: ClientConfig =
                 serde_json::from_value(json!({"listen":["127.0.0.1:1080"],"nodes":[node]}))?;
             profiles.insert(
-                (*name).into(),
+                name.into(),
                 passgo_core::config::document::encode_nodes(&config.nodes)?,
             );
             continue;
@@ -255,7 +260,7 @@ pub(in crate::server_admin) fn templates(
         let previous = server
             .subscription
             .as_ref()
-            .and_then(|published| published.profiles.get(*name))
+            .and_then(|published| published.profiles.get(name))
             .and_then(|yaml| passgo_core::config::document::decode(yaml.as_bytes()).ok())
             .map(|config| config.upload_bytes_per_second);
         let mut raw = json!({
@@ -266,18 +271,22 @@ pub(in crate::server_admin) fn templates(
             "proxy_groups":[{"name":AUTO,"type":"auto","proxies":[PUBLISHED_NODE]},
                 {"name":FIXED,"type":"select","proxies":[PUBLISHED_NODE],"selected":PUBLISHED_NODE}],
             "url_test":{"url":settings.template.test_url,"interval_secs":180,"tolerance_ms":50},
-            "dns":{"listen":"127.0.0.1:1053","direct_resolver":settings.template.direct_dns,"proxy_resolver":settings.template.proxy_dns,"fake_ip":true,"cache_capacity":0,"fake_ip_store":if index==2 {"/etc/passgo/fakeip.db"} else {"fakeip.db"},"real_ip_suffixes":["lan","local"]}
+            "dns":{"listen":"127.0.0.1:1053","direct_resolver":settings.template.direct_dns,"proxy_resolver":settings.template.proxy_dns,"fake_ip":true,"cache_capacity":0,"fake_ip_store":if platform==Template::Openwrt {"/etc/passgo/fakeip.db"} else {"fakeip.db"},"real_ip_suffixes":["lan","local"]}
         });
-        let managed = matches!(index, 1 | 2);
+        let managed = matches!(platform, Template::Mobile | Template::Openwrt);
         if managed {
             raw["tun"] = json!({"name":"passgo0","ipv4":"172.19.0.1/30","ipv6":"fdfe:dcba:9876::1/126","mtu":1500,"dns_hijack":true});
         }
-        if index == 2 {
-            raw["control"] = "/var/run/passgo/control.sock".into();
-        } else if index == 0 {
-            raw["control"] = passgo_control::DESKTOP_WINDOWS_PIPE.into();
-        } else if index >= 4 {
-            raw["control"] = passgo_control::DESKTOP_UNIX_SOCKET.into();
+        let control = match platform {
+            Template::Openwrt => Some("/var/run/passgo/control.sock"),
+            Template::Desktop => Some(passgo_control::DESKTOP_WINDOWS_PIPE),
+            Template::DesktopLinux | Template::DesktopMacos => {
+                Some(passgo_control::DESKTOP_UNIX_SOCKET)
+            }
+            Template::Mobile | Template::Nodes => None,
+        };
+        if let Some(control) = control {
+            raw["control"] = control.into();
         }
         if let Some(secret) = secret {
             let root = format!("{}/subscription/{secret}", base(server, settings)?);
@@ -293,13 +302,15 @@ pub(in crate::server_admin) fn templates(
         let notes = "# 局域网及大陆默认直连，其他目标默认代理。仅使用服务端已启用的协议。
 # Facebook、Instagram 等社交、登录、支付、AI 和开发服务共用「固定 VPS」。
 # 多台 VPS 使用不同节点名，加入两个组后只改「固定 VPS」的 selected。原订阅节点保留 my-vps。
-# 同一台的多个入口写入节点的 port 和 ports。协议、承载和端口可切换，所选节点不可用时不换机。
+# 同一台的协议专用入口写入 protocol-ports；port / ports 为默认入口，不混入专用组。
+# port-strategy: random 在每条新流选择端口，仅复用该端口的承载；活动流不跳端口，不保证防封。
+# 协议、承载和端口可切换，所选节点不可用时不换机。
 # 需保留目标域名（如 FakeIP）。双栈或多出口 VPS 的公网 IPv4 和 IPv6 可能不同。
 # 默认可靠 UDP，重传可能增加延迟。Folio page-repair 和 Mosaic sliding-code 需要 H3。
 # 缓冲与窗口 0 表示自动，上传 0 表示不限速。已包含认证信息，请私下保存配置和订阅链接。
 ";
         profiles.insert(
-            (*name).into(),
+            name.into(),
             format!("{notes}{}", passgo_core::config::document::encode(&config)?),
         );
     }

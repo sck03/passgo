@@ -25,7 +25,7 @@ return view.extend({
         var approval=pg.confirmation(),startup=E('div',{'class':'pg-startup','aria-live':'polite'});
         var pending=E('div',{'class':'pg-confirmation-banner'},approval.element);
         var service=E('div',{'class':'pg-service-card'});
-        var progress=E('p',{'class':'pg-help',role:'status'});
+        var progress=E('p',{'class':'pg-service-guidance',role:'status','aria-live':'polite'});
         function startupStatus(value){
             startup.replaceChildren();
             if(value?.ready!==false)return;
@@ -54,7 +54,7 @@ return view.extend({
         }));}
         var connectivity=checks.create();
         var state=E('dl',{'class':'pg-service-state'},metric('核心状态'));
-        var capture=E('dl',{'class':'pg-capture-state'},[metric('网络接管'),metric('变更确认')]);
+        var capture=E('dl',{'class':'pg-capture-state','aria-label':'接管与确认'},[metric('网络接管'),metric('变更确认')]);
         var cards=E('div',{'class':'pg-traffic-grid','aria-label':'应用流量'},[
             traffic('上传速度','累计上传'),traffic('下载速度','累计下载'),
             E('div',{'class':'pg-traffic-card pg-flow-card'},[E('dl',{'class':'pg-rate'},metric('活动连接')),
@@ -97,13 +97,19 @@ return view.extend({
             if(fresh)approval.update(g);
             last=value;version.textContent=g.version || '版本未知';
             put('核心状态',g.phase==='uninitialized'?'尚未初始化':flag(c.running,'运行中','已停止'));
-            service.setAttribute('data-state',c.running===true?'running':c.running===false?'stopped':'unknown');
+            var fault=g.phase==='blocked' || g.phase==='active' && c.running===false;
+            service.setAttribute('data-state',fault?'fault':c.running===true?'running':c.running===false?'stopped':'unknown');
             put('网络接管',({uninitialized:'尚未接管',active:'已接管',stopped:'已恢复原网络',blocked:'故障阻断中',preparing:'准备接管',starting:'正在启动',recovering:'正在恢复'})[g.phase]);
             put('变更确认',({confirmed:'已确认',none:'无待确认变更',pending:'等待确认',expired:'已到期，等待恢复',pending_unknown:'等待核对'})[g.confirmation]);
             cells['变更确认'].setAttribute('data-state',g.confirmation || 'unknown');
             cells['网络接管'].setAttribute('data-state',g.phase || 'unknown');
             pending.hidden=!['pending','pending_unknown','expired'].includes(g.confirmation);
-            progress.textContent=pg.transition(g)?'正在应用或恢复，请等待状态核对；启动错误可在运行日志查看。':
+            var uncertain=!g.phase || g.phase==='unknown' || g.phase==='active' && c.running!==true;
+            progress.setAttribute('data-tone',fault?'error':uncertain?'warning':'normal');
+            progress.textContent=g.phase==='blocked'?'接管已进入故障阻断。请查看日志；停止服务可请求恢复原网络。':
+                g.phase==='active' && c.running!==true?'接管记录仍在，核心状态尚未确认。请刷新状态并查看日志，必要时停止并恢复网络。':
+                uncertain?'暂时无法核对网络接管状态。请刷新状态或查看日志。':
+                pg.transition(g)?'正在应用或恢复，请等待状态核对；启动错误可在运行日志查看。':
                 ['pending','pending_unknown','expired'].includes(g.confirmation)?'请先核对终端网络，再确认本次变更；超时将恢复上次配置。':
                 g.phase==='active' && c.running===true?'核心与接管状态已读取；保存配置后仍需应用，并完成变更确认。':
                 g.configured===true?'配置已保存。启动后依次核对核心、网络接管和变更确认。':'请先保存配置，再启动并核对接管状态。';
@@ -221,14 +227,16 @@ return view.extend({
         syncModes();
         return pg.page('运行概览',null,[pg.section('运行状态',null,[startup,pending,
             E('div',{'class':'pg-overview-grid'},[service,E('div',{'class':'pg-route-card'},[
-                E('h3',{},'新连接策略'),modes,strategy,E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','proxies')},'调整代理策略')])]),
+                E('h3',{},'新连接策略'),modes,E('p',{'class':'pg-help'},'切换后由核心确认，只影响后续新连接。'),strategy,
+                E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','proxies')},'调整代理策略')])]),
             E('div',{'class':'pg-traffic-head'},[E('h3',{},'应用流量'),E('span',{'class':'pg-help'},'来自当前核心；首个采样显示未知')]),cards,
             E('div',{'class':'pg-overview-footer'},[processStats,E('div',{'class':'pg-shortcuts'},[
                 E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','profiles')},'配置与订阅'),
                 E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','gateway')},'接管设备'),
                 E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','maintenance','logs')},'运行日志')])]),
             E('details',{'class':'pg-fold pg-overview-checks',toggle:connectivity.toggle},[E('summary',{},'连通性检查与出口 IP'),connectivity.element]),
-            E('details',{'class':'pg-fold'},[E('summary',{},'诊断信息'),technical,E('div',{'class':'pg-actions'},[
+            E('details',{'class':'pg-fold pg-overview-diagnostics'},[E('summary',{},'诊断信息'),
+                E('p',{'class':'pg-help'},'状态异常时按需读取。资源详情与系统核验分别展示，展开页面不会自动运行诊断。'),technical,E('div',{'class':'pg-actions'},[
                 pg.button('读取资源详情',resources,'pg-action pg-refresh'),pg.button('依赖与恢复诊断',showDiagnostics,'pg-action pg-refresh')]),
                 E('p',{'class':'pg-help'},'点击“依赖与恢复诊断”核对保存配置和系统接管；结论仅对应本次实例与核验时间。'),extra,diagnostics])
         ])],version,true);

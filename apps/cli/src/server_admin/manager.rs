@@ -296,6 +296,9 @@ impl Manager {
             files::atomic(&self.base.join("previous"), old.as_bytes(), 0o644)?;
         }
         self.prune(&self.base, "releases")?;
+        if let Err(error) = super::network_settings::install(self) {
+            return Err(format!("程序文件已部署；Linux 网络维护尚未确认：{error}").into());
+        }
         println!("程序安装已确认；输入 sudo pg 打开菜单查看版本。");
         Ok(())
     }
@@ -566,6 +569,7 @@ impl Manager {
         super::remove_certificate_timer(self)?;
         super::logs::remove(self)?;
         self.stop()?;
+        super::network_settings::uninstall(self)?;
         fs::remove_file(&self.shortcut)?;
         fs::remove_file(&self.unit)?;
         self.platform

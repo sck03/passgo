@@ -11,6 +11,7 @@ pub(in crate::client) struct PoolKey {
     pub window: usize,
     pub congestion: passgo_transport::Congestion,
     pub port: u16,
+    pub protocol: Option<Protocol>,
 }
 impl PoolKey {
     pub fn at_port(&self, port: u16) -> Self {
@@ -18,8 +19,11 @@ impl PoolKey {
         key.port = port;
         key
     }
-    pub fn new(state: &ClientState, node: &Node, carrier: Carrier) -> Self {
-        Self::at_endpoint(state, node, carrier, node.preferred_port())
+    pub fn new(state: &ClientState, node: &Node, carrier: Carrier, protocol: Protocol) -> Self {
+        let protocol = (!node.protocol_ports.is_empty()).then_some(protocol);
+        let mut key = Self::at_endpoint(state, node, carrier, node.preferred_port(protocol));
+        key.protocol = protocol;
+        key
     }
     pub fn at_endpoint(state: &ClientState, node: &Node, carrier: Carrier, port: u16) -> Self {
         Self {
@@ -32,6 +36,7 @@ impl PoolKey {
             window: state.config.resources.window_bytes,
             congestion: state.config.resources.congestion,
             port,
+            protocol: None,
         }
     }
     #[cfg(test)]
@@ -46,6 +51,7 @@ impl PoolKey {
             window: 0,
             congestion: Default::default(),
             port: 0,
+            protocol: None,
         }
     }
 }

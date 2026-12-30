@@ -37,6 +37,29 @@ pub(super) fn write(profile: &Path, settings: &Settings) -> Result<()> {
     )
 }
 
+pub(super) fn show_protocol_ports(config: &passgo_core::config::ServerConfig) {
+    if config.protocol_ports.is_empty() {
+        println!("协议端口：所有已启用协议共享监听端口组");
+        return;
+    }
+    println!("协议专用端口：");
+    for descriptor in &passgo_protocol::registry::DESCRIPTORS {
+        let enabled = config.protocols.contains(&descriptor.id);
+        let ports = config.protocol_ports.get(&descriptor.id);
+        if enabled || ports.is_some() {
+            println!(
+                "  {}（{}）：{}",
+                descriptor.label,
+                if enabled { "启用" } else { "预留" },
+                ports.map_or_else(
+                    || "未分配，保存前须补齐".to_string(),
+                    |ports| format!("{ports:?}")
+                )
+            );
+        }
+    }
+}
+
 pub(super) fn summary(manager: &Manager) -> Result<()> {
     let Some(profile) = manager.active()? else {
         return Ok(());
@@ -61,6 +84,7 @@ pub(super) fn summary(manager: &Manager) -> Result<()> {
             .join(" / "),
         config.path
     );
+    show_protocol_ports(&config);
     if let Some(settings) = read(&profile)? {
         println!(
             "连接地址: {} · TLS 名称: {}",

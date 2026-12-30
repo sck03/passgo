@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncWriteExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
 };
 use tokio_util::sync::CancellationToken;
@@ -368,6 +368,302 @@ async fn virtual_tcp_sockets_charge_bytes_and_release_on_cancellation() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_one_virtual_tcp_flow_releases_its_rings_while_runner_stays_alive() {
+    use passgo_control::Command;
+    let client = client();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (mut port, runner) = packet_port(client.clone(), 1500).unwrap();
+    let baseline = client.snapshot().resources.flow_buffer_used;
+    let cancel = CancellationToken::new();
+    let task = tokio::spawn(runner.run(false, cancel.clone()));
+    let mut syn = Vec::new();
+    PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+        .tcp(42000, address.port(), 100, 65535)
+        .syn()
+        .write(&mut syn, &[])
+        .unwrap();
+    port.input.send(syn).await.unwrap();
+    let remote = loop {
+        let packet = receive(&mut port).await;
+        if packet[33] & 0x12 == 0x12 {
+            break u32::from_be_bytes(packet[24..28].try_into().unwrap()).wrapping_add(1);
+        }
+    };
+    let mut ack = Vec::new();
+    PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+        .tcp(42000, address.port(), 101, 65535)
+        .ack(remote)
+        .write(&mut ack, &[])
+        .unwrap();
+    port.input.send(ack).await.unwrap();
+    let _peer = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    // accept can finish before the dial task publishes its flow record.
+    let snapshot = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = client.snapshot();
+            if snapshot.flows.len() == 1 {
+                break snapshot;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the accepted TCP flow must become visible before cancellation");
+    assert!(snapshot.resources.flow_buffer_used > baseline);
+    assert!(
+        client
+            .command(Command::CloseFlow {
+                expected_instance: snapshot.instance,
+                expected_generation: snapshot.generation,
+                flow_id: snapshot.flows[0].id,
+            })
+            .await
+            .error
+            .is_none()
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let snapshot = client.snapshot();
+            if snapshot.resources.flows_used == 0 {
+                client
+                    .command(Command::ReleaseMemory {
+                        expected_instance: snapshot.instance,
+                        expected_generation: snapshot.generation,
+                    })
+                    .await;
+                if client.snapshot().resources.flow_buffer_used == baseline {
+                    break;
+                }
+            }
+            tokio::select! {
+                packet = port.output.recv() => { assert!(packet.is_some()); },
+                _ = tokio::task::yield_now() => {},
+            }
+        }
+    })
+    .await
+    .expect("one cancelled flow must release buffers without stopping the stack");
+    assert!(!task.is_finished());
+    cancel.cancel();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn successful_virtual_tcp_completion_preserves_unacknowledged_tail() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let client = configured_client(4 << 20, 8192);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().port();
+        let payload = vec![27; 8192];
+        let expected = payload.clone();
+        let peer = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            assert_eq!(
+                socket.read_u8().await.unwrap_err().kind(),
+                std::io::ErrorKind::UnexpectedEof
+            );
+            socket.write_all(&payload).await.unwrap();
+            socket.shutdown().await.unwrap();
+        });
+        let (mut port, runner) = packet_port(client.clone(), 1500).unwrap();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(runner.run(false, cancel.clone()));
+        let mut syn = Vec::new();
+        PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+            .tcp(42000, target, 100, 0)
+            .syn()
+            .write(&mut syn, &[])
+            .unwrap();
+        port.input.send(syn).await.unwrap();
+        let mut remote = loop {
+            let packet = receive(&mut port).await;
+            if packet[33] & 0x12 == 0x12 {
+                break u32::from_be_bytes(packet[24..28].try_into().unwrap()).wrapping_add(1);
+            }
+        };
+        let ack = |sequence, acknowledgement, window, fin: bool| {
+            let builder = PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+                .tcp(42000, target, sequence, window)
+                .ack(acknowledgement);
+            let mut bytes = Vec::new();
+            if fin {
+                builder.fin().write(&mut bytes, &[]).unwrap();
+            } else {
+                builder.write(&mut bytes, &[]).unwrap();
+            }
+            bytes
+        };
+        port.input.send(ack(101, remote, 0, true)).await.unwrap();
+        peer.await.unwrap();
+        while client.snapshot().resources.flows_used != 0 {
+            tokio::task::yield_now().await;
+        }
+        // Application forwarding has completed, but the virtual TCP peer has
+        // not accepted a byte. Reopen its window after the stream was dropped.
+        port.input
+            .send(ack(102, remote, 65535, false))
+            .await
+            .unwrap();
+        let mut received = Vec::new();
+        loop {
+            let packet = receive(&mut port).await;
+            assert_eq!(
+                packet[33] & 4,
+                0,
+                "successful completion cannot reset the tail"
+            );
+            let start = 20 + (packet[32] >> 4) as usize * 4;
+            let sequence = u32::from_be_bytes(packet[24..28].try_into().unwrap());
+            let fin = packet[33] & 1 != 0;
+            if sequence == remote {
+                received.extend_from_slice(&packet[start..]);
+                remote = remote.wrapping_add((packet.len() - start) as u32 + u32::from(fin));
+            }
+            port.input
+                .send(ack(102, remote, 65535, false))
+                .await
+                .unwrap();
+            if fin {
+                break;
+            }
+        }
+        assert_eq!(received, expected);
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dns_tcp_half_close_preserves_answers_and_rejects_truncated_messages() {
+    let query = [
+        0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p',
+        b'l', b'e', 0, 0, 1, 0, 1,
+    ];
+    let mut complete = (query.len() as u16).to_be_bytes().to_vec();
+    complete.extend_from_slice(&query);
+    for (name, request, successful) in [
+        ("complete query", complete, true),
+        ("truncated length", vec![0], false),
+        ("truncated query", vec![0, 4, 0], false),
+    ] {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let client = configured_client(4 << 20, 8192);
+            // Leave one admission slot so its return observes DNS task completion.
+            let mut held = Vec::new();
+            while let Some(permit) = client.try_admit_ingress() {
+                held.push(permit);
+            }
+            drop(held.pop().unwrap());
+            let (mut port, runner) = packet_port(client.clone(), 1500).unwrap();
+            let baseline = client.snapshot().resources.flow_buffer_used;
+            let cancel = CancellationToken::new();
+            let task = tokio::spawn(runner.run(true, cancel.clone()));
+            let mut syn = Vec::new();
+            PacketBuilder::ipv4([10, 0, 0, 2], [192, 0, 2, 53], 64)
+                .tcp(42001, 53, 100, 0)
+                .syn()
+                .write(&mut syn, &[])
+                .unwrap();
+            port.input.send(syn).await.unwrap();
+            let mut remote = loop {
+                let packet = receive(&mut port).await;
+                if packet[33] & 0x12 == 0x12 {
+                    break u32::from_be_bytes(packet[24..28].try_into().unwrap()).wrapping_add(1);
+                }
+            };
+            while client.try_admit_ingress().is_some() {
+                tokio::task::yield_now().await;
+            }
+            let segment = |sequence, acknowledgement, window, fin: bool, payload: &[u8]| {
+                let builder = PacketBuilder::ipv4([10, 0, 0, 2], [192, 0, 2, 53], 64)
+                    .tcp(42001, 53, sequence, window)
+                    .ack(acknowledgement);
+                let mut bytes = Vec::new();
+                if fin {
+                    builder.fin().write(&mut bytes, payload).unwrap();
+                } else {
+                    builder.write(&mut bytes, payload).unwrap();
+                }
+                bytes
+            };
+            port.input
+                .send(segment(101, remote, 0, true, &request))
+                .await
+                .unwrap();
+            let _completed = loop {
+                if let Some(permit) = client.try_admit_ingress() {
+                    break permit;
+                }
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(client.snapshot().resources.flows_used, 0);
+            if successful {
+                assert!(client.snapshot().resources.flow_buffer_used > baseline);
+                let local = 102 + request.len() as u32;
+                port.input
+                    .send(segment(local, remote, 65535, false, &[]))
+                    .await
+                    .unwrap();
+                let mut received = Vec::new();
+                loop {
+                    let packet = receive(&mut port).await;
+                    assert_eq!(packet[33] & 4, 0, "{name} must drain without reset");
+                    let start = 20 + (packet[32] >> 4) as usize * 4;
+                    let sequence = u32::from_be_bytes(packet[24..28].try_into().unwrap());
+                    let fin = packet[33] & 1 != 0;
+                    if sequence == remote {
+                        received.extend_from_slice(&packet[start..]);
+                        remote =
+                            remote.wrapping_add((packet.len() - start) as u32 + u32::from(fin));
+                    }
+                    port.input
+                        .send(segment(local, remote, 65535, false, &[]))
+                        .await
+                        .unwrap();
+                    if fin {
+                        break;
+                    }
+                }
+                assert!(received.len() > query.len() + 2);
+                assert_eq!(
+                    u16::from_be_bytes(received[..2].try_into().unwrap()) as usize,
+                    received.len() - 2
+                );
+                assert_eq!(&received[2..4], &query[..2]);
+                assert_ne!(received[4] & 0x80, 0);
+                assert_eq!(
+                    &received[received.len() - 4..received.len() - 2],
+                    &[198, 18]
+                );
+            } else {
+                loop {
+                    let packet = receive(&mut port).await;
+                    if packet[33] & 4 != 0 {
+                        break;
+                    }
+                    let start = 20 + (packet[32] >> 4) as usize * 4;
+                    assert_eq!(packet.len(), start, "{name} cannot produce a DNS answer");
+                }
+                while client.snapshot().resources.flow_buffer_used != baseline {
+                    tokio::task::yield_now().await;
+                }
+            }
+            assert!(!task.is_finished());
+            cancel.cancel();
+            task.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap_or_else(|_| panic!("{name} did not finish"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

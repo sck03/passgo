@@ -51,6 +51,9 @@ pub struct ServerConfig {
     #[serde(default = "udp_idle_secs")]
     pub udp_idle_secs: u64,
     pub listen: Vec<SocketAddr>,
+    /// Optional protocol-specific ingress groups, within the shared listeners.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub protocol_ports: std::collections::BTreeMap<Protocol, Vec<u16>>,
     pub certificate: PathBuf,
     pub private_key: PathBuf,
     pub devices: Vec<Device>,
@@ -78,6 +81,8 @@ fn default_token_env() -> String {
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Node {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub protocol_ports: std::collections::BTreeMap<Protocol, Vec<u16>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ports: Vec<u16>,
     #[serde(default)]
@@ -244,6 +249,25 @@ impl ServerConfig {
         }
         check_common(&self.path, &self.protocols)?;
         ports::check_listener_count(&self.listen)?;
+        ports::check_protocol_ports(&self.protocol_ports, &self.protocols)?;
+        if !self.protocol_ports.is_empty()
+            && (self.listen.iter().any(|address| address.port() == 0)
+                || self
+                    .protocol_ports
+                    .values()
+                    .flatten()
+                    .any(|port| !self.listen.iter().any(|address| address.port() == *port))
+                || self.listen.iter().any(|address| {
+                    !self
+                        .protocol_ports
+                        .values()
+                        .any(|ports| ports.contains(&address.port()))
+                }))
+        {
+            return Err(Error::Config(
+                "protocol port groups must cover the fixed listeners",
+            ));
+        }
         if self.devices.len() > 16 {
             return Err(Error::Config("invalid listener/device count"));
         }
@@ -252,9 +276,6 @@ impl ServerConfig {
     }
     pub fn load(path: &Path) -> Result<Self> {
         let mut c: Self = read(path)?;
-        if let Some(subscription) = &mut c.subscription {
-            subscription.upgrade_legacy_desktops()?;
-        }
         c.validate()?;
         let root = path.parent().unwrap_or(Path::new("."));
         resolve(root, &mut c.certificate);
@@ -360,6 +381,7 @@ impl ClientConfig {
             return Err(Error::Config("invalid local listeners/nodes/carriers"));
         }
         for (i, n) in self.nodes.iter().enumerate() {
+            ports::check_protocol_ports(&n.protocol_ports, &self.protocols)?;
             if n.endpoint_ports(n.port).len() > ports::MAX_PORTS || n.ports.contains(&0) {
                 return Err(Error::ConfigField {
                     key: format!("nodes.{i}.ports"),

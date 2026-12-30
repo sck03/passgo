@@ -9,7 +9,7 @@ use passgo_core::{
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, path::Path};
 
-#[derive(Clone, Copy, ValueEnum)]
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Template {
     Desktop,
     DesktopLinux,
@@ -20,14 +20,31 @@ pub enum Template {
 }
 impl Template {
     fn name(self) -> &'static str {
-        TEMPLATES[match self {
-            Self::Desktop => 0,
-            Self::Mobile => 1,
-            Self::Openwrt => 2,
-            Self::Nodes => 3,
-            Self::DesktopLinux => 4,
-            Self::DesktopMacos => 5,
-        }]
+        match self {
+            Self::Desktop => "desktop.yaml",
+            Self::DesktopLinux => "desktop-linux.yaml",
+            Self::DesktopMacos => "desktop-macos.yaml",
+            Self::Mobile => "mobile.yaml",
+            Self::Openwrt => "openwrt.yaml",
+            Self::Nodes => "nodes.yaml",
+        }
+    }
+    fn from_name(name: &str) -> Result<Self> {
+        Self::value_variants()
+            .iter()
+            .copied()
+            .find(|template| template.name() == name)
+            .ok_or_else(|| "未定义的配置模板平台".into())
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::Desktop => "Windows 桌面完整配置",
+            Self::DesktopLinux => "Linux 桌面完整配置",
+            Self::DesktopMacos => "macOS 桌面完整配置",
+            Self::Mobile => "Android / Apple 全隧道",
+            Self::Openwrt => "OpenWrt 完整配置",
+            Self::Nodes => "仅节点更新",
+        }
     }
 }
 #[derive(Subcommand)]
@@ -127,17 +144,8 @@ fn show(manager: &Manager) -> Result<()> {
         token(&profile)?
     );
     println!("私有订阅链接（仅交给自己的设备）：");
-    for (label, name) in [
-        "Windows 桌面完整配置",
-        "Android / Apple 全隧道",
-        "OpenWrt 完整配置",
-        "仅节点更新",
-        "Linux 桌面完整配置",
-        "macOS 桌面完整配置",
-    ]
-    .iter()
-    .zip(TEMPLATES)
-    {
+    for name in TEMPLATES {
+        let label = Template::from_name(name)?.label();
         println!("{label}: {root}/{name}{pin}");
     }
     println!(

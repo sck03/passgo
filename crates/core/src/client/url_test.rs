@@ -360,7 +360,7 @@ impl Client {
         // Only preparation errors can skip a candidate on the strength of a failed dial.
         let prepare = async {
             let token = token(node, &self.credentials).map_err(|_| Reject::Auth)?;
-            let key = connections::pool_key(state, node, carrier);
+            let key = connections::pool_key(state, node, carrier, protocol);
             let (conn, caps) = self
                 .connection(
                     &key,
@@ -371,12 +371,18 @@ impl Client {
                     connections::ConnectionMode::Normal,
                 )
                 .await?;
-            self.observe_capabilities(state, node, &conn, &caps).await;
+            self.observe_capabilities(state, node, &key, &conn, &caps)
+                .await;
             if !caps.supports(protocol, &options) {
                 return Err(Reject::ModeUnavailable.into());
             }
             let stream = conn
-                .open(&authority(node), &state.config.path, &token, protocol)
+                .open(
+                    &authority_at(node, conn.peer.port()),
+                    &state.config.path,
+                    &token,
+                    protocol,
+                )
                 .await?;
             options.bind_path(stream.native_limit())?;
             Ok::<_, Error>((conn, stream))

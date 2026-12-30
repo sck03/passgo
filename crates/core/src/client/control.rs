@@ -432,8 +432,8 @@ token_env="TOKEN"
         assert_eq!(changed.path_generation, old.path_generation);
         assert!(Arc::ptr_eq(&changed.url_tests, &old.url_tests));
         assert_eq!(
-            connections::pool_key(&old, &config.nodes[0], Carrier::H2),
-            connections::pool_key(&changed, &config.nodes[0], Carrier::H2)
+            connections::pool_key(&old, &config.nodes[0], Carrier::H2, Protocol::Anchor),
+            connections::pool_key(&changed, &config.nodes[0], Carrier::H2, Protocol::Anchor)
         );
         assert!(
             client

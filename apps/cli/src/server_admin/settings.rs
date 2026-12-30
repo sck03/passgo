@@ -29,14 +29,21 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
     }
     loop {
         println!(
-            "\n常用参数：1 主/备用端口与 IPv6  2 共享上限（0 不限速）  3 协议与路径  4 导入证书  5 入口端口组  6 资源与窗口  7 H3 拥塞控制  0 返回"
+            "\n常用参数：1 主/备用端口与 IPv6  2 共享上限（0 不限速）  3 协议与路径  4 导入证书  5 共享入口端口组  6 资源与窗口  7 H3 拥塞控制  8 协议专用端口组  9 Linux 网络优化  0 返回"
         );
         let choice = prompt("选择: ")?;
         if choice == "0" {
             return Ok(());
         }
-        if !matches!(choice.as_str(), "1" | "2" | "3" | "4" | "5" | "6" | "7") {
-            println!("请选择 0-7");
+        if choice == "9" {
+            super::network_settings::run(manager)?;
+            continue;
+        }
+        if !matches!(
+            choice.as_str(),
+            "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8"
+        ) {
+            println!("请选择 0-9");
             continue;
         }
         let draft = if manager.config.join("draft").exists() {
@@ -57,6 +64,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
             passgo_control::rate::describe(config.upload_bytes_per_second),
             config.path
         );
+        super::connection::show_protocol_ports(&config);
         match choice.as_str() {
             "1" => {
                 let primary = value("主端口（空保留）: ", first_port)?;
@@ -74,12 +82,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                     "n" => Some(false),
                     _ => return Err("请输入 y、n 或留空".into()),
                 };
-                config.listen = passgo_core::config::revise_listener_ports(
-                    &config.listen,
-                    primary,
-                    backup,
-                    dual,
-                )?;
+                config.revise_listener_ports(primary, backup, dual)?;
             }
             "2" => {
                 let text =
@@ -99,6 +102,9 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                     config.protocols = serde_json::from_value(serde_json::json!(
                         text.split(',').map(str::trim).collect::<Vec<_>>()
                     ))?;
+                    if !config.protocol_ports.is_empty() {
+                        println!("协议专用组已保留；新增启用的协议须在选项 8 分配端口后保存。");
+                    }
                 }
                 let text = prompt("服务路径（如 /passgo，空保留）: ")?;
                 if !text.is_empty() {
@@ -124,6 +130,22 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                 }
             }
             "5" => {
+                if !config.protocol_ports.is_empty() {
+                    println!(
+                        "已有协议专用端口组，请选 8 编辑；新增监听请使用高级编辑，或先在选项 8 清空所有专用组恢复共享。"
+                    );
+                    continue;
+                }
+                if config
+                    .listen
+                    .iter()
+                    .any(|address| !address.ip().is_unspecified())
+                {
+                    println!(
+                        "当前含具体 IP 地址绑定，请在高级编辑中修改端口组并保留地址；此处不会改成通配监听。"
+                    );
+                    continue;
+                }
                 let text =
                     prompt("入口端口组（逗号或范围，最多32；空保留，如443,8443,10000-10003）: ")?;
                 if !text.is_empty() {
@@ -132,7 +154,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                     config.listen = passgo_core::config::listener_group(&ports, dual)?;
                 }
                 println!(
-                    "端口组随订阅同步；新流选入口，已建立业务保留。系统和云防火墙需允许这些端口，程序不自动修改防火墙。"
+                    "端口组随订阅同步；端口选择只影响新流。保存本身不应用，需要重启；重启会中断已有连接。系统和云防火墙需允许这些端口，程序不自动修改防火墙。"
                 );
             }
             "6" => {
@@ -153,8 +175,45 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                     config.resources.congestion = serde_json::from_value(serde_json::json!(text))?;
                 }
                 println!(
-                    "BBR 使用当前 QUIC 实现；H2 的 TCP 拥塞控制由操作系统执行。保存后需要重启。"
+                    "BBR 使用当前 QUIC 实现；H2 的 TCP 拥塞控制由操作系统执行，可在选项 9 修改。保存 H3 参数后需要重启。"
                 );
+            }
+            "8" => {
+                let ports: std::collections::BTreeSet<_> =
+                    config.listen.iter().map(SocketAddr::port).collect();
+                println!("可分配监听端口：{ports:?}。输入逗号或范围；空保留，- 清除此协议组。");
+                println!(
+                    "专用方案须覆盖所有启用协议及监听端口；清空全部专用组恢复共享。可给停用协议预留端口组。"
+                );
+                for descriptor in &passgo_protocol::registry::DESCRIPTORS {
+                    let current = config.protocol_ports.get(&descriptor.id);
+                    let text = prompt(&format!(
+                        "{}（{}，当前 {}）: ",
+                        descriptor.label,
+                        if config.protocols.contains(&descriptor.id) {
+                            "启用"
+                        } else {
+                            "停用"
+                        },
+                        current.map_or_else(|| "未设置".to_string(), |ports| format!("{ports:?}"))
+                    ))?;
+                    match text.as_str() {
+                        "" => {}
+                        "-" => {
+                            config.protocol_ports.remove(&descriptor.id);
+                        }
+                        _ => {
+                            let group = passgo_core::config::parse_ports(&text)?;
+                            if group.is_empty() || group.iter().any(|port| !ports.contains(port)) {
+                                return Err(
+                                    "协议组只能使用现有监听端口；新增监听请使用高级编辑".into()
+                                );
+                            }
+                            config.protocol_ports.insert(descriptor.id, group);
+                        }
+                    }
+                }
+                println!("专用组候选已编辑；保存前校验完整性，保存并重启后随订阅同步。");
             }
             _ => unreachable!(),
         }
@@ -166,6 +225,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
             passgo_control::rate::describe(config.upload_bytes_per_second),
             config.path
         );
+        super::connection::show_protocol_ports(&config);
         if confirm("SAVE", "检查并保存候选；其他输入保留未保存的配置副本。")?
         {
             manager.save()?;

@@ -338,6 +338,13 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
   const firstBoot=overview.render({core:null,gateway:{phase:'uninitialized',confirmation:'none'}});
   assert.equal(walk(firstBoot,n=>n.tagName==='BUTTON' && n.textContent==='启动').disabled,false);
   assert.equal(cell(firstBoot,'核心状态'),'尚未初始化');
+  const blocked=overview.render({core:{...current,running:false},gateway:{phase:'blocked',confirmation:'none',configured:true}});
+  assert.equal(walk(blocked,n=>n.attrs.class==='pg-service-card').attrs['data-state'],'fault');
+  const blockedGuidance=walk(blocked,n=>n.attrs.class==='pg-service-guidance');
+  assert.equal(blockedGuidance.attrs['data-tone'],'error');
+  assert.match(blockedGuidance.textContent,/故障阻断.*停止服务/);
+  const uncertain=overview.render({core:null,gateway:{phase:'active',configured:true}});
+  assert.match(walk(uncertain,n=>n.attrs.class==='pg-service-guidance').textContent,/核心状态尚未确认/);
   const known=overview.render({core:{running:false,flows:[],application_upload_bytes:0,application_download_bytes:0},gateway:{confirmation:'expired',pending:0,credentials:false,configured:false}});
   assert.equal(cell(known,'待确认时间'),'确认已到期，等待恢复');assert.equal(cell(known,'累计上传'),'0 B');assert.equal(cell(known,'累计下载'),'0 B');assert.equal(cell(known,'活动连接'),'0');
   assert.equal(pg.bytes(1572864),'1.5 MiB');assert.equal(pg.bytes(null),'状态未知');
@@ -907,6 +914,7 @@ window.confirm=()=>true;
     {key:'nodes.0.name',label:'节点名称',group:'节点 1',value:'primary',boolean:false},
     {key:'nodes.0.host',label:'服务器地址',group:'节点 1',value:'example.test',boolean:false},
     {key:'nodes.0.port',label:'端口',group:'节点 1',value:'443',boolean:false},
+    {key:'nodes.0.protocol_ports.'+current.protocol_catalog[0].key,label:'协议专用端口',group:'节点 1',value:'8443,10000-10002',boolean:false},
     {key:'nodes.1.name',label:'节点名称',group:'节点 2',value:'',boolean:false}
   ]};
   const nodeForm=loadEditor(view,pg,E).render({profile:schema(nodeProfile)},s=>s==='nodes',{nodes:true});
@@ -914,6 +922,9 @@ window.confirm=()=>true;
   assert.ok(walk(nodeForm,n=>n.textContent==='primary'),'the actual node appears in the table');
   await click(nodeForm,'编辑');
   assert.ok(walk(nodeForm,n=>n.tagName==='INPUT' && n.value==='primary'),'edit opens one real node');
+  const advancedNode=walk(nodeForm,n=>n.tagName==='DETAILS' && n.children[0].textContent==='高级设置');
+  assert.equal(advancedNode.open,false,'protocol-specific ports start in the advanced section');
+  assert.ok(walk(advancedNode,n=>n.tagName==='INPUT' && n.value==='8443,10000-10002'),'protocol ports stay available without protocol-name assumptions');
   const groupProfile=schema({revision:'groups',fields:[{key:'proxy_groups.0.name',label:'组名',group:'Translated group',value:'primary-group',boolean:false,input:'text'}],nodes:[]});
   const groupForm=loadEditor(view,pg,E).render({profile:groupProfile},s=>s==='proxy_groups');
   assert.ok(walk(groupForm,n=>n.tagName==='INPUT' && n.value==='primary-group'),'group fields stay reachable independently of localized labels');

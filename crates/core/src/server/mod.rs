@@ -125,7 +125,7 @@ impl Server {
                 parameters,
             )?;
             addresses.push(actual);
-            listeners.push((tcp, quic));
+            listeners.push((tcp, quic, actual.port()));
         }
         let server = Arc::new(Self {
             updates: Mutex::new(()),
@@ -143,37 +143,7 @@ impl Server {
         });
         server.budget.bind_resources(server.slots.clone());
         let (incoming, mut rx) = mpsc::channel(32);
-        let auth = server.clone();
-        let caps = server.clone();
-        let downloads = server.clone();
-        let connection_resources = server.slots.clone();
-        let gateway = Gateway {
-            pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
-            reserve_connection: Arc::new(move |carrier| {
-                connection_resources
-                    .try_connection(carrier)
-                    .map(|reservation| {
-                        Box::new(reservation) as passgo_transport::ConnectionReservation
-                    })
-            }),
-            authenticate: Arc::new(move |token| auth.authenticate(token)),
-            capabilities: Arc::new(move |identity| {
-                serde_json::to_vec(&caps.capabilities_for(identity))
-                    .map(Bytes::from)
-                    .unwrap_or_default()
-            }),
-            download: Some(Arc::new(move |path| {
-                let config = downloads.config.read().ok()?;
-                let published = config.subscription.as_ref()?;
-                // Reload/revocation and exports observe the same configuration.
-                if !config.devices.iter().any(|d| d.id == published.device_id) {
-                    return None;
-                }
-                published.download(path)
-            })),
-            incoming,
-            path: config.path,
-        };
+        let pending = Arc::new(Semaphore::new(64));
         let cancel = CancellationToken::new();
         let mut tasks = tokio::task::JoinSet::new();
         let updater = server.clone();
@@ -182,8 +152,49 @@ impl Server {
             updater.run_rule_updates(update_cancel).await;
             Ok(())
         });
-        for (tcp, quic) in listeners {
-            let g = gateway.clone();
+        for (tcp, quic, port) in listeners {
+            let auth = server.clone();
+            let caps = server.clone();
+            let downloads = server.clone();
+            let connection_resources = server.slots.clone();
+            let g = Gateway {
+                pending: pending.clone(),
+                reserve_connection: Arc::new(move |carrier| {
+                    connection_resources
+                        .try_connection(carrier)
+                        .map(|reservation| {
+                            Box::new(reservation) as passgo_transport::ConnectionReservation
+                        })
+                }),
+                authenticate: Arc::new(move |token| auth.authenticate(token)),
+                capabilities: Arc::new(move |identity| {
+                    let mut capabilities = caps.capabilities_for(identity);
+                    if let Ok(config) = caps.config.read() {
+                        capabilities
+                            .protocols
+                            .retain(|protocol| config.protocol_allowed_at(*protocol, port));
+                    } else {
+                        capabilities.protocols.clear();
+                    }
+                    capabilities.anchor_attach = capabilities.protocols.contains(&Protocol::Anchor);
+                    capabilities.folio_repair = capabilities.protocols.contains(&Protocol::Folio);
+                    serde_json::to_vec(&capabilities)
+                        .map(Bytes::from)
+                        .unwrap_or_default()
+                }),
+                download: Some(Arc::new(move |path| {
+                    let config = downloads.config.read().ok()?;
+                    let published = config.subscription.as_ref()?;
+                    // Reload/revocation and exports observe the same configuration.
+                    if !config.devices.iter().any(|d| d.id == published.device_id) {
+                        return None;
+                    }
+                    published.download(path)
+                })),
+                incoming: incoming.clone(),
+                path: config.path.clone(),
+            };
+            let h3_gateway = g.clone();
             let tls = h2tls.clone();
             let c = cancel.clone();
             tasks.spawn(async move {
@@ -191,7 +202,7 @@ impl Server {
                     .await
                     .map_err(Error::from)
             });
-            let g = gateway.clone();
+            let g = h3_gateway;
             let c = cancel.clone();
             tasks.spawn(async move {
                 passgo_transport::serve_h3(quic, g, c)
@@ -277,12 +288,15 @@ impl Server {
         let old = self.config.read().map_err(|_| Error::Cancelled)?;
         let generation = self.generation.load(std::sync::atomic::Ordering::Acquire);
         if config.listen != old.listen
+            || config.protocol_ports != old.protocol_ports
             || config.resources != old.resources
             || config.certificate != old.certificate
             || config.private_key != old.private_key
             || config.path != old.path
         {
-            return Err(Error::Config("listener/TLS/path changes require restart"));
+            return Err(Error::Config(
+                "listener/protocol-port/TLS/path changes require restart",
+            ));
         }
         drop(old);
         let mut new = HashMap::new();
@@ -347,6 +361,17 @@ impl Server {
         mut request: Incoming,
         permit: tokio::sync::OwnedSemaphorePermit,
     ) {
+        // The ingress comes from the transport listener, never HTTP authority.
+        // Apply it before session control as well as new target allocation.
+        let allowed = self
+            .config
+            .read()
+            .is_ok_and(|config| config.protocol_allowed_at(request.protocol, request.local_port));
+        if !allowed {
+            self.reject(&request, passgo_protocol::Error::Capability)
+                .await;
+            return;
+        }
         let result = tokio::time::timeout(Duration::from_secs(5), request.stream.recv()).await;
         let frame = match result {
             Ok(Ok(event)) if !event.native => event.frame,

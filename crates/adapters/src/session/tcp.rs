@@ -25,6 +25,7 @@ pub enum Input {
     Tick,
     Parity,
     Written(usize),
+    Shutdown,
     Commit,
 }
 struct SentPage {
@@ -55,6 +56,7 @@ pub struct TcpState {
     pending: VecDeque<u8>,
     accepted: u64,
     write_progress: tokio::time::Instant,
+    shutdown_deadline: Option<tokio::time::Instant>,
     commit_pending: bool,
     feedback_progress: tokio::time::Instant,
 }
@@ -97,6 +99,7 @@ impl TcpState {
             pending: VecDeque::new(),
             accepted: 0,
             write_progress: tokio::time::Instant::now(),
+            shutdown_deadline: None,
             commit_pending: false,
             feedback_progress: tokio::time::Instant::now(),
         })
@@ -112,6 +115,7 @@ impl TcpState {
     #[cfg(feature = "client")]
     pub fn quiescent(&self, link: &Link) -> bool {
         self.pending.is_empty()
+            && self.pending_fin.is_none()
             && !self.awaiting_feedback(link)
             && !self.commit_pending
             && self.pages.is_empty()
@@ -202,10 +206,27 @@ impl TcpState {
             .map(tokio::time::Instant::from_std)
             .or(deadline);
         let awaiting_feedback = self.awaiting_feedback(link);
+        let shutdown = self.pending_fin == Some(self.rx.written) && self.rx.fin.is_none();
+        let write_deadline = if shutdown {
+            // A long-idle write direction still gets time to finish. Keep this
+            // deadline across reverse traffic, duplicate FINs and cancellation.
+            *self
+                .shutdown_deadline
+                .get_or_insert_with(|| tokio::time::Instant::now() + Duration::from_secs(30))
+        } else {
+            self.write_progress + Duration::from_secs(30)
+        };
         tokio::select! {biased;
          _=tokio::time::sleep_until(deadline.unwrap_or(self.write_progress+Duration::from_secs(30))),if link.n.repair&&deadline.is_some()=>Ok(Input::Tick),
-         _=tokio::time::sleep_until(self.write_progress+Duration::from_secs(30)),if !pending.is_empty()=>Err(Error::Timeout.into()),
-         n=self.writer.write(pending),if !pending.is_empty()=>Ok(Input::Written(n?)),
+         _=tokio::time::sleep_until(write_deadline),if !pending.is_empty()||shutdown=>Err(Error::Timeout.into()),
+         input=async {
+             if shutdown {
+                 self.writer.shutdown().await?;
+                 Ok(Input::Shutdown)
+             } else {
+                 Ok(Input::Written(self.writer.write(pending).await?))
+             }
+         },if !pending.is_empty()||shutdown=>input,
          frame=link.stream.recv()=>Ok(Input::Wire(frame?)),
          _=tokio::time::sleep_until(self.feedback_progress+Duration::from_secs(30)),if awaiting_feedback=>Err(passgo_transport::Error::Timeout.into()),
          _=std::future::ready(()),if self.commit_pending=>Ok(Input::Commit),
@@ -251,6 +272,10 @@ impl TcpState {
                 self.commit_pending = true;
             }
             Input::Commit => self.commit(link).await?,
+            Input::Shutdown => {
+                let offset = self.pending_fin.ok_or(Error::Protocol)?;
+                self.rx.finish(offset)?;
+            }
             Input::Data(data) => self.send_bytes(data, link).await?,
             Input::Eof => {
                 let offset = self.tx.finish();
@@ -519,9 +544,10 @@ impl TcpState {
         if let Some(offset) = self.pending_fin
             && offset == self.rx.written
         {
+            // Poll write shutdown in next() alongside reverse reads and wire
+            // input. A backpressured FIN must not stall the other direction.
             if self.rx.fin.is_none() {
-                self.writer.shutdown().await?;
-                self.rx.finish(offset)?;
+                return Ok(());
             }
             self.send_reliable(link.bound("FIN_ACK", vec![V::U(offset)]), link)
                 .await?;

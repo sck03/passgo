@@ -193,7 +193,8 @@ return baseclass.extend({
                 if(options.nodes && /^nodes\./.test(f.key)){
                     if(Number(f.key.split('.')[1])!==selected || /\.(remove|move_to)$/.test(f.key))return;
                 }
-                var advanced=options.advancedSections?.includes(f.section) || options.nodes && ['bootstrap_resolver','server_name','token_env','ca_file','ca_pem'].includes(f.key.split('.').at(-1));
+                var advanced=options.advancedSections?.includes(f.section) || options.nodes && (
+                    ['bootstrap_resolver','server_name','token_env','ca_file','ca_pem'].includes(f.key.split('.').at(-1)) || /^nodes\.\d+\.protocol_ports\./.test(f.key));
                 var groupName=advanced?f.group+' · 高级设置':f.group;
                 if(!groups.has(groupName)){
                     var title=f.group==='DNS 例外'?'Fake-IP 设置':f.group;

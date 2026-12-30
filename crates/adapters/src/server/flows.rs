@@ -35,16 +35,17 @@ pub async fn run(
     }
 }
 fn lost(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Transport(
-            passgo_transport::Error::Closed
-                | passgo_transport::Error::Eof
-                | passgo_transport::Error::Io(_)
-                | passgo_transport::Error::Connect
-                | passgo_transport::Error::Timeout
-        )
-    )
+    matches!(e, Error::Transport(error) if error.is_connection_lost())
+}
+fn detach(
+    owner: &mut Ownership,
+    permit: &crate::resources::Permit,
+    link: &mut Option<Link>,
+) -> Instant {
+    owner.detach();
+    permit.detached();
+    *link = None;
+    Instant::now() + Duration::from_secs(15)
 }
 async fn status(
     stream: passgo_transport::Stream,
@@ -205,10 +206,7 @@ async fn tcp(
                     Err(e) if n.p == Protocol::Anchor && lost(&e) => {}
                     Err(e) => return Err(e),
                 }
-                owner.detach();
-                permit.detached();
-                link = None;
-                deadline = Instant::now() + Duration::from_secs(15);
+                deadline = detach(&mut owner, &permit, &mut link);
                 continue;
             }
             enum Next {
@@ -255,10 +253,7 @@ async fn tcp(
                                 && let Err(e) = state.resume(cursor, fin, new).await
                             {
                                 if lost(&e) {
-                                    owner.detach();
-                                    permit.detached();
-                                    link = None;
-                                    deadline = Instant::now() + Duration::from_secs(15)
+                                    deadline = detach(&mut owner, &permit, &mut link)
                                 } else {
                                     return Err(e);
                                 }
@@ -266,10 +261,7 @@ async fn tcp(
                         }
                         Err(e) => {
                             if lost(&e) {
-                                owner.detach();
-                                permit.detached();
-                                link = None;
-                                deadline = Instant::now() + Duration::from_secs(15)
+                                deadline = detach(&mut owner, &permit, &mut link)
                             }
                         }
                     }
@@ -285,10 +277,7 @@ async fn tcp(
                     };
                     if let Err(e) = result {
                         if n.p == Protocol::Anchor && lost(&e) {
-                            owner.detach();
-                            permit.detached();
-                            link = None;
-                            deadline = Instant::now() + Duration::from_secs(15)
+                            deadline = detach(&mut owner, &permit, &mut link)
                         } else {
                             // Keep the carrier alive until the terminal reason
                             // reaches the peer. A target error cannot be resumed.
@@ -336,8 +325,8 @@ async fn tcp(
                                 permit.active();
                             }
                             Err(e) if lost(&e) => {
-                                owner.detach();
-                                permit.detached();
+                                // An unsuccessful retry keeps the original lease deadline.
+                                detach(&mut owner, &permit, &mut link);
                             }
                             Err(e) => return Err(e),
                         }
@@ -416,10 +405,7 @@ async fn udp(
                             state.reset_epoch();
                         }
                         Err(e) if lost(&e) => {
-                            owner.detach();
-                            permit.detached();
-                            link = None;
-                            deadline = Instant::now() + Duration::from_secs(15);
+                            deadline = detach(&mut owner, &permit, &mut link);
                         }
                         Err(_) => {}
                     }
@@ -469,10 +455,7 @@ async fn udp(
                 }
                 Err(e) => {
                     if n.p == Protocol::Anchor && lost(&e) {
-                        owner.detach();
-                        permit.detached();
-                        link = None;
-                        deadline = Instant::now() + Duration::from_secs(15)
+                        deadline = detach(&mut owner, &permit, &mut link)
                     } else {
                         let _ = session::close::reject(active, session::reason(&e)).await;
                         return Err(e);

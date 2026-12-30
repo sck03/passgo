@@ -47,6 +47,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
     let mut config: ClientConfig = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TEST_TOKEN'").unwrap();
     config.nodes[0].port = endpoint.local_addr().unwrap().port();
     config.nodes[0].ca_pem = Some(cert.cert.pem());
+    config.nodes[0].port_strategy = crate::config::PortStrategy::Ordered;
     let node = config.nodes[0].clone();
     let token = "ab".repeat(32);
     let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
@@ -127,7 +128,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         .unwrap();
     assert!(
         Arc::ptr_eq(&first, &fallback),
-        "a randomized endpoint must reuse the live fallback"
+        "an ordered endpoint may reuse the live grouped fallback"
     );
     drop(fallback);
     assert_eq!(gets.load(Ordering::Relaxed), 6);
@@ -194,6 +195,96 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
     );
     stop.cancel();
     serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn random_pool_reuse_follows_the_selected_port() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let tls = passgo_transport::tls::server(
+        cert.cert.pem().as_bytes(),
+        cert.signing_key.serialize_pem().as_bytes(),
+        b"h3",
+    )
+    .unwrap();
+    let first = passgo_transport::h3_endpoint("127.0.0.1:0".parse().unwrap(), tls.clone()).unwrap();
+    let second = passgo_transport::h3_endpoint("127.0.0.1:0".parse().unwrap(), tls).unwrap();
+    let ports = [
+        first.local_addr().unwrap().port(),
+        second.local_addr().unwrap().port(),
+    ];
+    let capabilities = serde_json::to_vec(&Capabilities {
+        resources: None,
+        instance: "ff".repeat(16),
+        generation: 1,
+        protocols: vec![Protocol::Anchor],
+        tcp: true,
+        udp: true,
+        anchor_attach: true,
+        folio_repair: false,
+    })
+    .unwrap();
+    let (incoming, mut requests) = mpsc::channel(1);
+    let gateway = Gateway {
+        pending: Arc::new(tokio::sync::Semaphore::new(64)),
+        reserve_connection: Arc::new(|_| Some(Box::new(()))),
+        download: None,
+        path: "/passgo".into(),
+        incoming,
+        authenticate: Arc::new(|token| {
+            (token == "ab".repeat(32)).then(|| Identity {
+                id: "test".into(),
+                cancel: CancellationToken::new(),
+            })
+        }),
+        capabilities: Arc::new(move |_| capabilities.clone().into()),
+    };
+    let stop = CancellationToken::new();
+    let serving = [first, second].map(|endpoint| {
+        tokio::spawn(passgo_transport::serve_h3(
+            endpoint,
+            gateway.clone(),
+            stop.clone(),
+        ))
+    });
+    let mut config: ClientConfig = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TEST_TOKEN'").unwrap();
+    config.nodes[0].port = ports[0];
+    config.nodes[0].ports = vec![ports[1]];
+    config.nodes[0].ca_pem = Some(cert.cert.pem());
+    let node = config.nodes[0].clone();
+    let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
+    let key = PoolKey::fixture("random");
+    let token = "ab".repeat(32);
+    let acquire = |port| {
+        let key = key.at_port(port);
+        let client = &client;
+        let node = &node;
+        let token = &token;
+        async move {
+            client
+                .connection(
+                    &key,
+                    node,
+                    token,
+                    Carrier::H3,
+                    Family::Ipv4Only,
+                    ConnectionMode::Normal,
+                )
+                .await
+                .unwrap()
+                .0
+        }
+    };
+    let first = acquire(ports[0]).await;
+    let second = acquire(ports[1]).await;
+    assert_eq!(first.peer.port(), ports[0]);
+    assert_eq!(second.peer.port(), ports[1]);
+    assert!(!Arc::ptr_eq(&first, &second));
+    assert!(Arc::ptr_eq(&second, &acquire(ports[1]).await));
+    assert!(requests.try_recv().is_err());
+    stop.cancel();
+    for task in serving {
+        task.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
@@ -292,11 +383,7 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
     assert!(matches!(reuse.await, Err(Error::Protocol(Reject::Timeout))));
     drop(pending);
     assert!(!conn.is_closed().await);
-    assert!(
-        client.connecting.lock().await[&key.at_port(0)]
-            .upgrade()
-            .is_none()
-    );
+    assert!(client.connecting.lock().await[&key].upgrade().is_none());
     let snapshot = client.snapshot();
     let stages: Vec<_> = snapshot
         .events
