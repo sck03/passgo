@@ -22,6 +22,7 @@ class StartupRollback(unittest.TestCase):
                 path = '/' + path[0].lower() + path[2:]
             source = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text(encoding='utf-8')
             functions = source[source.index('management_event()'):source.index('case "${1:-}" in')]
+            functions = functions.replace('/usr/libexec/passgo-log-cron', 'log_maintenance')
             for prefix in ['/etc/passgo', '/etc/config/passgo', '/var/run']:
                 functions = functions.replace(prefix, path + prefix)
             prefix = '''set -eu
@@ -33,6 +34,7 @@ mkdir -p "$STATE" "$TEST_ROOT/var/run" "$TEST_ROOT/etc/passgo"
 monitor_pid= startup_pending=0 core_exit_status=
 logger() { printf '%s\\n' "$*" >> "$TEST_ROOT/order"; }
 flock() { :; }
+log_maintenance() { printf 'LOG_MAINTENANCE %s\\n' "$*" >> "$TEST_ROOT/order"; }
 '''
             result = subprocess.run([BASH, '--noprofile', '--norc', '-s'], input=prefix + functions + body,
                 text=True, encoding='utf-8', capture_output=True, timeout=30,
@@ -82,6 +84,92 @@ exit 0
         self.assertLess(order.index('CORE_STOP'), order.index('RESTORE'))
         self.assertLess(order.index('RESTORE'), order.index('GATEWAY_STOPPED'))
         self.assertNotIn('state/owner', evidence)
+
+    def test_maintenance_failure_still_recovers_core_network_and_configuration(self):
+        result, evidence = self.run_functions('''
+printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
+echo starting > "$STATE/phase"
+log_maintenance() { echo CRON_REMOVE >> "$TEST_ROOT/order"; return 19; }
+clear_network() { echo CLEANUP >> "$TEST_ROOT/order"; }
+stop_child() { echo CORE_STOP >> "$TEST_ROOT/order"; }
+resume_pending() { echo RESTORE >> "$TEST_ROOT/order"; }
+trap finish_run EXIT
+exit 0
+''')
+        self.assertNotEqual(result.returncode, 0, result.stderr)
+        order = evidence['order']
+        self.assertLess(order.index('CRON_REMOVE'), order.index('CLEANUP'))
+        self.assertLess(order.index('CORE_STOP'), order.index('RESTORE'))
+        self.assertIn('GATEWAY_RECOVERY_FAILED stage=log-maintenance', evidence['var/run/passgo-management.log'])
+        self.assertNotIn('GATEWAY_STOPPED', evidence['var/run/passgo-management.log'])
+
+    def test_recovery_without_an_owner_removes_maintenance(self):
+        result, evidence = self.run_functions('recover\n[ "$maintenance_status" = 0 ]\n')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(evidence['order'].strip(), 'LOG_MAINTENANCE remove')
+
+    def test_automatic_maintenance_requires_a_ready_verified_core(self):
+        source = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text(encoding='utf-8')
+        startup = source[source.index('startup_step core-ready\n'):source.index('# The independent Rust adapter')]
+        startup = startup.replace('/usr/libexec/passgo-log-cron', 'log_maintenance')
+        for failure in ['health', 'capture', 'maintenance', 'none']:
+            with self.subTest(failure=failure):
+                body = '''
+CORE=core child=101 core_exit_status=0 startup_digest=unchanged tun=passgo0 tag=owned
+TABLE=20391 PREF=12010 MARK=0x39000000/0xff000000 ENDPOINT=mock
+require_core_alive() { :; }
+awk() { echo 202; }
+sleep() { :; }
+ip() { :; }
+nft() { :; }
+link_indices() { echo 'passgo0 1'; }
+capture_batch() { echo 'owned capture'; }
+digest() { echo unchanged; }
+start_confirmation() { :; }
+jsonfilter() { echo bypass; }
+resume_pending() { :; }
+core() {
+    case "$*" in
+        control*) [ FAILURE != health ] ;;
+        'openwrt verify') echo CAPTURE_VERIFIED >> "$TEST_ROOT/order"; [ FAILURE != capture ] ;;
+        *) return 0 ;;
+    esac
+}
+log_maintenance() {
+    echo "LOG_MAINTENANCE $1" >> "$TEST_ROOT/order"
+    [ "$1" != install ] || [ FAILURE != maintenance ]
+}
+trap finish_run EXIT
+'''.replace('FAILURE', failure)
+                result, evidence = self.run_functions(body + startup)
+                order = evidence['order']
+                if failure == 'none':
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertLess(order.index('CAPTURE_VERIFIED'), order.index('LOG_MAINTENANCE install'))
+                    self.assertLess(order.index('LOG_MAINTENANCE install'), order.index('GATEWAY_READY'))
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn('GATEWAY_READY', order)
+                    if failure != 'maintenance':
+                        self.assertNotIn('LOG_MAINTENANCE install', order)
+                self.assertIn('LOG_MAINTENANCE remove', order)
+
+    def test_init_removes_maintenance_when_disabled_and_fences_stop_first(self):
+        source = (ROOT / 'platforms/openwrt/passgo.init').read_text(encoding='utf-8')
+        source = source.replace('/usr/libexec/passgo-log-cron', 'log_maintenance')
+        source = source.replace('/var/run/passgo-owned', '"$STATE"')
+        body = '''
+config_load() { :; }
+config_get_bool() { eval "$1=0"; }
+'''+source+'''
+start_service
+log_maintenance() { [ "$1" = remove ] && [ -f "$STATE/stop" ]; }
+stop_service
+'''
+        result, evidence = self.run_functions(body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(evidence['order'].strip(), 'LOG_MAINTENANCE remove')
+        self.assertIn('state/stop', evidence)
 
     def test_fail_closed_recovery_reports_blocked_instead_of_cleared(self):
         result, evidence = self.run_functions('''
@@ -357,7 +445,7 @@ unset IPKG_INSTROOT
 mkdir() { :; }
 chmod() { :; }
 rm() { :; }
-mock_maintenance() { :; }
+mock_maintenance() { echo "maintenance $1"; [ "$1" = remove ]; }
 mock_rpcd() { echo "rpcd $1"; return "$RPCD_CODE"; }
 uci() { echo "$ENABLED"; }
 mock_supervisor() { echo "$1"; return "$VALIDATE_CODE"; }
@@ -377,7 +465,7 @@ mock_service() { echo "$1"; return "$START_CODE"; }
                     env=dict(os.environ, ENABLED=enabled, RPCD_CODE=rpcd, VALIDATE_CODE=validate, START_CODE=start),
                     text=True, capture_output=True, timeout=10)
                 self.assertEqual(result.returncode, expected, result.stderr)
-                self.assertEqual(result.stdout.splitlines(), ['rpcd restart'] + calls)
+                self.assertEqual(result.stdout.splitlines(), ['maintenance remove', 'rpcd restart'] + calls)
 
     def test_upgrade_recovers_without_a_legacy_helper_and_rejects_a_failed_helper(self):
         base = ROOT / '.local/tests'
@@ -454,11 +542,13 @@ mock_service() { echo "$1"; return "$START_CODE"; }
             script = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text(encoding='utf-8')
             script = script.replace('. /usr/share/libubox/jshn.sh', ':')
             script = script.replace('/etc/init.d/passgo reload', 'mock_reload')
+            script = script.replace('/usr/libexec/passgo-log-cron', 'mock_maintenance')
             script = script.replace('/proc/sys/kernel/random/uuid', path + '/uuid')
             for prefix in ['/etc/passgo', '/etc/config/passgo', '/var/run']:
                 script = script.replace(prefix, path + prefix)
             mocks = '''
 flock() { return 0; }
+mock_maintenance() { echo "maintenance $1" >> "$TEST_ROOT/events"; [ "$1" = remove ]; }
 uci() {
     case "$*" in
         '-q get passgo.main.enabled') echo 1 ;;

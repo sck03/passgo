@@ -849,6 +849,227 @@ impl Fixture {
     }
 }
 
+const LEGACY_LOG_SCRIPT: &[u8] = b"#!/bin/sh\nset -eu\nIFS= read -r version < /opt/passgo-vps/current || [ -n \"$version\" ]\ncase \"$version\" in ''|*[!a-f0-9]*) exit 1;; esac\n[ \"${#version}\" = 40 ] || exit 1\nexec \"/opt/passgo-vps/releases/$version/passgo\" logs --role server prune\n";
+const LEGACY_LOG_TIMER: &str = "# PassGo log maintenance v1\n[Unit]\nDescription=PassGo minute log maintenance\n[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\nAccuracySec=1\n[Install]\nWantedBy=timers.target\n";
+
+fn legacy_log_assets(fixture: &Fixture) {
+    fs::write(fixture.manager.base.join("log-prune"), LEGACY_LOG_SCRIPT).unwrap();
+    fs::write(
+        fixture
+            .manager
+            .unit
+            .with_file_name("passgo-log-prune.timer"),
+        LEGACY_LOG_TIMER,
+    )
+    .unwrap();
+}
+
+#[test]
+fn log_scheduler_migrates_owned_assets_without_starting_the_stopped_main() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    legacy_log_assets(&fixture);
+    fixture.events.lock().unwrap().clear();
+    logs::install(&fixture.manager).unwrap();
+    assert_eq!(
+        *fixture.events.lock().unwrap(),
+        [
+            "systemctl disable --now passgo-log-prune.timer",
+            "systemctl daemon-reload",
+            "systemctl enable passgo-log-prune.timer",
+        ]
+    );
+    assert!(!fixture.active.load(Ordering::SeqCst));
+    let timer = files::text(
+        &fixture
+            .manager
+            .unit
+            .with_file_name("passgo-log-prune.timer"),
+        8192,
+    )
+    .unwrap();
+    for property in [
+        "BindsTo=passgo-server.service",
+        "After=passgo-server.service",
+        "PartOf=passgo-server.service",
+        "RefuseManualStart=yes",
+        "OnActiveSec=60",
+        "WantedBy=passgo-server.service",
+    ] {
+        assert!(timer.lines().any(|line| line == property));
+    }
+    assert!(!timer.contains("timers.target"));
+    let service = files::text(
+        &fixture
+            .manager
+            .unit
+            .with_file_name("passgo-log-prune.service"),
+        8192,
+    )
+    .unwrap();
+    assert!(!service.contains("BindsTo=") && !service.contains("PartOf="));
+}
+
+#[test]
+fn log_scheduler_disable_failure_preserves_the_legacy_assets() {
+    let mut fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    legacy_log_assets(&fixture);
+    fixture.manager.platform.runner = Box::new(|command, _| {
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(command.get_program(), "systemctl");
+        assert_eq!(args, ["disable", "--now", "passgo-log-prune.timer"]);
+        Ok(Output {
+            status: ExitStatus::from_raw(1 << 8),
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+        })
+    });
+    assert!(logs::install(&fixture.manager).is_err());
+    assert_eq!(
+        files::read(&fixture.manager.base.join("log-prune"), 8192).unwrap(),
+        LEGACY_LOG_SCRIPT
+    );
+    assert_eq!(
+        files::text(
+            &fixture
+                .manager
+                .unit
+                .with_file_name("passgo-log-prune.timer"),
+            8192,
+        )
+        .unwrap(),
+        LEGACY_LOG_TIMER
+    );
+}
+
+#[test]
+fn log_scheduler_rejects_any_modified_asset_before_systemd_actions() {
+    for index in 0..3 {
+        let fixture = Fixture::new();
+        fixture.manager.install(&fixture.package('a')).unwrap();
+        legacy_log_assets(&fixture);
+        let paths = [
+            fixture.manager.base.join("log-prune"),
+            fixture
+                .manager
+                .unit
+                .with_file_name("passgo-log-prune.service"),
+            fixture
+                .manager
+                .unit
+                .with_file_name("passgo-log-prune.timer"),
+        ];
+        let mut body = files::read(&paths[index], 8192).unwrap();
+        body.extend_from_slice(b"\n# deployment customization\n");
+        fs::write(&paths[index], &body).unwrap();
+        fixture.events.lock().unwrap().clear();
+        assert!(logs::install(&fixture.manager).is_err());
+        assert!(fixture.events.lock().unwrap().is_empty());
+        assert_eq!(files::read(&paths[index], 8192).unwrap(), body);
+    }
+}
+
+#[test]
+fn scheduled_log_prune_only_executes_for_an_active_main() {
+    let root = crate::scratch::Scratch::new();
+    let tools = root.path().join("bin");
+    let base = root.path().join("base");
+    let call = root.path().join("prune-call");
+    let status_call = root.path().join("status-call");
+    let revision = "a".repeat(40);
+    fs::create_dir(&tools).unwrap();
+    fs::create_dir_all(base.join("releases").join(&revision)).unwrap();
+    files::atomic(
+        &tools.join("systemctl"),
+        b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PASSGO_TEST_STATUS_CALL\"\nexit \"$PASSGO_TEST_STATE\"\n",
+        0o755,
+    )
+    .unwrap();
+    files::atomic(
+        &base.join("releases").join(&revision).join("passgo"),
+        b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PASSGO_TEST_PRUNE_CALL\"\n",
+        0o755,
+    )
+    .unwrap();
+    fs::write(base.join("current"), revision).unwrap();
+    let script = root.path().join("prune.sh");
+    fs::write(
+        &script,
+        include_str!("../../../../scripts/vps/log-prune.sh")
+            .replace("/opt/passgo-vps", "${PASSGO_TEST_BASE}"),
+    )
+    .unwrap();
+    for state in [3, 4, 1, 0] {
+        let status = Command::new("/bin/sh")
+            .arg(&script)
+            .env("PATH", &tools)
+            .env("PASSGO_TEST_BASE", &base)
+            .env("PASSGO_TEST_STATE", state.to_string())
+            .env("PASSGO_TEST_STATUS_CALL", &status_call)
+            .env("PASSGO_TEST_PRUNE_CALL", &call)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(call.try_exists().unwrap(), state == 0);
+        assert_eq!(
+            fs::read_to_string(&status_call).unwrap(),
+            "--quiet\nis-active\npassgo-server.service\n"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(call).unwrap(),
+        "logs\n--role\nserver\nprune\n"
+    );
+}
+
+#[test]
+fn log_scheduler_units_pass_systemd_dependency_validation() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let directory = fixture.manager.unit.parent().unwrap();
+    let timer = directory.join("passgo-log-prune.timer");
+    let prune = directory.join("passgo-log-prune.service");
+    fs::write(
+        &fixture.manager.unit,
+        "[Unit]\nDescription=PassGo scheduler fixture\n[Service]\nType=simple\nExecStart=/bin/true\n",
+    )
+    .unwrap();
+    let wants = directory.join("passgo-server.service.wants");
+    fs::create_dir(&wants).unwrap();
+    symlink(&timer, wants.join("passgo-log-prune.timer")).unwrap();
+    fs::write(
+        &prune,
+        files::text(&prune, 8192)
+            .unwrap()
+            .replace("ExecStart=/opt/passgo-vps/log-prune", "ExecStart=/bin/true")
+            .replace("User=passgo-server\nGroup=passgo-server\n", ""),
+    )
+    .unwrap();
+    let mut unit_path = directory.as_os_str().to_os_string();
+    unit_path.push(":");
+    let output = Command::new("systemd-analyze")
+        .args(["verify", "--man=no"])
+        .arg(&fixture.manager.unit)
+        .arg(&timer)
+        .arg(&prune)
+        .env("SYSTEMD_UNIT_PATH", unit_path)
+        .output();
+    let output = match output {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!("systemd-analyze unavailable; scheduler unit parser validation skipped");
+            return;
+        }
+        Err(error) => panic!("systemd-analyze could not run: {error}"),
+    };
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
 #[test]
 fn reject_checksum_tampering_traversal_duplicate_and_symlink() {
     let fixture = Fixture::new();
@@ -1139,8 +1360,9 @@ fn failed_upgrade_restores_legacy_unit_and_pointer_before_recovery_restart() {
             .collect::<Vec<_>>(),
         [
             "systemctl daemon-reload",
+            "systemctl disable --now passgo-log-prune.timer",
             "systemctl daemon-reload",
-            "systemctl enable --now passgo-log-prune.timer",
+            "systemctl enable passgo-log-prune.timer",
             "systemctl restart passgo-server.service",
             "systemctl daemon-reload",
             "systemctl restart passgo-server.service",
@@ -1270,8 +1492,9 @@ fn failed_upgrade_preserves_new_foreign_units_and_overrides_during_recovery() {
                 .collect::<Vec<_>>(),
             [
                 "systemctl daemon-reload",
+                "systemctl disable --now passgo-log-prune.timer",
                 "systemctl daemon-reload",
-                "systemctl enable --now passgo-log-prune.timer",
+                "systemctl enable passgo-log-prune.timer",
                 "systemctl restart passgo-server.service",
             ]
         );

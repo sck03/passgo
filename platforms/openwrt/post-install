@@ -4,7 +4,9 @@ set -eu
 mkdir -p /etc/passgo
 chmod 700 /etc/passgo
 chmod 600 /etc/config/passgo
-/usr/libexec/passgo-log-cron install
+# Remove legacy schedules even when the package remains disabled. The ready
+# supervisor owns installation of automatic maintenance for its live core.
+/usr/libexec/passgo-log-cron remove
 # Reload can leave exec-plugin registrations stale after an upgrade.
 /etc/init.d/rpcd restart
 rm -f /tmp/luci-indexcache

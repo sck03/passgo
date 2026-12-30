@@ -75,22 +75,61 @@ CORE=core
             local = Path(directory).as_posix()
             if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
             source = source.replace('/etc/crontabs', local+'/crontabs').replace('/var/lock', local+'/locks')
-            if os.name == 'nt': source = source.replace('flock -x 9', ': # flock is exercised on Linux')
+            source = source.replace('/var/run/passgo-owned', local+'/state')
+            source = source.replace('exec /usr/bin/passgo logs --role client prune', 'printf "PRUNED\\n"')
+            mocks = r'''
+kill() { [ "$*" = '-0 101' ] && [ "$CORE_ALIVE" = 1 ]; }
+readlink() { [ "$1" = /proc/101/exe ] && printf '%s\n' "$CORE_EXE"; }
+awk() {
+    if [ "${2:-}" = /proc/101/stat ]; then
+        case "$1" in '{print $22}') echo "$CORE_BIRTH" ;; '{print $3}') echo "$CORE_STATE" ;; *) return 98 ;; esac
+    else command awk "$@"; fi
+}
+'''
+            source = mocks + source
+            if os.name == 'nt': source = source.replace('flock -w 5 9', ': # flock is exercised on Linux')
             root = Path(directory)/'crontabs/root'
             root.parent.mkdir()
+            state = Path(directory)/'state'
+            state.mkdir()
+            (state/'phase').write_bytes(b'active\n')
+            (state/'child').write_bytes(b'101 202\n')
             foreign = '5 * * * * /usr/bin/other-service\n'
             root.write_text(foreign, encoding='utf-8')
-            def run(action):
+            def run(action, **values):
+                settings = dict(CORE_ALIVE='1', CORE_EXE='/usr/bin/passgo', CORE_BIRTH='202', CORE_STATE='S')
+                settings.update(values)
                 return subprocess.run([BASH,'--noprofile','--norc','-s','--',action],input=source,
-                    text=True,encoding='utf-8',capture_output=True,timeout=5)
+                    text=True,encoding='utf-8',capture_output=True,timeout=5,
+                    env=dict(os.environ, **settings))
             for _ in range(2):
                 result = run('install')
                 self.assertEqual(result.returncode,0,result.stderr)
             text = root.read_text(encoding='utf-8')
             self.assertEqual(text.count('# PassGo logs v1'),1)
             self.assertTrue(text.startswith(foreign))
+            self.assertIn('/usr/libexec/passgo-log-cron run', text)
+            self.assertEqual(run('run').stdout.strip(), 'PRUNED')
             self.assertEqual(run('remove').returncode,0)
             self.assertEqual(root.read_text(encoding='utf-8'),foreign)
+            legacy = '* * * * * /usr/bin/passgo logs --role client prune >/dev/null 2>&1 # PassGo logs v1\n'
+            root.write_bytes((foreign+legacy).encode())
+            self.assertEqual(run('install').returncode, 0)
+            self.assertNotIn(legacy, root.read_text(encoding='utf-8'))
+            (state/'stop').touch()
+            self.assertNotEqual(run('install').returncode, 0)
+            self.assertNotIn('PRUNED', run('run').stdout)
+            self.assertEqual(root.read_text(encoding='utf-8'), foreign)
+            (state/'stop').unlink()
+            for key, value in [('CORE_ALIVE','0'), ('CORE_EXE','/usr/bin/foreign'), ('CORE_BIRTH','203'), ('CORE_STATE','Z')]:
+                with self.subTest(inactive=key):
+                    self.assertEqual(run('install').returncode, 0)
+                    self.assertNotEqual(run('install', **{key:value}).returncode, 0)
+                    result = run('run', **{key:value})
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertNotIn('PRUNED', result.stdout)
+                    self.assertEqual(root.read_text(encoding='utf-8'), foreign)
+                    self.assertFalse((state/'log-maintenance-enabled').exists())
             conflict = foreign+'* * * * * /usr/bin/other-command # PassGo logs v1\n'
             root.write_text(conflict,encoding='utf-8')
             self.assertNotEqual(run('install').returncode,0)

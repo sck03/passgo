@@ -3,23 +3,46 @@
 set -eu
 umask 077
 root=/etc/crontabs/root
-line='* * * * * /usr/bin/passgo logs --role client prune >/dev/null 2>&1 # PassGo logs v1'
-case "${1:-}" in install|remove) action=$1;; *) exit 1;; esac
+state=/var/run/passgo-owned
+legacy='* * * * * /usr/bin/passgo logs --role client prune >/dev/null 2>&1 # PassGo logs v1'
+line='* * * * * /usr/libexec/passgo-log-cron run >/dev/null 2>&1 # PassGo logs v1'
+case "${1:-}" in install|remove|run) action=$1;; *) exit 1;; esac
 [ ! -L /etc/crontabs ] && [ ! -L "$root" ] || exit 1
 mkdir -p /etc/crontabs /var/lock
 [ ! -L /var/lock/passgo-log-cron.lock ] || exit 1
 exec 9>/var/lock/passgo-log-cron.lock
-flock -x 9
+flock -w 5 9
+[ ! -L "$state" ] && [ ! -L "$state/log-maintenance-enabled" ] || exit 1
+running() {
+    [ ! -e "$state/stop" ] && [ ! -L "$state/stop" ] && [ "$(cat "$state/phase" 2>/dev/null)" = active ] || return 1
+    [ -f "$state/child" ] && [ ! -L "$state/child" ] || return 1
+    read -r pid birth extra < "$state/child" || return 1
+    case "$pid:$birth" in *[!0-9:]*|:|:*|*:) return 1 ;; esac
+    [ -z "$extra" ] && kill -0 "$pid" 2>/dev/null && [ "$(readlink "/proc/$pid/exe")" = /usr/bin/passgo ] || return 1
+    [ "$(awk '{print $22}' "/proc/$pid/stat")" = "$birth" ] && [ "$(awk '{print $3}' "/proc/$pid/stat")" != Z ]
+}
+case "$action" in
+    # Keep the lock through prune so removal also drains an in-flight owned job.
+    run)
+        if [ -f "$state/log-maintenance-enabled" ] && running; then
+            exec /usr/bin/passgo logs --role client prune
+        fi
+        # A cached cron job also repairs a schedule left behind by a hard crash.
+        action=remove ;;
+    install) running || exit 1 ;;
+esac
+[ "$action" != remove ] || rm -f "$state/log-maintenance-enabled"
 [ ! -e "$root" ] || [ -f "$root" ] || exit 1
 [ ! -e "$root" ] || [ "$(wc -c < "$root")" -le 65536 ] || exit 1
 temp="$root.passgo-$$"
 trap 'rm -f "$temp"' EXIT HUP INT TERM
 [ ! -e "$temp" ] && [ ! -L "$temp" ] || exit 1
 if [ -f "$root" ]; then
-    awk -v owned="$line" '/# PassGo logs v1/ && $0 != owned { exit 1 } $0 != owned { print }' "$root" > "$temp"
+    awk -v owned="$line" -v legacy="$legacy" '/# PassGo logs v1/ && $0 != owned && $0 != legacy { exit 1 } $0 != owned && $0 != legacy { print }' "$root" > "$temp"
 else
     : > "$temp"
 fi
 [ "$action" != install ] || printf '%s\n' "$line" >> "$temp"
 chmod 600 "$temp"
 mv "$temp" "$root"
+[ "$action" != install ] || : > "$state/log-maintenance-enabled"

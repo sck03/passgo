@@ -247,6 +247,8 @@ stop_child() {
 }
 recover() {
     recovery_state=stopped
+    maintenance_status=0
+    /usr/libexec/passgo-log-cron remove || { maintenance_status=1; recovery_failed log-maintenance || true; }
     [ -e "$STATE/owner" ] || [ -L "$STATE/owner" ] || return 0
     owner || { recovery_failed recovery-ownership; return 1; }
     phase=$(cat "$STATE/phase" 2>/dev/null || true)
@@ -394,6 +396,7 @@ finish_run() {
         resume_pending || { recovery_failed configuration-restore; return 1; }
     fi
     [ -z "${child:-}" ] || [ -n "${core_exit_status:-}" ] || collect_core_exit
+    [ "$maintenance_status" = 0 ] || return 1
     if [ "$recovery_state" = blocked ]; then stopped_event=GATEWAY_BLOCKED; else stopped_event=GATEWAY_STOPPED; fi
     management_event info "$stopped_event" recovery-complete "$result" "${core_exit_status:-}" || true
     return "$result"
@@ -440,6 +443,7 @@ if [ "$1" = run ]; then
 fi
 recover
 resume_pending "$1" || { recovery_failed configuration-restore; exit 1; }
+[ "$maintenance_status" = 0 ] || exit 1
 [ "$1" = run ] || exit 0
 startup_step activation
 begin_activation
@@ -507,6 +511,10 @@ startup_step capture-verify
 start_confirmation
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
+startup_step log-maintenance
+require_core_alive || exit 1
+/usr/libexec/passgo-log-cron install
+require_core_alive || exit 1
 management_event info GATEWAY_READY capture-active || true
 startup_stage=runtime
 startup_failure=CORE_EXITED
@@ -521,6 +529,7 @@ while kill -0 "$child" 2>/dev/null; do
         recover || exit 1
         collect_core_exit
         resume_pending || { recovery_failed configuration-restore; exit 1; }
+        [ "$maintenance_status" = 0 ] || exit 1
         logger -p user.warning -t passgo-supervisor 'Unconfirmed gateway configuration rolled back'
         management_event warning GATEWAY_ROLLBACK confirmation-expired || true
         # Re-read restored UCI in procd; a disabled rollback removes the instance,
