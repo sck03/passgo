@@ -108,6 +108,39 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   assert.match(pipeRow.children[3].textContent,/写入 TCP 数据时连接已关闭/);
   assert.doesNotMatch(pipeRow.children[3].textContent,/unknown|系统错误码|正常结束/);
   assert.equal(pipeRow.children[1].children[0].attrs['data-level'],'error');
+  const setupEvents=[];
+  {
+    function failure(message){
+      const line='2026-12-30T02:01:40Z user.err passgo-core[123]: '+message;
+      setupEvents.push(line);
+      const row=walk(logs.render({text:line}),n=>n.tagName==='TBODY').children[0];
+      const details=walk(row,n=>n.tagName==='DETAILS');
+      details.open=true;details.ontoggle();
+      assert.equal(details.children[1].textContent,message);
+      assert.equal(row.children[1].children[0].attrs['data-level'],'error');
+      return row.children[3].textContent;
+    }
+    for(const [stage,label] of [['pool-wait','等待连接池'],['reuse','复用连接'],['capabilities','首次协商节点能力'],['capabilities-refresh','刷新节点能力']]){
+      const reason='SETUP_TIMEOUT carrier=H2 stage='+stage+' side=client trace='+'a'.repeat(32)+
+        ' kind=TCP route=PROXY carrier=H2 stage='+stage+' setup_trace='+'b'.repeat(32)+
+        ' setup_origin=download-bind setup_budget_ms=10000 setup_trial=false';
+      const row=failure(reason);
+      assert.match(row,/超时/);
+      assert.ok(row.includes(label),row);
+      assert.match(row,/下行通道绑定/);
+      assert.match(row,/请求编号：a{32}.*准备请求编号：b{32}/);
+      assert.equal(row.match(/承载：H2/g)?.length,1);
+      assert.equal(row.match(/阶段：/g)?.length,1);
+      assert.doesNotMatch(row,/SETUP_|stage=|setup_origin|capabilities-refresh/);
+    }
+    const unavailable=failure('SETUP_UNAVAILABLE carrier=H3 stage=http-setup');
+    assert.match(unavailable,/不可用.*HTTP/);
+    assert.doesNotMatch(unavailable,/超时/);
+    const bind=failure('OPEN_DIAL cause=DIAL stage=download-bind');
+    assert.match(bind,/下行通道绑定失败/);
+    assert.doesNotMatch(bind,/服务端连接目标失败/);
+    failure('SETUP_TIMEOUT stage=private-stage setup_origin=private-origin token=private-token');
+  }
   const missingPage=logs.render({text:[
     'OPEN_DNS cause=DNS stage=restore-target kind=UDP route=UNKNOWN',
     'OPEN_FAKE_IP_MISSING cause=DNS stage=restore-target kind=TCP route=UNKNOWN',
@@ -171,6 +204,13 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
       assert.match(text,/GATEWAY_RECOVERY_FAILED.*stage=network-cleanup.*component=nft/);
       assert.doesNotMatch(text,/private-token-fixture|private=|STARTUP_FAILED|token=/);
       assert.equal(downloads,1);assert.equal(revoked,1);assert.equal(document.body.children.length,0);
+      const setup=logs.render({text:setupEvents.join('\n')});
+      const save=walk(setup,n=>n.tagName==='BUTTON' && n.textContent==='导出脱敏摘要');
+      await save.attrs.click({currentTarget:save});
+      const summary=await exported.text();
+      assert.match(summary,/event=SETUP_TIMEOUT stage=capabilities-refresh/);
+      assert.match(summary,/event=SETUP_UNAVAILABLE stage=http-setup/);
+      assert.doesNotMatch(summary,/private|token=|trace=|a{32}|b{32}/);
     }finally{global.document=previousDocument;global.URL=previousURL;}
     const unusual=diagnosticLogs.render({text:['__proto__','constructor','toString'].map(value=>'2026-12-29T02:01:40Z daemon.info passgo-core: '+value).join('\n')});
     assert.equal(walk(unusual,n=>n.tagName==='TBODY').children.length,3,'unexpected event names remain literal data');

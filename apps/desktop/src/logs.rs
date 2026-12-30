@@ -124,4 +124,27 @@ mod tests {
         logs.set_filter("os_code=98");
         assert_eq!(logs.visible().len(), 1);
     }
+
+    #[test]
+    fn transfer_summary_keeps_the_request_id_in_searchable_details() {
+        let mut logs = Logs::default();
+        logs.set_events(&[EventView {
+            id: 5,
+            flow_id: Some(12),
+            reason: "DIAL".into(),
+        }]);
+        assert!(logs.visible()[0].summary.contains("传输中断"));
+        let trace = "a".repeat(32);
+        let record = format!(
+            "2026-12-30T02:01:40Z user.err passgo-core[8]: DIAL side=client trace={trace} kind=TCP route=PROXY protocol=Weave carrier=H3 stage=forward"
+        );
+        logs.set_text(&record);
+        logs.set_filter(&trace);
+        let rows = logs.visible();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].detail.as_ref(), record);
+        assert!(rows[0].summary.contains("请求编号"));
+        assert!(!rows[0].summary.contains(&trace));
+        assert!(!rows[0].summary.contains("重置"));
+    }
 }

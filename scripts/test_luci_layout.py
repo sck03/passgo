@@ -64,7 +64,12 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
     if (method==='configuration')return {ok:true,nodes:[{index:0,name:'示例节点 A',credential_name:'PASSGO_TOKEN',credential_configured:true}],routing_profile:'bypass-cn'};
-    if (method==='logs')return {ok:true,text:'Sun Dec 20 18:00:00 2026 daemon.info passgo: PassGo 已启动\\nSun Dec 20 18:00:01 2026 daemon.err passgo: <img src=x onerror=alert(1)>'};
+    if (method==='logs')return {ok:true,text:[
+      'Sun Dec 20 18:00:00 2026 daemon.info passgo: PassGo 已启动',
+      'Sun Dec 20 18:00:01 2026 daemon.err passgo: <img src=x onerror=alert(1)>',
+      '2026-12-21T02:01:40Z user.err passgo-core[1]: SETUP_TIMEOUT carrier=H2 stage=capabilities-refresh side=client trace='+
+        'a'.repeat(32)+' kind=TCP route=PROXY carrier=H2 stage=capabilities-refresh setup_origin=node-connect setup_budget_ms=10000 setup_trial=false'
+    ].join('\\n')};
     if (method==='diagnostics')return {phase:'active',network_verification:'verified',file_check:{...core,saved_file_matches:true},
       dependencies:{'ip-full':true,'nftables':true},core_available:true,tun_available:true,fw4_ready:true};
     if (method==='profile_editor') {
@@ -227,6 +232,12 @@ def exercise(page, name, index):
         assert page.get_by_label('PassGo 运行日志').bounding_box()['height'] >= 300
         assert page.get_by_role('combobox',name='日志级别').is_visible()
         assert page.locator('.pg-log-view img').count()==0
+        row = page.locator('.pg-log-table tbody tr').filter(has_text='刷新节点能力')
+        assert row.is_visible() and '超时' in row.inner_text()
+        assert row.inner_text().count('承载：H2') == 1
+        row.locator('summary').click()
+        row.locator('pre').wait_for()
+        assert 'SETUP_TIMEOUT' in row.locator('pre').inner_text()
     if name == 'proxies' and index == 1:
         page.get_by_role('checkbox').uncheck()
         button('恢复核心值').click()

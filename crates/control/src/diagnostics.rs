@@ -45,6 +45,40 @@ fn failure_hint(message: &str) -> &'static str {
     }
 }
 
+fn setup_stage(message: &str) -> &'static str {
+    match field(message, "stage") {
+        Some("pool-wait") => "等待连接池",
+        Some("reuse") => "复用连接",
+        Some("tls-config") => "准备证书",
+        Some("resolve") => "解析节点地址",
+        Some("handshake") => "安全握手",
+        Some("http-setup") => "建立 HTTP 承载",
+        Some("capabilities") => "首次协商节点能力",
+        Some("capabilities-refresh") => "刷新节点能力",
+        _ => "准备节点连接",
+    }
+}
+
+// Opening failures have an OPEN_ prefix. The compact event ring may omit
+// stage, route and socket details even when the process log includes them.
+fn transfer_failure(message: &str) -> &'static str {
+    let cause = field(message, "cause");
+    match (field(message, "kind"), cause) {
+        (Some("UDP"), Some("connection-refused")) => "UDP 数据转发失败，目标拒绝接收",
+        (Some("UDP"), _) => "UDP 数据转发失败",
+        (Some("TCP"), Some("connection-reset")) => "TCP 连接在传输中被重置",
+        (Some("TCP"), Some("broken-pipe")) => "写入 TCP 数据时连接已关闭，未完成传输",
+        (_, Some("connection-reset")) => "连接在传输中被重置",
+        (_, Some("broken-pipe")) => "写入数据时连接已关闭，未完成传输",
+        (_, Some("connection-aborted")) => "连接在传输中被中止",
+        (_, Some("timeout")) => "传输超时",
+        (_, None | Some("DIAL")) if field(message, "route") == Some("PROXY") => {
+            "代理连接在收发数据时中断，请用请求编号核对 VPS 日志"
+        }
+        _ => "传输中断，请查看技术详情",
+    }
+}
+
 /// Bounded, value-free everyday summary. Unknown diagnostics keep their raw
 /// record in the caller's detail view; never reflect arbitrary parameters here.
 pub fn summary(message: &str) -> String {
@@ -103,12 +137,18 @@ pub fn summary(message: &str) -> String {
             "连接通道已关闭，请检查网络和服务器状态".into()
         }
         "OPEN_CAPABILITY" | "CAPABILITY" => "当前节点不支持所需的连接方式，请检查节点配置".into(),
-        "OPEN_DIAL" | "DIAL" => match field(message, "cause") {
-            Some("connection-refused") => "目标拒绝连接，请检查目标服务是否启动".into(),
-            Some("network-unreachable" | "host-unreachable") => {
+        "SETUP_TIMEOUT" => format!("{}超时", setup_stage(message)),
+        "SETUP_UNAVAILABLE" => format!("节点连接不可用，失败阶段为{}", setup_stage(message)),
+        "DIAL" => transfer_failure(message).into(),
+        "OPEN_DIAL" => match (field(message, "stage"), field(message, "cause")) {
+            (Some("download-bind"), _) => "下行通道绑定失败，请查看技术详情".into(),
+            (Some("node-connect"), _) => "连接代理节点失败，请检查节点和网络状态".into(),
+            (_, Some("connection-refused")) => "目标拒绝连接，请检查目标服务是否启动".into(),
+            (_, Some("network-unreachable" | "host-unreachable")) => {
                 "目标网络不可达，请检查网络连接和路由设置".into()
             }
-            Some("permission-denied") => "系统拒绝网络访问，请检查应用权限和防火墙设置".into(),
+            (_, Some("permission-denied")) => "系统拒绝网络访问，请检查应用权限和防火墙设置".into(),
+            (Some("target-open"), _) => "服务端连接目标失败，请用请求编号核对 VPS 日志".into(),
             _ => "无法连接目标，请检查网络或目标服务".into(),
         },
         "TIMEOUT" | "OPEN_TIMEOUT" => "连接超时，请检查网络和目标服务".into(),
@@ -141,5 +181,57 @@ mod tests {
             summary("OPEN_DIAL cause=connection-refused os_error=10061").contains("目标拒绝连接")
         );
         assert!(summary("OPEN_TLS cause=TLS detail=secret").contains("证书"));
+    }
+
+    #[test]
+    fn transfer_errors_do_not_imply_an_open_failure_or_an_unreported_reset() {
+        for (message, expected) in [
+            (
+                "DIAL side=server kind=TCP stage=forward cause=connection-reset os_error=104",
+                "TCP 连接在传输中被重置",
+            ),
+            (
+                "DIAL cause=broken-pipe kind=TCP stage=forward route=PROXY",
+                "写入 TCP 数据时连接已关闭",
+            ),
+            (
+                "DIAL cause=connection-refused stage=forward kind=UDP",
+                "UDP 数据转发失败",
+            ),
+            (
+                "DIAL stage=forward route=PROXY kind=TCP trace=private",
+                "请求编号",
+            ),
+            ("DIAL", "传输中断"),
+        ] {
+            let text = summary(message);
+            assert!(text.contains(expected), "{text}");
+            assert!(!text.contains("无法连接目标") && !text.contains("private"));
+            if !message.contains("cause=connection-reset") {
+                assert!(!text.contains("重置"));
+            }
+        }
+        assert!(summary("OPEN_DIAL cause=DIAL stage=target-open").contains("服务端连接目标失败"));
+        assert!(summary("OPEN_DIAL stage=download-bind").contains("下行通道"));
+    }
+
+    #[test]
+    fn setup_summaries_distinguish_pool_wait_and_both_capability_stages() {
+        for (stage, label) in [
+            ("pool-wait", "等待连接池"),
+            ("reuse", "复用连接"),
+            ("capabilities", "首次协商"),
+            ("capabilities-refresh", "刷新节点能力"),
+        ] {
+            let text = summary(&format!(
+                "SETUP_TIMEOUT carrier=H2 stage={stage} trace=private"
+            ));
+            assert!(text.contains(label) && text.contains("超时"), "{text}");
+            assert!(!text.contains("private"));
+        }
+        let text = summary("SETUP_UNAVAILABLE stage=http-setup");
+        assert!(text.contains("HTTP") && text.contains("不可用"));
+        assert!(!text.contains("超时"));
+        assert_eq!(summary("SETUP_TIMEOUT stage=private"), "准备节点连接超时");
     }
 }

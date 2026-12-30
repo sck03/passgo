@@ -80,23 +80,37 @@ function entry(raw){
         if(Number(fields.occurrences)>1)message+='（已合并 '+fields.occurrences+' 条同类记录）';
     }
     var missingFakeIp='Fake-IP 映射缺失，无法还原目标域名。请让终端重新解析域名。“保存 Fake-IP 缓存”可在重启后保留已有映射。';
-    var forwardFailure=message.includes('route=PROXY') && !/\bcause=[a-z]/.test(message)
+    var forwardFailure=fields.route==='PROXY' && (!fields.cause || fields.cause==='DIAL')
         ?'代理连接在收发数据时中断，请用请求编号核对 VPS 日志。':'连接在收发数据时中断。';
-    if(code==='DIAL' && /\bstage=forward\b/.test(message) && /\bkind=TCP\b/.test(message)){
+    if(code==='DIAL' && fields.kind==='TCP'){
         var transfer={'broken-pipe':'写入 TCP 数据时连接已关闭，未完成传输。','connection-reset':'TCP 连接在传输中被重置。'};
-        message=message.replace(/\bcause=(broken-pipe|connection-reset)\b/,function(_,cause){
-            forwardFailure=transfer[cause];return '';
+        if(own(transfer,fields.cause)){
+            forwardFailure=transfer[fields.cause];
+            message=message.replace(/\s+cause=(?:broken-pipe|connection-reset)(?=\s|$)/,'');
+        }
+    }
+    if(fields.kind==='UDP')forwardFailure='UDP 数据转发失败。';
+    // Setup events carry the same carrier and stage in the event and its log context.
+    if(code==='SETUP_TIMEOUT' || code==='SETUP_UNAVAILABLE'){
+        var seen=new Set();
+        message=message.replace(/\s+(?:carrier|stage)=\S+/g,function(part){
+            var key=part.trim();
+            if(seen.has(key))return '';
+            seen.add(key);return part;
         });
     }
+    var openFailure={'target-open':'服务端连接目标失败，可用请求编号核对服务端日志。','node-connect':'连接代理节点失败，请检查节点和网络状态。',
+        'download-bind':'下行通道绑定失败，请查看技术详情。'};
     var faults={OPEN_LIMIT:'可用连接资源不足。',OPEN_DENIED:'目标被出口规则拒绝。',
         OPEN_DEVICE_LIMIT:'服务端为此身份配置的业务配额已满。',
-        OPEN_GLOBAL_LIMIT:(message.includes('stage=capacity')?'本机':'服务端')+'缓冲预算不足或已达到配置的业务配额。',
+        OPEN_GLOBAL_LIMIT:(fields.stage==='capacity'?'本机':'服务端')+'缓冲预算不足或已达到配置的业务配额。',
         OPEN_QUEUE_LIMIT:'等待连接的请求较多，队列已满。',OPEN_QUEUE_TIMEOUT:'等待连接资源超时。',
-        OPEN_DIAL:message.includes('stage=target-open')?'服务端连接目标失败，可用请求编号核对服务端日志。':'连接建立失败，请核对失败阶段。',
-        OPEN_DNS:message.includes('stage=restore-target')?missingFakeIp:'域名解析失败。',OPEN_FAKE_IP_MISSING:missingFakeIp,
+        OPEN_DIAL:own(openFailure,fields.stage)?openFailure[fields.stage]:'连接建立失败，请核对失败阶段。',
+        OPEN_DNS:fields.stage==='restore-target'?missingFakeIp:'域名解析失败。',OPEN_FAKE_IP_MISSING:missingFakeIp,
         OPEN_TRANSPORT_CLOSED:'开流期间承载连接中断。',TRANSPORT_CLOSED:'传输连接已结束。',
         OPEN_TIMEOUT:'开流超时，请检查节点链路。',OPEN_TLS:'节点证书验证失败。',OPEN_AUTH:'节点认证失败。',
-        DIAL:message.includes('stage=forward')?forwardFailure:'目标连接失败。',TIMEOUT:'连接无进展，已超时。',EXPIRED:'恢复期限已到，连接已结束。',
+        SETUP_TIMEOUT:'准备节点连接超时。',SETUP_UNAVAILABLE:'节点连接不可用。',
+        DIAL:forwardFailure,TIMEOUT:'连接无进展，已超时。',EXPIRED:'恢复期限已到，连接已结束。',
         ANCHOR_REATTACHED:'原连接已恢复。',LOG_CAPACITY:'日志事件较多，已合并或丢弃超额事件。',
         RULE_UPDATE_FAILED:'规则更新失败，继续使用当前规则。',RULES_UPDATED:'规则更新完成，新连接使用新规则。'};
     var aliases={AUTH:'OPEN_AUTH',TLS:'OPEN_TLS',DNS:'OPEN_DNS',CAPABILITY:'OPEN_CAPABILITY',
@@ -113,7 +127,8 @@ function entry(raw){
         'direct-connect':'直连解析与建连','node-connect':'节点解析与建连','target-open':'远端目标开流','forward':'收发数据','recovery':'恢复连接或网络',
         'target-resolve':'目标解析','target-authorize':'出口授权','target-dial':'目标连接','target-connect':'目标连接','open-reply':'开流回复',
         'pool-wait':'等待连接池','reuse':'复用连接','tls-config':'准备证书','resolve':'节点解析','handshake':'安全握手',
-        'http-setup':'建立 HTTP 承载','capabilities':'认证与能力确认',process:'进程初始化',environment:'加载运行环境',
+        'http-setup':'建立 HTTP 承载','capabilities':'首次协商节点能力','capabilities-refresh':'刷新节点能力','download-bind':'下行通道绑定',
+        process:'进程初始化',environment:'加载运行环境',
         'runtime-build':'创建运行时','config-path':'检查配置路径','config-load':'读取配置','configuration-check':'校验配置',
         'gateway-policy':'检查接管策略','listener-bind':'绑定监听端口',runtime:'运行任务',dependencies:'检查运行组件',
         'server-bind':'绑定监听端口','proxy-listener':'运行本机代理入口','dns-listener':'运行 DNS 服务','control-listener':'运行本机控制服务',
@@ -129,9 +144,9 @@ function entry(raw){
             ({unknown:'规则尚未匹配',default:'默认代理规则','default-direct':'默认直连规则','builtin-cn':'内置 CN 规则','builtin-lan':'内置局域网规则','builtin-invalid-target':'内置无效目标规则'})[v] || '规则 #'+v)
         .replace(/protocol=([A-Za-z][A-Za-z0-9_-]*)/g,(_,v)=>'协议：'+(({direct:'本机 TCP/UDP',unknown:'尚未选定'})[v] || v))
         .replace(/carrier=(H2|H3|local|unknown)/g,(_,v)=>'承载：'+(({local:'本机套接字',unknown:'尚未选定'})[v] || v))
-        .replace(/stage=([a-z-]+)/g,(_,v)=>'阶段：'+(stages[v] || v))
+        .replace(/\b(stage|setup_origin)=([a-z-]+)/g,(_,key,v)=>(key==='stage'?'阶段：':'发起操作：')+(own(stages,v)?stages[v]:'未知阶段'))
         .replace(/setup_budget_ms=(\d+)/g,'准备期限：$1 毫秒')
-        .replace(/setup_trial=(true|false)/g,(_,v)=>v==='true'?'短时承载试探（尚未向目标开流）':'正常承载准备')
+        .replace(/setup_trial=(true|false)/g,(_,v)=>v==='true'?'短时承载试探':'正常承载准备')
         .replace(/node=(\d+|unknown|local)/g,(_,v)=>v==='unknown'?'节点尚未选定':v==='local'?'本机直连':'节点 #'+v)
         .replace(/config_generation=\d+\s*/g,'').replace(/last_event=\d+\s*/g,'')
         .replace(/occurrences=(\d+)/g,(_,v)=>Number(v)>1?'发生次数：'+v:'')
@@ -140,8 +155,8 @@ function entry(raw){
         .replace(/source_tag=([a-f0-9]{16}|unknown)/g,(_,v)=>v==='unknown'?'':'来源标识：'+v)
         .replace(/cause=([A-Z_]+)\b/g,(raw,v)=>code===v || code==='OPEN_'+v || (code==='OPEN_FAKE_IP_MISSING' && v==='DNS')?'':raw)
         .replace(/cause=([A-Za-z_-]+)/g,(_,v)=>'原因：'+(({'connection-refused':'目标拒绝连接','connection-reset':'连接被重置','network-unreachable':'网络不可达',
-            'host-unreachable':'目标不可达',timeout:'超时','permission-denied':'权限不足','broken-pipe':'连接已关闭',truncated:'响应不完整'})[v] || v))
-        .replace(/trace=([a-f0-9]{32})/g,'请求编号：$1').replace(/target_port=(\d+)/g,'目标端口：$1')
+            'host-unreachable':'目标不可达',timeout:'超时','permission-denied':'权限不足','broken-pipe':'连接已关闭','connection-aborted':'连接已中止',io:'读写失败',truncated:'响应不完整'})[v] || v))
+        .replace(/\b(trace|setup_trace)=([a-f0-9]{32})/g,(_,key,v)=>(key==='trace'?'请求编号：':'准备请求编号：')+v).replace(/target_port=(\d+)/g,'目标端口：$1')
         .replace(/elapsed_ms=(\d+)/g,'耗时：$1 ms').replace(/exit_status=(\d+)/g,'退出码：$1')
         .replace(/os_error=([\w-]+)/g,(_,v)=>v==='unknown'?'':'系统错误码：'+v).trim();
     var reasons={io:'系统读写操作失败，请检查权限与监听设置',config:'配置校验失败，请检查配置',config_field:'配置项无效，请检查对应设置',
