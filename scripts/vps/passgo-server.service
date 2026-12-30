@@ -25,7 +25,6 @@ ReadWritePaths=/var/lib/passgo-server
 UMask=0077
 TasksMax=256
 LimitNOFILE=4096
-MemoryMax=256M
 
 [Install]
 WantedBy=multi-user.target

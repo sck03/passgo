@@ -92,7 +92,7 @@ impl WindowReservation {
     pub fn grow_window(&mut self, requested: usize, initial: usize, weight: usize) -> usize {
         let desired = requested.saturating_sub(initial).saturating_mul(weight);
         let mut state = self.pool.state.lock().expect("resource state");
-        if self.pool.first_ready(&state).is_some() {
+        if self.pool.has_buffer_waiter(&state) {
             return initial + self.bytes / weight;
         }
         let next =
@@ -122,7 +122,7 @@ impl WindowReservation {
         }
         let mut state = self.pool.state.lock().expect("resource state");
         if additional > self.pool.buffer_limit.saturating_sub(state.total.bytes)
-            || self.pool.first_ready(&state).is_some()
+            || self.pool.has_buffer_waiter(&state)
         {
             return false;
         }
@@ -259,6 +259,8 @@ impl Pool {
             true,
             false,
         ));
+        // A new carrier may recover an existing lease while OPEN waits for bytes.
+        // Yield once admission is ready, without blocking that recovery path.
         if bytes > self.buffer_limit.saturating_sub(state.total.bytes)
             || bytes
                 > self
@@ -293,7 +295,7 @@ impl Pool {
         let mut s = self.state.lock().expect("resource state");
         if bytes > self.buffer_limit / 2 - s.ingress_bytes
             || bytes > self.buffer_limit - s.total.bytes
-            || self.first_ready(&s).is_some()
+            || self.has_buffer_waiter(&s)
         {
             return None;
         }
@@ -304,12 +306,21 @@ impl Pool {
             bytes,
         })
     }
-    fn available(&self, s: &State, key: &str, bytes: usize) -> bool {
+    fn count_available(&self, s: &State, key: &str) -> bool {
         (self.limit == 0 || s.total.used < self.limit)
-            && bytes <= self.buffer_limit.saturating_sub(s.total.bytes)
             && self
                 .quota(key)
                 .is_none_or(|limit| s.groups.get(key).map_or(0, |g| g.used) < limit)
+    }
+    fn available(&self, s: &State, key: &str, bytes: usize) -> bool {
+        self.count_available(s, key) && bytes <= self.buffer_limit.saturating_sub(s.total.bytes)
+    }
+    fn has_buffer_waiter(&self, s: &State) -> bool {
+        // Let released bytes accumulate for queued admission even before it fits.
+        // A count quota or impossible size must not freeze unrelated storage.
+        s.waiting
+            .iter()
+            .any(|w| w.bytes <= self.buffer_limit && self.count_available(s, &w.key))
     }
     fn first_ready(&self, s: &State) -> Option<u64> {
         s.waiting
@@ -534,6 +545,203 @@ pub fn negotiated_reservation(n: &Negotiated) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn storage_grows(storage: &mut WindowReservation, bytes: usize, window: bool) -> bool {
+        if window {
+            storage.grow_window(8 + bytes / 2, 8, 2) == 8 + bytes / 2
+        } else {
+            storage.grow(bytes)
+        }
+    }
+
+    async fn queued_admission_keeps_released_buffers(window: bool) {
+        let pool = Pool::new(0, None, BTreeMap::new(), 2, 2, 2000, 100);
+        let owner = pool
+            .acquire_reserved_with("owner".into(), Kind::Tcp, 60, || {})
+            .await
+            .expect("owner");
+        let releasing = pool
+            .acquire_reserved_with("other".into(), Kind::Tcp, 10, || {})
+            .await
+            .expect("releasing flow");
+        let releasing_more = pool
+            .acquire_reserved_with("another".into(), Kind::Tcp, 10, || {})
+            .await
+            .expect("second releasing flow");
+        let waiting = pool.acquire_reserved_with("next".into(), Kind::Tcp, 40, || {});
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        let mut storage = pool.window();
+        assert!(!storage_grows(&mut storage, 20, window));
+        assert_eq!(pool.view(None).buffer_used, 80);
+        drop(releasing);
+        assert!(!storage_grows(&mut storage, 30, window));
+        assert_eq!(pool.view(None).buffer_used, 70);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        drop(releasing_more);
+        let admitted = waiting.await.expect("released bytes admit queued flow");
+        assert_eq!(pool.view(None).buffer_used, 100);
+        drop(admitted);
+        assert!(storage_grows(&mut storage, 20, window));
+        drop(storage);
+        drop(owner);
+        assert_eq!(pool.view(None).buffer_used, 0);
+        assert_eq!(pool.view(None).global_used, 0);
+        assert_eq!(pool.view(None).pending_used, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn elastic_window_growth_preserves_queued_admission_headroom() {
+        queued_admission_keeps_released_buffers(true).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn elastic_storage_growth_preserves_queued_admission_headroom() {
+        queued_admission_keeps_released_buffers(false).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_growth_resumes_after_waiter_cancellation_and_timeout() {
+        for window in [false, true] {
+            let pool = Pool::new(0, None, BTreeMap::new(), 2, 2, 2000, 100);
+            let owner = pool
+                .acquire_reserved_with("owner".into(), Kind::Tcp, 80, || {})
+                .await
+                .expect("owner");
+            let mut storage = pool.window();
+            {
+                let waiting = pool.acquire_reserved_with("next".into(), Kind::Tcp, 30, || {});
+                tokio::pin!(waiting);
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+                assert!(!storage_grows(&mut storage, 20, window));
+            }
+            assert_eq!(pool.view(None).pending_used, 0);
+            assert!(storage_grows(&mut storage, 20, window));
+            assert!(storage.resize(0));
+            let waiting = pool.acquire_reserved_with("next".into(), Kind::Tcp, 30, || {});
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            assert!(!storage_grows(&mut storage, 20, window));
+            assert!(matches!(
+                waiting.await,
+                Err(crate::Error::Protocol(Reject::QueueTimeout))
+            ));
+            assert_eq!(pool.view(None).pending_used, 0);
+            assert!(storage_grows(&mut storage, 20, window));
+            drop(storage);
+            drop(owner);
+            assert_eq!(pool.view(None).buffer_used, 0);
+            assert_eq!(pool.view(None).global_used, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn optional_growth_skips_count_blocked_and_impossible_waiters() {
+        for window in [false, true] {
+            for (limit, group_limit) in [(2, None), (0, Some(1))] {
+                let pool = Pool::new(limit, group_limit, BTreeMap::new(), 2, 2, 2000, 100);
+                let owner = pool
+                    .acquire_reserved_with("owner".into(), Kind::Tcp, 60, || {})
+                    .await
+                    .expect("owner");
+                let count_owner = pool
+                    .acquire_reserved_with("next".into(), Kind::Tcp, 20, || {})
+                    .await
+                    .expect("count owner");
+                let mut storage = pool.window();
+                {
+                    let waiting = pool.acquire_reserved_with("next".into(), Kind::Tcp, 40, || {});
+                    tokio::pin!(waiting);
+                    assert!(futures_util::poll!(&mut waiting).is_pending());
+                    assert!(storage_grows(&mut storage, 10, window));
+                    drop(count_owner);
+                    assert!(!storage_grows(&mut storage, 20, window));
+                    assert_eq!(pool.view(None).buffer_used, 70);
+                }
+                assert!(storage_grows(&mut storage, 20, window));
+                drop(storage);
+                drop(owner);
+                assert_eq!(pool.view(None).buffer_used, 0);
+                assert_eq!(pool.view(None).global_used, 0);
+                assert_eq!(pool.view(None).pending_used, 0);
+            }
+            let pool = Pool::new(0, None, BTreeMap::new(), 2, 2, 2000, 100);
+            let mut storage = pool.window();
+            {
+                let waiting = pool.acquire_reserved_with("oversized".into(), Kind::Tcp, 101, || {});
+                tokio::pin!(waiting);
+                assert!(futures_util::poll!(&mut waiting).is_pending());
+                assert!(storage_grows(&mut storage, 20, window));
+            }
+            drop(storage);
+            assert_eq!(pool.view(None).buffer_used, 0);
+            assert_eq!(pool.view(None).pending_used, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_reservations_allow_recovery_until_queued_admission_is_ready() {
+        for carrier in [passgo_transport::Carrier::H2, passgo_transport::Carrier::H3] {
+            let pool = Pool::new(0, None, BTreeMap::new(), 2, 2, 2000, 8 * 1024 * 1024);
+            let owner = pool
+                .acquire_reserved_with("owner".into(), Kind::Tcp, 5 * 1024 * 1024, || {})
+                .await
+                .expect("owner");
+            owner.active();
+            owner.detached();
+            let releasing = pool
+                .acquire_reserved_with("other".into(), Kind::Tcp, 2 * 1024 * 1024, || {})
+                .await
+                .expect("releasing flow");
+            let waiting =
+                pool.acquire_reserved_with("next".into(), Kind::Tcp, 2 * 1024 * 1024, || {});
+            tokio::pin!(waiting);
+            assert!(futures_util::poll!(&mut waiting).is_pending());
+            // STATUS/ATTACH on a new carrier must reach the detached flow,
+            // which keeps its existing permit while another OPEN waits.
+            let connection = pool.try_connection(carrier).expect("recovery carrier");
+            assert_eq!(pool.view(None).global_used, 2);
+            assert_eq!(pool.view(None).detached, 1);
+            assert_eq!(pool.view(None).pending_used, 1);
+            drop(releasing);
+            assert!(pool.try_connection(carrier).is_none());
+            let admitted = waiting.await.expect("released bytes admit queued flow");
+            owner.active();
+            assert_eq!(pool.view(None).detached, 0);
+            drop(connection);
+            drop(admitted);
+            drop(owner);
+            assert_eq!(pool.view(None).buffer_used, 0);
+            assert_eq!(pool.view(None).connection_buffer_used, 0);
+            assert_eq!(pool.view(None).pending_used, 0);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ingress_reservations_preserve_queued_admission_headroom() {
+        let pool = Pool::new(0, None, BTreeMap::new(), 2, 2, 2000, 100);
+        let owner = pool
+            .acquire_reserved_with("owner".into(), Kind::Tcp, 60, || {})
+            .await
+            .expect("owner");
+        let releasing = pool
+            .acquire_reserved_with("other".into(), Kind::Tcp, 20, || {})
+            .await
+            .expect("releasing flow");
+        let waiting = pool.acquire_reserved_with("next".into(), Kind::Tcp, 30, || {});
+        tokio::pin!(waiting);
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        assert!(pool.try_ingress(10).is_none());
+        drop(releasing);
+        let admitted = waiting.await.expect("released bytes admit queued flow");
+        let ingress = pool.try_ingress(10).expect("growth resumes");
+        drop(ingress);
+        drop(admitted);
+        drop(owner);
+        assert_eq!(pool.view(None).buffer_used, 0);
+        assert_eq!(pool.view(None).pending_used, 0);
+    }
+
     #[tokio::test]
     async fn elastic_storage_uses_available_credit_and_returns_every_byte() {
         let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 128 * 1024);

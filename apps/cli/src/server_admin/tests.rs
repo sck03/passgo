@@ -703,6 +703,8 @@ struct Fixture {
     events: Arc<Mutex<Vec<String>>>,
     active: Arc<AtomicBool>,
     fail_restart: Arc<AtomicBool>,
+    fail_reload: Arc<AtomicBool>,
+    systemd: Arc<Mutex<BTreeMap<String, String>>>,
 }
 impl Fixture {
     fn new() -> Self {
@@ -713,11 +715,15 @@ impl Fixture {
         let account = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(false));
         let fail_restart = Arc::new(AtomicBool::new(false));
-        let (history, exists, live, failure) = (
+        let fail_reload = Arc::new(AtomicBool::new(false));
+        let systemd = Arc::new(Mutex::new(BTreeMap::new()));
+        let (history, exists, live, failure, reload_failure, systemd_state) = (
             events.clone(),
             account.clone(),
             active.clone(),
             fail_restart.clone(),
+            fail_reload.clone(),
+            systemd.clone(),
         );
         let data = manager.data.to_string_lossy().to_string();
         manager.platform.runner = Box::new(move |command, _| {
@@ -742,16 +748,19 @@ impl Fixture {
                 exists.store(true, Ordering::SeqCst);
             } else if program == "systemctl" && args[0] == "show" {
                 text = format!(
-                    "ActiveState={}\nSubState=dead\nMainPID=0\nFragmentPath=\nDropInPaths=\n",
+                    "ActiveState={}\nSubState=dead\nMainPID=0\n",
                     if live.load(Ordering::SeqCst) {
                         "active"
                     } else {
                         "inactive"
                     }
                 );
+                for (key, value) in systemd_state.lock().unwrap().iter() {
+                    text.push_str(&format!("{key}={value}\n"));
+                }
             } else if program == "systemctl"
-                && args[0] == "restart"
-                && failure.load(Ordering::SeqCst)
+                && ((args[0] == "daemon-reload" && reload_failure.load(Ordering::SeqCst))
+                    || (args[0] == "restart" && failure.load(Ordering::SeqCst)))
             {
                 code = 1;
             } else if program == "systemctl" && args[0] == "stop" {
@@ -769,6 +778,8 @@ impl Fixture {
             events,
             active,
             fail_restart,
+            fail_reload,
+            systemd,
         }
     }
     fn package(&self, character: char) -> PathBuf {
@@ -806,6 +817,20 @@ impl Fixture {
         fs::write(license.join("LICENSE-APACHE"), b"fixture license").unwrap();
         files::manifest(&package).unwrap();
         package
+    }
+    fn legacy_release(&self, character: char) -> PathBuf {
+        let release = self
+            .manager
+            .base
+            .join("releases")
+            .join(character.to_string().repeat(40));
+        fs::write(
+            release.join("vps/passgo-server.service"),
+            LEGACY_SERVICE_UNIT,
+        )
+        .unwrap();
+        files::manifest(&release).unwrap();
+        release
     }
     fn profile(&self) -> PathBuf {
         let id = "f".repeat(32);
@@ -957,32 +982,440 @@ fn preserve_foreign_shortcut_and_systemd_overrides() {
     state.insert("DropInPaths".into(), "/override.conf".into());
     assert!(service::ownership(&fixture.manager.unit, true, &state).is_err());
 }
+
+const LEGACY_SERVICE_UNIT: &str = "# PassGo VPS manager v1
+[Unit]
+Description=PassGo shared Rust server
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=passgo-server
+Group=passgo-server
+ExecStart=/opt/passgo-vps/server
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+ReadWritePaths=/var/lib/passgo-server
+UMask=0077
+TasksMax=256
+LimitNOFILE=4096
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
+";
+
 #[test]
-fn failed_upgrade_restores_pointer_and_reports_failed_recovery() {
+fn service_migration_replaces_the_exact_legacy_unit_only_during_install() {
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
+    fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
+    fixture.events.lock().unwrap().clear();
+    for error in [
+        fixture.manager.start(false).unwrap_err(),
+        fixture.manager.stop().unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("not owned by this installer"));
+    }
+    assert!(
+        fixture
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| event.starts_with("systemctl show "))
+    );
+    assert_eq!(
+        files::text(&fixture.manager.unit, 8192).unwrap(),
+        LEGACY_SERVICE_UNIT
+    );
+
+    fixture.manager.install(&fixture.package('b')).unwrap();
+    let updated = files::text(&fixture.manager.unit, 8192).unwrap();
+    assert_eq!(updated, service::UNIT_BODY);
+    assert!(!updated.contains("MemoryMax=") && !updated.contains("MemoryHigh="));
+    assert_eq!(
+        files::pointer(&fixture.manager.base.join("current")).unwrap(),
+        Some("b".repeat(40))
+    );
+    service::ownership(&fixture.manager.unit, true, &BTreeMap::new()).unwrap();
+    fixture.manager.stop().unwrap();
+}
+
+#[test]
+fn service_migration_rejects_missing_ownership_and_systemd_overrides() {
+    let fixture = Fixture::new();
+    fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
+    assert!(
+        service::ownership_for_install(&fixture.manager.unit, false, &BTreeMap::new()).is_err()
+    );
+    for state in [
+        BTreeMap::from([("DropInPaths".into(), "/override.conf".into())]),
+        BTreeMap::from([(
+            "FragmentPath".into(),
+            "/lib/systemd/system/passgo-server.service".into(),
+        )]),
+    ] {
+        assert!(service::ownership_for_install(&fixture.manager.unit, true, &state).is_err());
+        assert!(service::ownership(&fixture.manager.unit, true, &state).is_err());
+        assert_eq!(
+            files::text(&fixture.manager.unit, 8192).unwrap(),
+            LEGACY_SERVICE_UNIT
+        );
+    }
+}
+
+#[test]
+fn service_migration_preserves_foreign_and_modified_legacy_units() {
+    for body in [
+        "foreign service".to_string(),
+        LEGACY_SERVICE_UNIT.replace("MemoryMax=256M", "MemoryMax=512M"),
+        LEGACY_SERVICE_UNIT.replace("\n", "\r\n"),
+        format!("{LEGACY_SERVICE_UNIT}# local override\n"),
+    ] {
+        let fixture = Fixture::new();
+        fixture.manager.install(&fixture.package('a')).unwrap();
+        fs::write(&fixture.manager.unit, &body).unwrap();
+        fixture.events.lock().unwrap().clear();
+        assert!(fixture.manager.install(&fixture.package('b')).is_err());
+        assert_eq!(files::text(&fixture.manager.unit, 8192).unwrap(), body);
+        assert_eq!(
+            files::pointer(&fixture.manager.base.join("current")).unwrap(),
+            Some("a".repeat(40))
+        );
+        assert!(
+            fixture
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| event.starts_with("systemctl show "))
+        );
+    }
+}
+#[test]
+fn failed_upgrade_restores_legacy_unit_and_pointer_before_recovery_restart() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    fixture.legacy_release('a');
+    fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
     fixture.profile();
     fixture.active.store(true, Ordering::SeqCst);
     fixture.fail_restart.store(true, Ordering::SeqCst);
+    fixture.events.lock().unwrap().clear();
     let result = fixture
         .manager
         .install(&fixture.package('b'))
         .unwrap_err()
         .to_string();
     assert!(result.contains("UNKNOWN"));
+    assert!(!result.contains("confirmed running"));
+    assert_eq!(
+        files::text(&fixture.manager.unit, 8192).unwrap(),
+        LEGACY_SERVICE_UNIT
+    );
+    assert_eq!(
+        files::pointer(&fixture.manager.base.join("current")).unwrap(),
+        Some("a".repeat(40))
+    );
+    let events = fixture.events.lock().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| event.contains("systemctl restart"))
+            .count(),
+        2
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|event| {
+                event.starts_with("systemctl daemon-reload")
+                    || event.starts_with("systemctl restart")
+            })
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        [
+            "systemctl daemon-reload",
+            "systemctl restart passgo-server.service",
+            "systemctl daemon-reload",
+            "systemctl restart passgo-server.service",
+        ]
+    );
+    drop(events);
+    assert!(fixture.manager.start(false).is_err());
+    assert!(fixture.manager.stop().is_err());
+}
+
+#[test]
+fn failed_upgrade_reports_unknown_when_restore_or_reload_cannot_be_confirmed() {
+    for fail_restore in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.manager.install(&fixture.package('a')).unwrap();
+        fixture.legacy_release('a');
+        fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
+        fixture.profile();
+        fixture.active.store(true, Ordering::SeqCst);
+        fixture.fail_restart.store(true, Ordering::SeqCst);
+        let current = fixture.manager.base.join("current");
+        let reload_failure = fixture.fail_reload.clone();
+        let runner = std::mem::replace(
+            &mut fixture.manager.platform.runner,
+            Box::new(|_, _| unreachable!()),
+        );
+        fixture.manager.platform.runner = Box::new(move |command, seconds| {
+            let result = runner(command, seconds);
+            if command.get_program() == "systemctl"
+                && command
+                    .get_args()
+                    .next()
+                    .is_some_and(|arg| arg == "restart")
+            {
+                if fail_restore {
+                    fs::remove_file(&current).unwrap();
+                    fs::create_dir(&current).unwrap();
+                } else {
+                    reload_failure.store(true, Ordering::SeqCst);
+                }
+            }
+            result
+        });
+        fixture.events.lock().unwrap().clear();
+        let error = fixture
+            .manager
+            .install(&fixture.package('b'))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("recovery UNKNOWN"));
+        assert!(!error.contains("confirmed running"));
+        assert_eq!(
+            fixture
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| event.starts_with("systemctl restart"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn failed_upgrade_preserves_new_foreign_units_and_overrides_during_recovery() {
+    for foreign_unit in [false, true] {
+        let mut fixture = Fixture::new();
+        fixture.manager.install(&fixture.package('a')).unwrap();
+        fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
+        fixture.profile();
+        fixture.active.store(true, Ordering::SeqCst);
+        fixture.fail_restart.store(true, Ordering::SeqCst);
+        let unit = fixture.manager.unit.clone();
+        let systemd = fixture.systemd.clone();
+        let runner = std::mem::replace(
+            &mut fixture.manager.platform.runner,
+            Box::new(|_, _| unreachable!()),
+        );
+        fixture.manager.platform.runner = Box::new(move |command, seconds| {
+            let result = runner(command, seconds);
+            if command.get_program() == "systemctl"
+                && command
+                    .get_args()
+                    .next()
+                    .is_some_and(|arg| arg == "restart")
+            {
+                if foreign_unit {
+                    fs::write(&unit, "foreign service").unwrap();
+                } else {
+                    systemd
+                        .lock()
+                        .unwrap()
+                        .insert("DropInPaths".into(), "/override.conf".into());
+                }
+            }
+            result
+        });
+        fixture.events.lock().unwrap().clear();
+        let error = fixture
+            .manager
+            .install(&fixture.package('b'))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("recovery UNKNOWN"));
+        assert_eq!(
+            files::text(&fixture.manager.unit, 8192).unwrap(),
+            if foreign_unit {
+                "foreign service"
+            } else {
+                service::UNIT_BODY
+            }
+        );
+        assert_eq!(
+            files::pointer(&fixture.manager.base.join("current")).unwrap(),
+            Some("b".repeat(40))
+        );
+        let events = fixture.events.lock().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with("systemctl restart"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.starts_with("systemctl daemon-reload"))
+                .count(),
+            1
+        );
+    }
+}
+
+#[test]
+fn program_rollback_switches_verified_legacy_unit_and_both_pointers() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    fixture.legacy_release('a');
+    fixture.manager.install(&fixture.package('b')).unwrap();
+    fixture.events.lock().unwrap().clear();
+    fixture.manager.rollback(true).unwrap();
     assert_eq!(
         files::pointer(&fixture.manager.base.join("current")).unwrap(),
         Some("a".repeat(40))
     );
     assert_eq!(
-        fixture
-            .events
-            .lock()
-            .unwrap()
+        files::pointer(&fixture.manager.base.join("previous")).unwrap(),
+        Some("b".repeat(40))
+    );
+    assert_eq!(
+        files::text(&fixture.manager.unit, 8192).unwrap(),
+        LEGACY_SERVICE_UNIT
+    );
+    let events = fixture.events.lock().unwrap();
+    assert_eq!(
+        events
             .iter()
-            .filter(|s| s.contains("systemctl restart"))
+            .filter(|event| event.starts_with("systemctl daemon-reload"))
             .count(),
-        2
+        1
+    );
+    assert!(!events.iter().any(|event| event.contains("restart")));
+}
+
+#[test]
+fn program_rollback_preserves_foreign_units_overrides_and_unverified_targets() {
+    for case in ["foreign", "drop-in", "fragment", "checksum", "unit"] {
+        let fixture = Fixture::new();
+        fixture.manager.install(&fixture.package('a')).unwrap();
+        let target = fixture.legacy_release('a');
+        fixture.manager.install(&fixture.package('b')).unwrap();
+        match case {
+            "foreign" => fs::write(&fixture.manager.unit, "foreign service").unwrap(),
+            "drop-in" => {
+                fixture
+                    .systemd
+                    .lock()
+                    .unwrap()
+                    .insert("DropInPaths".into(), "/override.conf".into());
+            }
+            "fragment" => {
+                fixture.systemd.lock().unwrap().insert(
+                    "FragmentPath".into(),
+                    "/lib/systemd/system/passgo-server.service".into(),
+                );
+            }
+            "checksum" => fs::write(target.join("passgo"), "tampered").unwrap(),
+            "unit" => {
+                fs::write(target.join("vps/passgo-server.service"), "foreign service").unwrap();
+                files::manifest(&target).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        let unit = files::text(&fixture.manager.unit, 8192).unwrap();
+        fixture.events.lock().unwrap().clear();
+        assert!(fixture.manager.rollback(true).is_err(), "{case}");
+        assert_eq!(files::text(&fixture.manager.unit, 8192).unwrap(), unit);
+        assert_eq!(
+            files::pointer(&fixture.manager.base.join("current")).unwrap(),
+            Some("b".repeat(40))
+        );
+        assert_eq!(
+            files::pointer(&fixture.manager.base.join("previous")).unwrap(),
+            Some("a".repeat(40))
+        );
+        assert!(
+            fixture
+                .events
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|event| event.starts_with("systemctl show "))
+        );
+    }
+}
+
+#[test]
+fn program_rollback_reports_unknown_on_reload_failure() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    fixture.legacy_release('a');
+    fixture.manager.install(&fixture.package('b')).unwrap();
+    fixture.fail_reload.store(true, Ordering::SeqCst);
+    let error = fixture.manager.rollback(true).unwrap_err().to_string();
+    assert!(error.contains("rollback result UNKNOWN"));
+    assert_eq!(
+        files::pointer(&fixture.manager.base.join("current")).unwrap(),
+        Some("a".repeat(40))
+    );
+    assert_eq!(
+        files::text(&fixture.manager.unit, 8192).unwrap(),
+        LEGACY_SERVICE_UNIT
+    );
+}
+
+#[test]
+fn program_rollback_reports_unknown_on_partial_pointer_write() {
+    let mut fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    fixture.legacy_release('a');
+    fixture.manager.install(&fixture.package('b')).unwrap();
+    let previous = fixture.manager.base.join("previous");
+    let runner = std::mem::replace(
+        &mut fixture.manager.platform.runner,
+        Box::new(|_, _| unreachable!()),
+    );
+    fixture.manager.platform.runner = Box::new(move |command, seconds| {
+        let result = runner(command, seconds);
+        if command.get_program() == "systemctl"
+            && command.get_args().next().is_some_and(|arg| arg == "show")
+            && previous.is_file()
+        {
+            fs::remove_file(&previous).unwrap();
+            fs::create_dir(&previous).unwrap();
+        }
+        result
+    });
+    let error = fixture.manager.rollback(true).unwrap_err().to_string();
+    assert!(error.contains("rollback result UNKNOWN"));
+    assert_eq!(
+        files::pointer(&fixture.manager.base.join("current")).unwrap(),
+        Some("a".repeat(40))
+    );
+    assert_eq!(
+        files::text(&fixture.manager.unit, 8192).unwrap(),
+        LEGACY_SERVICE_UNIT
     );
 }
 #[test]

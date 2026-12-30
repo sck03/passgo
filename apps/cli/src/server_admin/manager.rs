@@ -205,7 +205,7 @@ impl Manager {
         let Package { revision, entries } = Self::verify_package(&package)?;
         let installed = self.installed()?;
         let state = self.platform.info()?;
-        service::ownership(&self.unit, installed, &state)?;
+        let original_unit = service::ownership_for_install(&self.unit, installed, &state)?;
         super::logs::validate(self)?;
         if !installed
             && [&self.base, &self.config, &self.data]
@@ -269,26 +269,35 @@ impl Manager {
         if let Some(profile) = self.active()? {
             self.check_as_service(&release.join("passgo"), &profile)?;
         }
-        files::atomic(&self.base.join("server"), SERVER, 0o755)?;
-        files::atomic(&self.shortcut, LAUNCHER, 0o755)?;
-        files::atomic(&self.unit, service::UNIT_BODY.as_bytes(), 0o644)?;
-        self.platform
-            .checked(Command::new("systemctl").arg("daemon-reload"), 30)?;
-        files::atomic(&self.base.join("current"), revision.as_bytes(), 0o644)?;
-        super::logs::install(self)?;
-        if state.get("ActiveState").is_some_and(|s| s == "active")
-            && let Err(error) = self.start(false)
-        {
-            if let Some(old) = &previous {
-                files::atomic(&self.base.join("current"), old.as_bytes(), 0o644)?;
-                if self.start(false).is_err() {
-                    return Err(
-                        "previous release restored; running result UNKNOWN, inspect status/logs"
-                            .into(),
-                    );
-                }
+        let active = state.get("ActiveState").is_some_and(|s| s == "active");
+        let published = (|| -> Result<()> {
+            files::atomic(&self.base.join("server"), SERVER, 0o755)?;
+            files::atomic(&self.shortcut, LAUNCHER, 0o755)?;
+            files::atomic(&self.unit, service::UNIT_BODY.as_bytes(), 0o644)?;
+            files::atomic(&self.base.join("current"), revision.as_bytes(), 0o644)?;
+            self.reload_service()?;
+            super::logs::install(self)?;
+            if active {
+                self.start(false)?;
             }
-            return Err(error);
+            Ok(())
+        })();
+        if let Err(error) = published {
+            if active && let (Some(old), Some(unit)) = (&previous, &original_unit) {
+                return match self.recover_install(old, unit, &revision) {
+                    Ok(()) => Err(format!(
+                        "upgrade failed; previous installation confirmed running: {error}"
+                    )
+                    .into()),
+                    Err(recovery) => Err(format!(
+                        "upgrade failed ({error}); recovery UNKNOWN ({recovery}), inspect status/logs"
+                    )
+                    .into()),
+                };
+            }
+            return Err(
+                format!("installation result UNKNOWN; inspect status/logs: {error}").into(),
+            );
         }
         if let Some(old) = previous
             && old != revision
@@ -301,6 +310,29 @@ impl Manager {
         }
         println!("程序安装已确认；输入 sudo pg 打开菜单查看版本。");
         Ok(())
+    }
+    fn reload_service(&self) -> Result<()> {
+        self.platform
+            .checked(Command::new("systemctl").arg("daemon-reload"), 30)
+    }
+    fn recover_install(&self, previous: &str, unit: &str, attempted: &str) -> Result<()> {
+        // Do not overwrite an external unit, override or concurrent program switch.
+        service::ownership(&self.unit, self.installed()?, &self.platform.info()?)?;
+        let current = files::pointer(&self.base.join("current"))?;
+        if !matches!(current.as_deref(), Some(id) if id == previous || id == attempted) {
+            return Err("program pointer changed during installation".into());
+        }
+        files::atomic(&self.base.join("current"), previous.as_bytes(), 0o644)?;
+        files::atomic(&self.unit, unit.as_bytes(), 0o644)?;
+        self.reload_service()?;
+        if service::ownership_for_install(&self.unit, self.installed()?, &self.platform.info()?)?
+            .as_deref()
+            != Some(unit)
+            || files::pointer(&self.base.join("current"))?.as_deref() != Some(previous)
+        {
+            return Err("restored installation changed before recovery".into());
+        }
+        self.start_verified(false)
     }
     pub async fn update_rules(&self) -> Result<()> {
         // The existing command owns download limits, provenance and atomic rules.
@@ -440,6 +472,9 @@ impl Manager {
     }
     pub fn start(&self, enable: bool) -> Result<()> {
         service::ownership(&self.unit, self.installed()?, &self.platform.info()?)?;
+        self.start_verified(enable)
+    }
+    fn start_verified(&self, enable: bool) -> Result<()> {
         let profile = self.active()?.ok_or("先完成配置")?;
         Self::check(&profile)?;
         self.check_as_service(&self.binary()?, &profile)?;
@@ -494,25 +529,42 @@ impl Manager {
         let previous = files::pointer(&root.join("previous"))?.ok_or("没有上一版本")?;
         let current = files::pointer(&root.join("current"))?.ok_or("当前版本未知")?;
         if program {
+            if !self.installed()? {
+                return Err("没有受管安装".into());
+            }
+            service::ownership(&self.unit, true, &self.platform.info()?)?;
+            files::read(&self.unit, 8192)?;
             let release = root.join("releases").join(&previous);
-            files::verify(&release)?;
+            let entries = files::verify(&release)?;
+            if !entries.contains_key("passgo") || !entries.contains_key("vps/passgo-server.service")
+            {
+                return Err("incomplete VPS rollback release".into());
+            }
+            let unit = files::text(&release.join("vps/passgo-server.service"), 8192)?;
+            if !service::known_unit(&unit) {
+                return Err("rollback service unit is not a known installer asset".into());
+            }
             if let Some(profile) = self.active()? {
                 self.check_as_service(&release.join("passgo"), &profile)?;
             }
+            service::ownership(&self.unit, self.installed()?, &self.platform.info()?)?;
+            files::read(&self.unit, 8192)?;
+            let switched = (|| -> Result<()> {
+                files::atomic(&self.unit, unit.as_bytes(), 0o644)?;
+                files::atomic(&root.join("current"), previous.as_bytes(), 0o644)?;
+                files::atomic(&root.join("previous"), current.as_bytes(), 0o644)?;
+                self.reload_service()
+            })();
+            if let Err(error) = switched {
+                return Err(format!(
+                    "program rollback result UNKNOWN; inspect status/logs: {error}"
+                )
+                .into());
+            }
         } else {
             Self::check(&root.join("profiles").join(&previous))?;
-        }
-        files::atomic(
-            &root.join("current"),
-            previous.as_bytes(),
-            if program { 0o644 } else { 0o640 },
-        )?;
-        files::atomic(
-            &root.join("previous"),
-            current.as_bytes(),
-            if program { 0o644 } else { 0o640 },
-        )?;
-        if !program {
+            files::atomic(&root.join("current"), previous.as_bytes(), 0o640)?;
+            files::atomic(&root.join("previous"), current.as_bytes(), 0o640)?;
             self.profile_permissions(&self.config)?;
         }
         println!("文件已回退；需要重启。");

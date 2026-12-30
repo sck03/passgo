@@ -1,6 +1,7 @@
 //! Linux service adapter. No route, firewall, DNS or unrelated service writes.
 use super::files;
 use crate::Result;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -12,6 +13,8 @@ use std::{
 
 pub const UNIT: &str = "passgo-server.service";
 pub const UNIT_BODY: &str = include_str!("../../../../scripts/vps/passgo-server.service");
+// The exact r195 unit is accepted only for installation and verified rollback.
+const LEGACY_UNIT_SHA256: &str = "adac66e0e7afce74557638d5d28ff1f208f9bbaac05c96cfea64333a48be47a5";
 
 type Runner = dyn Fn(&mut Command, u64) -> Result<Output> + Send + Sync;
 pub struct Platform {
@@ -163,17 +166,41 @@ pub fn description(state: &BTreeMap<String, String>) -> &'static str {
     }
 }
 pub fn ownership(unit: &Path, installed: bool, state: &BTreeMap<String, String>) -> Result<()> {
+    ownership_with(unit, installed, state, false).map(|_| ())
+}
+pub fn ownership_for_install(
+    unit: &Path,
+    installed: bool,
+    state: &BTreeMap<String, String>,
+) -> Result<Option<String>> {
+    ownership_with(unit, installed, state, true)
+}
+pub fn known_unit(body: &str) -> bool {
+    body == UNIT_BODY || hex::encode(Sha256::digest(body.as_bytes())) == LEGACY_UNIT_SHA256
+}
+fn ownership_with(
+    unit: &Path,
+    installed: bool,
+    state: &BTreeMap<String, String>,
+    allow_legacy: bool,
+) -> Result<Option<String>> {
     let fragment = state
         .get("FragmentPath")
         .map(String::as_str)
         .unwrap_or_default();
+    let body = unit
+        .try_exists()?
+        .then(|| files::text(unit, 8192))
+        .transpose()?;
     if state.get("DropInPaths").is_some_and(|s| !s.is_empty())
         || (!fragment.is_empty() && Path::new(fragment) != unit)
-        || (unit.try_exists()? && (!installed || files::text(unit, 8192)? != UNIT_BODY))
+        || body.as_deref().is_some_and(|body| {
+            !installed || (body != UNIT_BODY && !(allow_legacy && known_unit(body)))
+        })
     {
         return Err("existing service/override is not owned by this installer".into());
     }
-    Ok(())
+    Ok(body)
 }
 pub fn identity(pid: u32) -> Result<(u32, String, String)> {
     let stat = files::text(&Path::new("/proc").join(pid.to_string()).join("stat"), 8192)?;
