@@ -52,8 +52,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     #[test]
-    fn defaults_allocate_disjoint_pairs_for_every_registered_protocol() {
-        let plan = initial(DEFAULT_FIRST_PORT, false).unwrap();
+    fn defaults_allocate_disjoint_pairs_for_every_registered_protocol() -> Result<()> {
+        let plan = initial(DEFAULT_FIRST_PORT, false)?;
         assert_eq!(plan.protocol_ports.len(), DESCRIPTORS.len());
         let mut expected = DEFAULT_FIRST_PORT;
         for descriptor in DESCRIPTORS {
@@ -61,7 +61,7 @@ mod tests {
                 plan.protocol_ports[&descriptor.id],
                 [expected, expected + 1]
             );
-            expected += u16::try_from(PORTS_PER_PROTOCOL).unwrap();
+            expected += u16::try_from(PORTS_PER_PROTOCOL)?;
         }
         let assigned: BTreeSet<_> = plan.protocol_ports.values().flatten().copied().collect();
         assert_eq!(assigned.len(), DESCRIPTORS.len() * PORTS_PER_PROTOCOL);
@@ -72,30 +72,38 @@ mod tests {
                 .iter()
                 .all(|peer| peer.is_ipv4() && peer.ip().is_unspecified())
         );
+        Ok(())
     }
 
     #[test]
-    fn custom_start_and_dual_stack_preserve_the_same_port_union() {
-        let single = initial(30_000, false).unwrap();
-        let dual = initial(30_000, true).unwrap();
+    fn custom_start_and_dual_stack_preserve_the_same_port_union() -> Result<()> {
+        let single = initial(30_000, false)?;
+        let dual = initial(30_000, true)?;
         assert_eq!(single.protocol_ports, dual.protocol_ports);
         assert_eq!(dual.listen.len(), single.listen.len() * 2);
-        for (v4, pair) in single.listen.iter().zip(dual.listen.chunks_exact(2)) {
+        let (pairs, remainder) = dual.listen.as_chunks::<2>();
+        assert!(remainder.is_empty());
+        for (v4, pair) in single.listen.iter().zip(pairs) {
             assert_eq!(*v4, pair[0]);
             assert!(pair[1].is_ipv6() && pair[1].ip().is_unspecified());
             assert_eq!(pair[1].port(), v4.port());
         }
         assert_eq!(single.listen[0].port(), 30_000);
+        Ok(())
     }
 
     #[test]
-    fn rejects_zero_and_overflow_but_accepts_the_last_complete_range() {
-        let count = u16::try_from(DESCRIPTORS.len() * PORTS_PER_PROTOCOL).unwrap();
+    fn rejects_zero_and_overflow_but_accepts_the_last_complete_range() -> Result<()> {
+        let count = u16::try_from(DESCRIPTORS.len() * PORTS_PER_PROTOCOL)?;
         let last = u16::MAX - (count - 1);
-        let plan = initial(last, false).unwrap();
-        assert_eq!(plan.listen.last().unwrap().port(), u16::MAX);
+        let plan = initial(last, false)?;
+        assert_eq!(
+            plan.listen.last().ok_or("missing final listener")?.port(),
+            u16::MAX
+        );
         assert!(initial(last + 1, false).is_err());
         assert!(initial(u16::MAX, true).is_err());
         assert!(initial(0, false).is_err());
+        Ok(())
     }
 }

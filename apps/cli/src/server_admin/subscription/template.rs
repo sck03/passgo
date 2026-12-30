@@ -322,8 +322,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_port_strategy_is_random_and_explicit_overrides_survive() {
-        let mut settings: Settings = toml::from_str("").unwrap();
+    fn default_port_strategy_is_random_and_explicit_overrides_survive() -> crate::Result<()> {
+        let mut settings: Settings = toml::from_str("")?;
         assert!(settings.port_strategy == PortStrategy::Random);
         for (value, expected) in [
             ("ordered", PortStrategy::Ordered),
@@ -333,11 +333,11 @@ mod tests {
                 port_strategy: Some(value.into()),
                 ..Default::default()
             }
-            .apply(&mut settings)
-            .unwrap();
+            .apply(&mut settings)?;
             assert!(settings.port_strategy == expected);
-            let reloaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+            let reloaded: Settings = toml::from_str(&toml::to_string(&settings)?)?;
             assert!(reloaded.port_strategy == expected);
         }
+        Ok(())
     }
 }
