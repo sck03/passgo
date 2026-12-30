@@ -18,7 +18,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     task::JoinHandle,
     time::{sleep, timeout},
@@ -148,6 +148,88 @@ async fn successful_head_completes_without_server_reset_on_every_path() {
         }
     }
     assert_eq!(probe.count.load(SeqCst), Protocol::ALL.len() * 2);
+    f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn smallest_client_buffer_budget_completes_anchor_head_on_both_carriers() {
+    let f = support::Fixture::new(false).await;
+    let mut events = f.server.server.subscribe_event_log();
+    let probe = ProbeServer::start(204).await;
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let mut config = f.config(Protocol::Anchor, carrier);
+        config.resources.buffer_bytes = 4 * 1024 * 1024;
+        config.resources.flows = 1;
+        config.resources.pending = 0;
+        let client = client(config, &f.token, &probe);
+        let snapshot = client.snapshot();
+        let response = client
+            .command(Command::TestNode {
+                expected_instance: snapshot.instance,
+                expected_generation: snapshot.generation,
+                name: snapshot.nodes[0].clone(),
+                protocol: "anchor".into(),
+            })
+            .await;
+        assert!(
+            response.probe.is_some(),
+            "{carrier:?}: {:?}",
+            response.error
+        );
+        if let Ok(event) = timeout(Duration::from_millis(100), events.recv()).await {
+            panic!("{carrier:?}: {}", event.unwrap().reason);
+        }
+    }
+    assert_eq!(probe.count.load(SeqCst), 2);
+    f.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_head_releases_anchor_target_before_lease_expiry() {
+    let f = support::Fixture::new(false).await;
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let (listener, target) = target().await;
+        let mut config = f.config(Protocol::Anchor, carrier);
+        config.url_test =
+            Some(toml::from_str(&format!("url='http://127.0.0.1:{}/check'", target.port)).unwrap());
+        let token = f.token.clone();
+        let client =
+            Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+        let target_closed = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            reader.read(&mut [0u8; 1]).await
+        });
+        let snapshot = client.snapshot();
+        let response = client
+            .command(Command::TestNode {
+                expected_instance: snapshot.instance,
+                expected_generation: snapshot.generation,
+                name: snapshot.nodes[0].clone(),
+                protocol: "anchor".into(),
+            })
+            .await;
+        assert_eq!(response.error.as_deref(), Some("PROBE_UNAVAILABLE"));
+        // A detached Anchor would retain this socket for its 15-second lease.
+        let closed = timeout(Duration::from_secs(2), target_closed)
+            .await
+            .expect("failed HEAD releases target without waiting for lease expiry")
+            .unwrap();
+        assert!(matches!(closed, Ok(0) | Err(_)), "{carrier:?}");
+    }
     f.server.shutdown().await;
 }
 

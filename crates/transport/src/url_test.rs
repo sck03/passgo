@@ -71,11 +71,14 @@ impl ProbeUrl {
         if let Some(tls) = &self.tls {
             let name = rustls::pki_types::ServerName::try_from(self.target.host.clone())
                 .map_err(|_| Error::Tls)?;
-            let stream = tls.connect(name, io).await.map_err(|e| match e.kind() {
+            let mut stream = tls.connect(name, io).await.map_err(|e| match e.kind() {
                 std::io::ErrorKind::InvalidData => Error::Tls,
                 _ => Error::Io(e),
             })?;
-            head(stream, &request).await
+            head(&mut stream, &request).await?;
+            // Send TLS close_notify before the caller shuts down the raw tunnel.
+            stream.shutdown().await?;
+            Ok(())
         } else {
             head(io, &request).await
         }
@@ -192,5 +195,64 @@ mod tests {
         let (result, accepted) = tokio::join!(probe, peer);
         assert!(matches!(result, Err(Error::Tls)));
         assert!(accepted.is_err());
+    }
+
+    #[tokio::test]
+    async fn https_head_sends_close_notify_before_raw_shutdown() {
+        let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+        let tls = crate::tls::server(
+            cert.cert.pem().as_bytes(),
+            cert.signing_key.serialize_pem().as_bytes(),
+            b"http/1.1",
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client =
+            ProbeUrl::try_from(format!("https://localhost:{}/check", addr.port())).unwrap();
+        client.tls = Some(tokio_rustls::TlsConnector::from(
+            crate::tls::client(Some(cert.cert.pem().as_bytes()), b"http/1.1").unwrap(),
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let peer = async {
+                let (io, _) = listener.accept().await.unwrap();
+                let mut io = tokio_rustls::TlsAcceptor::from(tls)
+                    .accept(io)
+                    .await
+                    .unwrap();
+                let mut request = [0u8; 512];
+                let mut used = 0;
+                while !request[..used].ends_with(b"\r\n\r\n") {
+                    assert!(used < request.len(), "HEAD request exceeds fixture bound");
+                    let read = io.read(&mut request[used..]).await.unwrap();
+                    assert_ne!(read, 0, "TLS peer closed before complete HEAD request");
+                    used += read;
+                }
+                assert!(request[..used].starts_with(b"HEAD /check HTTP/1.1\r\n"));
+                io.write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+                io.flush().await.unwrap();
+                io.read(&mut [0u8; 1]).await
+            };
+            let probe = async {
+                let mut io = TcpStream::connect(addr).await.unwrap();
+                client.head(&mut io).await.unwrap();
+                // Match core's sequence: HEAD borrows the raw tunnel, then it is shut down.
+                io.shutdown().await.unwrap();
+                io
+            };
+            let (_io, closed) = tokio::join!(probe, peer);
+            let closed = closed.map_err(|error| error.kind());
+            assert!(
+                matches!(closed, Ok(0)),
+                "expected TLS close_notify before raw EOF, received {closed:?}"
+            );
+        })
+        .await
+        .expect("HTTPS HEAD and TLS shutdown complete within fixture timeout");
     }
 }
