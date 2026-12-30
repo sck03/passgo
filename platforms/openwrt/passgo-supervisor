@@ -208,10 +208,13 @@ capture_batch() {
         owned_table || return 1
         printf 'delete table inet passgo_capture\n'
     fi
-    # Reject a same-name table appearing after the checked absence query. A
-    # declarative table block alone could merge rules into an unowned table.
-    printf 'create table inet passgo_capture\n'
-    cat "$1"
+    # Create the complete owned table exclusively. A separate create followed
+    # by a table block compiles to two records, the first without its owner.
+    {
+        IFS= read -r declaration || return 1
+        [ "$declaration" = 'table inet passgo_capture {' ] || return 1
+        printf 'create %s\n' "$declaration" && cat
+    } < "$1"
 }
 valid_device() {
     case "$1" in ''|.|..|*[!A-Za-z0-9_.-]*) return 1 ;; esac

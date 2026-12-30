@@ -257,7 +257,7 @@ printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
 echo active > "$STATE/phase"
 echo block > "$STATE/failure"
 echo passgo0 > "$STATE/tun"
-echo 'table inet passgo_capture { chain selected { drop; } }' > "$STATE/blocked.nft"
+printf 'table inet passgo_capture {\\n comment "passgo-00000000000000000000000000000000"\\n chain selected { drop; }\\n}\\n' > "$STATE/blocked.nft"
 nft() {
     printf '%s\\n' "$*" >> "$TEST_ROOT/nft-calls"
     case "$*" in
@@ -281,7 +281,7 @@ nft() {
             if [ MODE = create-race ]; then
                 # Model nft rejecting exclusive creation after another owner
                 # introduced the table between enumeration and atomic commit.
-                [ "$(head -n 1 "$2")" = 'create table inet passgo_capture' ] || return 99
+                [ "$(head -n 1 "$2")" = 'create table inet passgo_capture {' ] || return 99
                 return 55
             fi
             : > "$TEST_ROOT/applied" ;;
@@ -316,12 +316,33 @@ exit 0
                 else:
                     batch = evidence['applied-batch'].splitlines()
                     if mode in ['absent', 'create-race']:
-                        self.assertEqual(batch[0], 'create table inet passgo_capture')
+                        self.assertEqual(batch[0], 'create table inet passgo_capture {')
                         self.assertNotIn('delete table inet passgo_capture', batch)
                     else:
                         self.assertEqual(batch[:2], ['delete table inet passgo_capture',
-                                                    'create table inet passgo_capture'])
+                                                    'create table inet passgo_capture {'])
+                    self.assertEqual(sum(line.startswith(('create table ', 'table ')) for line in batch), 1)
+                    self.assertIn(' comment "passgo-00000000000000000000000000000000"', batch)
                 self.assertNotIn('delete rule', evidence['nft-calls'])
+
+    def test_capture_rejects_an_unexpected_table_declaration(self):
+        for declaration in ['', 'table inet foreign {', 'create table inet passgo_capture {',
+                            'table inet passgo_capture { chain selected { drop; } }']:
+            with self.subTest(declaration=declaration):
+                result, evidence = self.run_functions('''
+nft() {
+    case "$*" in
+        'list tables') return 0 ;;
+        '-f '*) echo applied > "$TEST_ROOT/applied" ;;
+        *) return 99 ;;
+    esac
+}
+printf '%s\\n' DECLARATION > "$STATE/active.nft"
+capture_batch "$STATE/active.nft" > "$STATE/transition.nft"
+nft -f "$STATE/transition.nft"
+'''.replace('DECLARATION', shlex.quote(declaration)))
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn('applied', evidence)
 
     def test_post_upgrade_starts_only_an_enabled_valid_configuration(self):
         script = (ROOT / 'platforms/openwrt/post-install').read_text(encoding='utf-8')

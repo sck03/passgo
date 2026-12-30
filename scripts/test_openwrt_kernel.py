@@ -1,5 +1,5 @@
 """Actual C/Rust/nft/Health/recovery chain in a disposable Linux network namespace."""
-import argparse,json,os,pathlib,re,socket,subprocess,sys,tempfile,threading,time
+import argparse,json,os,pathlib,re,shlex,socket,subprocess,sys,tempfile,threading,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 def call(*args,timeout=15):
     result=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
@@ -65,9 +65,21 @@ insert rule inet fw4 forward iifname "pgtest" ct state established,related accep
             (state/'owner').write_text(owner);(state/'tun').write_text('pgtest');(state/'failure').write_text('bypass');(state/'phase').write_text('active')
             links=[]
             for name in ['pgtest','pglan']:links.append(name+' '+str(ifindex(name)))
-            (state/'links').write_text('\n'.join(links)+'\n');(state/'child').write_text(str(core.pid)+' '+birth+'\n');(state/'install.nft').write_text(capture)
+            (state/'links').write_text('\n'.join(links)+'\n');(state/'child').write_text(str(core.pid)+' '+birth+'\n')
+            definitions=(ROOT/'platforms/openwrt/passgo-supervisor').read_text().split('case "${1:-}" in',1)[0].replace('. /usr/share/libubox/jshn.sh',':')
+            (state/'active.nft').write_text(capture[:capture.index('insert rule')])
+            batch=subprocess.run(['sh','-s'],input=definitions+'\ntag='+shlex.quote(owner)+'\ncapture_batch '+shlex.quote(str(state/'active.nft'))+'\n',text=True,check=True,capture_output=True).stdout
+            capture=batch+capture[capture.index('insert rule'):]
+            (state/'install.nft').write_text(capture)
             call(str(args.core),'openwrt','specification','--state',str(state),'--compiler-library',str(args.compiler_library),timeout=15)
             assert 'passgo_capture'not in call('nft','list','tables'),'compiler dryrun mutated kernel'
+            # A table appearing after capture_batch checked absence must remain untouched.
+            subprocess.run(['nft','-f','-'],input='create table inet passgo_capture { comment "foreign-capture-kept"; }\n',text=True,check=True,capture_output=True)
+            foreign=call('nft','-s','list','ruleset')
+            collision=subprocess.run(['nft','-f',str(state/'install.nft')],capture_output=True,timeout=8)
+            assert collision.returncode!=0,'exclusive capture creation merged a foreign table'
+            assert call('nft','-s','list','ruleset')==foreign,'failed capture changed foreign policy'
+            call('nft','delete','table','inet','passgo_capture')
             subprocess.run(['nft','-f',str(state/'install.nft')],check=True,capture_output=True)
             for family in ['-4','-6']:
                 call('ip',family,'route','add','table','20391','default','dev','pgtest','proto','242')
@@ -105,14 +117,13 @@ insert rule inet fw4 forward iifname "pgtest" ct state established,related accep
             process=subprocess.Popen(monitor,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE);monitors.append(process);time.sleep(.4);hang.touch();started=time.monotonic();process.wait(timeout=7);assert process.returncode!=0;hang_seconds=time.monotonic()-started;hang.unlink()
             # Verify mismatched PID birth fails; the supervisor must not signal that process.
             (state/'child').write_text(str(core.pid)+' '+str(int(birth)+1)+'\n');process=subprocess.Popen(monitor,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE);monitors.append(process);process.wait(timeout=6);assert process.returncode!=0
-            definitions=(ROOT/'platforms/openwrt/passgo-supervisor').read_text().split('case "${1:-}" in',1)[0].replace('. /usr/share/libubox/jshn.sh',':')
             recover=definitions+'\nSTATE='+str(state)+'\nCORE='+str(pathlib.Path(sys.executable).resolve())+'\nrecover\n'
             subprocess.run(['sh','-s'],input=recover,text=True,check=True,capture_output=True,timeout=10)
             assert core.poll()is None,'PID reuse guard killed unrelated process'
             assert 'passgo_capture'not in call('nft','list','tables')
             assert 'foreign-kept'in call('nft','list','chain','inet','fw4','forward')
             assert (state/'phase').read_text().strip()=='stopped'
-            report={'passed':True,'event_detection_seconds':event_seconds,'hung_health_detection_seconds':hang_seconds,'dryrun_unchanged':True,'pid_reuse_preserved':True,'foreign_rule_preserved':True,'actual_supervisor_recovery':True,'scope':'Disposable kernel namespace, real C/Rust/nft with fake Health peer; no WAN or physical fw4 test'}
+            report={'passed':True,'event_detection_seconds':event_seconds,'hung_health_detection_seconds':hang_seconds,'dryrun_unchanged':True,'exclusive_create_preserved_foreign_policy':True,'pid_reuse_preserved':True,'foreign_rule_preserved':True,'actual_supervisor_recovery':True,'scope':'Disposable kernel namespace, real C/Rust/nft with fake Health peer; no WAN or physical fw4 test'}
             print(json.dumps(report))
         finally:
             for process in monitors:
