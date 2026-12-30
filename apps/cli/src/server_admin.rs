@@ -3,6 +3,7 @@ mod acme;
 mod acme_dns;
 mod connection;
 mod files;
+mod listener_plan;
 mod logs;
 mod manager;
 mod menu;
@@ -179,16 +180,21 @@ async fn configure(manager: &Manager) -> Result<()> {
     {
         return Err("无效证书名称".into());
     }
-    let port = prompt("监听端口 [24443]: ")?;
-    let port: u16 = if port.is_empty() {
-        24443
+    let first = prompt(&format!(
+        "协议入口起始端口 [{}]（每种协议连续分配两个端口）: ",
+        listener_plan::DEFAULT_FIRST_PORT
+    ))?;
+    let first: u16 = if first.is_empty() {
+        listener_plan::DEFAULT_FIRST_PORT
     } else {
-        port.parse()?
+        first.parse()?
     };
-    if port == 0 {
-        return Err("端口不能为 0".into());
-    }
     let dual = prompt("同时监听 IPv6？[y/N]: ")?.eq_ignore_ascii_case("y");
+    let plan = listener_plan::initial(first, dual)?;
+    for descriptor in passgo_protocol::registry::DESCRIPTORS {
+        let ports = &plan.protocol_ports[&descriptor.id];
+        println!("{}: {}、{}", descriptor.label, ports[0], ports[1]);
+    }
     println!(
         "1 导入已有证书  2 自动生成自签证书（客户端配置内嵌公开证书）  3 ACME 自动申请公信证书"
     );
@@ -244,16 +250,10 @@ async fn configure(manager: &Manager) -> Result<()> {
             acme: acme_settings,
         },
     )?;
-    let mut addresses = vec![format!("0.0.0.0:{port}")];
-    if dual {
-        addresses.push(format!("[::]:{port}"));
-    }
-    let value = format!(
-        "listen = {}\ncertificate = 'server.pem'\nprivate_key = 'server-key.pem'\nupload_bytes_per_second = 0\n{}\n[resources]\ncongestion = 'bbr'\n\n[egress]\nrule_cache = {}\nupdate_interval_hours = 24\n",
-        serde_json::to_string(&addresses)?,
-        files::text(&draft.join("device.toml"), 4096)?,
-        serde_json::to_string(&manager.data.join("rules"))?
-    );
+    let value = plan.render(
+        &files::text(&draft.join("device.toml"), 4096)?,
+        &manager.data.join("rules"),
+    )?;
     files::atomic(&draft.join("server.toml"), value.as_bytes(), 0o600)?;
     if !manager.data.join("rules").exists() {
         manager.update_rules().await?;

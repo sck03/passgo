@@ -178,7 +178,7 @@ impl Default for Settings {
             test_url: "https://www.gstatic.com/generate_204".into(),
             upload_limit: None,
             resources: ClientResources::default(),
-            port_strategy: PortStrategy::Ordered,
+            port_strategy: PortStrategy::default(),
             carriers: vec![Carrier::H3, Carrier::H2],
         }
     }
@@ -203,22 +203,21 @@ pub(in crate::server_admin) fn node(
     settings: &connection::Settings,
 ) -> Result<serde_json::Value> {
     let primary = server.listen.first().ok_or("缺少监听")?.port();
-    let mut node = json!({"name":PUBLISHED_NODE,"host":settings.host,"port":primary,"server_name":settings.server_name,"token_env":"PASSGO_TOKEN"});
-    let mut ports: Vec<_> = server
-        .listen
-        .iter()
-        .map(|address| address.port())
-        .filter(|port| *port != primary)
-        .collect();
-    ports.sort_unstable();
-    ports.dedup();
-    if !ports.is_empty() {
-        node["ports"] = json!(ports);
-        node["port_strategy"] = json!(settings.template.port_strategy);
-    }
-    if !server.protocol_ports.is_empty() {
+    let mut node = json!({"name":PUBLISHED_NODE,"host":settings.host,"port":primary,"port_strategy":settings.template.port_strategy,"server_name":settings.server_name,"token_env":"PASSGO_TOKEN"});
+    if server.protocol_ports.is_empty() {
+        let mut ports: Vec<_> = server
+            .listen
+            .iter()
+            .map(|address| address.port())
+            .filter(|port| *port != primary)
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        if !ports.is_empty() {
+            node["ports"] = json!(ports);
+        }
+    } else {
         node["protocol_ports"] = serde_json::to_value(&server.protocol_ports)?;
-        node["port_strategy"] = json!(settings.template.port_strategy);
     }
     if settings.host.parse::<std::net::IpAddr>().is_err() {
         node["bootstrap_resolver"] = settings.template.bootstrap_dns.to_string().into();
@@ -303,7 +302,8 @@ pub(in crate::server_admin) fn templates(
 # Facebook、Instagram 等社交、登录、支付、AI 和开发服务共用「固定 VPS」。
 # 多台 VPS 使用不同节点名，加入两个组后只改「固定 VPS」的 selected。原订阅节点保留 my-vps。
 # 同一台的协议专用入口写入 protocol-ports；port / ports 为默认入口，不混入专用组。
-# port-strategy: random 在每条新流选择端口，仅复用该端口的承载；活动流不跳端口，不保证防封。
+# port-strategy: random 为每条新流在当前协议组内随机选择首选端口，仅复用该端口的承载。
+# 新建承载可在目标 OPEN 前回退到同组其他端口；活动流不跳端口，不保证防封。
 # 协议、承载和端口可切换，所选节点不可用时不换机。
 # 需保留目标域名（如 FakeIP）。双栈或多出口 VPS 的公网 IPv4 和 IPv6 可能不同。
 # 默认可靠 UDP，重传可能增加延迟。Folio page-repair 和 Mosaic sliding-code 需要 H3。
@@ -315,4 +315,29 @@ pub(in crate::server_admin) fn templates(
         );
     }
     Ok(profiles)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_port_strategy_is_random_and_explicit_overrides_survive() {
+        let mut settings: Settings = toml::from_str("").unwrap();
+        assert!(settings.port_strategy == PortStrategy::Random);
+        for (value, expected) in [
+            ("ordered", PortStrategy::Ordered),
+            ("random", PortStrategy::Random),
+        ] {
+            Options {
+                port_strategy: Some(value.into()),
+                ..Default::default()
+            }
+            .apply(&mut settings)
+            .unwrap();
+            assert!(settings.port_strategy == expected);
+            let reloaded: Settings = toml::from_str(&toml::to_string(&settings).unwrap()).unwrap();
+            assert!(reloaded.port_strategy == expected);
+        }
+    }
 }

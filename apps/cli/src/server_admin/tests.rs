@@ -225,6 +225,39 @@ fn client_export_contains_public_inline_trust_and_preserves_device_secrets() {
 }
 
 #[test]
+fn first_install_document_preserves_the_registry_plan_and_device_identity() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let profile = fixture.profile();
+    let previous = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
+    let device = files::text(&profile.join("device.toml"), 4096).unwrap();
+    for dual in [false, true] {
+        let plan = listener_plan::initial(listener_plan::DEFAULT_FIRST_PORT, dual).unwrap();
+        let document = plan
+            .render(&device, &fixture.manager.data.join("rules"))
+            .unwrap();
+        let config: passgo_core::config::ServerConfig = toml::from_str(&document).unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.listen, plan.listen);
+        assert_eq!(config.protocol_ports, plan.protocol_ports);
+        assert_eq!(config.protocols, previous.protocols);
+        assert_eq!(config.devices[0].id, previous.devices[0].id);
+        assert_eq!(
+            config.devices[0].token_sha256,
+            previous.devices[0].token_sha256
+        );
+        assert_eq!(
+            config.resources.congestion,
+            passgo_transport::Congestion::Bbr
+        );
+        assert_eq!(
+            config.egress.rule_cache,
+            Some(fixture.manager.data.join("rules"))
+        );
+    }
+}
+
+#[test]
 fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
@@ -243,13 +276,9 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
     )
     .unwrap();
     let mut server = passgo_core::config::ServerConfig::load(&profile.join("server.toml")).unwrap();
-    let address = server.listen[0].ip();
-    server.listen.clear();
-    for (index, protocol) in server.protocols.iter().copied().enumerate() {
-        let port = 20_000 + u16::try_from(index).unwrap();
-        server.listen.push(std::net::SocketAddr::new(address, port));
-        server.protocol_ports.insert(protocol, vec![port]);
-    }
+    let plan = listener_plan::initial(listener_plan::DEFAULT_FIRST_PORT, true).unwrap();
+    server.listen = plan.listen;
+    server.protocol_ports = plan.protocol_ports;
     server.validate().unwrap();
     let settings = connection::read(&profile).unwrap().unwrap();
     let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
@@ -261,6 +290,8 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         if name == "nodes.yaml" {
             let nodes = passgo_core::config::document::nodes(yaml.as_bytes()).unwrap();
             assert_eq!(nodes[0].protocol_ports, server.protocol_ports);
+            assert!(nodes[0].ports.is_empty());
+            assert!(nodes[0].port_strategy == passgo_core::config::PortStrategy::Random);
             assert!(!yaml.contains(&token));
             assert!(!yaml.contains("ca-pem"));
             assert!(!yaml.contains("routing:"));
@@ -274,6 +305,8 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         let config = passgo_core::config::ClientConfig::load(&path).unwrap();
         assert_eq!(config.nodes[0].token.as_deref(), Some(token.as_str()));
         assert_eq!(config.nodes[0].protocol_ports, server.protocol_ports);
+        assert!(config.nodes[0].ports.is_empty());
+        assert!(config.nodes[0].port_strategy == passgo_core::config::PortStrategy::Random);
         assert!(config.url_test.is_some());
         let dns = config.dns.as_ref().unwrap();
         assert!(dns.fake_ip);
@@ -578,6 +611,7 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
         upload_limit: Some(0),
         buffer_bytes: Some(8 * 1024 * 1024),
         window_bytes: Some(128 * 1024),
+        port_strategy: Some("ordered".into()),
         prefer: Some("h2".into()),
         congestion: Some("bbr".into()),
         ..Default::default()
@@ -589,6 +623,7 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
         passgo_core::config::document::decode(generated["desktop.yaml"].as_bytes()).unwrap();
     assert_eq!(config.upload_bytes_per_second, 0);
     assert_eq!(config.resources.buffer_bytes, 8 * 1024 * 1024);
+    assert!(config.nodes[0].port_strategy == passgo_core::config::PortStrategy::Ordered);
     assert_eq!(config.carriers[0], passgo_transport::Carrier::H2);
     assert_eq!(config.protocols, server.protocols);
     assert_eq!(
