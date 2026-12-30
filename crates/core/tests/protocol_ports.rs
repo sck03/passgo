@@ -7,7 +7,7 @@ use passgo_core::{
     server::Capabilities,
 };
 use passgo_protocol::{Protocol, Target, session};
-use passgo_transport::{Carrier, ClientConnection};
+use passgo_transport::{Carrier, ClientConnection, Error as TransportError};
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -169,7 +169,26 @@ async fn capabilities_and_open_authorization_follow_the_actual_listener_port() {
                     assert_eq!(rejection.frame.protocol, protocol);
                     assert_eq!(rejection.frame.op, protocol.error_op());
                     assert_eq!(rejection.frame.text(0).unwrap(), "CAPABILITY");
+                    stream.finish().await.unwrap();
+                    assert!(matches!(stream.recv().await, Err(TransportError::Eof)));
                 }
+                // Authorization must reject a wrong port before reading an
+                // OPEN, while leaving time for the peer to consume the error.
+                let protocol = Protocol::ALL
+                    .into_iter()
+                    .find(|protocol| !expected.contains(protocol))
+                    .unwrap();
+                let mut stream = connection
+                    .open("localhost", "/passgo", &fixture.token, protocol)
+                    .await
+                    .unwrap();
+                let rejection = stream.recv().await.unwrap();
+                assert!(!rejection.native);
+                assert_eq!(rejection.frame.protocol, protocol);
+                assert_eq!(rejection.frame.op, protocol.error_op());
+                assert_eq!(rejection.frame.text(0).unwrap(), "CAPABILITY");
+                stream.finish().await.unwrap();
+                assert!(matches!(stream.recv().await, Err(TransportError::Eof)));
             }
         }
         assert!(

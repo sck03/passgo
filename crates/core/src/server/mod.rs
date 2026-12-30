@@ -342,7 +342,7 @@ impl Server {
             _ = self.handle_authorized(request, permit) => {},
         }
     }
-    async fn reject(&self, request: &Incoming, reason: passgo_protocol::Error) {
+    async fn reject(&self, request: &mut Incoming, reason: passgo_protocol::Error) {
         let _ = tokio::time::timeout(Duration::from_secs(5), async {
             session::send_control(
                 &request.stream,
@@ -352,7 +352,16 @@ impl Server {
             )
             .await?;
             request.stream.finish().await?;
-            Result::<()>::Ok(())
+            // Keep the receive driver alive while the peer consumes the
+            // rejection and closes its request. Dropping an unread OPEN can
+            // reset the HTTP stream before the failure reaches the peer.
+            loop {
+                match request.stream.recv().await {
+                    Ok(_) => {}
+                    Err(passgo_transport::Error::Eof) => return Result::<()>::Ok(()),
+                    Err(error) => return Err(error.into()),
+                }
+            }
         })
         .await;
     }
@@ -368,7 +377,7 @@ impl Server {
             .read()
             .is_ok_and(|config| config.protocol_allowed_at(request.protocol, request.local_port));
         if !allowed {
-            self.reject(&request, passgo_protocol::Error::Capability)
+            self.reject(&mut request, passgo_protocol::Error::Capability)
                 .await;
             return;
         }
@@ -383,7 +392,7 @@ impl Server {
         let control = match request.protocol.control(&frame) {
             Ok(control) => control,
             Err(error) => {
-                self.reject(&request, error).await;
+                self.reject(&mut request, error).await;
                 return;
             }
         };
@@ -397,7 +406,8 @@ impl Server {
                     .map(|lease| lease.tx.clone())
             });
             let Some(tx) = tx else {
-                self.reject(&request, passgo_protocol::Error::Expired).await;
+                self.reject(&mut request, passgo_protocol::Error::Expired)
+                    .await;
                 return;
             };
             let command = match control.kind {
@@ -425,7 +435,7 @@ impl Server {
         let (target, mut n) = match negotiation {
             Ok(n) => n,
             Err(e) => {
-                self.reject(&request, session::reason(&e)).await;
+                self.reject(&mut request, session::reason(&e)).await;
                 return;
             }
         };
@@ -469,7 +479,7 @@ impl Server {
             Err(Error::Cancelled) => return,
             Err(error) => {
                 self.record_failure(&log, "admission", &error);
-                self.reject(&request, session::reason(&error)).await;
+                self.reject(&mut request, session::reason(&error)).await;
                 return;
             }
         };
@@ -503,7 +513,7 @@ impl Server {
                     _ => "target-connect",
                 };
                 self.record_failure(&log, stage, &e);
-                self.reject(&request, session::reason(&e)).await;
+                self.reject(&mut request, session::reason(&e)).await;
                 return;
             }
         };
