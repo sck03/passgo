@@ -13,6 +13,25 @@ pub(crate) const OPEN_TIMEOUT: Duration = Duration::from_secs(6);
 pub(crate) const FLOW_OPEN_TIMEOUT: Duration = Duration::from_secs(30);
 const STAGGER: Duration = Duration::from_millis(250);
 
+/// Policy, identity and admission decisions apply across addresses, carriers
+/// and nodes, including when HTTP reports a protocol rejection before OPEN.
+pub(crate) fn terminal_rejection(error: &Error) -> Option<Reject> {
+    use passgo_transport::Error as Transport;
+    match error {
+        Error::Transport(Transport::Tls | Transport::Auth) => Some(Reject::Auth),
+        Error::Protocol(reason) | Error::Transport(Transport::Wire(reason)) => match reason {
+            Reject::Denied
+            | Reject::Auth
+            | Reject::DeviceLimit
+            | Reject::GlobalLimit
+            | Reject::QueueLimit
+            | Reject::QueueTimeout => Some(*reason),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 fn interleave(addresses: Vec<SocketAddr>) -> VecDeque<SocketAddr> {
     let mut result = VecDeque::new();
     let mut unique = Vec::new();
@@ -67,8 +86,7 @@ where
             _ = tokio::time::sleep_until(deadline) => return Err(Reject::Timeout.into()),
             result = attempts.next(), if !attempts.is_empty() => match result {
                 Some(Ok(socket)) => return Ok(socket),
-                Some(Err(Error::Protocol(Reject::Denied))) => return Err(Reject::Denied.into()),
-                Some(Err(e @ Error::Transport(passgo_transport::Error::Tls | passgo_transport::Error::Auth))) => return Err(e),
+                Some(Err(e)) if terminal_rejection(&e).is_some() => return Err(e),
                 Some(Err(e)) => { last = e; launch = Instant::now(); },
                 None => {},
             },
@@ -139,7 +157,18 @@ mod tests {
         .await;
         assert!(matches!(result, Err(Error::Protocol(Reject::Denied))));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
-        for reason in [passgo_transport::Error::Tls, passgo_transport::Error::Auth] {
+        use passgo_transport::Error as Transport;
+        for (reason, expected) in [
+            (Error::Transport(Transport::Tls), Reject::Auth),
+            (Error::Transport(Transport::Auth), Reject::Auth),
+            (Error::Protocol(Reject::Auth), Reject::Auth),
+            (Transport::Wire(Reject::Auth).into(), Reject::Auth),
+            (Transport::Wire(Reject::Denied).into(), Reject::Denied),
+            (
+                Transport::Wire(Reject::QueueLimit).into(),
+                Reject::QueueLimit,
+            ),
+        ] {
             let calls = AtomicUsize::new(0);
             let denied = std::cell::RefCell::new(Some(reason));
             let result: Result<()> = connect(
@@ -155,11 +184,14 @@ mod tests {
                         .borrow_mut()
                         .take()
                         .expect("identity failure is terminal");
-                    async move { Err(error.into()) }
+                    async move { Err(error) }
                 },
             )
             .await;
-            assert!(matches!(result, Err(Error::Transport(_))));
+            assert_eq!(
+                terminal_rejection(&result.expect_err("terminal")),
+                Some(expected)
+            );
             assert_eq!(calls.load(Ordering::SeqCst), 1);
         }
     }

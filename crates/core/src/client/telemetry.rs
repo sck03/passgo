@@ -45,6 +45,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub(super) struct LogContext {
     pub trace: passgo_transport::TraceId,
     pub setup_trace: Option<passgo_transport::TraceId>,
+    pub setup_origin: Option<&'static str>,
     pub setup_budget: Option<(u64, bool)>,
     pub target_port: u16,
     pub source_tag: Option<[u8; 8]>,
@@ -64,6 +65,7 @@ impl LogContext {
         Self {
             trace: passgo_transport::TraceId::new(),
             setup_trace: None,
+            setup_origin: None,
             setup_budget: None,
             target_port: 0,
             source_tag: None,
@@ -130,6 +132,9 @@ impl LogContext {
         );
         if let Some(trace) = self.setup_trace {
             summary.push_str(&format!(" setup_trace={}", trace.text()));
+        }
+        if let Some(origin) = self.setup_origin {
+            summary.push_str(&format!(" setup_origin={origin}"));
         }
         if let Some((millis, trial)) = self.setup_budget {
             summary.push_str(&format!(" setup_budget_ms={millis} setup_trial={trial}"));

@@ -88,14 +88,15 @@ impl Client {
         }
         let expected = response.uint(1)?;
         drop(query);
-        let mut stream = conn
-            .open(
-                &authority_at(&context.node, conn.peer.port()),
-                &context.path,
-                &token,
-                Protocol::Anchor,
-            )
-            .await?;
+        let plan = RequestPlan {
+            state: &state,
+            node: &context.node,
+            token: &token,
+            protocol: Protocol::Anchor,
+            options: &context.options,
+            log: None,
+        };
+        let (_, _, mut stream) = plan.open(self, conn, caps, Some(&context.instance)).await?;
         let attempt = bytes::Bytes::copy_from_slice(&rand::random::<[u8; 16]>());
         stream.activate_datagrams();
         session::send_control(

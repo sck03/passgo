@@ -17,6 +17,11 @@ enum Outcome {
     Unavailable(&'static str),
     Terminal(Reject),
 }
+impl Outcome {
+    fn failure(error: &Error, fallback: &'static str) -> Self {
+        crate::dial::terminal_rejection(error).map_or(Self::Unavailable(fallback), Self::Terminal)
+    }
+}
 #[derive(Clone, Copy, Default)]
 enum Source {
     #[default]
@@ -376,29 +381,25 @@ impl Client {
             if !caps.supports(protocol, &options) {
                 return Err(Reject::ModeUnavailable.into());
             }
-            let stream = conn
-                .open(
-                    &authority_at(node, conn.peer.port()),
-                    &state.config.path,
-                    &token,
-                    protocol,
-                )
-                .await?;
+            let plan = connections::RequestPlan {
+                state,
+                node,
+                token: &token,
+                protocol,
+                options: &options,
+                log: None,
+            };
+            let (conn, _, stream) = plan.open(self, conn, caps, None).await?;
             options.bind_path(stream.native_limit())?;
             Ok::<_, Error>((conn, stream))
         };
         let (_conn, stream) = match tokio::time::timeout(Duration::from_secs(4), prepare).await {
             Ok(Ok(ready)) => ready,
-            Ok(Err(Error::Transport(
-                passgo_transport::Error::Tls | passgo_transport::Error::Auth,
-            ))) => return Outcome::Terminal(Reject::Auth),
-            Ok(Err(Error::Protocol(reason @ (Reject::Denied | Reject::Auth)))) => {
-                return Outcome::Terminal(reason);
-            }
             Ok(Err(Error::Protocol(Reject::ModeUnavailable | Reject::Capability))) => {
                 return Outcome::Unavailable("CAPABILITY");
             }
-            _ => return Outcome::Unavailable("PREPARE_FAILED"),
+            Ok(Err(error)) => return Outcome::failure(&error, "PREPARE_FAILED"),
+            Err(_) => return Outcome::Unavailable("PREPARE_FAILED"),
         };
         // On cancellation another waiter must see that this OPEN may have reached the target.
         sample.value = Some((
@@ -419,11 +420,7 @@ impl Client {
         let result = measure_head(&mut link, config, started, bridge).await;
         match result {
             Ok(delay) => Outcome::Measured(delay),
-            Err(Error::Protocol(reason @ (Reject::Denied | Reject::Auth))) => {
-                Outcome::Terminal(reason)
-            }
-            Err(Error::Transport(passgo_transport::Error::Tls)) => Outcome::Terminal(Reject::Auth),
-            _ => Outcome::Unavailable("HTTP_FAILED"),
+            Err(error) => Outcome::failure(&error, "HTTP_FAILED"),
         }
     }
 }

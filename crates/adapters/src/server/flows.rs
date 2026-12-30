@@ -21,6 +21,20 @@ pub enum Socket {
     Tcp(TcpSocket),
     Udp(Datagram),
 }
+pub struct ForwardFailure {
+    pub error: Error,
+    pub reset: Option<session::close::ResetReport>,
+}
+
+async fn reject(
+    active: &mut Link,
+    error: Error,
+    reset: &mut Option<session::close::ResetReport>,
+) -> Result<()> {
+    *reset = Some(session::close::reject_observed(active, session::reason(&error)).await);
+    Err(error)
+}
+
 pub async fn run(
     socket: Socket,
     link: Link,
@@ -28,11 +42,13 @@ pub async fn run(
     policy: Arc<dyn EgressPolicy>,
     permit: crate::resources::Permit,
     idle: Duration,
-) -> Result<()> {
-    match socket {
-        Socket::Tcp(socket) => tcp(socket, link, commands, policy, permit).await,
-        Socket::Udp(socket) => udp(socket, link, commands, policy, permit, idle).await,
-    }
+) -> std::result::Result<(), ForwardFailure> {
+    let mut reset = None;
+    let result = match socket {
+        Socket::Tcp(socket) => tcp(socket, link, commands, policy, permit, &mut reset).await,
+        Socket::Udp(socket) => udp(socket, link, commands, policy, permit, idle, &mut reset).await,
+    };
+    result.map_err(|error| ForwardFailure { error, reset })
 }
 fn lost(e: &Error) -> bool {
     matches!(e, Error::Transport(error) if error.is_connection_lost())
@@ -184,15 +200,22 @@ async fn tcp(
     mut commands: mpsc::Receiver<LeaseCommand>,
     policy: Arc<dyn EgressPolicy>,
     permit: crate::resources::Permit,
+    reset: &mut Option<session::close::ResetReport>,
 ) -> Result<()> {
     let peer = socket.peer.ip();
-    let mut state = TcpState::new(socket.io, &first)?;
+    let mut state = TcpState::target(socket, &first)?;
     let mut n = first.n.clone();
     let budget = first.budget.clone();
     let mut owner = Ownership::default();
     let mut link = Some(first);
     let mut deadline = Instant::now() + Duration::from_secs(15);
     let mut changes = policy.subscribe();
+    // The target may send a greeting immediately. Do not let its ordered
+    // bytes/FIN straddle two independently scheduled HTTP requests. A client
+    // starting business on the primary (e.g. URLTest) selects it permanently.
+    let mut bind_by = n
+        .split_download()
+        .then(|| Instant::now() + Duration::from_secs(30));
     loop {
         if let Some(active) = &mut link {
             if state.finished() {
@@ -214,16 +237,30 @@ async fn tcp(
                 Input(Result<crate::session::tcp::Input>),
                 Policy,
             }
-            let next = tokio::select! {biased;_ = changes.changed()=>Next::Policy,command=commands.recv(),if matches!(n.p,Protocol::Anchor | Protocol::Weave)=>Next::Command(command),input=state.next(active)=>Next::Input(input)};
+            let next = tokio::select! {biased;
+                _ = changes.changed() => Next::Policy,
+                command = commands.recv(), if matches!(n.p,Protocol::Anchor | Protocol::Weave) => Next::Command(command),
+                input = async {
+                    if let Some(by) = bind_by {
+                        let event = tokio::time::timeout_at(by, active.stream.recv())
+                            .await.map_err(|_| Reject::Timeout)??;
+                        Ok(crate::session::tcp::Input::Wire(event))
+                    } else {
+                        state.next(active).await
+                    }
+                } => Next::Input(input),
+            };
             match next {
                 Next::Command(Some(LeaseCommand::Bind { stream, frame })) => {
                     policy.check(peer)?;
-                    super::weave::bind(active, stream, frame).await?;
+                    super::weave::bind(active, stream, frame, bind_by.is_some()).await?;
+                    if active.stream.is_paired() {
+                        bind_by = None;
+                    }
                 }
                 Next::Policy => {
                     if let Err(e) = policy.check(peer) {
-                        let _ = session::close::reject(active, session::reason(&e)).await;
-                        return Err(e);
+                        return reject(active, e, reset).await;
                     }
                 }
                 Next::Command(Some(LeaseCommand::Status { stream })) => {
@@ -231,8 +268,7 @@ async fn tcp(
                 }
                 Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
                     if let Err(error) = policy.check(peer) {
-                        let _ = session::close::reject(active, session::reason(&error)).await;
-                        return Err(error);
+                        return reject(active, error, reset).await;
                     }
                     match attach(
                         stream,
@@ -268,6 +304,7 @@ async fn tcp(
                 }
                 Next::Command(None) => return Err(Error::Cancelled),
                 Next::Input(input) => {
+                    bind_by = None;
                     let result = match policy.check(peer) {
                         Ok(()) => match input {
                             Ok(input) => state.process(input, active).await,
@@ -281,8 +318,7 @@ async fn tcp(
                         } else {
                             // Keep the carrier alive until the terminal reason
                             // reaches the peer. A target error cannot be resumed.
-                            let _ = session::close::reject(active, session::reason(&e)).await;
-                            return Err(e);
+                            return reject(active, e, reset).await;
                         }
                     }
                 }
@@ -343,6 +379,7 @@ async fn udp(
     policy: Arc<dyn EgressPolicy>,
     permit: crate::resources::Permit,
     idle: Duration,
+    reset: &mut Option<session::close::ResetReport>,
 ) -> Result<()> {
     let peer = socket.peer_addr()?.ip();
     let mut state = UdpState::new(&first);
@@ -361,6 +398,7 @@ async fn udp(
     };
     let mut buffer = vec![0u8; capacity + 1];
     let mut activity = Instant::now();
+    let mut can_bind = n.split_download();
     loop {
         if let Some(active) = &mut link {
             enum Next {
@@ -370,11 +408,19 @@ async fn udp(
                 Tick,
                 Policy,
             }
-            let next = tokio::select! {biased;_ = tokio::time::sleep_until(activity+idle)=>return crate::session::close::finish(active).await,_ = changes.changed()=>Next::Policy,command=commands.recv(),if matches!(n.p,Protocol::Anchor | Protocol::Weave)=>Next::Command(command),_ = tokio::time::sleep_until(state.deadline()),if state.pending()=>Next::Tick,event=active.stream.recv()=>Next::Wire(event),n=socket.recv(&mut buffer)=>Next::Packet(n)};
+            let next = tokio::select! { biased;
+                _ = tokio::time::sleep_until(activity + idle) => return crate::session::close::finish(active).await,
+                _ = changes.changed() => Next::Policy,
+                command = commands.recv(), if matches!(n.p, Protocol::Anchor | Protocol::Weave) => Next::Command(command),
+                _ = tokio::time::sleep_until(state.deadline()), if state.pending() => Next::Tick,
+                event = active.stream.recv() => Next::Wire(event),
+                n = socket.recv(&mut buffer), if !can_bind => Next::Packet(n),
+            };
             let result: Result<Packets> = match next {
                 Next::Command(Some(LeaseCommand::Bind { stream, frame })) => {
                     policy.check(peer)?;
-                    super::weave::bind(active, stream, frame).await?;
+                    super::weave::bind(active, stream, frame, can_bind).await?;
+                    can_bind &= !active.stream.is_paired();
                     continue;
                 }
                 Next::Policy => policy.check(peer).map(|_| Packets::EMPTY),
@@ -384,8 +430,7 @@ async fn udp(
                 }
                 Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
                     if let Err(error) = policy.check(peer) {
-                        let _ = session::close::reject(active, session::reason(&error)).await;
-                        return Err(error);
+                        return reject(active, error, reset).await;
                     }
                     match attach(
                         stream,
@@ -413,6 +458,9 @@ async fn udp(
                 }
                 Next::Command(None) => return Err(Error::Cancelled),
                 Next::Wire(event) => {
+                    // Once the primary path carries a request, its reply
+                    // cannot be redirected by a later BIND.
+                    can_bind = false;
                     activity = Instant::now();
                     match event {
                         Ok(event) => state.receive(event, active).await,
@@ -445,8 +493,7 @@ async fn udp(
                         }
                         .await;
                         if let Err(error) = sent {
-                            let _ = session::close::reject(active, session::reason(&error)).await;
-                            return Err(error);
+                            return reject(active, error, reset).await;
                         }
                     }
                     if state.closed {
@@ -457,8 +504,7 @@ async fn udp(
                     if n.p == Protocol::Anchor && lost(&e) {
                         deadline = detach(&mut owner, &permit, &mut link)
                     } else {
-                        let _ = session::close::reject(active, session::reason(&e)).await;
-                        return Err(e);
+                        return reject(active, e, reset).await;
                     }
                 }
             }

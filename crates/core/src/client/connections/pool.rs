@@ -136,14 +136,24 @@ impl Client {
             {
                 caps
             } else {
-                let fresh = match setup
-                    .capabilities(
+                let refresh = match setup
+                    .refresh_capabilities(
                         conn.try_capabilities(&authority_at(node, conn.peer.port()), token),
                     )
-                    .await?
+                    .await
                 {
-                    Err(passgo_transport::Error::Busy) => continue,
-                    result => Capabilities::decode(&result?)?,
+                    Ok(Err(passgo_transport::Error::Busy)) => continue,
+                    Ok(Ok(body)) => Capabilities::decode(&body),
+                    Ok(Err(error)) => Err(error.into()),
+                    Err(error) => Err(error.into()),
+                };
+                let fresh = match refresh {
+                    Ok(caps) => caps,
+                    Err(error) => {
+                        self.retire_connection(&key.at_port(conn.peer.port()), &conn)
+                            .await;
+                        return Err(error);
+                    }
                 };
                 self.remember_connection(
                     &key.at_port(conn.peer.port()),
@@ -220,18 +230,15 @@ impl Client {
                 match attempt.await {
                     Ok((conn, body)) => Ok((conn, key, body)),
                     Err(e) => {
-                        if !setup.waiting_for_capabilities()
-                            && !matches!(
-                                e,
-                                passgo_transport::Error::Tls | passgo_transport::Error::Auth
-                            )
+                        let error = Error::from(e);
+                        if !setup.waiting_for_capabilities() && terminal_rejection(&error).is_none()
                         {
                             self.address_selector
                                 .lock()
                                 .await
                                 .failure(key, Instant::now());
                         }
-                        Err(e.into())
+                        Err(error)
                     }
                 }
             }

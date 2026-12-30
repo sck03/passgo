@@ -9,6 +9,7 @@ pub(super) struct RequestLog {
     port: u16,
     device: Arc<str>,
     started: std::time::Instant,
+    pub(super) reset: Option<passgo_adapters::session::close::ResetReport>,
 }
 impl RequestLog {
     pub(super) fn new(request: &Incoming, kind: Kind, port: u16, device: Arc<str>) -> Self {
@@ -20,6 +21,7 @@ impl RequestLog {
             port,
             device,
             started: std::time::Instant::now(),
+            reset: None,
         }
     }
 }
@@ -38,7 +40,7 @@ impl Server {
         hash.update(self.instance.as_bytes());
         hash.update(context.device.as_bytes());
         let tag = hash.finalize();
-        let reason = format!(
+        let mut reason = format!(
             "{} side=server trace={} kind={} protocol={:?} carrier={:?} stage={} target_port={} device_tag={} elapsed_ms={} global_used={} global_limit={} buffer_used={} buffer_limit={} device_used={} device_limit={} pending_used={} pending_limit={} opening={} tcp={} udp={} detached={} {}",
             if stage == "forward" {
                 session::reason(error).to_string()
@@ -73,6 +75,21 @@ impl Server {
             capacity.detached,
             crate::diagnostics::facts(error)
         );
+        if let Some(reset) = &context.reset {
+            let outcome = match &reset.result {
+                Ok(()) => "peer-eof",
+                Err(Error::Transport(passgo_transport::Error::Timeout)) => "timeout",
+                Err(Error::Transport(passgo_transport::Error::Closed)) => "transport-closed",
+                Err(_) => "failed",
+            };
+            let submitted = reset
+                .submitted
+                .map_or_else(|| "none".into(), |d| d.as_millis().to_string());
+            reason.push_str(&format!(
+                " reset_submit_ms={submitted} reset_total_ms={} reset_result={outcome}",
+                reset.elapsed.as_millis()
+            ));
+        }
         let event = passgo_control::EventView {
             id: self.log_sequence.fetch_add(1, Ordering::Relaxed),
             flow_id: None,

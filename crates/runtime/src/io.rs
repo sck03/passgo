@@ -4,15 +4,35 @@ use std::{
     net::{IpAddr, SocketAddr},
 };
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::UdpSocket,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite},
+    net::{UdpSocket, tcp::OwnedReadHalf},
 };
 pub trait Io: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Io for T {}
 pub type BoxIo = Box<dyn Io>;
 pub struct TcpSocket {
     pub peer: SocketAddr,
-    pub io: BoxIo,
+    pub reader: TargetReader,
+    pub writer: Box<dyn AsyncWrite + Unpin + Send>,
+}
+/// Do not expose the underlying stream. All writes must use the policy-checked half.
+pub struct TargetReader(OwnedReadHalf);
+impl TargetReader {
+    pub fn new(reader: OwnedReadHalf) -> Self {
+        Self(reader)
+    }
+    pub async fn read_with_credit(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if !buffer.is_empty() {
+            return self.0.read(buffer).await;
+        }
+        // With no credit, still surface a reset or EOF at the head of the
+        // socket. Leave any payload in the kernel until credit is returned.
+        if self.0.peek(&mut [0]).await? == 0 {
+            return Ok(0);
+        }
+        // Readable payload would make a second peek immediately ready.
+        std::future::pending().await
+    }
 }
 pub trait EgressPolicy: Send + Sync {
     fn check(&self, peer: IpAddr) -> crate::Result<()>;

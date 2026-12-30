@@ -27,6 +27,25 @@ impl Client {
         self.pool_epoch.fetch_add(1, Ordering::AcqRel);
         warm.clear();
     }
+    /// Invalidate only the failed candidate. Existing streams keep their
+    /// connection, and another carrier for the same endpoint remains reusable.
+    pub(super) async fn retire_connection(&self, key: &PoolKey, conn: &Arc<ClientConnection>) {
+        let mut warm = self.warm.lock().await;
+        if warm
+            .get(key)
+            .is_some_and(|entry| Arc::ptr_eq(&entry.connection, conn))
+        {
+            warm.remove(key);
+        }
+        let mut pool = self.pool.lock().await;
+        if let Some(entries) = pool.get_mut(key) {
+            let failed = Arc::downgrade(conn);
+            entries.retain(|(other, ..)| !other.ptr_eq(&failed) && other.strong_count() > 0);
+            if entries.is_empty() {
+                pool.remove(key);
+            }
+        }
+    }
     pub(super) async fn retain_connection(
         &self,
         key: &PoolKey,

@@ -457,7 +457,7 @@ impl Server {
             return;
         }
         n.budget_owner = Arc::from(request.identity.id.as_str());
-        let log =
+        let mut log =
             diagnostics::RequestLog::new(&request, n.kind, target.port, n.budget_owner.clone());
         let deadline = tokio::time::Instant::now() + crate::dial::OPEN_TIMEOUT;
         let mut handshake = Some(permit);
@@ -487,14 +487,11 @@ impl Server {
         drop(handshake);
         let opening = async {
             match n.kind {
-                Kind::Tcp => {
-                    let socket = self.policy.tcp(&target).await?;
-                    let peer = socket.peer_addr()?;
-                    Ok(flows::Socket::Tcp(passgo_runtime::io::TcpSocket {
-                        peer,
-                        io: Box::new(socket),
-                    }))
-                }
+                Kind::Tcp => self
+                    .policy
+                    .tcp(&target)
+                    .await
+                    .map(|socket| flows::Socket::Tcp(socket.into_socket())),
                 Kind::Udp => self.policy.udp(&target).await.map(flows::Socket::Udp),
             }
         };
@@ -562,8 +559,10 @@ impl Server {
         }
         permit.active();
         let idle = Duration::from_secs(self.config.read().expect("server config").udp_idle_secs);
-        if let Err(error) = flows::run(socket, link, rx, self.policy.clone(), permit, idle).await {
-            self.record_failure(&log, "forward", &error);
+        if let Err(failure) = flows::run(socket, link, rx, self.policy.clone(), permit, idle).await
+        {
+            log.reset = failure.reset;
+            self.record_failure(&log, "forward", &failure.error);
         }
     }
 }

@@ -19,13 +19,35 @@ pub async fn respond(link: &mut Link) -> Result<()> {
         .map_err(|_| passgo_transport::Error::Timeout)?
 }
 pub async fn reject(link: &mut Link, reason: passgo_protocol::Error) -> Result<()> {
-    tokio::time::timeout(Duration::from_secs(3), async {
+    reject_observed(link, reason).await.result
+}
+
+/// A local submission is not proof of delivery. Record how far the terminal
+/// exchange got without replacing the original socket/protocol failure.
+pub struct ResetReport {
+    pub submitted: Option<Duration>,
+    pub elapsed: Duration,
+    pub result: Result<()>,
+}
+pub(crate) async fn reject_observed(
+    link: &mut Link,
+    reason: passgo_protocol::Error,
+) -> ResetReport {
+    let started = tokio::time::Instant::now();
+    let mut submitted = None;
+    let result = tokio::time::timeout(Duration::from_secs(3), async {
         link.send(&link.bound("RESET", vec![Value::T(reason.to_string())]))
             .await?;
+        submitted = Some(started.elapsed());
         respond_inner(link).await
     })
     .await
-    .map_err(|_| passgo_transport::Error::Timeout)?
+    .unwrap_or_else(|_| Err(passgo_transport::Error::Timeout.into()));
+    ResetReport {
+        submitted,
+        elapsed: started.elapsed(),
+        result,
+    }
 }
 async fn respond_inner(link: &mut Link) -> Result<()> {
     link.stream.finish().await?;
@@ -64,6 +86,32 @@ mod tests {
                 closing.await.unwrap();
             }
         }
+    }
+    #[tokio::test]
+    async fn submitted_reset_does_not_imply_peer_eof() {
+        let mut h = crate::session::test_support::harness_on(
+            Protocol::Quota,
+            Options::tcp(),
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        let closing = reject_observed(&mut h.link, passgo_protocol::Error::Dial);
+        tokio::pin!(closing);
+        tokio::select! {
+            _ = &mut closing => panic!("reset returned before the remote received it"),
+            event = h.remote.recv() => assert_eq!(event.unwrap().frame.op, "RESET"),
+        }
+        let report = closing.await;
+        assert!(
+            report
+                .submitted
+                .is_some_and(|delay| delay <= report.elapsed)
+        );
+        assert!(report.elapsed >= Duration::from_secs(3));
+        assert!(matches!(
+            report.result,
+            Err(crate::Error::Transport(passgo_transport::Error::Timeout))
+        ));
     }
     #[tokio::test]
     async fn closing_waits_for_peer_eof_and_bounds_an_unresponsive_peer() {

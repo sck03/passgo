@@ -26,14 +26,26 @@ fn check(policy: &Policy, peer: SocketAddr) -> io::Result<()> {
     })
 }
 
-pub struct EgressTcp {
-    pub(super) socket: TcpStream,
+pub struct EgressTcp<T = TcpStream> {
+    pub(super) socket: T,
     pub(super) policy: Arc<Policy>,
     pub(super) peer: SocketAddr,
 }
 impl EgressTcp {
     pub fn peer_addr(&self) -> io::Result<SocketAddr> {
         Ok(self.peer)
+    }
+    pub(crate) fn into_socket(self) -> passgo_runtime::io::TcpSocket {
+        let (reader, writer) = self.socket.into_split();
+        passgo_runtime::io::TcpSocket {
+            peer: self.peer,
+            reader: passgo_runtime::io::TargetReader::new(reader),
+            writer: Box::new(EgressTcp {
+                socket: writer,
+                policy: self.policy,
+                peer: self.peer,
+            }),
+        }
     }
 }
 impl AsyncRead for EgressTcp {
@@ -45,7 +57,7 @@ impl AsyncRead for EgressTcp {
         Pin::new(&mut self.socket).poll_read(cx, buffer)
     }
 }
-impl AsyncWrite for EgressTcp {
+impl<T: AsyncWrite + Unpin> AsyncWrite for EgressTcp<T> {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,

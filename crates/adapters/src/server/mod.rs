@@ -3,7 +3,7 @@ mod flows;
 mod weave;
 use crate::Result;
 use crate::session::{self, Link};
-pub use flows::{Socket, run};
+pub use flows::{ForwardFailure, Socket, run};
 use passgo_protocol::{Protocol, wire::Frame};
 use passgo_transport::Stream;
 pub enum LeaseCommand {

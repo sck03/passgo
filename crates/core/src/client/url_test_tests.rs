@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn denials_do_not_turn_into_an_unavailable_probe_path() {
+    use passgo_transport::Error as Transport;
+    for stage in ["PREPARE_FAILED", "HTTP_FAILED"] {
+        for reason in [Reject::Denied, Reject::Auth, Reject::QueueLimit] {
+            for error in [Error::Protocol(reason), Transport::Wire(reason).into()] {
+                assert!(
+                    matches!(Outcome::failure(&error, stage), Outcome::Terminal(r) if r == reason)
+                );
+            }
+        }
+        assert!(matches!(
+            Outcome::failure(&Transport::Auth.into(), stage),
+            Outcome::Terminal(Reject::Auth)
+        ));
+        assert!(
+            matches!(Outcome::failure(&Transport::Connect.into(), stage), Outcome::Unavailable(reason) if reason == stage)
+        );
+    }
+}
+
+#[test]
 fn ranking_preserves_the_current_path_only_inside_tolerance() {
     for (delay, expected) in [(149, "current"), (150, "current"), (151, "best")] {
         let mut candidates = [

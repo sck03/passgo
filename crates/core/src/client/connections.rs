@@ -1,7 +1,9 @@
 use super::*;
 mod key;
 mod pool;
+mod request;
 mod resume;
+pub(super) use request::RequestPlan;
 pub(super) mod retention;
 mod reuse;
 mod setup;
@@ -14,6 +16,7 @@ pub(super) fn pool_key(
 ) -> PoolKey {
     PoolKey::new(state, node, carrier, protocol)
 }
+use crate::dial::terminal_rejection;
 use crate::selector::{Objective, Sample};
 #[derive(Clone, Copy)]
 pub(super) enum ConnectionMode<'a> {
@@ -34,21 +37,6 @@ struct Prepared {
     stream: passgo_transport::Stream,
     node_opening: Option<crate::selector::Opening>,
     path_opening: Option<crate::selector::Opening>,
-}
-fn terminal_identity(e: &Error) -> bool {
-    matches!(
-        e,
-        Error::Transport(
-            passgo_transport::Error::Tls
-                | passgo_transport::Error::Auth
-                | passgo_transport::Error::Wire(
-                    Reject::DeviceLimit
-                        | Reject::GlobalLimit
-                        | Reject::QueueLimit
-                        | Reject::QueueTimeout
-                )
-        )
-    )
 }
 impl Capabilities {
     pub(super) fn supports(&self, p: Protocol, o: &FlowOptions) -> bool {
@@ -116,7 +104,7 @@ impl Client {
             scope,
             node_opening,
             path_opening,
-            ..
+            token,
         } = self
             .prepare(state, &options, node, p, true, Some(*log))
             .await?;
@@ -131,12 +119,20 @@ impl Client {
         log.trace = stream.trace;
         log.stage = "target-open";
         let started = Instant::now();
-        let config = &state.config;
         let mut link = self
             .negotiate(stream, p, target, &options, state.network_generation)
             .await?;
-        if p.descriptor().directional() {
-            self.bind_download(state, &node, conn.clone(), &caps.instance, &mut link)
+        if link.n.split_download() {
+            log.stage = "download-bind";
+            let plan = RequestPlan {
+                state,
+                node: &node,
+                token: &token,
+                protocol: p,
+                options: &options,
+                log: Some(*log),
+            };
+            self.bind_download(&plan, conn.clone(), &caps, &mut link)
                 .await?;
         }
         let node_key = scope.node(node.index);
@@ -164,7 +160,6 @@ impl Client {
             protocol: p,
             instance: caps.instance,
             selection_scope: scope,
-            path: config.path.clone(),
             state: state.clone(),
         };
         Ok(Ready {
@@ -438,9 +433,9 @@ impl Client {
                 let result = self
                     .connection_logged(&key, node, &token, carrier, config.family, mode, log)
                     .await;
-                let (mut conn, mut caps) = match result {
+                let (conn, caps) = match result {
                     Ok(ready) => ready,
-                    Err(e) if terminal_identity(&e) => return Err(e),
+                    Err(e) if terminal_rejection(&e).is_some() => return Err(e),
                     Err(e) => {
                         self.selector.lock().await.failure(health, Instant::now());
                         failed_carriers.push(carrier_scope);
@@ -470,45 +465,18 @@ impl Client {
                     continue;
                 }
                 // CONNECT contains no target. Only this phase may try another candidate.
-                let mut reservations = 0;
-                let mut blocked = Vec::new();
-                let opened = loop {
-                    let opened = conn
-                        .open_limited(
-                            &authority_at(node, conn.peer.port()),
-                            &config.path,
-                            &token,
-                            p,
-                            config.resources.streams,
-                        )
-                        .await;
-                    if !matches!(opened, Err(passgo_transport::Error::Busy)) {
-                        break opened;
-                    }
-                    reservations += 1;
-                    if reservations == 32 {
-                        break Err(passgo_transport::Error::Timeout);
-                    }
-                    blocked.push(conn.clone());
-                    (conn, caps) = self
-                        .connection_logged(
-                            &key,
-                            node,
-                            &token,
-                            carrier,
-                            config.family,
-                            ConnectionMode::Avoid(&blocked),
-                            log,
-                        )
-                        .await?;
-                    if !caps.supports(p, options) {
-                        break Err(passgo_transport::Error::Capability);
-                    }
-                    self.observe_capabilities(state, node, &key, &conn, &caps)
-                        .await;
+                let plan = RequestPlan {
+                    state,
+                    node,
+                    token: &token,
+                    protocol: p,
+                    options,
+                    log,
                 };
-                match opened {
-                    Ok(stream) if !options.needs_datagrams() || stream.native_limit() > 256 => {
+                match plan.open(self, conn, caps, None).await {
+                    Ok((conn, caps, stream))
+                        if !options.needs_datagrams() || stream.native_limit() > 256 =>
+                    {
                         return Ok(Prepared {
                             reason: format!(
                                 "node:{};path:{}",
@@ -541,21 +509,15 @@ impl Client {
                         });
                     }
                     Ok(_) => continue,
-                    Err(
-                        e @ (passgo_transport::Error::Tls
-                        | passgo_transport::Error::Auth
-                        | passgo_transport::Error::Wire(
-                            Reject::DeviceLimit
-                            | Reject::GlobalLimit
-                            | Reject::QueueLimit
-                            | Reject::QueueTimeout,
-                        )),
-                    ) => {
-                        return Err(e.into());
+                    Err(e)
+                        if terminal_rejection(&e).is_some()
+                            || !matches!(e, Error::Transport(_)) =>
+                    {
+                        return Err(e);
                     }
                     Err(e) => {
                         self.selector.lock().await.failure(health, now);
-                        last = e.into();
+                        last = e;
                     }
                 }
             }

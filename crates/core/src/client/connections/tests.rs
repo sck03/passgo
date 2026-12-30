@@ -340,8 +340,14 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
     let key = PoolKey::fixture("key").at_port(node.port);
     client.pool.lock().await.insert(
         key.clone(),
-        vec![(Arc::downgrade(&conn), caps, Instant::now(), Instant::now())],
+        vec![(
+            Arc::downgrade(&conn),
+            caps.clone(),
+            Instant::now(),
+            Instant::now(),
+        )],
     );
+    client.retain_connection(&key, &conn, 0).await;
     let acquire =
         |mode| client.connection(&key, &node, &token, Carrier::H2, Family::Ipv4Only, mode);
     {
@@ -365,6 +371,14 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
             Err(Error::Protocol(Reject::Timeout))
         ));
     }
+    assert!(!client.pool.lock().await.contains_key(&key));
+    assert!(!client.warm.lock().await.contains_key(&key));
+    assert!(!conn.is_closed().await, "existing owners keep the carrier");
+    // Reinsert the same peer solely to exercise the independent sender-lock deadline.
+    client.pool.lock().await.insert(
+        key.clone(),
+        vec![(Arc::downgrade(&conn), caps, Instant::now(), Instant::now())],
+    );
     // Saturate the one H2 request slot, then its pending OPEN. The next
     // request holds the sender mutex while waiting for submission credit.
     let mut pending = Vec::new();
@@ -395,7 +409,7 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
         stages,
         [
             "SETUP_TIMEOUT carrier=H2 stage=pool-wait",
-            "SETUP_TIMEOUT carrier=H2 stage=capabilities",
+            "SETUP_TIMEOUT carrier=H2 stage=capabilities-refresh",
             "SETUP_TIMEOUT carrier=H2 stage=reuse"
         ]
     );

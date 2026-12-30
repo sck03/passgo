@@ -216,7 +216,9 @@ pub struct Receiver {
     announced: u64,
     final_offset: Option<u64>,
     known: BTreeMap<u64, Source>,
-    coding: BTreeMap<u64, Coding>,
+    // The first few overlapping windows can grow before their start moves.
+    // Only rows covering exactly the same source range can be combined.
+    coding: BTreeMap<(u64, usize), Coding>,
     high_source: u64,
     pending: BTreeMap<u64, Bytes>,
     assemblies: BTreeMap<u64, Assembly>,
@@ -368,17 +370,23 @@ impl Receiver {
                 if bytes.len() != metadata.iter().map(|meta| meta.length).max().unwrap_or(0) {
                     return Err(Error::Protocol);
                 }
-                if !self.coding.contains_key(&start) && self.coding.len() >= SOURCES {
+                let window = (start, metadata.len());
+                if !self.coding.contains_key(&window) && self.coding.len() >= SOURCES {
                     return Ok(effects);
                 }
-                let code = self.coding.entry(start).or_insert_with(|| Coding {
-                    metadata: metadata.clone(),
+                if self
+                    .coding
+                    .range((start, 1)..=(start, SOURCES))
+                    .any(|(_, other)| other.metadata.iter().zip(&metadata).any(|(a, b)| a != b))
+                {
+                    return Err(Error::Protocol);
+                }
+                let code = self.coding.entry(window).or_insert_with(|| Coding {
+                    metadata,
                     rows: [None, None],
                     at: now,
                 });
-                if code.metadata != metadata
-                    || code.rows[row].as_ref().is_some_and(|old| *old != bytes)
-                {
+                if code.rows[row].as_ref().is_some_and(|old| *old != bytes) {
                     return Err(Error::Protocol);
                 }
                 code.rows[row] = Some(bytes);
@@ -541,9 +549,9 @@ impl Receiver {
         Ok(())
     }
     fn recover(&mut self, now: Instant, effects: &mut Effects) -> Result<()> {
-        let starts: Vec<u64> = self.coding.keys().copied().collect();
-        for start in starts {
-            let Some(code) = self.coding.get(&start) else {
+        let windows: Vec<_> = self.coding.keys().copied().collect();
+        for window @ (start, _) in windows {
+            let Some(code) = self.coding.get(&window) else {
                 continue;
             };
             let mut missing = Vec::new();
@@ -557,7 +565,7 @@ impl Receiver {
                 }
             }
             if missing.is_empty() {
-                self.coding.remove(&start);
+                self.coding.remove(&window);
                 continue;
             }
             let rows = code.rows.iter().flatten().count();
@@ -608,7 +616,7 @@ impl Receiver {
                 recovered.push((missing[1], y));
             }
             let metadata = code.metadata.clone();
-            self.coding.remove(&start);
+            self.coding.remove(&window);
             for (index, mut bytes) in recovered {
                 let meta = metadata[index].clone();
                 if bytes[meta.length..].iter().any(|byte| *byte != 0) {
@@ -630,7 +638,7 @@ impl Receiver {
         self.repair_at = self
             .coding
             .iter()
-            .any(|(&start, code)| {
+            .any(|(&(start, _), code)| {
                 let missing = code
                     .metadata
                     .iter()

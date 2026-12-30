@@ -58,9 +58,10 @@ impl<'a> Setup<'a> {
         let carrier = self.carrier;
         let log = self.log.map(|mut log| {
             log.carrier = Some(carrier);
+            log.setup_origin = Some(log.stage);
             log.stage = stage;
             let trial = self.dial_by != self.finish_by;
-            let deadline = if stage == "capabilities" || !trial {
+            let deadline = if matches!(stage, "capabilities" | "capabilities-refresh") || !trial {
                 crate::dial::OPEN_TIMEOUT
             } else {
                 CARRIER_TRIAL
@@ -81,6 +82,11 @@ impl<'a> Setup<'a> {
 
     pub async fn capabilities<F: Future>(&self, work: F) -> Result<F::Output, Reject> {
         self.until(self.finish_by, "capabilities", work).await
+    }
+
+    pub async fn refresh_capabilities<F: Future>(&self, work: F) -> Result<F::Output, Reject> {
+        self.until(self.finish_by, "capabilities-refresh", work)
+            .await
     }
 
     async fn until<F: Future>(

@@ -215,6 +215,7 @@ impl Node {
         }
         ports
     }
+    #[cfg(feature = "client")]
     pub(crate) fn protocol_endpoint_ports(
         &self,
         protocol: Option<Protocol>,

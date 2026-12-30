@@ -86,6 +86,10 @@ pub struct Session {
     pub max_record: usize,
 }
 impl Session {
+    /// Native datagrams stay on the primary H3 request in both directions.
+    pub fn split_download(&self) -> bool {
+        self.p.descriptor().directional() && self.mode != Mode::NativeDgram
+    }
     pub fn profile(&self) -> &'static str {
         match self.p {
             Protocol::Mosaic => {
@@ -103,10 +107,10 @@ impl Session {
                 }
             }
             Protocol::Weave => {
-                if self.mode == Mode::NativeDgram {
-                    "native-primary"
-                } else {
+                if self.split_download() {
                     "split-download"
+                } else {
+                    "native-primary"
                 }
             }
             _ => "",

@@ -12,12 +12,30 @@ use passgo_protocol::{
     *,
 };
 pub use passgo_runtime::io::{BoxIo, Io};
+use passgo_runtime::io::{TargetReader, TcpSocket};
 use passgo_transport::Event;
 use std::{
     collections::{BTreeMap, VecDeque},
     time::Duration,
 };
-use tokio::io::{AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadHalf, WriteHalf};
+enum Reader {
+    Local(ReadHalf<BoxIo>),
+    Target(TargetReader),
+}
+impl Reader {
+    async fn read_with_credit(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Local(_) if buffer.is_empty() => std::future::pending().await,
+            Self::Local(reader) => reader.read(buffer).await,
+            Self::Target(reader) => reader.read_with_credit(buffer).await,
+        }
+    }
+}
+enum Writer {
+    Local(WriteHalf<BoxIo>),
+    Target(Box<dyn AsyncWrite + Unpin + Send>),
+}
 pub enum Input {
     Data(Bytes),
     Eof,
@@ -36,8 +54,8 @@ struct SentPage {
 }
 pub struct TcpState {
     pub(super) mosaic: Option<Box<super::mosaic::MosaicState>>,
-    reader: ReadHalf<BoxIo>,
-    writer: WriteHalf<BoxIo>,
+    reader: Reader,
+    writer: Writer,
     pub rx: ReceiveCursor,
     pub tx: ReplayBuffer,
     credit: Credit,
@@ -66,6 +84,16 @@ impl TcpState {
     }
     pub fn new(io: BoxIo, link: &Link) -> Result<Self> {
         let (reader, writer) = tokio::io::split(io);
+        Self::from_parts(Reader::Local(reader), Writer::Local(writer), link)
+    }
+    pub(crate) fn target(socket: TcpSocket, link: &Link) -> Result<Self> {
+        Self::from_parts(
+            Reader::Target(socket.reader),
+            Writer::Target(socket.writer),
+            link,
+        )
+    }
+    fn from_parts(reader: Reader, writer: Writer, link: &Link) -> Result<Self> {
         Ok(Self {
             mosaic: (link.n.p == Protocol::Mosaic && link.n.repair)
                 .then(|| Box::new(super::mosaic::MosaicState::new(link))),
@@ -220,18 +248,25 @@ impl TcpState {
          _=tokio::time::sleep_until(deadline.unwrap_or(self.write_progress+Duration::from_secs(30))),if link.n.repair&&deadline.is_some()=>Ok(Input::Tick),
          _=tokio::time::sleep_until(write_deadline),if !pending.is_empty()||shutdown=>Err(Error::Timeout.into()),
          input=async {
+             let writer: &mut (dyn AsyncWrite + Unpin + Send) = match &mut self.writer {
+                 Writer::Local(writer) => writer,
+                 Writer::Target(writer) => writer.as_mut(),
+             };
              if shutdown {
-                 self.writer.shutdown().await?;
+                 writer.shutdown().await?;
                  Ok(Input::Shutdown)
              } else {
-                 Ok(Input::Written(self.writer.write(pending).await?))
+                 Ok(Input::Written(writer.write(pending).await?))
              }
          },if !pending.is_empty()||shutdown=>input,
          frame=link.stream.recv()=>Ok(Input::Wire(frame?)),
          _=tokio::time::sleep_until(self.feedback_progress+Duration::from_secs(30)),if awaiting_feedback=>Err(passgo_transport::Error::Timeout.into()),
          _=std::future::ready(()),if self.commit_pending=>Ok(Input::Commit),
          _=std::future::ready(()),if has_parity=>Ok(Input::Parity),
-         read=self.reader.read(&mut self.buffer[..cap]),if cap>0&&self.tx.fin.is_none()=>{let n=read?;if n==0{Ok(Input::Eof)}else{Ok(Input::Data(Bytes::copy_from_slice(&self.buffer[..n])))}} ,
+         read=self.reader.read_with_credit(&mut self.buffer[..cap]),if self.tx.fin.is_none()=>{
+             let n=read?;
+             if n==0 {Ok(Input::Eof)} else {Ok(Input::Data(Bytes::copy_from_slice(&self.buffer[..n])))}
+         },
         }
     }
     pub async fn process(&mut self, input: Input, link: &mut Link) -> Result<()> {

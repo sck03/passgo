@@ -113,7 +113,6 @@ pub(super) struct Context {
     pub protocol: Protocol,
     pub instance: String,
     selection_scope: selection::Key,
-    pub path: String,
     state: ClientState,
 }
 struct Ready {

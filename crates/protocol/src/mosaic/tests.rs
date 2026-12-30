@@ -170,3 +170,88 @@ fn coding_windows_overlap_without_delaying_originals() {
     }
     assert_eq!(starts, vec![0, 0, 8]);
 }
+
+#[test]
+fn growing_windows_accept_reordered_repairs_and_deliver_each_source_once() {
+    let now = Instant::now();
+    for kind in [Kind::Tcp, Kind::Udp] {
+        let mut encoder = Encoder::default();
+        let mut originals = Vec::new();
+        let mut repairs = Vec::new();
+        for index in 0..16 {
+            let message = if kind == Kind::Tcp { index * 32 } else { index };
+            originals.push(
+                encoder
+                    .source(message, 0, 32, vec![index as u8; 32].into())
+                    .expect("source"),
+            );
+            repairs.extend(encoder.codes());
+        }
+        assert_eq!(repairs.len(), 4);
+        for order in [[0, 1, 2, 3], [3, 0, 2, 1]] {
+            let mut receiver = Receiver::new(kind, 256 * 1024, now);
+            for index in order {
+                receiver
+                    .input(&repairs[index], now)
+                    .expect("different spans with the same first source are distinct windows");
+            }
+            let mut delivered = Vec::new();
+            for (index, frame) in originals.iter().enumerate().rev() {
+                if ![2, 5, 13, 15].contains(&index) {
+                    let effects = receiver.input(frame, now).expect("reordered source");
+                    delivered.extend(effects.data);
+                    delivered.extend(effects.packets);
+                }
+            }
+            let effects = receiver.repair(now).expect("chained repair");
+            delivered.extend(effects.data);
+            delivered.extend(effects.packets);
+            if kind == Kind::Udp {
+                delivered.sort_by_key(|(id, _)| *id);
+            }
+            assert_eq!(delivered.len(), originals.len());
+            for (index, (message, data)) in delivered.into_iter().enumerate() {
+                assert_eq!(
+                    message,
+                    if kind == Kind::Tcp { index * 32 } else { index } as u64
+                );
+                assert_eq!(&data[..], &[index as u8; 32]);
+            }
+            for frame in originals.iter().chain(&repairs) {
+                let effects = receiver.input(frame, now).expect("late duplicate");
+                assert!(effects.data.is_empty() && effects.packets.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn growing_windows_reject_conflicting_prefixes_and_duplicate_rows() {
+    let now = Instant::now();
+    let mut encoder = Encoder::default();
+    let mut receiver = Receiver::new(Kind::Tcp, 256 * 1024, now);
+    let mut rows = Vec::new();
+    for id in 0..16 {
+        encoder
+            .source(id, 0, 1, Bytes::from_static(b"x"))
+            .expect("source");
+        rows.extend(encoder.codes());
+    }
+    receiver.input(&rows[0], now).expect("short window");
+    let mut bad = rows[2].clone();
+    let V::A(ref mut sources) = bad.fields[2] else {
+        panic!("CODE metadata");
+    };
+    sources.swap(0, 1);
+    assert!(matches!(receiver.input(&bad, now), Err(Error::Protocol)));
+    receiver.input(&rows[2], now).expect("valid longer window");
+    let mut conflicting = rows[0].clone();
+    conflicting.fields[3] = V::B(Bytes::from_static(b"!"));
+    assert!(matches!(
+        receiver.input(&conflicting, now),
+        Err(Error::Protocol)
+    ));
+    assert_eq!(receiver.coding.len(), 2);
+    receiver.tick(now + Duration::from_secs(1));
+    assert_eq!(receiver.retained(), 0);
+}

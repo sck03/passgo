@@ -619,6 +619,14 @@ async fn reset_tcp_targets_are_terminal_and_preserve_the_shared_carrier() {
                 .unwrap();
             assert!(event.reason.contains("cause=connection-reset"));
             assert!(event.reason.contains("stage=forward"));
+            assert!(
+                event.reason.contains("reset_result=peer-eof"),
+                "{}",
+                event.reason
+            );
+            assert!(event.reason.contains("reset_total_ms="));
+            assert!(event.reason.contains("reset_submit_ms="));
+            assert!(!event.reason.contains("reset_submit_ms=none"));
             let snapshot = client.snapshot();
             assert_eq!(snapshot.resources.flows_used, 0);
             assert!(!snapshot.events.iter().any(|event| {
@@ -655,6 +663,128 @@ async fn reset_tcp_targets_are_terminal_and_preserve_the_shared_carrier() {
         }
         f.server.shutdown().await;
     }
+}
+
+#[tokio::test]
+async fn target_reset_reaches_a_stalled_reader_at_full_download_credit() {
+    use passgo_protocol::WINDOW;
+    let f = support::Fixture::new(false).await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = Target::new("127.0.0.1", target.local_addr().unwrap().port()).unwrap();
+    let mut server_events = f.server.server.subscribe_event_log();
+    for carrier in [Carrier::H2, Carrier::H3] {
+        for protocol in Protocol::ALL {
+            let mut config = f.config(protocol, carrier);
+            config.resources.window_bytes = WINDOW;
+            let token = f.token.clone();
+            let client =
+                Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+            let stalled = client
+                .open_tcp(destination.clone(), FlowOptions::tcp())
+                .await
+                .unwrap();
+            let mut peer = target.accept().await.unwrap().0;
+            // The application accepts one byte, then stops reading. The peer
+            // exhausts the initial grant and the one byte of returned credit.
+            let (_app, io) = tokio::io::duplex(1);
+            let forwarding = tokio::spawn(stalled.forward_io(Box::new(io)));
+            peer.write_all(&vec![7; WINDOW + 1]).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while client.budget.backpressure().tcp_pending_peak_bytes < WINDOW as u64 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(client.budget.backpressure().tcp_socket_written_bytes, 1);
+            socket2::SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer);
+            let result = tokio::time::timeout(Duration::from_secs(4), forwarding)
+                .await
+                .unwrap_or_else(|_| panic!("stalled reset: {protocol:?}/{carrier:?}"))
+                .unwrap();
+            assert!(
+                matches!(result, Err(Error::Protocol(passgo_protocol::Error::Dial))),
+                "{protocol:?}/{carrier:?}: {result:?}"
+            );
+            let event = tokio::time::timeout(Duration::from_secs(4), server_events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(event.reason.contains("cause=connection-reset"));
+            assert_eq!(client.budget.backpressure().tcp_socket_written_bytes, 1);
+            assert_eq!(client.snapshot().resources.flows_used, 0);
+        }
+    }
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn full_download_credit_preserves_queued_bytes_half_close_and_reverse_progress() {
+    use passgo_protocol::WINDOW;
+    let f = support::Fixture::new(false).await;
+    let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let destination = Target::new("127.0.0.1", target.local_addr().unwrap().port()).unwrap();
+    let data: Vec<_> = (0..3 * WINDOW + 17)
+        .map(|index| (index % 251) as u8)
+        .collect();
+    for carrier in [Carrier::H2, Carrier::H3] {
+        for protocol in Protocol::ALL {
+            let mut config = f.config(protocol, carrier);
+            config.resources.window_bytes = WINDOW;
+            let token = f.token.clone();
+            let client =
+                Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+            let flow = client
+                .open_tcp(destination.clone(), FlowOptions::tcp())
+                .await
+                .unwrap();
+            let mut peer = target.accept().await.unwrap().0;
+            let capacity = WINDOW / 8 + 7;
+            let (mut app, io) = tokio::io::duplex(capacity);
+            let forward = tokio::spawn(flow.forward_io(Box::new(io)));
+            tokio::time::timeout(Duration::from_secs(6), async {
+                let (mut rx, mut tx) = peer.split();
+                let write = async {
+                    tx.write_all(&data).await.unwrap();
+                    tx.shutdown().await.unwrap();
+                };
+                let drain = async {
+                    while client.budget.backpressure().tcp_pending_peak_bytes < WINDOW as u64 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    // Leave a readable byte beyond the last grant. It must stay
+                    // in the socket while the opposite direction makes progress.
+                    app.write_u8(12).await.unwrap();
+                    assert_eq!(rx.read_u8().await.unwrap(), 12);
+                    assert_eq!(
+                        client.budget.backpressure().tcp_socket_written_bytes,
+                        capacity as u64
+                    );
+                    let mut received = vec![0; data.len()];
+                    app.read_exact(&mut received).await.unwrap();
+                    assert!(received == data, "{protocol:?}/{carrier:?}");
+                    assert_eq!(app.read(&mut [0]).await.unwrap(), 0);
+                    app.write_u8(34).await.unwrap();
+                    app.shutdown().await.unwrap();
+                    assert_eq!(rx.read_u8().await.unwrap(), 34);
+                    assert_eq!(rx.read(&mut [0]).await.unwrap(), 0);
+                };
+                tokio::join!(write, drain);
+                forward.await.unwrap().unwrap();
+            })
+            .await
+            .unwrap_or_else(|_| panic!("stalled drain: {protocol:?}/{carrier:?}"));
+            assert_eq!(
+                client.budget.backpressure().tcp_socket_written_bytes,
+                data.len() as u64
+            );
+            assert_eq!(client.snapshot().resources.flows_used, 0);
+        }
+    }
+    f.server.shutdown().await;
 }
 
 #[tokio::test]
