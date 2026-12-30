@@ -1130,24 +1130,17 @@ fn failed_upgrade_restores_legacy_unit_and_pointer_before_recovery_restart() {
         Some("a".repeat(40))
     );
     let events = fixture.events.lock().unwrap();
+    // Publication reloads the server unit, then installs and reloads the log timer.
     assert_eq!(
         events
             .iter()
-            .filter(|event| event.contains("systemctl restart"))
-            .count(),
-        2
-    );
-    assert_eq!(
-        events
-            .iter()
-            .filter(|event| {
-                event.starts_with("systemctl daemon-reload")
-                    || event.starts_with("systemctl restart")
-            })
+            .filter(|event| event.starts_with("systemctl ") && !event.starts_with("systemctl show "))
             .map(String::as_str)
             .collect::<Vec<_>>(),
         [
             "systemctl daemon-reload",
+            "systemctl daemon-reload",
+            "systemctl enable --now passgo-log-prune.timer",
             "systemctl restart passgo-server.service",
             "systemctl daemon-reload",
             "systemctl restart passgo-server.service",
@@ -1266,19 +1259,21 @@ fn failed_upgrade_preserves_new_foreign_units_and_overrides_during_recovery() {
             Some("b".repeat(40))
         );
         let events = fixture.events.lock().unwrap();
+        // The two publication reloads precede the failed start; recovery must stop here.
         assert_eq!(
             events
                 .iter()
-                .filter(|event| event.starts_with("systemctl restart"))
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| event.starts_with("systemctl daemon-reload"))
-                .count(),
-            1
+                .filter(|event| {
+                    event.starts_with("systemctl ") && !event.starts_with("systemctl show ")
+                })
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            [
+                "systemctl daemon-reload",
+                "systemctl daemon-reload",
+                "systemctl enable --now passgo-log-prune.timer",
+                "systemctl restart passgo-server.service",
+            ]
         );
     }
 }
