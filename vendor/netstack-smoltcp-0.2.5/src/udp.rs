@@ -105,10 +105,6 @@ impl Sink<UdpMsg> for WriteHalf {
         use std::io::{Error, ErrorKind::InvalidData};
         let (data, src_addr, dst_addr) = item;
 
-        if data.is_empty() {
-            return Ok(());
-        }
-
         let builder = match (src_addr, dst_addr) {
             (SocketAddr::V4(src), SocketAddr::V4(dst)) => {
                 PacketBuilder::ipv4(src.ip().octets(), dst.ip().octets(), 20)
@@ -147,6 +143,48 @@ impl Sink<UdpMsg> for WriteHalf {
         match ready!(self.stack_tx.poll_close_unpin(cx)) {
             Ok(()) => Poll::Ready(Ok(())),
             Err(err) => Poll::Ready(Err(Error::other(format!("close error: {err}")))),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn empty_datagrams_are_packets_for_both_address_families() {
+        for (source, destination, length) in [
+            ("192.0.2.1:1234", "192.0.2.2:4321", 28),
+            ("[2001:db8::1]:1234", "[2001:db8::2]:4321", 48),
+        ] {
+            let source = source.parse().expect("source");
+            let destination = destination.parse().expect("destination");
+            let (_, input) = tokio::sync::mpsc::channel(1);
+            let (output, mut packets) = tokio::sync::mpsc::channel(1);
+            let (_, mut writer) = UdpSocket::new(input, output).split();
+            // Repeated sends exceed the initial channel capacity without dropping
+            // empty payloads or retaining a consumed PollSender reservation.
+            for _ in 0..3 {
+                writer
+                    .send((Vec::new(), source, destination))
+                    .await
+                    .expect("send");
+                let packet = packets.try_recv().expect("one datagram");
+                assert_eq!(packet.len(), length);
+                let ip = IpPacket::new_checked(&packet).expect("IP header");
+                assert_eq!(
+                    (ip.src_addr(), ip.dst_addr()),
+                    (source.ip(), destination.ip())
+                );
+                let udp = UdpPacket::new_checked(ip.payload()).expect("UDP header");
+                assert_eq!(
+                    (udp.src_port(), udp.dst_port()),
+                    (source.port(), destination.port())
+                );
+                assert_eq!(udp.len(), 8);
+                assert!(udp.payload().is_empty());
+            }
+            assert!(packets.try_recv().is_err());
         }
     }
 }

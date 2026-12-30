@@ -36,6 +36,7 @@ CORE=core
             ('unsupported Fake-IP journal format', 'FAKE_IP_STORE_INVALID', '持久化文件'),
             ('Fake-IP range changed; stop the core and clear the saved cache', 'FAKE_IP_STORE_INVALID', 'DNS 设置'),
             ('Missing dependency: nft', 'MISSING_DEPENDENCY', '运行组件'),
+            ('Missing dependency: private-component-fixture', 'MISSING_DEPENDENCY', '运行组件'),
             ('fw4 forward chain required', 'FW4_NOT_READY', 'fw4'),
             ('LAN interface unavailable', 'INTERFACE_NOT_FOUND', 'LAN 接口'),
             ('OpenWrt 25.12 or newer required', 'UNSUPPORTED_OPENWRT', '25.12'),
@@ -58,6 +59,12 @@ CORE=core
                     self.assertEqual(report['ready'], '0')
                     self.assertEqual(report['code'], code)
                     self.assertIn(hint, report['message'])
+                    if detail == 'Missing dependency: nft':
+                        self.assertEqual(report['component'], 'nft')
+                        self.assertIn('nft', report['message'])
+                    else:
+                        self.assertNotIn('component', report)
+                    self.assertNotIn('private-component-fixture', result.stdout + result.stderr)
                     self.assertNotIn('private-token-fixture', result.stdout + result.stderr)
 
     def test_owned_log_cron_is_idempotent_and_preserves_foreign_jobs(self):

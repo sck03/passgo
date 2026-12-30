@@ -372,7 +372,12 @@ async fn launch_failure(process_id: u32) -> String {
     .flatten();
     diagnostic.map_or_else(
         || "所选配置未能启动；请到日志页读取本机启动日志，或刷新已有核心".into(),
-        |detail| format!("核心启动失败：{detail}。完整阶段请查看日志页。"),
+        |detail| {
+            format!(
+                "{}。完整阶段和技术详情请查看日志页。",
+                passgo_control::diagnostics::summary(&format!("STARTUP_FAILED {detail}"))
+            )
+        },
     )
 }
 fn launched(response: &Response, process_id: u32) -> bool {

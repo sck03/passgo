@@ -76,7 +76,39 @@ pub unsafe extern "C" fn pg_control_validate(
 }
 mod lifecycle;
 use lifecycle::{Lease, engine, stop};
+mod diagnostics;
 mod profile;
+
+/// Begin an independent startup attempt before reading platform credentials.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_lifecycle_begin() -> u64 {
+    catch_unwind(diagnostics::begin).unwrap_or(0)
+}
+
+/// Record only a catalogue event and an optional numeric OS error. No free text.
+#[unsafe(no_mangle)]
+pub extern "C" fn pg_lifecycle_record(attempt: u64, code: u32, os_code: i32) -> isize {
+    guarded(|| {
+        if diagnostics::record(attempt, code, os_code) {
+            0
+        } else {
+            ERROR
+        }
+    })
+}
+
+/// Read bounded diagnostics even when startup failed or the engine has stopped.
+/// # Safety
+/// out must be writable for capacity bytes. Capacity must be 32768.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn pg_lifecycle_diagnostics(out: *mut u8, capacity: usize) -> isize {
+    guarded(|| {
+        if capacity != diagnostics::CAPACITY {
+            return TOO_SMALL;
+        }
+        unsafe { copy(&diagnostics::snapshot(), out, capacity) }
+    })
+}
 
 /// Validate or commit a bounded complete profile. Empty expected revision previews.
 /// # Safety
@@ -165,11 +197,12 @@ pub unsafe extern "C" fn pg_profile(
 }
 
 struct Engine {
+    attempt: u64,
     runtime: Runtime,
     client: Arc<Client>,
     cancel: CancellationToken,
     input: mpsc::Sender<Vec<u8>>,
-    output: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+    output: tokio::sync::Mutex<passgo_net::PacketOutput>,
     mtu: usize,
     settings: Vec<u8>,
     // Last field: only free the slot once the runtime and all resources have dropped.
@@ -209,21 +242,28 @@ unsafe fn copy(data: &[u8], out: *mut u8, capacity: usize) -> isize {
 /// Both input pointers must be readable for their respective lengths for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn pg_start(
+    attempt: u64,
     path: *const u8,
     path_len: usize,
     credentials: *const u8,
     credentials_len: usize,
 ) -> i64 {
-    guarded(|| {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if !diagnostics::valid(attempt) {
+            return ERROR;
+        }
         let Some(path) =
             (unsafe { bytes(path, path_len, 4096) }).and_then(|b| std::str::from_utf8(b).ok())
         else {
+            diagnostics::record(attempt, 3, 0);
             return ERROR;
         };
         let Some(secrets) = (unsafe { bytes(credentials, credentials_len, 16384) }) else {
+            diagnostics::record(attempt, 2, 0);
             return ERROR;
         };
         let Ok(tokens) = serde_json::from_slice::<HashMap<String, String>>(secrets) else {
+            diagnostics::record(attempt, 2, 0);
             return ERROR;
         };
         if tokens.len() > 16
@@ -233,26 +273,39 @@ pub unsafe extern "C" fn pg_start(
                     || !token.bytes().all(|b| b.is_ascii_hexdigit())
             })
         {
+            diagnostics::record(attempt, 2, 0);
             return ERROR;
         }
         let lease = match Lease::reserve() {
             Ok(lease) => lease,
-            Err(code) => return code,
+            Err(code) => {
+                diagnostics::record(attempt, 4, 0);
+                return code;
+            }
         };
-        let Ok(config) = ClientConfig::load(Path::new(path)) else {
-            return ERROR;
+        diagnostics::record(attempt, 5, 0);
+        let config = match ClientConfig::load(Path::new(path)) {
+            Ok(config) => config,
+            Err(error) => {
+                diagnostics::failure(attempt, 6, &error);
+                return ERROR;
+            }
         };
         let Some(tun) = &config.tun else {
+            diagnostics::record(attempt, 7, 0);
             return ERROR;
         };
         // Always capture both families. An unconfigured family must never escape the VPN.
         let Some(ipv6) = tun.ipv6 else {
+            diagnostics::record(attempt, 8, 0);
             return ERROR;
         };
         if !tun.dns_hijack || config.dns.is_none() {
+            diagnostics::record(attempt, 9, 0);
             return ERROR;
         }
         let Ok((dns4, dns6)) = tun.dns_peers() else {
+            diagnostics::record(attempt, 10, 0);
             return ERROR;
         };
         let mtu = tun.mtu as usize;
@@ -262,25 +315,35 @@ pub unsafe extern "C" fn pg_start(
             "ipv6": ipv6.addr().to_string(), "ipv6_prefix": ipv6.prefix_len(),
             "dns4": dns4.to_string(), "dns6": dns6.to_string()
         })) else {
+            diagnostics::record(attempt, 21, 0);
             return ERROR;
         };
-        let Ok(runtime) = tokio::runtime::Builder::new_multi_thread()
+        diagnostics::record(attempt, 11, 0);
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .max_blocking_threads(8)
             .enable_all()
             .build()
-        else {
-            return ERROR;
+        {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                diagnostics::record(attempt, 12, error.raw_os_error().unwrap_or(0));
+                return ERROR;
+            }
         };
+        diagnostics::record(attempt, 13, 0);
         let client = {
             let _entered = runtime.enter();
-            let Ok(client) = Client::from_file_with_credentials(
+            match Client::from_file_with_credentials(
                 Path::new(path),
                 Arc::new(move |name| tokens.get(name).cloned()),
-            ) else {
-                return ERROR;
-            };
-            client
+            ) {
+                Ok(client) => client,
+                Err(error) => {
+                    diagnostics::failure(attempt, 14, &error);
+                    return ERROR;
+                }
+            }
         };
         // pg_profile may race a start in the same process. The daemon now owns
         // the file; reject if platform settings were derived from an older read.
@@ -289,14 +352,17 @@ pub unsafe extern "C" fn pg_start(
             || owned.listen != config.listen
             || owned.dns.as_ref().map(|d| d.listen) != config.dns.as_ref().map(|d| d.listen)
         {
+            diagnostics::record(attempt, 15, 0);
             return ERROR;
         }
         let Ok((port, runner)) = passgo_net::packet_port(client.clone(), mtu) else {
+            diagnostics::record(attempt, 16, 0);
             return ERROR;
         };
         let cancel = CancellationToken::new();
         // Updaters use the same loopback SOCKS path, routing and budget on every OS.
         // Bind all endpoints before publishing a handle; a partial startup is an error.
+        diagnostics::record(attempt, 17, 0);
         let listeners = runtime.block_on(async {
             let mut listeners = Vec::new();
             for address in &config.listen {
@@ -304,14 +370,25 @@ pub unsafe extern "C" fn pg_start(
             }
             Ok::<_, std::io::Error>(listeners)
         });
-        let Ok(listeners) = listeners else {
-            return ERROR;
+        let listeners = match listeners {
+            Ok(listeners) => listeners,
+            Err(error) => {
+                diagnostics::record(attempt, 18, error.raw_os_error().unwrap_or(0));
+                return ERROR;
+            }
         };
         for listener in listeners {
             let c = client.clone();
             let stop = cancel.clone();
             runtime.spawn(async move {
-                let _ = passgo_core::socks::serve(listener, c.clone(), stop.clone()).await;
+                let result = passgo_core::socks::serve(listener, c.clone(), stop.clone()).await;
+                if !stop.is_cancelled() {
+                    if let Err(error) = result {
+                        diagnostics::failure(attempt, 27, &error);
+                    } else {
+                        diagnostics::record(attempt, 27, 0);
+                    }
+                }
                 stop.cancel();
                 c.cancellation().cancel();
             });
@@ -319,7 +396,14 @@ pub unsafe extern "C" fn pg_start(
         let c = client.clone();
         let stop = cancel.clone();
         runtime.spawn(async move {
-            let _ = runner.run(true, stop.clone()).await;
+            let result = runner.run(true, stop.clone()).await;
+            if !stop.is_cancelled() {
+                if let Err(error) = result {
+                    diagnostics::failure(attempt, 26, &passgo_core::Error::Io(error));
+                } else {
+                    diagnostics::record(attempt, 26, 0);
+                }
+            }
             stop.cancel();
             let _ = c
                 .command(Command::Stop {
@@ -338,7 +422,8 @@ pub unsafe extern "C" fn pg_start(
         runtime.spawn(async move {
             c.run_subscription_updates(stop).await;
         });
-        lifecycle::publish(Engine {
+        let id = lifecycle::publish(Engine {
+            attempt,
             runtime,
             client,
             cancel,
@@ -347,6 +432,14 @@ pub unsafe extern "C" fn pg_start(
             mtu,
             settings,
             lease,
+        });
+        diagnostics::record(attempt, if id > 0 { 19 } else { 14 }, 0);
+        id
+    }));
+    result.unwrap_or_else(|_| {
+        guarded(|| {
+            diagnostics::record(attempt, 34, 0);
+            ERROR
         })
     }) as i64
 }
@@ -355,7 +448,25 @@ pub unsafe extern "C" fn pg_start(
 /// BUSY means outstanding calls are draining; cleanup continues without another stop call.
 #[unsafe(no_mangle)]
 pub extern "C" fn pg_stop(id: u64) -> isize {
-    guarded(|| stop(id, Duration::from_secs(2)))
+    guarded(|| {
+        let attempt = lifecycle::attempt(id);
+        if let Some(attempt) = attempt {
+            diagnostics::record(attempt, 28, 0);
+        }
+        let result = stop(id, Duration::from_secs(2));
+        if let Some(attempt) = attempt {
+            diagnostics::record(
+                attempt,
+                match result {
+                    0 => 29,
+                    BUSY => 30,
+                    _ => 31,
+                },
+                0,
+            );
+        }
+        result
+    })
 }
 
 /// # Safety

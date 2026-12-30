@@ -33,7 +33,14 @@ preflight_report() {
     fi
     code=GATEWAY_CONFIGURATION_INVALID
     message='网关配置检查失败，请核对接管接口、DNS 与 TUN 设置。'
-    if grep -q 'Missing dependency:' "$check"; then code=MISSING_DEPENDENCY; message='缺少运行组件，请在更新管理中检查依赖。'
+    component=''
+    if grep -q 'Missing dependency:' "$check"; then
+        code=MISSING_DEPENDENCY; message='缺少运行组件，请在更新管理中检查依赖。'
+        for dependency in ip nft flock ubus uci jsonfilter sha256sum fw4; do
+            if grep -Fxq "Missing dependency: $dependency" "$check"; then
+                component=$dependency; message="缺少运行组件 $component，请在更新管理中检查依赖。"; break
+            fi
+        done
     elif grep -q 'fw4 forward chain required' "$check"; then code=FW4_NOT_READY; message='系统防火墙未就绪，请检查 fw4。'
     elif grep -q 'Cannot find device\|does not exist\|LAN interface unavailable' "$check"; then code=INTERFACE_NOT_FOUND; message='LAN 接口不可用，请在网络设置中核对自动识别或手动选择。'
     elif grep -q 'OpenWrt 25.12 or newer' "$check"; then code=UNSUPPORTED_OPENWRT; message='需要 OpenWrt 25.12 或更新版本。'
@@ -45,7 +52,9 @@ preflight_report() {
     fi
     rm -f "$check"
     json_load "$report"; json_add_boolean ok 0; json_add_boolean ready 0
-    json_add_string code "$code"; json_add_string message "$message"; json_dump
+    json_add_string code "$code"; json_add_string message "$message"
+    [ -z "$component" ] || json_add_string component "$component"
+    json_dump
 }
 startup_record() {
     [ ! -L /var/run/passgo-startup.json ] || return 1

@@ -12,12 +12,16 @@ ENDPOINT=/var/run/passgo/control.sock
 . /usr/share/libubox/jshn.sh
 
 # Management events survive core startup failures. Only static codes, stages
-# and numeric exit statuses enter this bounded, atomically published journal.
+# numeric exit statuses and allowlisted component names enter this journal.
 management_event() (
-    level=$1 event=$2 stage=$3 status=${4:-0}
+    level=$1 event=$2 stage=$3 status=${4:-0} core_status=${5:-} component=${6:-}
     case "$level" in info|warning|error) ;; *) exit 1 ;; esac
-    case "$event:$stage:$status" in *[!A-Za-z0-9_:-]*) exit 1 ;; esac
-    [ "${#event}" -le 64 ] && [ "${#stage}" -le 64 ] && [ "${#status}" -le 4 ] || exit 1
+    case "$event:$stage" in *[!A-Za-z0-9_:-]*) exit 1 ;; esac
+    case "$status" in ''|*[!0-9]*) exit 1 ;; esac
+    case "$core_status" in *[!0-9]*) exit 1 ;; esac
+    [ "${#event}" -le 64 ] && [ "${#stage}" -le 64 ] && [ "${#status}" -le 3 ] && [ "$status" -le 255 ] || exit 1
+    [ -z "$core_status" ] || { [ "${#core_status}" -le 3 ] && [ "$core_status" -le 255 ]; } || exit 1
+    case "$component" in ''|ip|nft|flock|ubus|uci|jsonfilter|sha256sum|fw4|passgo) ;; *) exit 1 ;; esac
     journal=/var/run/passgo-management.log
     [ ! -L "$journal" ] && [ ! -L /var/run/passgo-management.lock ] || exit 1
     exec 6>/var/run/passgo-management.lock
@@ -25,7 +29,9 @@ management_event() (
     temporary=$(mktemp /var/run/passgo-management.XXXXXX) || exit 1
     trap 'rm -f "$temporary"' EXIT
     [ ! -f "$journal" ] || tail -c 24576 "$journal" | tail -n 79 > "$temporary"
-    message="$event stage=$stage exit_status=$status"
+    message="$event stage=$stage supervisor_exit_status=$status"
+    [ -z "$core_status" ] || message="$message core_exit_status=$core_status"
+    [ -z "$component" ] || message="$message component=$component"
     printf '%s user.%s passgo-supervisor: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$level" "$message" >> "$temporary"
     mv "$temporary" "$journal" || exit 1
     case "$level" in error) priority=err ;; *) priority=$level ;; esac
@@ -34,7 +40,21 @@ management_event() (
 startup_step() {
     startup_stage=$1
     startup_failure=GATEWAY_FAILED
+    startup_component=
     management_event info GATEWAY_STAGE "$startup_stage" || true
+}
+recovery_failed() {
+    management_event error GATEWAY_RECOVERY_FAILED "$1" 1 "${core_exit_status:-}" || true
+    return 1
+}
+collect_core_exit() {
+    core_exit_status=0
+    wait "$child" || core_exit_status=$?
+}
+require_core_alive() {
+    if kill -0 "$child" 2>/dev/null; then return 0; fi
+    collect_core_exit
+    return 1
 }
 
 pair_digest() {
@@ -130,16 +150,35 @@ clear_network() {
     owner || return 0
     if nft list table inet passgo_capture >/dev/null 2>&1; then
         owned_table || return 1
-        [ "${1:-}" = keep_capture ] || nft delete table inet passgo_capture
+        [ "${1:-}" = keep_capture ] || nft delete table inet passgo_capture || return 1
     fi
     tun=$(cat "$STATE/tun")
     valid_device "$tun" || return 1
     for family in 4 6; do
         ip -"$family" rule del priority "$PREF" fwmark "$MARK" lookup "$TABLE" protocol 242 2>/dev/null || true
         ip -"$family" route del table "$TABLE" default dev "$tun" proto 242 2>/dev/null || true
+        # Deleting an already absent object is harmless. A failed deletion is
+        # safe only when an exact ownership-scoped readback proves absence.
+        remaining=$(ip -"$family" rule show priority "$PREF" fwmark "$MARK" lookup "$TABLE" protocol 242 2>/dev/null) || return 1
+        [ -z "$remaining" ] || return 1
+        # Dump existing tables without resolving a possibly removed TUN name or
+        # a now-empty table. Numeric, single-line output keeps token matching
+        # independent of local table aliases; protocol/prefix filter in ip.
+        routes=$(ip -"$family" -N -o route show table all exact default proto 242 2>/dev/null) || return 1
+        remaining=$(printf '%s\n' "$routes" | awk -v owned_table="$TABLE" -v owned_device="$tun" '
+            $1 == "default" {
+                device = table = ""
+                for (i = 2; i < NF; i++) {
+                    if ($i == "dev") device = $(i + 1)
+                    if ($i == "table") table = $(i + 1)
+                }
+                if (device == owned_device && table == owned_table) print
+            }
+        ') || return 1
+        [ -z "$remaining" ] || return 1
     done
     nft -a list chain inet fw4 forward 2>/dev/null | grep -F "comment \"$tag\"" | sed -n 's/.*# handle \([0-9]*\).*/\1/p' | while read -r handle; do
-        nft delete rule inet fw4 forward handle "$handle"
+        nft delete rule inet fw4 forward handle "$handle" || exit 1
     done
 }
 capture_batch() {
@@ -179,29 +218,33 @@ stop_child() {
     rm -f "$STATE/child"
 }
 recover() {
-    owner || return 0
+    recovery_state=stopped
+    [ -e "$STATE/owner" ] || [ -L "$STATE/owner" ] || return 0
+    owner || { recovery_failed recovery-ownership; return 1; }
     phase=$(cat "$STATE/phase" 2>/dev/null || true)
     if [ ! -f "$STATE/stop" ] && { [ "$phase" = active ] || [ "$phase" = blocked ]; } && [ "$(cat "$STATE/failure")" = block ]; then
         # Replace capture atomically, then remove forwarding state. A crash or
         # restart must not expose selected clients to a temporary bypass window.
-        if nft list table inet passgo_capture >/dev/null 2>&1; then owned_table || return 1; fi
-        capture_batch "$STATE/blocked.nft" > "$STATE/transition.nft"
-        nft -f "$STATE/transition.nft"
-        clear_network keep_capture || return 1
-        stop_child || return 1
-        echo blocked > "$STATE/phase"
+        if nft list table inet passgo_capture >/dev/null 2>&1; then owned_table || { recovery_failed recovery-ownership; return 1; }; fi
+        capture_batch "$STATE/blocked.nft" > "$STATE/transition.nft" || { recovery_failed capture-block; return 1; }
+        nft -f "$STATE/transition.nft" || { recovery_failed capture-block; return 1; }
+        clear_network keep_capture || { recovery_failed network-cleanup; return 1; }
+        stop_child || { recovery_failed core-stop; return 1; }
+        echo blocked > "$STATE/phase" || { recovery_failed recovery-state; return 1; }
+        recovery_state=blocked
     else
-        clear_network || { logger -p user.err -t passgo-supervisor 'Recovery conflict; owned state retained'; return 1; }
-        stop_child || return 1
-        echo stopped > "$STATE/phase"
-        rm -f "$STATE/owner"
+        clear_network || { recovery_failed network-cleanup; return 1; }
+        stop_child || { recovery_failed core-stop; return 1; }
+        echo stopped > "$STATE/phase" || { recovery_failed recovery-state; return 1; }
+        rm -f "$STATE/owner" || { recovery_failed recovery-state; return 1; }
     fi
 }
 prepare() {
     startup_stage=dependencies
     startup_failure=MISSING_DEPENDENCY
+    startup_component=
     for tool in ip nft flock ubus uci jsonfilter sha256sum fw4; do
-        command -v "$tool" >/dev/null 2>&1 || { echo "Missing dependency: $tool" >&2; return 1; }
+        command -v "$tool" >/dev/null 2>&1 || { startup_component=$tool; echo "Missing dependency: $tool" >&2; return 1; }
     done
     startup_failure=FW4_NOT_READY
     nft list chain inet fw4 forward >/dev/null 2>&1 || { echo 'fw4 forward chain required' >&2; return 1; }
@@ -213,7 +256,7 @@ prepare() {
     secrets
     startup_stage=configuration-check
     startup_failure=CORE_UNAVAILABLE
-    command -v "$CORE" >/dev/null 2>&1 || return 1
+    command -v "$CORE" >/dev/null 2>&1 || { startup_component=passgo; return 1; }
     startup_failure=CONFIGURATION_CHECK_FAILED
     "$CORE" check client --config "$CONFIG" >/dev/null
     startup_stage=interface-resolve
@@ -307,24 +350,26 @@ finish_run() {
     result=$?
     trap - EXIT
     if [ "$result" -ne 0 ]; then
-        management_event error "${startup_failure:-GATEWAY_FAILED}" "${startup_stage:-unknown}" "$result" || true
-    else
-        management_event info GATEWAY_STOPPED "${startup_stage:-unknown}" || true
+        management_event error "${startup_failure:-GATEWAY_FAILED}" "${startup_stage:-unknown}" "$result" "${core_exit_status:-}" "${startup_component:-}" || true
     fi
     [ -z "$monitor_pid" ] || { kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true; }
     if [ "$result" -ne 0 ] && [ "$startup_pending" = 1 ] && [ ! -f "$STATE/confirmed" ] && [ ! -f "$STATE/stop" ]; then
         # The guard exists before prepare: missing interfaces, dependencies,
         # listener startup and partial capture all restore the confirmed pair.
-        : > "$STATE/stop"
+        : > "$STATE/stop" || { recovery_failed recovery-state; return 1; }
         recover || return 1
-        resume_pending || return 1
+        resume_pending || { recovery_failed configuration-restore; return 1; }
         logger -p user.err -t passgo-supervisor 'Unconfirmed gateway startup failed; previous configuration restored'
         management_event warning GATEWAY_ROLLBACK startup-failed || true
         (/etc/init.d/passgo reload >/dev/null 2>&1) 9>&- &
     else
         recover || return 1
-        resume_pending
+        resume_pending || { recovery_failed configuration-restore; return 1; }
     fi
+    [ -z "${child:-}" ] || [ -n "${core_exit_status:-}" ] || collect_core_exit
+    if [ "$recovery_state" = blocked ]; then stopped_event=GATEWAY_BLOCKED; else stopped_event=GATEWAY_STOPPED; fi
+    management_event info "$stopped_event" recovery-complete "$result" "${core_exit_status:-}" || true
+    return "$result"
 }
 case "${1:-}" in
 remaining)
@@ -360,13 +405,14 @@ case "$1" in
 esac
 monitor_pid=
 startup_pending=0
+core_exit_status=
 if [ "$1" = run ]; then
     startup_step recovery
     trap finish_run EXIT
     trap 'exit 0' INT TERM
 fi
 recover
-resume_pending "$1"
+resume_pending "$1" || { recovery_failed configuration-restore; exit 1; }
 [ "$1" = run ] || exit 0
 startup_step activation
 begin_activation
@@ -407,7 +453,7 @@ startup_failure=CORE_EXITED
 echo "$child $(awk '{print $22}' "/proc/$child/stat")" > "$STATE/child"
 ready=0
 for i in $(seq 1 60); do
-    kill -0 "$child" 2>/dev/null || exit 1
+    require_core_alive || exit 1
     if ip link show dev "$tun" >/dev/null 2>&1 && "$CORE" control --endpoint "$ENDPOINT" health >/dev/null 2>&1; then ready=1; break; fi
     sleep 1
 done
@@ -444,10 +490,9 @@ rm -f "$STATE/preparing"
 monitor_pid=$!
 while kill -0 "$child" 2>/dev/null; do
     if [ ! -f "$STATE/confirmed" ] && ! confirmation_open && rollback_unconfirmed; then
-        clear_network
-        stop_child
-        wait "$child" 2>/dev/null || true
-        resume_pending
+        recover || exit 1
+        collect_core_exit
+        resume_pending || { recovery_failed configuration-restore; exit 1; }
         logger -p user.warning -t passgo-supervisor 'Unconfirmed gateway configuration rolled back'
         management_event warning GATEWAY_ROLLBACK confirmation-expired || true
         # Re-read restored UCI in procd; a disabled rollback removes the instance,
@@ -458,4 +503,5 @@ while kill -0 "$child" 2>/dev/null; do
     if ! kill -0 "$monitor_pid" 2>/dev/null; then startup_failure=MONITOR_EXITED; exit 1; fi
     sleep 2
 done
-wait "$child"
+collect_core_exit
+exit 1

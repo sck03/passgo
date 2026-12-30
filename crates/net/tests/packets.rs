@@ -71,10 +71,34 @@ fn packet_queues_follow_the_budget_and_release_their_charge() {
     let slots = port.input.max_capacity();
     assert_eq!(port.output.max_capacity(), slots);
     assert!(packet_port(large, 1500).unwrap().0.input.max_capacity() > slots);
-    assert_eq!(
-        small.snapshot().resources.flow_buffer_used,
-        slots * 6 * (1500 + std::mem::size_of::<Vec<u8>>())
-    );
+    let reserved = small.snapshot().resources.flow_buffer_used;
+    // Three internal queues can retain full reassembled packets, even with a
+    // smaller interface MTU. The reply queue and fragment metadata also count.
+    let queue_bytes = 4 * (1500 + std::mem::size_of::<Vec<u8>>())
+        + 3 * (9000 + std::mem::size_of::<Vec<u8>>())
+        + 2 * std::mem::size_of::<std::net::SocketAddr>();
+    assert!(reserved > slots * queue_bytes + 16 * 9000);
+    let mut adapters = Vec::new();
+    loop {
+        let before = small.snapshot().resources.flow_buffer_used;
+        match packet_port(small.clone(), 1500) {
+            Ok(adapter) => {
+                adapters.push(adapter);
+                assert!(
+                    adapters.len() < 32,
+                    "packet storage must exhaust the budget"
+                );
+            }
+            Err(error) => {
+                assert_eq!(error.kind(), std::io::ErrorKind::OutOfMemory);
+                assert_eq!(small.snapshot().resources.flow_buffer_used, before);
+                break;
+            }
+        }
+    }
+    assert!(small.snapshot().resources.flow_buffer_used <= 2 << 20);
+    drop(adapters);
+    assert_eq!(small.snapshot().resources.flow_buffer_used, reserved);
     drop((port, runner));
     assert_eq!(small.snapshot().resources.flow_buffer_used, 0);
 }
@@ -83,6 +107,73 @@ async fn receive(port: &mut PacketPort) -> Vec<u8> {
         .await
         .unwrap()
         .unwrap()
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn udp_replies_keep_empty_datagrams_and_outlive_initial_queue_slots() {
+    for v6 in [false, true] {
+        let socket = UdpSocket::bind(if v6 { "[::1]:0" } else { "127.0.0.1:0" })
+            .await
+            .unwrap();
+        let address = socket.local_addr().unwrap();
+        let core = configured_client(4 << 20, 0);
+        let (mut port, runner) = packet_port(core.clone(), 1500).unwrap();
+        let slots = port.input.max_capacity();
+        let cancel = CancellationToken::new();
+        let task = tokio::spawn(runner.run(false, cancel.clone()));
+        let header = if v6 { 48 } else { 28 };
+        let mut data = vec![0; 1500];
+        // Consume and replenish each queue repeatedly; capacity is a bound on
+        // retained storage, never a limit on the number or total bytes relayed.
+        for sequence in 0..slots * 3 + 2 {
+            let payload = vec![
+                sequence as u8;
+                if sequence.is_multiple_of(2) {
+                    0
+                } else {
+                    1500 - header
+                }
+            ];
+            let mut packet = Vec::new();
+            if v6 {
+                PacketBuilder::ipv6(
+                    "fd00::2".parse::<std::net::Ipv6Addr>().unwrap().octets(),
+                    std::net::Ipv6Addr::LOCALHOST.octets(),
+                    64,
+                )
+                .udp(43000, address.port())
+                .write(&mut packet, &payload)
+                .unwrap();
+            } else {
+                PacketBuilder::ipv4([10, 0, 0, 2], [127, 0, 0, 1], 64)
+                    .udp(43000, address.port())
+                    .write(&mut packet, &payload)
+                    .unwrap();
+            }
+            port.input.send(packet).await.unwrap();
+            let (n, peer) =
+                tokio::time::timeout(Duration::from_secs(3), socket.recv_from(&mut data))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&data[..n], &payload);
+            socket.send_to(&data[..n], peer).await.unwrap();
+            let reply = receive(&mut port).await;
+            assert_eq!(reply.len(), header + payload.len());
+            assert_eq!(&reply[header..], &payload);
+        }
+        assert_eq!(core.snapshot().resources.udp_ingress.queue_full, 0);
+        cancel.cancel();
+        task.await.unwrap().unwrap();
+        drop(port);
+        core.cancellation().cancel();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while core.snapshot().resources.flow_buffer_used != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn out_of_order_fragments_reach_one_udp_socket_after_complete_validation() {
@@ -269,6 +360,7 @@ async fn virtual_tcp_sockets_charge_bytes_and_release_on_cancellation() {
     assert!(resources.flow_buffer_used <= resources.flow_buffer_limit);
     cancel.cancel();
     task.await.unwrap().unwrap();
+    drop(port);
     tokio::time::timeout(Duration::from_secs(3), async {
         while client.snapshot().resources.flow_buffer_used != 0 {
             tokio::task::yield_now().await;
@@ -344,7 +436,7 @@ async fn oversized_valid_packet_gets_local_feedback_and_count_without_opening_fl
         .udp(1000, 2000)
         .write(&mut packet, &[7; 1400])
         .unwrap();
-    port.input.send(packet).await.unwrap();
+    port.input.send(packet.clone()).await.unwrap();
     let reply = receive(&mut port).await;
     assert_eq!(reply[6], 58);
     assert_eq!(reply[40], 2);
@@ -355,6 +447,19 @@ async fn oversized_valid_packet_gets_local_feedback_and_count_without_opening_fl
         snapshot.resources.udp_ingress.packet_rejections["MTU_EXCEEDED"],
         1
     );
+    let reserved = snapshot.resources.flow_buffer_used;
+    port.input.send(packet).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while port.output.is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     cancel.cancel();
     task.await.unwrap().unwrap();
+    assert_eq!(client.snapshot().resources.flow_buffer_used, reserved);
+    // The runner is gone, but an unread output packet still owns its storage.
+    drop(port.output);
+    assert_eq!(client.snapshot().resources.flow_buffer_used, 0);
 }

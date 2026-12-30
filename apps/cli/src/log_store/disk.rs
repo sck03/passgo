@@ -16,11 +16,12 @@ struct Segment {
     bytes: usize,
     age: u64,
     newest_age: u64,
+    complete: bool,
 }
 pub(super) struct Store {
     root: PathBuf,
     role: Role,
-    current: Option<PathBuf>,
+    counters: (u64, u64),
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid owned log store")
@@ -66,7 +67,7 @@ impl Store {
         Self {
             root,
             role,
-            current: None,
+            counters: (0, 0),
         }
     }
     fn guard(&self, create: bool) -> io::Result<Option<Guard>> {
@@ -136,8 +137,14 @@ impl Store {
     }
     fn segments(&self, now: &Stamp) -> io::Result<Vec<Segment>> {
         let mut result = Vec::new();
-        let max = self.role.capacity() / SEGMENT_BYTES + 4;
-        for entry in fs::read_dir(&self.root)?.take(max + 4) {
+        // Older writers created a new tiny segment on every process start.
+        // Admit a bounded recovery inventory, validating it in full before any
+        // deletion. Normal maintenance trims it back to the regular limit.
+        let max = self.segment_limit() * 16;
+        for (index, entry) in fs::read_dir(&self.root)?.enumerate() {
+            if index >= max + 3 {
+                return Err(invalid());
+            }
             let entry = entry?;
             let name = entry.file_name();
             let name = name.to_str().ok_or_else(invalid)?;
@@ -183,15 +190,51 @@ impl Store {
                 .and_then(parse)
                 .and_then(|r| r.age(now))
                 .unwrap_or(0);
+            let complete = bytes == 0 || data.last() == Some(&b'\n');
             result.push(Segment {
                 path,
                 bytes,
                 age,
                 newest_age,
+                complete,
             });
         }
         result.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.path.cmp(&b.path)));
         Ok(result)
+    }
+    fn segment_limit(&self) -> usize {
+        self.role.capacity() / SEGMENT_BYTES + 4
+    }
+    fn trim(
+        &self,
+        segments: &mut Vec<Segment>,
+        pending: usize,
+        reserve_segment: bool,
+        status: &mut Status,
+    ) -> io::Result<()> {
+        let capacity = self.role.capacity() - SEGMENT_BYTES - 8192;
+        let limit = self.segment_limit() - usize::from(reserve_segment);
+        let mut total: usize = segments.iter().map(|s| s.bytes).sum();
+        let mut remove = 0;
+        for old in segments.iter() {
+            if total + pending <= capacity && segments.len() - remove <= limit {
+                break;
+            }
+            fs::remove_file(&old.path)?;
+            total -= old.bytes;
+            remove += 1;
+            status.evicted = status.evicted.saturating_add(1);
+        }
+        segments.drain(..remove);
+        Ok(())
+    }
+    fn count(&self, status: &mut Status, counters: (u64, u64)) {
+        status.dropped = status
+            .dropped
+            .saturating_add(counters.0.saturating_sub(self.counters.0));
+        status.write_failed = status
+            .write_failed
+            .saturating_add(counters.1.saturating_sub(self.counters.1));
     }
     fn status(&self) -> io::Result<Status> {
         let path = self.root.join(".status");
@@ -241,20 +284,22 @@ impl Store {
             if retained.len() != bytes.len() {
                 if retained.is_empty() {
                     fs::remove_file(&segment.path)?;
-                    if self.current.as_ref() == Some(&segment.path) {
-                        self.current = None;
-                    }
                 } else {
                     self.replace(&segment.path, &retained)?;
                 }
             }
         }
+        let mut segments = self.segments(now)?;
+        self.trim(&mut segments, 0, false, &mut status)?;
         status.last_cleanup = now.utc;
-        if let Some((dropped, failed)) = counters {
-            status.dropped = status.dropped.max(dropped);
-            status.write_failed = status.write_failed.max(failed);
+        if let Some(counters) = counters {
+            self.count(&mut status, counters);
         }
-        self.save_status(&status)
+        self.save_status(&status)?;
+        if let Some(counters) = counters {
+            self.counters = counters;
+        }
+        Ok(())
     }
     pub(super) fn append(
         &mut self,
@@ -277,39 +322,33 @@ impl Store {
             return Err(invalid());
         }
         let mut segments = self.segments(now)?;
-        let mut total: usize = segments.iter().map(|s| s.bytes).sum();
-        let capacity = self.role.capacity() - SEGMENT_BYTES - 8192;
         let mut status = self.status()?;
-        for old in &segments {
-            if total + encoded.len() <= capacity {
-                break;
-            }
-            fs::remove_file(&old.path)?;
-            total -= old.bytes;
-            status.evicted = status.evicted.saturating_add(1);
-            if self.current.as_ref() == Some(&old.path) {
-                self.current = None;
-            }
+        // Reserve one metadata slot before choosing a segment; all writers pick
+        // under the same directory lock rather than retaining stale file state.
+        self.trim(&mut segments, encoded.len(), true, &mut status)?;
+        if !encoded.is_empty() {
+            // Only reuse the segment trimmed last. Filling holes in older
+            // segments would make their newly appended records expire first.
+            let path = segments
+                .last()
+                .filter(|s| s.complete && s.bytes + encoded.len() <= SEGMENT_BYTES)
+                .map(|s| s.path.clone());
+            let path = if let Some(path) = path {
+                path
+            } else {
+                let path = self
+                    .root
+                    .join(format!("seg-{:032x}.jsonl", rand::random::<u128>()));
+                open(&path, false, true)?;
+                path
+            };
+            regular(&path)?;
+            open(&path, true, false)?.write_all(&encoded)?;
         }
-        segments.retain(|s| s.path.exists());
-        let current_size = self
-            .current
-            .as_ref()
-            .and_then(|p| segments.iter().find(|s| &s.path == p))
-            .map_or(SEGMENT_BYTES, |s| s.bytes);
-        if current_size + encoded.len() > SEGMENT_BYTES {
-            let path = self
-                .root
-                .join(format!("seg-{:032x}.jsonl", rand::random::<u128>()));
-            open(&path, false, true)?;
-            self.current = Some(path);
-        }
-        let path = self.current.as_ref().ok_or_else(invalid)?;
-        regular(path)?;
-        open(path, true, false)?.write_all(&encoded)?;
-        status.dropped = status.dropped.max(counters.0);
-        status.write_failed = status.write_failed.max(counters.1);
-        self.save_status(&status)
+        self.count(&mut status, counters);
+        self.save_status(&status)?;
+        self.counters = counters;
+        Ok(())
     }
     pub(super) fn read(&self, now: &Stamp) -> io::Result<serde_json::Value> {
         let Some(_guard) = self.guard(false)? else {
@@ -324,13 +363,6 @@ impl Store {
         let mut full = false;
         segments.sort_by_key(|segment| segment.newest_age);
         for segment in &segments {
-            if full
-                && rows
-                    .front()
-                    .is_some_and(|(age, _)| *age <= segment.newest_age)
-            {
-                break;
-            }
             for line in read(&segment.path, SEGMENT_BYTES)?
                 .split(|b| *b == b'\n')
                 .rev()
@@ -342,7 +374,10 @@ impl Store {
                 };
                 let age = record.age(now).unwrap_or(u64::MAX);
                 if full && rows.front().is_some_and(|(oldest, _)| age >= *oldest) {
-                    break;
+                    // Writers stamp before waiting for the directory lock, so
+                    // a delayed older batch can follow newer records in any
+                    // segment. Skip this row without hiding earlier new rows.
+                    continue;
                 }
                 let timestamp = record
                     .utc
@@ -400,6 +435,18 @@ mod tests {
             boot: Arc::from("test-boot"),
             uptime_ms: ms,
         }
+    }
+    fn full_segment(record: &Record) -> Vec<u8> {
+        let mut row = serde_json::to_vec(record).expect("encode fixture");
+        row.push(b'\n');
+        let count = SEGMENT_BYTES / row.len();
+        assert!(count > 120);
+        let mut full = row.repeat(count);
+        // JSON permits trailing whitespace; keep the final record valid.
+        full.pop();
+        full.resize(SEGMENT_BYTES - 1, b' ');
+        full.push(b'\n');
+        full
     }
     #[test]
     fn contended_writer_waits_for_a_short_read_instead_of_losing_the_batch() {
@@ -459,6 +506,178 @@ mod tests {
         for (i, row) in rows.iter().enumerate() {
             assert!(row.ends_with(&format!("EVENT_{:03}", i + 80)), "{row}");
         }
+    }
+    #[test]
+    fn delayed_older_batch_in_another_segment_cannot_hide_a_recent_failure() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        let store = Store::new(root.clone(), Role::Client);
+        drop(store.guard(true).expect("initialize"));
+        let full = full_segment(&Record::new(stamp(1000), "info", "MIDDLE".into()));
+        fs::write(root.join(format!("seg-{:032x}.jsonl", 1)), full).expect("full segment");
+        let mut fast = Store::new(root.clone(), Role::Client);
+        fast.append(
+            &[Record::new(
+                stamp(2000),
+                "error",
+                "STARTUP_FAILED stage=listener-bind".into(),
+            )],
+            &stamp(3000),
+            (0, 0),
+        )
+        .expect("recent failure");
+        let mut delayed = Store::new(root, Role::Client);
+        delayed
+            .append(
+                &[Record::new(stamp(0), "info", "DELAYED_OLD_BATCH".into())],
+                &stamp(3000),
+                (0, 0),
+            )
+            .expect("delayed append");
+        assert_eq!(store.segments(&stamp(3000)).expect("segments").len(), 2);
+        let result = store.read(&stamp(3000)).expect("read interleaved tail");
+        let text = result["text"].as_str().expect("text");
+        assert_eq!(text.lines().count(), 120);
+        assert!(
+            text.lines()
+                .last()
+                .expect("latest")
+                .ends_with("STARTUP_FAILED stage=listener-bind")
+        );
+        assert!(!text.contains("DELAYED_OLD_BATCH"));
+    }
+    #[test]
+    fn full_recent_segment_rotates_without_filling_an_older_segments_hole() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        let mut store = Store::new(root.clone(), Role::Client);
+        drop(store.guard(true).expect("initialize"));
+        let old_path = root.join(format!("seg-{:032x}.jsonl", 1));
+        let mut old =
+            serde_json::to_vec(&Record::new(stamp(0), "info", "OLDER".into())).expect("old record");
+        old.push(b'\n');
+        fs::write(&old_path, &old).expect("old segment with room");
+        let recent_path = root.join(format!("seg-{:032x}.jsonl", 2));
+        fs::write(
+            &recent_path,
+            full_segment(&Record::new(stamp(1000), "info", "RECENT".into())),
+        )
+        .expect("full recent segment");
+        store
+            .append(
+                &[Record::new(
+                    stamp(2000),
+                    "error",
+                    "STARTUP_FAILED reason=test".into(),
+                )],
+                &stamp(2000),
+                (0, 0),
+            )
+            .expect("rotate recent segment");
+        assert_eq!(fs::read(old_path).expect("old segment unchanged"), old);
+        let segments = store.segments(&stamp(2000)).expect("segments");
+        assert_eq!(segments.len(), 3);
+        let newest = segments.last().expect("new segment");
+        assert_ne!(newest.path, recent_path);
+        assert!(
+            read(&newest.path, SEGMENT_BYTES)
+                .expect("new failure")
+                .windows(b"STARTUP_FAILED".len())
+                .any(|s| s == b"STARTUP_FAILED")
+        );
+    }
+    #[test]
+    fn restarts_share_segments_and_counters_accumulate_across_writers() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        for i in 0..100 {
+            let mut store = Store::new(root.clone(), Role::Client);
+            store
+                .append(
+                    &[Record::new(stamp(i), "error", format!("ATTEMPT_{i}"))],
+                    &stamp(i),
+                    (1, 1),
+                )
+                .expect("restart append");
+            store.prune(&stamp(i), Some((1, 1))).expect("prune");
+        }
+        let store = Store::new(root, Role::Client);
+        let data = store.read(&stamp(100)).expect("read after restarts");
+        assert_eq!(store.segments(&stamp(100)).expect("segments").len(), 1);
+        assert_eq!(data["dropped"], 100);
+        assert_eq!(data["write_failed"], 100);
+        assert!(data["text"].as_str().expect("text").contains("ATTEMPT_99"));
+    }
+    #[test]
+    fn interrupted_tail_does_not_swallow_the_next_startup_failure() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        let mut store = Store::new(root.clone(), Role::Client);
+        drop(store.guard(true).expect("initialize"));
+        fs::write(root.join(format!("seg-{:032x}.jsonl", 1)), b"{\"message\":")
+            .expect("interrupted write");
+        store
+            .append(
+                &[Record::new(
+                    stamp(1),
+                    "error",
+                    "STARTUP_FAILED reason=config".into(),
+                )],
+                &stamp(1),
+                (0, 0),
+            )
+            .expect("append after interruption");
+        assert!(
+            store.read(&stamp(1)).expect("read")["text"]
+                .as_str()
+                .expect("text")
+                .contains("STARTUP_FAILED")
+        );
+        store.prune(&stamp(1), None).expect("remove invalid tail");
+        assert_eq!(store.status().expect("status").invalid, 1);
+        assert_eq!(store.segments(&stamp(1)).expect("segments").len(), 1);
+    }
+    #[test]
+    fn fragmented_owned_store_recovers_but_foreign_files_prevent_mutation() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        let mut store = Store::new(root.clone(), Role::Client);
+        drop(store.guard(true).expect("initialize"));
+        let record = Record::new(stamp(0), "info", "RECOVERED".into());
+        let mut bytes = serde_json::to_vec(&record).expect("encode");
+        bytes.push(b'\n');
+        for i in 0..40 {
+            fs::write(root.join(format!("seg-{i:032x}.jsonl")), &bytes).expect("old segment");
+        }
+        assert!(store.read(&stamp(1)).is_ok());
+        let foreign = root.join("important.txt");
+        fs::write(&foreign, b"keep").expect("foreign file");
+        assert!(store.prune(&stamp(1), None).is_err());
+        assert!(
+            store
+                .append(std::slice::from_ref(&record), &stamp(1), (0, 0))
+                .is_err()
+        );
+        assert_eq!(fs::read(&foreign).expect("retained"), b"keep");
+        fs::remove_file(foreign).expect("remove fixture");
+        assert_eq!(store.segments(&stamp(1)).expect("no deletion").len(), 40);
+        store.append(&[record], &stamp(1), (0, 0)).expect("recover");
+        assert!(store.segments(&stamp(1)).expect("bounded").len() <= store.segment_limit());
+        assert!(
+            store.read(&stamp(1)).expect("read")["evicted"]
+                .as_u64()
+                .expect("count")
+                > 0
+        );
+        store
+            .prune(&stamp(RETENTION_MS), None)
+            .expect("expire recovered store");
+        assert!(
+            store
+                .segments(&stamp(RETENTION_MS))
+                .expect("empty")
+                .is_empty()
+        );
     }
     #[test]
     fn expiry_is_per_record_and_clock_rollback_does_not_extend_retention() {

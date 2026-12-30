@@ -3,16 +3,25 @@ import PassGoCore
 
 final class Core {
     let id: UInt64
+    let attempt: UInt64
     init() throws {
-        let path = Data(try ProfileStore.directory.appendingPathComponent("client.toml").path.utf8)
-        var credentials = try ProfileStore.secrets()
+        let attempt = LifecycleDiagnostics.begin()
+        self.attempt = attempt
+        let path: Data
+        do { path = Data(try ProfileStore.directory.appendingPathComponent("client.toml").path.utf8) }
+        catch { LifecycleDiagnostics.record(attempt, 6, error: error); throw error }
+        var credentials: Data
+        do { credentials = try ProfileStore.secrets() }
+        catch { LifecycleDiagnostics.record(attempt, 2, error: error); throw error }
         defer { credentials.resetBytes(in: 0..<credentials.count) }
         let result = path.withUnsafeBytes { p in credentials.withUnsafeBytes { c in
-            pg_start(p.bindMemory(to: UInt8.self).baseAddress, path.count, c.bindMemory(to: UInt8.self).baseAddress, credentials.count)
+            pg_start(attempt, p.bindMemory(to: UInt8.self).baseAddress, path.count, c.bindMemory(to: UInt8.self).baseAddress, credentials.count)
         } }
-        guard result > 0 else { throw ProfileStore.failure("核心启动失败，请检查配置和凭据") }
+        LifecycleDiagnostics.capture()
+        guard result > 0 else { throw ProfileStore.failure("核心启动失败，请在工具的日志中查看具体原因") }
         id = UInt64(result)
     }
+    func record(_ code: UInt32, error: Error? = nil) { LifecycleDiagnostics.record(attempt, code, error: error) }
     func settings() throws -> [String: Any] {
         var buffer = [UInt8](repeating: 0, count: 65536)
         let n = buffer.withUnsafeMutableBufferPointer { pg_settings(id, $0.baseAddress, $0.count) }
@@ -60,5 +69,5 @@ final class Core {
     }
     func changed() { _ = pg_network_changed(id) }
     func memoryPressure(_ level: UInt8) { _ = pg_memory_pressure(id,level) }
-    func stop() { _ = pg_stop(id) }
+    func stop() { _ = pg_stop(id); LifecycleDiagnostics.capture() }
 }

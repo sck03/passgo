@@ -39,12 +39,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 let core = try Core()
                 started = core
                 self.setCore(core)
+                core.record(36)
                 let values = try core.settings()
                 guard let ipv4 = values["ipv4"] as? String, let ipv6 = values["ipv6"] as? String,
                       let prefix4 = values["ipv4_prefix"] as? Int, let prefix6 = values["ipv6_prefix"] as? Int,
                       let mtu = values["mtu"] as? Int,
                       let dns4 = values["dns4"] as? String, let dns6 = values["dns6"] as? String else { throw ProfileStore.failure("双栈设置缺失") }
                 let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+                core.record(20)
                 let mask = prefix4 == 0 ? UInt32(0) : UInt32.max << (32 - prefix4)
                 let netmask = [24, 16, 8, 0].map { String((mask >> $0) & 255) }.joined(separator: ".")
                 settings.ipv4Settings = NEIPv4Settings(addresses: [ipv4], subnetMasks: [netmask])
@@ -57,7 +59,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 self.setTunnelNetworkSettings(settings) { error in
                     self.lifecycle.async {
                         guard self.current() === core else { completionHandler(ProfileStore.failure("连接已取消")); return }
-                        if let error { self.stopCore(ownedBy: core); completionHandler(error); return }
+                        if let error { core.record(21, error: error); self.stopCore(ownedBy: core); completionHandler(error); return }
                         self.readPackets(core)
                         self.output.async { self.writePackets(core) }
                         let monitor = NWPathMonitor()
@@ -77,11 +79,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             self.memoryEvent(ownedBy:core)
                         }
                         self.setMemorySource(pressure);pressure.resume()
+                        core.record(23)
                         completionHandler(nil)
                     }
                 }
             } catch {
-                if let started { self.stopCore(ownedBy: started) }
+                if let started { started.record(21, error: error); self.stopCore(ownedBy: started) }
                 completionHandler(error)
             }
         }
@@ -90,6 +93,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         packetFlow.readPackets { packets, _ in
             guard self.current() === core else { return }
             if core.input(packets) == -1 {
+                core.record(24)
                 self.fail(core, ProfileStore.failure("核心包入口已关闭")); return
             }
             self.readPackets(core)
@@ -105,7 +109,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     guard packetFlow.writePackets(packets, withProtocols: families) else { throw ProfileStore.failure("系统包出口失败") }
                 }
             }
-        } catch { fail(core, error) }
+        } catch {
+            if current() === core { core.record(25, error: error); fail(core, error) }
+        }
     }
     private func fail(_ core: Core, _ error: Error) {
         lifecycle.async {

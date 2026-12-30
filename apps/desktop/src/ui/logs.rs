@@ -3,6 +3,7 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let visible = view.logs.visible();
     let copy = visible.clone();
     let count = visible.len();
+    let details = view.logs.details;
     v_flex()
         .gap_3()
         .child(
@@ -27,11 +28,23 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(
                                 copy.iter()
-                                    .map(|line| line.as_ref())
+                                    .map(|line| format!("{}\n{}", line.summary, line.detail))
                                     .collect::<Vec<_>>()
                                     .join("\n"),
                             ))
                         }),
+                )
+                .child(
+                    Button::new("log-detail-mode")
+                        .label(if details {
+                            "显示易读摘要"
+                        } else {
+                            "显示技术详情"
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.logs.details = !this.logs.details;
+                            cx.notify();
+                        })),
                 )
                 .child(
                     div()
@@ -53,9 +66,13 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                                 .px_2()
                                 .text_sm()
                                 .text_ellipsis()
-                                .child(visible[index].clone())
+                                .child(if details {
+                                    visible[index].detail.clone()
+                                } else {
+                                    visible[index].summary.clone()
+                                })
                                 .tooltip({
-                                    let line = visible[index].clone();
+                                    let line = visible[index].detail.clone();
                                     move |window, cx| {
                                         gpui_kit::component::tooltip::Tooltip::new(line.to_string())
                                             .build(window, cx)

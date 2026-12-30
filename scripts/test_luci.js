@@ -7,12 +7,13 @@ class Element {
     if(tag==='select'){const current=this.children.find(c=>c.attrs.selected!=null);this.value=(current||this.children[0]||{}).value;}if(tag==='textarea')this.value=this.textContent;}
   appendChild(child){child.parent=this;this.children.push(child);return child;}
   setAttribute(name,value){this.attrs[name]=String(value);this[name]=String(value);}
-  removeChild(child){this.children.splice(this.children.indexOf(child),1);}
+  removeChild(child){this.children.splice(this.children.indexOf(child),1);child.parent=null;}
   replaceChildren(...nodes){this.children=[];nodes.forEach(n=>this.appendChild(n));}
   remove(){this.parent.removeChild(this);}
   contains(node){return node===this || this.children.some(child=>child.contains(node));}
   insertBefore(node,at){if(node.parent)node.remove();node.parent=this;this.children.splice(at?this.children.indexOf(at):this.children.length,0,node);}
   get firstChild(){return this.children[0];}
+  get parentNode(){return this.parent;}
 }
 const E=(tag,attrs,children)=>new Element(tag,attrs,children);
 const calls=[];
@@ -40,7 +41,7 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const view={extend:x=>x};const poll={add:fn=>poll.tick=fn};
   const logs=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/logs.js','utf8'))(view,poll,pg,E);
   const startupLogs=logs.render({core_log_available:false,management_text:
-    '2026-12-29T02:01:40Z user.error passgo-supervisor: CORE_READY_TIMEOUT stage=core-ready exit_status=1',
+    '2026-12-29T02:01:40Z user.error passgo-supervisor: CORE_READY_TIMEOUT stage=core-ready supervisor_exit_status=1',
     startup_report:JSON.stringify({ok:false,code:'INTERFACE_NOT_FOUND',message:'LAN 接口不可用'})});
   const startupRows=walk(startupLogs,n=>n.tagName==='TBODY').children;
   assert.equal(startupRows.length,2,'management and preflight errors remain available without the core');
@@ -118,6 +119,67 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     assert.match(row,/Fake-IP 映射缺失/);
     assert.match(row,/保存 Fake-IP 缓存/);
     assert.doesNotMatch(row,/域名解析失败|OPEN_|cause=DNS/);
+  }
+  {
+    const logSource=fs.readFileSync('platforms/openwrt/resources/view/passgo/logs.js','utf8');
+    const refreshPoll={add:fn=>refreshPoll.tick=fn};
+    const secret='private-token-fixture';
+    const coreLine='2026-12-29T02:01:40Z daemon.err passgo-core: STARTUP_FAILED stage=listener-bind reason=io kind=AddrInUse os_code=10048 token='+secret;
+    const managerLine='2026-12-29T02:01:41Z user.error passgo-supervisor: GATEWAY_RECOVERY_FAILED stage=network-cleanup supervisor_exit_status=1 core_exit_status=7 component=nft private='+secret;
+    let reply={text:[coreLine,coreLine].join('\n'),management_text:managerLine};
+    const diagnosticLogs=new Function('view','poll','pg','E',logSource)(view,refreshPoll,{...pg,call:async()=>reply},E);
+    const diagnostics=diagnosticLogs.render(reply);
+    const container=walk(diagnostics,n=>n.attrs.class==='pg-log-view');
+    const body=walk(diagnostics,n=>n.tagName==='TBODY');
+    const initialRows=[...body.children];
+    assert.equal(initialRows.length,3,'identical events in one second retain separate rows');
+    assert.match(initialRows[1].children[3].textContent,/端口已被占用.*绑定监听端口/);
+    assert.doesNotMatch(initialRows[1].children[3].textContent,/reason=|kind=|os_code=|private-token/);
+    assert.match(initialRows[0].children[3].textContent,/恢复未完成.*清理自有网络规则.*组件：nft.*核心退出码：7.*监督器退出码：1/);
+    const technical=walk(initialRows[1],n=>n.tagName==='DETAILS');
+    assert.equal(technical.children.length,1,'raw details are allocated only on demand');
+    technical.open=true;technical.ontoggle();technical.ontoggle();
+    assert.equal(technical.children.length,2);
+    assert.match(technical.children[1].textContent,/kind=AddrInUse.*private-token-fixture/);
+    let mutations=0;const insert=body.insertBefore.bind(body);
+    body.insertBefore=(...args)=>{mutations++;return insert(...args);};
+    await refreshPoll.tick();
+    assert.equal(mutations,0,'identical refresh does not mutate log rows');
+    assert.equal(body.children[1],initialRows[1]);
+    container.getBoundingClientRect=()=>({top:0});
+    for(const row of initialRows)row.getBoundingClientRect=()=>({top:body.children.indexOf(row)*20-container.scrollTop,bottom:(body.children.indexOf(row)+1)*20-container.scrollTop});
+    container.scrollTop=10;
+    reply={...reply,text:reply.text+'\n2026-12-29T02:01:42Z daemon.info passgo-core: DAEMON_READY stage=listener-bind'};
+    await refreshPoll.tick();
+    assert.equal(container.scrollTop,30,'adding a newer row preserves the visible scroll anchor');
+    assert.equal(body.children[2],initialRows[1]);
+    assert.equal(walk(body.children[2],n=>n.tagName==='DETAILS'),technical);
+    assert.equal(technical.open,true,'expanded technical details survive refresh');
+    container.scrollTop=0;
+    const sourceFilter=walk(diagnostics,n=>n.tagName==='SELECT' && n.attrs['aria-label']==='日志来源');
+    sourceFilter.value='管理';sourceFilter.onchange();
+    assert.equal(body.children.length,1);
+    assert.equal(body.children[0],initialRows[0]);
+    const previousDocument=global.document,previousURL=global.URL;
+    let exported,downloads=0,revoked=0;
+    global.document={...previousDocument,body:new Element('body'),createElement:tag=>{const node=new Element(tag);node.click=()=>downloads++;return node;}};
+    global.URL={createObjectURL:blob=>{exported=blob;return 'blob:fixture';},revokeObjectURL:url=>{assert.equal(url,'blob:fixture');revoked++;}};
+    try{
+      const button=walk(diagnostics,n=>n.tagName==='BUTTON' && n.textContent==='导出脱敏摘要');
+      await button.attrs.click({currentTarget:button});
+      const text=await exported.text();
+      assert.match(text,/GATEWAY_RECOVERY_FAILED.*stage=network-cleanup.*component=nft/);
+      assert.doesNotMatch(text,/private-token-fixture|private=|STARTUP_FAILED|token=/);
+      assert.equal(downloads,1);assert.equal(revoked,1);assert.equal(document.body.children.length,0);
+    }finally{global.document=previousDocument;global.URL=previousURL;}
+    const unusual=diagnosticLogs.render({text:['__proto__','constructor','toString'].map(value=>'2026-12-29T02:01:40Z daemon.info passgo-core: '+value).join('\n')});
+    assert.equal(walk(unusual,n=>n.tagName==='TBODY').children.length,3,'unexpected event names remain literal data');
+    assert.ok(walk(unusual,n=>n.tagName==='TBODY').children.every(row=>row.children[2].textContent==='核心'));
+    const commonCodes=['OPEN_AUTH','OPEN_TLS','OPEN_DNS','OPEN_TRANSPORT_CLOSED','DNS_UNAVAILABLE','UDP_SEND_FAILED','UDP_PATH','UDP_TOO_LARGE'];
+    const common=diagnosticLogs.render({text:commonCodes.map(code=>'2026-12-29T02:01:40Z daemon.info passgo-core: '+code).join('\n')});
+    assert.ok(walk(common,n=>n.tagName==='TBODY').children.every(row=>/[\u4e00-\u9fff]/.test(row.children[3].textContent)),'common core failures have readable summaries');
+    const taskFailure=diagnosticLogs.render({text:'2026-12-29T02:01:40Z daemon.err passgo-core: STARTUP_FAILED stage=runtime task=control-listener reason=io kind=AddrInUse'});
+    assert.match(walk(taskFailure,n=>n.tagName==='TBODY').children[0].children[3].textContent,/端口已被占用.*运行本机控制服务/);
   }
   const gateway=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,pg,E);
   const gatewayPage=gateway.render({values:{main:{bypass_destination:['203.0.113.0/24']}},revision:'r'});

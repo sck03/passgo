@@ -26,16 +26,22 @@ pub struct UdpAssociations<K> {
     sweep_at: usize,
 }
 impl Client {
-    /// Budget MTU-sized packets for the two adapter queues, stack output,
-    /// TCP and UDP dispatch and smoltcp's virtual device input.
-    /// Recompute at adapter creation against the remaining ingress allowance.
-    pub fn reserve_packet_queues(&self, mtu: usize) -> Option<(usize, Box<dyn Send + Sync>)> {
-        const PACKET_QUEUES: usize = 6;
-        let charge = mtu.checked_add(std::mem::size_of::<Vec<u8>>())?;
-        let slots = (self.slots.direction_share(true) / charge).clamp(1, 4096);
-        let guard = self
-            .slots
-            .try_ingress(charge.checked_mul(slots)?.checked_mul(PACKET_QUEUES)?)?;
+    /// Reserve an adapter's aggregate storage before it allocates queues.
+    /// The adapter supplies the combined charge for one slot across its queues
+    /// and its bounded fixed storage, keeping packet layout outside the core.
+    pub fn reserve_packet_queues(
+        &self,
+        bytes_per_slot: usize,
+        fixed_bytes: usize,
+    ) -> Option<(usize, Box<dyn Send + Sync>)> {
+        if bytes_per_slot == 0 {
+            return None;
+        }
+        let slots = (self.slots.direction_share(true) / bytes_per_slot).clamp(1, 4096);
+        let bytes = bytes_per_slot
+            .checked_mul(slots)?
+            .checked_add(fixed_bytes)?;
+        let guard = self.slots.try_ingress(bytes)?;
         Some((slots, Box::new(guard)))
     }
 

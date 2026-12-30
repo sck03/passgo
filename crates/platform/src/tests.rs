@@ -41,6 +41,62 @@ fn shared_control_metadata_and_reply_validation_need_no_runtime_or_engine() {
 static LIFECYCLE: Mutex<()> = Mutex::new(());
 
 #[test]
+fn lifecycle_diagnostics_survive_failed_start_without_exposing_input_or_os_text() {
+    let _serial = LIFECYCLE.lock().expect("lifecycle fixture");
+    let attempt = pg_lifecycle_begin();
+    assert!(attempt > 0);
+    let private = b"private-host-token-path";
+    assert_eq!(
+        unsafe {
+            pg_start(
+                attempt,
+                std::ptr::null(),
+                1,
+                private.as_ptr(),
+                private.len(),
+            )
+        },
+        -1
+    );
+    diagnostics::failure(
+        attempt,
+        6,
+        &std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "private-host-token-path",
+        )
+        .into(),
+    );
+    assert_eq!(pg_lifecycle_record(attempt, u32::MAX, 0), ERROR);
+    assert_eq!(pg_lifecycle_record(0, 24, 0), ERROR);
+    let mut buffer = vec![0; diagnostics::CAPACITY];
+    assert_eq!(
+        unsafe { pg_lifecycle_diagnostics(buffer.as_mut_ptr(), buffer.len() - 1) },
+        TOO_SMALL
+    );
+    assert_eq!(
+        unsafe { pg_lifecycle_diagnostics(std::ptr::null_mut(), buffer.len()) },
+        ERROR
+    );
+    let size = unsafe { pg_lifecycle_diagnostics(buffer.as_mut_ptr(), buffer.len()) };
+    assert!(size > 0);
+    let data = &buffer[..size as usize];
+    assert!(!String::from_utf8_lossy(data).contains("private-host-token-path"));
+    let value: serde_json::Value = serde_json::from_slice(data).expect("lifecycle diagnostics");
+    let events = value["records"].as_array().expect("events");
+    assert!(
+        events
+            .iter()
+            .any(|row| row["attempt"] == attempt && row["code"] == "INPUT_INVALID")
+    );
+    assert!(
+        events
+            .iter()
+            .any(|row| row["attempt"] == attempt && row["reason"] == "PERMISSION_DENIED")
+    );
+}
+
+#[test]
 fn profile_download_succeeds_through_the_bounded_abi_and_tls_verifier() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let _serial = LIFECYCLE.lock().expect("lifecycle fixture");
@@ -190,12 +246,28 @@ dns_hijack = true
         serde_json::to_vec(&serde_json::json!({"TOKEN": "ab".repeat(32)})).expect("platform test");
     unsafe {
         assert_eq!(
-            pg_start(std::ptr::null(), 1, credentials.as_ptr(), credentials.len()),
+            pg_start(
+                pg_lifecycle_begin(),
+                std::ptr::null(),
+                1,
+                credentials.as_ptr(),
+                credentials.len()
+            ),
             -1
         );
-        assert_eq!(pg_start(path.as_ptr(), path.len(), b"{}".as_ptr(), 2), -1);
         assert_eq!(
             pg_start(
+                pg_lifecycle_begin(),
+                path.as_ptr(),
+                path.len(),
+                b"{}".as_ptr(),
+                2
+            ),
+            -1
+        );
+        assert_eq!(
+            pg_start(
+                pg_lifecycle_begin(),
                 path.as_ptr(),
                 path.len(),
                 credentials.as_ptr(),
@@ -205,6 +277,7 @@ dns_hijack = true
         );
         drop(occupied);
         let id = pg_start(
+            pg_lifecycle_begin(),
             path.as_ptr(),
             path.len(),
             credentials.as_ptr(),
@@ -225,6 +298,7 @@ dns_hijack = true
         let id = id as u64;
         assert_eq!(
             pg_start(
+                pg_lifecycle_begin(),
                 path.as_ptr(),
                 path.len(),
                 credentials.as_ptr(),
@@ -274,6 +348,7 @@ dns_hijack = true
         assert_eq!(read.join().expect("platform test"), -1);
         assert_eq!(pg_stop(id), -1);
         let next = pg_start(
+            pg_lifecycle_begin(),
             path.as_ptr(),
             path.len(),
             credentials.as_ptr(),
@@ -288,6 +363,7 @@ dns_hijack = true
         assert_eq!(pg_settings(next as u64, out.as_mut_ptr(), out.len()), ERROR);
         assert_eq!(
             pg_start(
+                pg_lifecycle_begin(),
                 path.as_ptr(),
                 path.len(),
                 credentials.as_ptr(),
@@ -316,7 +392,13 @@ dns_hijack = true
                 .expect("profile"),
         )
         .expect("profile");
-        let final_id = pg_start(path.as_ptr(), path.len(), b"{}".as_ptr(), 2);
+        let final_id = pg_start(
+            pg_lifecycle_begin(),
+            path.as_ptr(),
+            path.len(),
+            b"{}".as_ptr(),
+            2,
+        );
         assert!(final_id > next);
         let n = pg_command(
             final_id as u64,
@@ -329,5 +411,19 @@ dns_hijack = true
         assert!(!String::from_utf8_lossy(&out[..n as usize]).contains(&"ab".repeat(32)));
         assert_eq!(pg_stop(next as u64), ERROR);
         assert_eq!(pg_stop(final_id as u64), 0);
+        let mut diagnostics = vec![0; diagnostics::CAPACITY];
+        let size = pg_lifecycle_diagnostics(diagnostics.as_mut_ptr(), diagnostics.len());
+        assert!(size > 0);
+        let value: serde_json::Value =
+            serde_json::from_slice(&diagnostics[..size as usize]).expect("stopped diagnostics");
+        assert_eq!(
+            value["records"]
+                .as_array()
+                .expect("events")
+                .last()
+                .expect("stop event")["code"],
+            "STOPPED"
+        );
+        assert!(!String::from_utf8_lossy(&diagnostics[..size as usize]).contains(&"ab".repeat(32)));
     }
 }

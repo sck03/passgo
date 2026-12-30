@@ -28,7 +28,7 @@ import org.json.JSONObject
 
 internal enum class ClientPage(val title: String) {
     DASHBOARD("仪表盘"), PROXIES("代理"), PROFILES("配置"), NETWORK("网络"),
-    MEASUREMENT("测量"), DIAGNOSTICS("诊断"), CONNECTIONS("活动连接")
+    MEASUREMENT("测量"), DIAGNOSTICS("诊断"), LOGS("日志"), CONNECTIONS("活动连接")
 }
 
 private enum class ClientTab(val page: ClientPage?, val icon: ImageVector) {
@@ -38,7 +38,7 @@ private enum class ClientTab(val page: ClientPage?, val icon: ImageVector) {
     val title get() = page?.title ?: "工具"
 }
 
-private val tools = listOf(ClientPage.NETWORK, ClientPage.MEASUREMENT, ClientPage.DIAGNOSTICS)
+private val tools = listOf(ClientPage.NETWORK, ClientPage.MEASUREMENT, ClientPage.DIAGNOSTICS, ClientPage.LOGS)
 
 @Composable
 private fun ClientNavigation(tab: ClientTab, wide: Boolean, select: (ClientTab) -> Unit) {

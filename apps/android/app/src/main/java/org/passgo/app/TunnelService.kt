@@ -24,6 +24,7 @@ class TunnelService : VpnService() {
     private var tunnel: ParcelFileDescriptor? = null
     @Volatile private var ownedHandle = 0L
     @Volatile private var ownedGeneration = 0L
+    @Volatile private var ownedAttempt = 0L
     private val generation = AtomicLong()
     private data class Pressure(val handle:Long,val generation:Long,val level:Int)
     private val pendingPressure=AtomicReference<Pressure?>()
@@ -64,23 +65,39 @@ class TunnelService : VpnService() {
         owner = this
         val request = generation.incrementAndGet()
         state.value = "正在连接"
-        val notifications = getSystemService(NotificationManager::class.java)
-        notifications.createNotificationChannel(NotificationChannel("tunnel", "连接状态", NotificationManager.IMPORTANCE_LOW))
-        val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-        startForeground(1, Notification.Builder(this, "tunnel").setContentTitle("PassGo").setContentText("连接服务运行中")
-            .setSmallIcon(android.R.drawable.stat_sys_upload_done).setContentIntent(pending).build())
+        val attempt = Native.lifecycleBegin()
+        try {
+            val notifications = getSystemService(NotificationManager::class.java)
+            notifications.createNotificationChannel(NotificationChannel("tunnel", "连接状态", NotificationManager.IMPORTANCE_LOW))
+            val pending = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+            startForeground(1, Notification.Builder(this, "tunnel").setContentTitle("PassGo").setContentText("连接服务运行中")
+                .setSmallIcon(android.R.drawable.stat_sys_upload_done).setContentIntent(pending).build())
+        } catch (error: Exception) {
+            LifecycleDiagnostics.record(attempt, LifecycleDiagnostics.VPN_LAUNCH_FAILED, error)
+            finishService("连接失败，请在工具的日志中查看具体原因")
+            return START_NOT_STICKY
+        }
         lifecycle.execute {
-            if (generation.get() != request || handle != 0L || owner !== this) return@execute
+            if (generation.get() != request || handle != 0L || owner !== this) {
+                LifecycleDiagnostics.record(attempt, LifecycleDiagnostics.START_CANCELLED)
+                return@execute
+            }
             releaseNotice = null
             if (packets.isShutdown) packets = Executors.newFixedThreadPool(2)
             var id = 0L
+            ownedAttempt = attempt
+            var failureStage = LifecycleDiagnostics.CREDENTIALS_FAILED
             try {
                 val store = ProfileStore(this)
                 val secrets = store.secrets()
-                try { id = Native.start(store.profile.absolutePath, secrets) } finally { secrets.fill(0) }
+                failureStage = 0 // The native startup records its own precise stage.
+                try { id = Native.start(attempt, store.profile.absolutePath, secrets) } finally { secrets.fill(0) }
                 check(id > 0)
                 check(generation.get() == request && owner === this)
+                failureStage = LifecycleDiagnostics.VPN_SETTINGS_FAILED
+                LifecycleDiagnostics.record(attempt, LifecycleDiagnostics.VPN_SETTINGS_READING)
                 val settings = JSONObject(String(Native.settings(id)))
+                LifecycleDiagnostics.record(attempt, LifecycleDiagnostics.VPN_CONFIGURING)
                 val builder = Builder().setSession("PassGo").setMtu(settings.getInt("mtu"))
                     .addAddress(settings.getString("ipv4"), settings.getInt("ipv4_prefix"))
                     .addAddress(settings.getString("ipv6"), settings.getInt("ipv6_prefix"))
@@ -91,7 +108,9 @@ class TunnelService : VpnService() {
                 // core TCP, QUIC, direct DNS, bootstrap and rule-update sockets alike.
                 AppRoutingStore(this).configure(builder)
                 check(generation.get() == request && owner === this)
+                failureStage = LifecycleDiagnostics.VPN_PERMISSION_DENIED
                 tunnel = builder.establish() ?: error("VPN permission revoked")
+                failureStage = LifecycleDiagnostics.VPN_SETTINGS_FAILED
                 check(generation.get() == request && owner === this)
                 handle = id
                 ownedHandle = id
@@ -104,23 +123,34 @@ class TunnelService : VpnService() {
                 val mtu = settings.getInt("mtu")
                 packets.execute {
                     try { PacketPump.input(descriptor,id,mtu) {handle==id} }
-                    catch (_:Exception) {} finally {stopCore(id)}
+                    catch (error:Exception) {
+                        if (handle==id && generation.get()==request) LifecycleDiagnostics.record(attempt, LifecycleDiagnostics.PACKET_INPUT_FAILED, error)
+                    } finally {stopCore(id)}
                 }
                 packets.execute {
                     try { PacketPump.output(descriptor,id) {handle==id} }
-                    catch (_: Exception) { stopCore(id) }
+                    catch (error: Exception) {
+                        if (handle==id && generation.get()==request) LifecycleDiagnostics.record(attempt, LifecycleDiagnostics.PACKET_OUTPUT_FAILED, error)
+                        stopCore(id)
+                    }
                 }
+                LifecycleDiagnostics.record(attempt, LifecycleDiagnostics.VPN_READY)
                 main.post { if (generation.get() == request && owner === this) state.value = "运行中" }
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                if (generation.get() != request || owner !== this) LifecycleDiagnostics.record(attempt, LifecycleDiagnostics.START_CANCELLED)
+                else if (failureStage != 0) LifecycleDiagnostics.record(attempt, failureStage, error)
                 releaseCore(id)
                 val failure = releaseNotice ?: if (id == -2L) "上一个核心仍在释放资源，请稍后重试"
-                    else "连接失败，请检查配置、凭据和 VPN 授权"
+                    else "连接失败，请在工具的日志中查看具体原因"
                 main.post { if (generation.get() == request && owner === this) finishService(failure) }
             }
         }
         return START_NOT_STICKY
     }
-    override fun onRevoke() { stopCore(reason = "VPN 授权已撤销") }
+    override fun onRevoke() {
+        if (ownedAttempt > 0) LifecycleDiagnostics.record(ownedAttempt, LifecycleDiagnostics.VPN_PERMISSION_DENIED)
+        stopCore(reason = "VPN 授权已撤销")
+    }
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         val pressure=when(level) {
@@ -154,6 +184,8 @@ class TunnelService : VpnService() {
         packets.shutdownNow()
         // BUSY transfers cleanup to the last in-flight native call. Never retry stop.
         val stopped = if (id > 0) Native.stop(id) else 0
+        if ((!closed || !unregistered) && ownedAttempt > 0) LifecycleDiagnostics.record(ownedAttempt, LifecycleDiagnostics.VPN_RELEASE_FAILED)
+        ownedAttempt = 0
         releaseNotice = when {
             !closed || !unregistered -> "VPN 或网络监听释放结果待核对"
             stopped == -2 -> "VPN 已关闭，核心仍在释放资源"

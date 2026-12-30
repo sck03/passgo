@@ -49,10 +49,14 @@ pub unsafe extern "C" fn pg_input_batch(id: u64, data: *const u8, len: usize) ->
     })
 }
 
-async fn receive(receiver: &mut mpsc::Receiver<Vec<u8>>, out: &mut [u8]) -> isize {
-    let Some(mut packet) = receiver.recv().await else {
+async fn receive(receiver: &mut passgo_net::PacketOutput, out: &mut [u8]) -> isize {
+    let Some(packet) = receiver.recv().await else {
         return ERROR;
     };
+    encode(packet, || receiver.try_recv().ok(), out)
+}
+
+fn encode(mut packet: Vec<u8>, mut next: impl FnMut() -> Option<Vec<u8>>, out: &mut [u8]) -> isize {
     let mut offset = 0;
     for index in 0..PACKETS {
         if packet.is_empty() || packet.len() > MAX_PACKET {
@@ -69,9 +73,9 @@ async fn receive(receiver: &mut mpsc::Receiver<Vec<u8>>, out: &mut [u8]) -> isiz
         if index + 1 == PACKETS || out.len() - offset < MAX_PACKET + 2 {
             break;
         }
-        match receiver.try_recv() {
-            Ok(next) => packet = next,
-            Err(_) => break,
+        match next() {
+            Some(next) => packet = next,
+            None => break,
         }
     }
     offset as isize
@@ -110,7 +114,8 @@ mod tests {
             tx.try_send(vec![i; 128]).expect("packet");
         }
         let mut out = vec![0; MAX_MESSAGE];
-        let size = receive(&mut rx, &mut out).await as usize;
+        let first = rx.recv().await.expect("first packet");
+        let size = encode(first, || rx.try_recv().ok(), &mut out) as usize;
         let packets = ranges(&out[..size], MAX_PACKET).expect("batch");
         assert_eq!(packets.len(), 16);
         for (i, range) in packets.into_iter().enumerate() {
@@ -127,7 +132,11 @@ mod tests {
         tx.try_send(vec![1; MAX_PACKET]).expect("first");
         tx.try_send(vec![2; MAX_PACKET]).expect("second");
         let mut out = vec![0; MAX_PACKET + 2];
-        assert_eq!(receive(&mut rx, &mut out).await, out.len() as isize);
+        let first = rx.recv().await.expect("first packet");
+        assert_eq!(
+            encode(first, || rx.try_recv().ok(), &mut out),
+            out.len() as isize
+        );
         assert_eq!(rx.len(), 1);
     }
 }

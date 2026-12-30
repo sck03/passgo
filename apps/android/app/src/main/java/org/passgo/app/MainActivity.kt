@@ -69,9 +69,20 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+        fun launchFailure(error: Exception) {
+            val code = if (error is SecurityException) LifecycleDiagnostics.VPN_PERMISSION_DENIED else LifecycleDiagnostics.VPN_LAUNCH_FAILED
+            LifecycleDiagnostics.record(Native.lifecycleBegin(), code, error)
+            controller.error = "系统未能启动 VPN，请在工具的日志中查看具体原因"
+        }
+        fun launchTunnel(intent: Intent) {
+            try { startForegroundService(intent) } catch (error: Exception) { launchFailure(error) }
+        }
         val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            if (it.resultCode == RESULT_OK) startForegroundService(Intent(this, TunnelService::class.java))
-            else controller.error = "VPN 授权未通过"
+            if (it.resultCode == RESULT_OK) launchTunnel(Intent(this, TunnelService::class.java))
+            else {
+                LifecycleDiagnostics.record(Native.lifecycleBegin(), LifecycleDiagnostics.VPN_PERMISSION_DENIED)
+                controller.error = "VPN 授权未通过，请在工具的日志中查看详情"
+            }
         }
         val writable = fresh && !pending && state != null
         val editable = TunnelService.handle == 0L && service != "正在连接" && service != "正在断开"
@@ -80,8 +91,10 @@ class MainActivity : ComponentActivity() {
             if (TunnelService.handle > 0 || service == "正在连接") {
                 startService(intent.setAction("stop"))
             } else {
-                val request = VpnService.prepare(this@MainActivity)
-                if (request != null) permission.launch(request) else startForegroundService(intent)
+                try {
+                    val request = VpnService.prepare(this@MainActivity)
+                    if (request != null) permission.launch(request) else launchTunnel(intent)
+                } catch (error: Exception) { launchFailure(error) }
             }
         }
         ClientScaffold(connectionsOpen, { connectionsOpen = it }) { page, openConnections ->
@@ -195,6 +208,7 @@ class MainActivity : ComponentActivity() {
                     item(key = "cooldowns") { DiagnosticGroup("作用域冷却") { Diagnostics.cooldowns(state) } }
                     item(key = "events") { DiagnosticGroup("最近原因码") { Diagnostics.events(state) } }
                 }
+                ClientPage.LOGS -> item(key = "lifecycle-log") { LifecycleLog() }
                 ClientPage.CONNECTIONS -> connections(state, connectionFilter, {
                     if (it.length <= 128) connectionFilter = it
                 }, writable, { after -> send("flow_page", mapOf("after" to (after ?: JSONObject.NULL))) }) { instance, id ->

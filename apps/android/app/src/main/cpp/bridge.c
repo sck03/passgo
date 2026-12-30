@@ -89,7 +89,17 @@ JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_profile(JNIEnv *env, job
     intptr_t n=pg_profile(p,(size_t)plen,input,(size_t)len,output,sizeof(output));
     return result(env,output,n);
 }
-JNIEXPORT jlong JNICALL Java_org_passgo_app_Native_start(JNIEnv *env, jobject self, jstring path, jbyteArray secrets) {
+JNIEXPORT jlong JNICALL Java_org_passgo_app_Native_lifecycleBegin(JNIEnv *env, jobject self) {
+    (void)env; (void)self; return (jlong)pg_lifecycle_begin();
+}
+JNIEXPORT jint JNICALL Java_org_passgo_app_Native_lifecycleRecord(JNIEnv *env, jobject self, jlong attempt, jint event, jint os_code) {
+    (void)env; (void)self; return (jint)pg_lifecycle_record((uint64_t)attempt, (uint32_t)event, (int32_t)os_code);
+}
+JNIEXPORT jbyteArray JNICALL Java_org_passgo_app_Native_lifecycleDiagnostics(JNIEnv *env, jobject self) {
+    (void)self; uint8_t data[32768];
+    return result(env, data, pg_lifecycle_diagnostics(data, sizeof(data)));
+}
+JNIEXPORT jlong JNICALL Java_org_passgo_app_Native_start(JNIEnv *env, jobject self, jlong attempt, jstring path, jbyteArray secrets) {
     (void)self;
     if (!path || !secrets) return -1;
     jsize n = (*env)->GetArrayLength(env, secrets);
@@ -97,7 +107,7 @@ JNIEXPORT jlong JNICALL Java_org_passgo_app_Native_start(JNIEnv *env, jobject se
     const char *p = (*env)->GetStringUTFChars(env, path, NULL);
     if (!p) return -1;
     jbyte *s = (*env)->GetByteArrayElements(env, secrets, NULL);
-    jlong id = s ? pg_start((const uint8_t *)p, (size_t)(*env)->GetStringUTFLength(env, path), (const uint8_t *)s, (size_t)n) : -1;
+    jlong id = s ? pg_start((uint64_t)attempt, (const uint8_t *)p, (size_t)(*env)->GetStringUTFLength(env, path), (const uint8_t *)s, (size_t)n) : -1;
     if (s) (*env)->ReleaseByteArrayElements(env, secrets, s, JNI_ABORT);
     (*env)->ReleaseStringUTFChars(env, path, p);
     return id;

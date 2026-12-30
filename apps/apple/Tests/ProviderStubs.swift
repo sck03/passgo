@@ -20,6 +20,8 @@ final class Core {
                 "mtu":1280, "dns4":"10.0.0.2", "dns6":"fd00::2"]
     }
     func stop() { stopped = true }
+    private(set) var recordedEvents: [UInt32] = []
+    func record(_ code: UInt32, error: Error? = nil) { recordedEvents.append(code) }
     func input(_ packets: [Data]) -> Int { 0 }
     func output(into buffer: inout [UInt8]) throws -> [Data] { Thread.sleep(forTimeInterval: 0.01); return [] }
     func changed() {}

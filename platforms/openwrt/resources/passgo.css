@@ -74,6 +74,8 @@
 .pg-page .pg-log-level[data-level=warning] { color:var(--pg-warn); background:#99550615; }
 .pg-page .pg-log-level[data-level=error] { color:var(--pg-danger); background:#bd274415; }
 .pg-page .pg-log-level[data-level=debug] { color:var(--pg-accent); }
+.pg-page .pg-log-technical { margin-top:.35rem; white-space:normal; }
+.pg-page .pg-log-technical pre { max-height:14rem; margin:.4rem 0 0; overflow:auto; white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; }
 @media(max-width:48rem) { .pg-page .pg-log-time { width:auto; white-space:normal; } .pg-page .pg-log-table :is(th,td) { padding:.4rem .3rem; } }
 .pg-page .pg-form h3 { margin:1rem 0 .7rem; }
 .pg-page .pg-section h3 { margin-top:1rem; }

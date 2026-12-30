@@ -14,7 +14,27 @@ intptr_t pg_import_profile(const uint8_t *path, size_t path_len, const uint8_t *
  * Negative result: -1 invalid/stopped, -2 bounded queue busy, -3 small output.
  * Call on worker threads. Only one positive session handle per process.
  * Stop OS packet capture before pg_stop; stop must succeed before restart. */
-int64_t pg_start(const uint8_t *path, size_t path_len, const uint8_t *credentials, size_t credentials_len);
+/* Lifecycle diagnostics do not require a running handle. Fixed event catalogue,
+ * at most 64 records; diagnostics output capacity must be 32768 bytes.
+ * begin returns 0 on failure. No credentials or raw OS error text. */
+enum pg_lifecycle_event {
+    PG_START_REQUESTED = 1, PG_CREDENTIALS_FAILED = 2, PG_INPUT_INVALID = 3,
+    PG_CORE_BUSY = 4, PG_CONFIG_LOADING = 5, PG_CONFIG_FAILED = 6,
+    PG_TUN_REQUIRED = 7, PG_IPV6_REQUIRED = 8, PG_DNS_REQUIRED = 9,
+    PG_DNS_SETTINGS_FAILED = 10, PG_RUNTIME_BUILDING = 11, PG_RUNTIME_FAILED = 12,
+    PG_CORE_BUILDING = 13, PG_CORE_FAILED = 14, PG_CONFIG_CHANGED = 15,
+    PG_PACKET_PORT_FAILED = 16, PG_LISTENERS_BINDING = 17, PG_LISTENER_BIND_FAILED = 18,
+    PG_CORE_READY = 19, PG_VPN_CONFIGURING = 20, PG_VPN_SETTINGS_FAILED = 21,
+    PG_VPN_PERMISSION_DENIED = 22, PG_VPN_READY = 23, PG_PACKET_INPUT_FAILED = 24,
+    PG_PACKET_OUTPUT_FAILED = 25, PG_CORE_PACKET_FAILED = 26, PG_CORE_LISTENER_FAILED = 27,
+    PG_STOP_REQUESTED = 28, PG_STOPPED = 29, PG_STOP_DRAINING = 30,
+    PG_STOP_FAILED = 31, PG_VPN_RELEASE_FAILED = 32, PG_START_CANCELLED = 33,
+    PG_START_PANIC = 34, PG_VPN_LAUNCH_FAILED = 35, PG_VPN_SETTINGS_READING = 36
+};
+uint64_t pg_lifecycle_begin(void);
+intptr_t pg_lifecycle_record(uint64_t attempt, uint32_t event, int32_t os_code);
+intptr_t pg_lifecycle_diagnostics(uint8_t *out, size_t capacity);
+int64_t pg_start(uint64_t attempt, const uint8_t *path, size_t path_len, const uint8_t *credentials, size_t credentials_len);
 intptr_t pg_stop(uint64_t handle);
 /* Up to 16 packets / 65536 bytes, each prefixed by a big-endian uint16 length.
  * Input returns consumed bytes, including queue-pressure drops; never replay.

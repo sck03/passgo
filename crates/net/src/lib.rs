@@ -30,28 +30,57 @@ use tokio_util::sync::CancellationToken;
 /// Platform VPN extensions can feed these bounded channels without embedding a second core.
 pub struct PacketPort {
     pub input: mpsc::Sender<Vec<u8>>,
-    pub output: mpsc::Receiver<Vec<u8>>,
+    pub output: PacketOutput,
+}
+/// The final output owner keeps queued packets charged after the runner stops.
+pub struct PacketOutput {
+    receiver: mpsc::Receiver<Vec<u8>>,
+    _reservation: Arc<dyn Send + Sync>,
+}
+impl PacketOutput {
+    pub async fn recv(&mut self) -> Option<Vec<u8>> {
+        self.receiver.recv().await
+    }
+    pub fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
+        self.receiver.try_recv()
+    }
+    pub fn max_capacity(&self) -> usize {
+        self.receiver.max_capacity()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.receiver.is_empty()
+    }
 }
 pub struct PacketRunner {
     client: Arc<Client>,
     mtu: usize,
-    _reservation: Box<dyn Send + Sync>,
     input: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<Vec<u8>>,
+    _reservation: Arc<dyn Send + Sync>,
 }
 pub fn packet_port(client: Arc<Client>, mtu: usize) -> io::Result<(PacketPort, PacketRunner)> {
     if !(1280..=fragments::MAX).contains(&mtu) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
+    // Adapter input/output, stack output and UDP replies retain MTU packets.
+    // TCP/UDP dispatch and virtual-device input can retain reassembled packets.
+    let packet = std::mem::size_of::<Vec<u8>>();
+    let bytes_per_slot = 4 * (mtu + packet)
+        + 3 * (fragments::MAX + packet)
+        + 2 * std::mem::size_of::<std::net::SocketAddr>();
     let (slots, reservation) = client
-        .reserve_packet_queues(mtu)
+        .reserve_packet_queues(bytes_per_slot, fragments::RESERVATION)
         .ok_or(io::ErrorKind::OutOfMemory)?;
+    let reservation: Arc<dyn Send + Sync> = reservation.into();
     let (tx, input) = mpsc::channel(slots);
     let (output, rx) = mpsc::channel(slots);
     Ok((
         PacketPort {
             input: tx,
-            output: rx,
+            output: PacketOutput {
+                receiver: rx,
+                _reservation: reservation.clone(),
+            },
         },
         PacketRunner {
             input,
@@ -161,6 +190,7 @@ impl PacketRunner {
             client,
             hijack_dns,
             mtu,
+            slots,
         ));
         let result = tokio::select! {_=cancel.cancelled()=>Ok(()),done=tasks.join_next()=>match done{Some(Ok(r))=>r,Some(Err(e))=>Err(io::Error::other(e)),None=>Ok(())}};
         tasks.abort_all();

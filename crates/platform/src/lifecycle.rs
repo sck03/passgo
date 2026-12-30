@@ -60,6 +60,13 @@ pub(super) fn engine(id: u64) -> Option<Arc<Engine>> {
     }
 }
 
+pub(super) fn attempt(id: u64) -> Option<u64> {
+    match &*SLOT.lock().ok()? {
+        Slot::Running(e) if e.lease.0 == id => Some(e.attempt),
+        _ => None,
+    }
+}
+
 pub(super) fn for_fetch() -> Result<Option<Arc<Engine>>, isize> {
     match &*SLOT.lock().map_err(|_| ERROR)? {
         Slot::Idle => Ok(None),

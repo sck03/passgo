@@ -40,9 +40,10 @@ pub async fn forward(
     client: Arc<Client>,
     hijack_dns: bool,
     mtu: usize,
+    slots: usize,
 ) -> io::Result<()> {
     let (mut input, mut output) = socket.split();
-    let (replies, mut packets) = mpsc::channel::<Reply>(64);
+    let (replies, mut packets) = mpsc::channel::<Reply>(slots);
     // A validated, reassembled ingress datagram may exceed this interface's MTU.
     let mut flows = client.udp_associations::<Flow>(fragments::MAX - 28);
     let mut tasks = tokio::task::JoinSet::new();

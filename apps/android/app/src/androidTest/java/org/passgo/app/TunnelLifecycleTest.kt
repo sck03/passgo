@@ -17,6 +17,24 @@ import java.net.Socket
 
 @RunWith(AndroidJUnit4::class)
 class TunnelLifecycleTest {
+    @Test fun failedStartHasReadableBoundedDiagnosticsWithoutAnEngine() {
+        val attempt = Native.lifecycleBegin()
+        assertTrue(attempt > 0)
+        assertEquals(-1L, Native.start(attempt, "/private-diagnostic-test-path", "private-diagnostic-test-secret".toByteArray()))
+        val bytes = Native.lifecycleDiagnostics()
+        assertTrue(bytes.size <= 32768)
+        val text = bytes.toString(Charsets.UTF_8)
+        assertFalse(text.contains("private-diagnostic-test"))
+        val data = JSONObject(text)
+        assertEquals(1, data.getInt("version"))
+        val rows = data.getJSONArray("records")
+        assertTrue(rows.length() <= 64)
+        assertTrue((0 until rows.length()).any {
+            val row = rows.getJSONObject(it)
+            row.getLong("attempt") == attempt && row.getString("code") == "CREDENTIALS_FAILED"
+        })
+    }
+
     private fun until(label: String, condition: () -> Boolean) {
         val end = System.nanoTime() + 10_000_000_000L
         while (!condition()) {
@@ -110,10 +128,12 @@ class TunnelLifecycleTest {
             assertEquals(0, Native.networkChanged(first))
             context.startService(Intent(context, TunnelService::class.java).setAction("stop"))
             until("first stop releases VPN") { TunnelService.handle == 0L && vpn() == null && TunnelService.state.value == "已断开" }
+            val stoppedLog = JSONObject(Native.lifecycleDiagnostics().toString(Charsets.UTF_8)).getJSONArray("records")
+            assertEquals("STOPPED", stoppedLog.getJSONObject(stoppedLog.length() - 1).getString("code"))
             // A live VPN may produce packets at any time. Exercise JNI output on
             // an idle, independent core instead of competing with its reader.
             val secrets = store.secrets()
-            val isolated = try { Native.start(store.profile.path, secrets) } finally { secrets.fill(0) }
+            val isolated = try { Native.start(Native.lifecycleBegin(), store.profile.path, secrets) } finally { secrets.fill(0) }
             assertTrue(isolated > 0)
             try {
                 val reused = ByteArray(65536)

@@ -211,6 +211,7 @@ private struct ToolsView: View {
             Text("网络").tag(0)
             Text("测量").tag(1)
             Text("诊断").tag(2)
+            Text("日志").tag(3)
         }
     }
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
@@ -222,6 +223,7 @@ private struct ToolsView: View {
             switch selection.panel {
             case 0: network
             case 1: Section("按需测量") { measurement }.disabled(!model.confirmed || model.busy)
+            case 3: LifecycleLogView()
             default:
                 Button("活动连接", action: openConnections)
                 Section("资源与诊断") { diagnostics }

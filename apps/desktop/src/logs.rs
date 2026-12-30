@@ -3,26 +3,55 @@ use gpui_kit::SharedString;
 use passgo_control::EventView;
 use std::sync::Arc;
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct Row {
+    pub summary: SharedString,
+    pub detail: SharedString,
+    search: String,
+}
+impl Row {
+    fn new(prefix: &str, message: &str, detail: String) -> Self {
+        let summary = format!("{prefix}{}", passgo_control::diagnostics::summary(message));
+        let search = format!("{summary}\n{detail}").to_lowercase();
+        Self {
+            summary: summary.into(),
+            detail: detail.into(),
+            search,
+        }
+    }
+}
 #[derive(Default)]
 pub struct Logs {
     loaded: bool,
-    lines: Vec<SharedString>,
+    lines: Vec<Row>,
     filter: String,
-    visible: Arc<Vec<SharedString>>,
+    visible: Arc<Vec<Row>>,
+    pub details: bool,
 }
 impl Logs {
-    pub fn visible(&self) -> Arc<Vec<SharedString>> {
+    pub fn visible(&self) -> Arc<Vec<Row>> {
         self.visible.clone()
     }
     pub fn set_text(&mut self, text: &str) {
         self.loaded = true;
-        self.lines = text
+        let lines = text
             .lines()
             .rev()
             .take(2048)
-            .map(|line| SharedString::from(line.chars().take(4096).collect::<String>()))
+            .map(|line| {
+                let detail = line.chars().take(4096).collect::<String>();
+                let (prefix, message) = detail
+                    .rsplit_once("]: ")
+                    .map_or((String::new(), detail.as_str()), |(prefix, message)| {
+                        (format!("{prefix}] · "), message)
+                    });
+                Row::new(&prefix, message, detail.clone())
+            })
             .collect();
-        self.refilter();
+        if self.lines != lines {
+            self.lines = lines;
+            self.refilter();
+        }
     }
     pub fn set_events(&mut self, events: &[EventView]) {
         if !self.loaded {
@@ -30,7 +59,10 @@ impl Logs {
                 .iter()
                 .rev()
                 .take(2048)
-                .map(|event| SharedString::from(format!("{} · {}", event.id, event.reason)))
+                .map(|event| {
+                    let detail = event.reason.chars().take(4096).collect::<String>();
+                    Row::new(&format!("{} · ", event.id), &detail, detail.clone())
+                })
                 .collect();
             self.refilter();
         }
@@ -46,7 +78,7 @@ impl Logs {
         self.visible = Arc::new(
             self.lines
                 .iter()
-                .filter(|line| self.filter.is_empty() || line.to_lowercase().contains(&self.filter))
+                .filter(|line| self.filter.is_empty() || line.search.contains(&self.filter))
                 .cloned()
                 .collect(),
         );
@@ -59,17 +91,17 @@ mod tests {
     #[test]
     fn filtering_reuses_rows_and_loaded_logs_survive_snapshot_events() {
         let mut logs = Logs::default();
-        logs.set_text("INFO connected\nWARN timeout");
-        logs.set_filter("warn");
-        assert_eq!(logs.visible()[0].as_ref(), "WARN timeout");
+        logs.set_text("NETWORK_MONITOR_READY\nSTARTUP_FAILED reason=io kind=AddrInUse");
+        logs.set_filter("端口已被占用");
+        assert!(logs.visible()[0].summary.contains("端口已被占用"));
         let visible = logs.visible();
-        logs.set_filter("WARN");
+        logs.set_filter("端口已被占用");
         logs.set_events(&[]);
         assert!(Arc::ptr_eq(&visible, &logs.visible()));
-        logs.set_text("INFO done");
+        logs.set_text("DAEMON_STOPPED");
         assert!(logs.visible().is_empty());
         logs.set_filter("");
-        assert_eq!(logs.visible()[0].as_ref(), "INFO done");
+        assert_eq!(logs.visible()[0].summary.as_ref(), "核心已正常停止");
     }
     #[test]
     fn newest_lines_and_unicode_rows_stay_bounded() {
@@ -77,8 +109,19 @@ mod tests {
         let text = (0..3000).map(|n| format!("{n}\n")).collect::<String>();
         logs.set_text(&text);
         assert_eq!(logs.visible().len(), 2048);
-        assert_eq!(logs.visible()[0].as_ref(), "2999");
+        assert_eq!(logs.visible()[0].detail.as_ref(), "2999");
         logs.set_text(&"界".repeat(5000));
-        assert_eq!(logs.visible()[0].chars().count(), 4096);
+        assert_eq!(logs.visible()[0].detail.chars().count(), 4096);
+    }
+    #[test]
+    fn identical_reads_keep_rows_and_search_includes_technical_details() {
+        let mut logs = Logs::default();
+        logs.set_text("2026-12-29T12:00:00Z user.err passgo-core[8]: STARTUP_FAILED stage=listener-bind reason=io kind=AddrInUse os_code=98");
+        let rows = logs.visible();
+        logs.set_text("2026-12-29T12:00:00Z user.err passgo-core[8]: STARTUP_FAILED stage=listener-bind reason=io kind=AddrInUse os_code=98");
+        assert!(Arc::ptr_eq(&rows, &logs.visible()));
+        assert!(rows[0].summary.contains("绑定监听端口"));
+        logs.set_filter("os_code=98");
+        assert_eq!(logs.visible().len(), 1);
     }
 }

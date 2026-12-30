@@ -12,6 +12,171 @@ ROOT = Path(__file__).resolve().parents[1]
 BASH = shutil.which('bash') or str(Path(shutil.which('git')).parent.parent / 'bin/bash.exe')
 
 class StartupRollback(unittest.TestCase):
+    def run_functions(self, body):
+        base = ROOT / '.local/tests'
+        base.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='router-recovery-', dir=base) as directory:
+            local = Path(directory)
+            path = local.as_posix()
+            if os.name == 'nt':
+                path = '/' + path[0].lower() + path[2:]
+            source = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text(encoding='utf-8')
+            functions = source[source.index('management_event()'):source.index('case "${1:-}" in')]
+            for prefix in ['/etc/passgo', '/etc/config/passgo', '/var/run']:
+                functions = functions.replace(prefix, path + prefix)
+            prefix = '''set -eu
+umask 077
+STATE="$TEST_ROOT/state"
+CORE=/usr/bin/passgo
+CONFIG="$TEST_ROOT/etc/passgo/client.toml"
+mkdir -p "$STATE" "$TEST_ROOT/var/run" "$TEST_ROOT/etc/passgo"
+monitor_pid= startup_pending=0 core_exit_status=
+logger() { printf '%s\\n' "$*" >> "$TEST_ROOT/order"; }
+flock() { :; }
+'''
+            result = subprocess.run([BASH, '--noprofile', '--norc', '-s'], input=prefix + functions + body,
+                text=True, encoding='utf-8', capture_output=True, timeout=10,
+                env=dict(os.environ, TEST_ROOT=path))
+            evidence = {str(file.relative_to(local)).replace('\\', '/'): file.read_text(encoding='utf-8')
+                        for file in local.rglob('*') if file.is_file()}
+            return result, evidence
+
+    def test_recovery_failure_is_visible_without_a_successful_stop_event(self):
+        for stage in ['network-cleanup', 'core-stop', 'configuration-restore', 'recovery-ownership']:
+            with self.subTest(stage=stage):
+                body = '''
+printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
+echo starting > "$STATE/phase"
+clear_network() { echo CLEANUP >> "$TEST_ROOT/order"; return 0; }
+stop_child() { echo CORE_STOP >> "$TEST_ROOT/order"; return 0; }
+resume_pending() { echo RESTORE >> "$TEST_ROOT/order"; return 0; }
+'''
+                body += {
+                    'network-cleanup': 'clear_network() { return 19; }\n',
+                    'core-stop': 'stop_child() { return 20; }\n',
+                    'configuration-restore': 'resume_pending() { return 21; }\n',
+                    'recovery-ownership': 'echo invalid-owner > "$STATE/owner"\n',
+                }[stage]
+                result, evidence = self.run_functions(body + 'trap finish_run EXIT\nexit 23\n')
+                self.assertNotEqual(result.returncode, 0, result.stderr)
+                journal = evidence['var/run/passgo-management.log']
+                self.assertIn('GATEWAY_RECOVERY_FAILED stage=' + stage, journal)
+                self.assertNotIn('GATEWAY_STOPPED', journal)
+                self.assertNotIn('GATEWAY_BLOCKED', journal)
+                if stage != 'configuration-restore':
+                    self.assertIn('state/owner', evidence, 'failed network recovery retains ownership evidence')
+
+    def test_final_stop_is_published_only_after_recovery_and_restoration(self):
+        result, evidence = self.run_functions('''
+printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
+echo starting > "$STATE/phase"
+clear_network() { echo CLEANUP >> "$TEST_ROOT/order"; }
+stop_child() { echo CORE_STOP >> "$TEST_ROOT/order"; }
+resume_pending() { echo RESTORE >> "$TEST_ROOT/order"; }
+trap finish_run EXIT
+exit 0
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        order = evidence['order']
+        self.assertLess(order.index('CLEANUP'), order.index('CORE_STOP'))
+        self.assertLess(order.index('CORE_STOP'), order.index('RESTORE'))
+        self.assertLess(order.index('RESTORE'), order.index('GATEWAY_STOPPED'))
+        self.assertNotIn('state/owner', evidence)
+
+    def test_fail_closed_recovery_reports_blocked_instead_of_cleared(self):
+        result, evidence = self.run_functions('''
+printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
+echo active > "$STATE/phase"
+echo block > "$STATE/failure"
+nft() { [ "$1" = -f ]; }
+capture_batch() { echo 'mock owned capture'; }
+clear_network() { [ "$1" = keep_capture ]; }
+stop_child() { :; }
+resume_pending() { :; }
+trap finish_run EXIT
+exit 0
+''')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('GATEWAY_BLOCKED stage=recovery-complete', evidence['var/run/passgo-management.log'])
+        self.assertNotIn('GATEWAY_STOPPED', evidence['var/run/passgo-management.log'])
+        self.assertEqual(evidence['state/phase'].strip(), 'blocked')
+
+    def test_actual_core_exit_is_separate_from_supervisor_failure(self):
+        for code in [0, 7, 23]:
+            with self.subTest(code=code):
+                result, evidence = self.run_functions('''
+resume_pending() { :; }
+startup_failure=CORE_EXITED startup_stage=core-ready
+(exit CODE) &
+child=$!
+while kill -0 "$child" 2>/dev/null; do sleep 0.01; done
+if require_core_alive; then exit 99; fi
+trap finish_run EXIT
+exit 1
+'''.replace('CODE', str(code)))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn('CORE_EXITED stage=core-ready supervisor_exit_status=1 core_exit_status=' + str(code),
+                    evidence['var/run/passgo-management.log'])
+
+    def test_missing_component_is_allowlisted_without_raw_error_output(self):
+        result, evidence = self.run_functions('''
+if management_event error GATEWAY_FAILED preflight 256; then exit 99; fi
+if management_event error GATEWAY_FAILED preflight 1 private-token-fixture; then exit 99; fi
+if management_event error GATEWAY_FAILED preflight 1 '' private-token-fixture; then exit 99; fi
+command() { [ "$2" != nft ]; }
+resume_pending() { :; }
+if prepare "$STATE" passgo-00000000000000000000000000000000; then exit 99; fi
+trap finish_run EXIT
+exit 1
+''')
+        self.assertEqual(result.returncode, 1, result.stderr)
+        journal = evidence['var/run/passgo-management.log']
+        self.assertIn('MISSING_DEPENDENCY stage=dependencies supervisor_exit_status=1 component=nft', journal)
+        self.assertNotIn('private-token-fixture', journal)
+
+    def test_failed_route_cleanup_requires_owned_objects_to_be_absent(self):
+        for mode in ['rule-stuck', 'route-stuck', 'query-failed', 'route-query-failed', 'absent', 'interface-gone', 'empty-table']:
+            with self.subTest(mode=mode):
+                result, evidence = self.run_functions('''
+TABLE=20391 PREF=12010 MARK=0x39000000/0xff000000
+printf '%s\\n' passgo-00000000000000000000000000000000 > "$STATE/owner"
+echo starting > "$STATE/phase"
+echo passgo0 > "$STATE/tun"
+nft() { [ "$1" = -a ]; }
+ip() {
+    printf '%s\\n' "$*" >> "$TEST_ROOT/ip-calls"
+    case "$*" in
+        '-4 rule del priority 12010 fwmark 0x39000000/0xff000000 lookup 20391 protocol 242'|'-6 rule del priority 12010 fwmark 0x39000000/0xff000000 lookup 20391 protocol 242'|'-4 route del table 20391 default dev passgo0 proto 242'|'-6 route del table 20391 default dev passgo0 proto 242') return 2 ;;
+        '-4 rule show priority 12010 fwmark 0x39000000/0xff000000 lookup 20391 protocol 242'|'-6 rule show priority 12010 fwmark 0x39000000/0xff000000 lookup 20391 protocol 242')
+            [ MODE != query-failed ] || return 3
+            if [ MODE = rule-stuck ]; then echo '12010: from all fwmark 0x39000000/0xff000000 lookup 20391 proto 242'; fi ;;
+        '-4 -N -o route show table all exact default proto 242'|'-6 -N -o route show table all exact default proto 242')
+            [ MODE != route-query-failed ] || return 3
+            case MODE in
+                route-stuck) echo 'default dev passgo0 table 20391 scope link' ;;
+                interface-gone) echo 'default dev unrelated0 table 20391 scope link' ;;
+                empty-table) echo 'default dev passgo0 table 20392 scope link' ;;
+            esac ;;
+        *) echo 'unexpected network operation' >&2; return 99 ;;
+    esac
+}
+stop_child() { :; }
+resume_pending() { :; }
+trap finish_run EXIT
+exit 0
+'''.replace('MODE', mode))
+                self.assertIn('var/run/passgo-management.log', evidence, result.stderr)
+                journal = evidence['var/run/passgo-management.log']
+                if mode in ['absent', 'interface-gone', 'empty-table']:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('GATEWAY_STOPPED', journal, 'repeated cleanup remains idempotent')
+                else:
+                    self.assertNotEqual(result.returncode, 0, result.stderr)
+                    self.assertIn('GATEWAY_RECOVERY_FAILED stage=network-cleanup', journal)
+                    self.assertNotIn('GATEWAY_STOPPED', journal)
+                    self.assertIn('state/owner', evidence)
+                self.assertNotIn('unexpected network operation', result.stderr)
+
     def test_post_upgrade_starts_only_an_enabled_valid_configuration(self):
         script = (ROOT / 'platforms/openwrt/post-install').read_text(encoding='utf-8')
         # The pre-upgrade hook has already removed the procd instance. A
@@ -145,7 +310,7 @@ prepare() { return 23; }
             self.assertIn('previous configuration restored', (local / 'events').read_text(encoding='utf-8'))
             journal = (local / 'var/run/passgo-management.log').read_text(encoding='utf-8')
             self.assertIn('GATEWAY_STAGE stage=preflight', journal)
-            self.assertIn('GATEWAY_FAILED stage=preflight exit_status=23', journal)
+            self.assertIn('GATEWAY_FAILED stage=preflight supervisor_exit_status=23', journal)
             self.assertIn('GATEWAY_ROLLBACK stage=startup-failed', journal)
             self.assertNotIn('candidate-toml', journal)
             if confirmed:
@@ -179,7 +344,7 @@ prepare() { return 23; }
             self.assertEqual(result.returncode, 0, result.stderr)
             lines = journal.read_text(encoding='utf-8').splitlines()
             self.assertEqual(len(lines), 80)
-            self.assertIn('CORE_EXITED stage=core-ready exit_status=7', lines[-1])
+            self.assertIn('CORE_EXITED stage=core-ready supervisor_exit_status=7', lines[-1])
             # Shell-side link creation works under Git Bash without Windows
             # symlink privileges; verify refusal in the same environment.
             result = subprocess.run([BASH, '--noprofile', '--norc', '-s'],

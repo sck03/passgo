@@ -5,7 +5,10 @@ import androidx.annotation.Keep
 @Keep
 object Native {
     init { System.loadLibrary("passgo_android") }
-    external fun start(path: String, secrets: ByteArray): Long
+    external fun lifecycleBegin(): Long
+    external fun lifecycleRecord(attempt: Long, event: Int, osCode: Int): Int
+    external fun lifecycleDiagnostics(): ByteArray
+    external fun start(attempt: Long, path: String, secrets: ByteArray): Long
     external fun stop(handle: Long): Int
     external fun inputBatch(handle: Long, packets: ByteArray, length: Int): Int
     external fun outputBatch(handle: Long, buffer: ByteArray): Int

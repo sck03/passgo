@@ -27,9 +27,12 @@ import Foundation
             let current = Core.created.last!
             provider.settingsRequests[1](nil)
             wait(newCompletion)
+            precondition(current.recordedEvents == [36, 20, 23], "startup stages missing")
+            let oldEvents = old.recordedEvents
             provider.settingsRequests[0](delayedError ? ProfileStore.failure("late") : nil)
             wait(oldCompletion)
             precondition(!current.stopped, "stale callback stopped the replacement")
+            precondition(old.recordedEvents == oldEvents && current.recordedEvents == [36, 20, 23], "stale callback polluted diagnostics")
             provider.memoryPressure(ownedBy:old,level:2)
             provider.memoryPressure(ownedBy:current,level:1)
             wait(current.pressureReceived)
@@ -47,6 +50,7 @@ import Foundation
         provider.startTunnel(options: nil) { error in precondition(error != nil); failed.signal() }
         wait(failed)
         precondition(Core.created.last!.stopped)
+        precondition(Core.created.last!.recordedEvents == [36, 21], "settings failure was not logged")
         print("Provider lifecycle: stale success/error, repeated start, stop and settings failure passed")
     }
 }

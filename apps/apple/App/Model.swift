@@ -104,16 +104,22 @@ import NetworkExtension
         if active { manager.connection.stopVPNTunnel(); return }
         guard !busy else { return }
         busy = true; defer { busy = false }
+        let attempt = LifecycleDiagnostics.begin()
+        var failureCode: UInt32 = 2
         do {
             if active { manager.connection.stopVPNTunnel() }
             else {
                 _ = try ProfileStore.secrets()
+                failureCode = 35
                 manager.isEnabled = true
                 try await manager.saveToPreferences(); try await manager.loadFromPreferences()
                 try manager.connection.startVPNTunnel()
             }
             error = ""
-        } catch { self.error = "连接失败：请检查配置、签名和 VPN 授权" }
+        } catch {
+            LifecycleDiagnostics.record(attempt, failureCode, error: error)
+            self.error = "连接失败，请在工具的日志中查看具体原因"
+        }
     }
     private var lastSnapshot = Date.distantPast
     func poll(connections: Bool, first: Bool) async {
