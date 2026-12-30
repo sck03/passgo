@@ -226,7 +226,9 @@ async fn failed_head_releases_anchor_target_before_lease_expiry() {
         // A detached Anchor would retain this socket for its 15-second lease.
         let closed = timeout(Duration::from_secs(2), target_closed)
             .await
-            .expect("failed HEAD releases target without waiting for lease expiry")
+            .unwrap_or_else(|_| {
+                panic!("{carrier:?}: failed HEAD did not promptly release the target")
+            })
             .unwrap();
         assert!(matches!(closed, Ok(0) | Err(_)), "{carrier:?}");
     }

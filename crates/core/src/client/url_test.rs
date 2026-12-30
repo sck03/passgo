@@ -417,11 +417,6 @@ impl Client {
             Err(_) => return Outcome::Terminal(Reject::Timeout),
         };
         let result = measure_head(&mut link, config, started, bridge).await;
-        if result.is_err() {
-            // A failed probe must also release any outstanding Anchor lease.
-            let reset = link.bound("RESET", vec![V::from("EXPIRED")]);
-            let _ = tokio::time::timeout(Duration::from_millis(250), link.send(&reset)).await;
-        }
         match result {
             Ok(delay) => Outcome::Measured(delay),
             Err(Error::Protocol(reason @ (Reject::Denied | Reject::Auth))) => {
@@ -440,9 +435,17 @@ async fn measure_head(
     (mut http, pipe): (pipe::End, pipe::End),
 ) -> Result<Duration> {
     let mut state = session::tcp::TcpState::new(Box::new(pipe), link)?;
+    let failed = tokio_util::sync::CancellationToken::new();
     let drive = async {
         while !state.finished() {
-            let input = state.next(link).await?;
+            let input = tokio::select! { biased;
+                _ = failed.cancelled() => {
+                    return session::close::reject(link, Reject::Expired).await;
+                }
+                input = state.next(link) => input?,
+            };
+            // A failed HTTP response must not cancel a partially sent record.
+            // Observe termination only once this protocol effect completes.
             state.process(input, link).await?;
         }
         state.finish_confirmed(link).await?;
@@ -451,14 +454,24 @@ async fn measure_head(
     tokio::pin!(drive);
     // Keep the duplex endpoint alive until the FIN exchange. An early driver
     // failure is terminal for this request, even if the HTTP read is pending.
-    tokio::select! { biased;
+    let response = tokio::select! { biased;
         response = tokio::time::timeout(Duration::from_secs(4), config.url.head(&mut http)) => {
-            response.map_err(|_| Reject::Timeout)??;
+            match response {
+                Ok(result) => result.map_err(Error::from),
+                Err(_) => Err(Reject::Timeout.into()),
+            }
         }
         closed = &mut drive => {
             closed?;
             return Err(passgo_transport::Error::Eof.into());
         }
+    };
+    if let Err(error) = response {
+        failed.cancel();
+        // Retain the driver through the ordered RESET/EOF exchange, while a
+        // stalled carrier still has a bounded teardown and its normal lease.
+        let _ = tokio::time::timeout(Duration::from_secs(3), &mut drive).await;
+        return Err(error);
     }
     let delay = started.elapsed();
     // HEAD has no body. Allow a bounded TLS shutdown tail and finish TCP
