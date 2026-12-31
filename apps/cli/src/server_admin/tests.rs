@@ -1300,7 +1300,11 @@ fn failed_upgrade_restores_pointer_before_recovery_restart() {
     );
     drop(events);
     assert!(fixture.manager.start(false).is_err());
-    assert!(fixture.manager.stop().is_err());
+    fixture
+        .manager
+        .stop()
+        .expect("the restored current service remains stoppable after restart failure");
+    assert!(!fixture.active.load(Ordering::SeqCst));
 }
 
 #[test]
