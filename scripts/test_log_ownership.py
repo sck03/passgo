@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -31,8 +32,13 @@ class Ownership(unittest.TestCase):
         cls.base = Path(cls.temporary.name).resolve()
         if not cls.base.is_relative_to(tests.resolve()) or cls.base.is_symlink():
             raise RuntimeError("Ownership fixture escaped the workspace")
-        os.chown(cls.base, cls.uid, cls.gid)
-        os.chmod(cls.base, 0o700)
+        # Build outputs may live under 0700 directories or inherit a 077 umask.
+        # Keep this executable root-owned under a non-writable parent, while
+        # allowing the test account to traverse it and execute the exact copy.
+        os.chmod(cls.base, 0o711)
+        cls.core = cls.base / "core"
+        shutil.copyfile(CORE, cls.core)
+        os.chmod(cls.core, 0o755)
 
     @classmethod
     def tearDownClass(cls):
@@ -66,7 +72,7 @@ class Ownership(unittest.TestCase):
 
     def logs(self, base, action, service=False):
         identity = dict(user=self.uid, group=self.gid, extra_groups=[]) if service else {}
-        return subprocess.run([str(CORE), "logs", "--role", "server", "--directory", str(base), action],
+        return subprocess.run([str(self.core), "logs", "--role", "server", "--directory", str(base), action],
                               cwd=ROOT, capture_output=True, text=True, timeout=20, **identity)
 
     def readable(self, base):
@@ -102,7 +108,7 @@ class Ownership(unittest.TestCase):
         base, store = self.directory("writer")
         environment = os.environ.copy()
         environment["PASSGO_LOG_DIRECTORY"] = str(base)
-        result = subprocess.run([str(CORE), "server", "--config", str(base / "missing.toml")],
+        result = subprocess.run([str(self.core), "server", "--config", str(base / "missing.toml")],
                                 cwd=ROOT, env=environment, capture_output=True, timeout=20)
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(any(store.glob("seg-*.jsonl")), "The startup failure must produce a real log record")
