@@ -286,32 +286,67 @@ mod tests {
                 passgo_transport::Carrier::H3,
             )
             .await;
+            // This checks default unlimited pacing. An explicit rate limiter
+            // may intentionally suppress optional repair work under contention.
+            h.link.budget.set_rate(0);
             h.remote.activate_datagrams();
             let mut state = crate::session::udp::UdpState::new(&h.link);
+            let initial_path = h.link.stream.path_sample();
             state
                 .send(data.clone(), &h.link)
                 .await
                 .expect("original send");
             let original = h.remote.recv().await.expect("held original");
             assert!(original.native && original.frame.op == "SOURCE");
+            // Drive the repair policy with a healthy sample independently of
+            // handshake scheduling on the native loopback transport.
+            state
+                .mosaic_for_test()
+                .encoder
+                .observe(passgo_protocol::folio::PathSample {
+                    sent_packets: 0,
+                    lost_packets: 0,
+                    rtt: std::time::Duration::from_millis(1),
+                    min_rtt: std::time::Duration::from_millis(1),
+                    datagram_mtu: 1200,
+                });
+            let sent = || h.link.stream.datagram_counters.sent.load(Ordering::Relaxed);
+            assert_eq!(sent(), 1, "send the original once");
             assert!(state.pending());
             tokio::time::sleep_until(state.deadline()).await;
             state.tick(&h.link).await.expect("coding timer");
+            let submitted = sent();
+            assert!(
+                submitted > 1,
+                "no repair submitted: path={:?}, payload={}, pending={}, parity_ready={}, too_large={}, send_failed={}, unconfirmed={}",
+                initial_path.map(|sample| (sample.rtt.as_micros(), sample.min_rtt.as_micros())),
+                data.len(),
+                state.pending(),
+                h.link.stream.parity_ready(),
+                h.link
+                    .stream
+                    .datagram_counters
+                    .too_large
+                    .load(Ordering::Relaxed),
+                h.link
+                    .stream
+                    .datagram_counters
+                    .send_failed
+                    .load(Ordering::Relaxed),
+                h.link.budget.metrics().optional_send_unconfirmed
+            );
             let mut receiver = Receiver::new(Kind::Udp, 4096, Instant::now());
-            let mut delivered = Vec::new();
-            for _ in 0..2 {
-                let code = tokio::time::timeout(std::time::Duration::from_secs(2), h.remote.recv())
-                    .await
-                    .expect("code timeout")
-                    .expect("code");
-                assert!(code.native && code.frame.op == "CODE");
-                delivered.extend(
-                    receiver
-                        .input(&code.frame, Instant::now())
-                        .expect("repair")
-                        .packets,
-                );
-            }
+            // One independent row repairs a single source. Additional optional
+            // rows may be shed or lost by native UDP under transport pressure.
+            let code = tokio::time::timeout(std::time::Duration::from_secs(2), h.remote.recv())
+                .await
+                .expect("code timeout")
+                .expect("code");
+            assert!(code.native && code.frame.op == "CODE");
+            let delivered = receiver
+                .input(&code.frame, Instant::now())
+                .expect("repair")
+                .packets;
             assert_eq!(delivered, vec![(0, data)]);
             assert!(
                 receiver
@@ -322,12 +357,58 @@ mod tests {
             );
             assert!(!state.pending());
             state.tick(&h.link).await.expect("idle tick");
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(20), h.remote.recv())
-                    .await
-                    .is_err()
-            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            assert_eq!(sent(), submitted, "idle ticks must not submit new records");
         }
+    }
+    #[tokio::test]
+    async fn congested_sparse_udp_keeps_the_original_and_submits_no_idle_repair_records() {
+        let mut options = crate::session::Options::udp(true);
+        options.repair = true;
+        options.require_repair = true;
+        let mut h = crate::session::test_support::harness_on(
+            passgo_protocol::Protocol::Mosaic,
+            options,
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        h.link.budget.set_rate(0);
+        h.remote.activate_datagrams();
+        let mut state = crate::session::udp::UdpState::new(&h.link);
+        state
+            .send(Bytes::from_static(b"x"), &h.link)
+            .await
+            .expect("original send");
+        let original = h.remote.recv().await.expect("original");
+        assert!(original.native && original.frame.op == "SOURCE");
+        state
+            .mosaic_for_test()
+            .encoder
+            .observe(passgo_protocol::folio::PathSample {
+                sent_packets: 64,
+                lost_packets: 0,
+                rtt: std::time::Duration::from_millis(100),
+                min_rtt: std::time::Duration::from_millis(1),
+                datagram_mtu: 1200,
+            });
+        assert!(state.pending());
+        tokio::time::sleep_until(state.deadline()).await;
+        state.tick(&h.link).await.expect("congested timer");
+        assert!(!state.pending());
+        state.tick(&h.link).await.expect("idle tick");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            h.link.stream.datagram_counters.sent.load(Ordering::Relaxed),
+            1
+        );
+        let mut receiver = Receiver::new(Kind::Udp, 4096, Instant::now());
+        assert_eq!(
+            receiver
+                .input(&original.frame, Instant::now())
+                .expect("original delivery")
+                .packets,
+            vec![(0, Bytes::from_static(b"x"))]
+        );
     }
     #[tokio::test]
     async fn reliable_progress_survives_exhausted_optional_repair_storage() {

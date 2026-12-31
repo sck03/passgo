@@ -231,6 +231,10 @@ impl UdpRepair {
     }
 }
 impl UdpState {
+    #[cfg(test)]
+    pub(super) fn mosaic_for_test(&mut self) -> &mut super::mosaic::MosaicState {
+        self.mosaic.as_deref_mut().expect("Mosaic repair state")
+    }
     pub fn new(link: &Link) -> Self {
         Self {
             seq: 0,
