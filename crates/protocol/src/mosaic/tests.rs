@@ -1,6 +1,41 @@
 use super::*;
 
 #[test]
+fn sparse_udp_codes_recover_one_empty_tiny_or_regular_source_once() {
+    for data in [
+        Bytes::new(),
+        Bytes::from_static(b"x"),
+        Bytes::from(vec![7; 512]),
+    ] {
+        let now = Instant::now();
+        let mut encoder = Encoder::udp();
+        let original = encoder
+            .source(0, 0, data.len(), data.clone())
+            .expect("original");
+        assert!(encoder.codes_if(|| true).is_empty());
+        assert!(encoder.pending_udp());
+        let codes = encoder.flush_udp_codes_if(|| true);
+        assert_eq!(codes.len(), 2);
+        assert!(!encoder.pending_udp());
+        let mut receiver = Receiver::new(Kind::Udp, 4096, now);
+        let mut delivered = Vec::new();
+        for code in codes {
+            assert_eq!(code.get(2).expect("metadata").a().expect("array").len(), 1);
+            delivered.extend(receiver.input(&code, now).expect("repair").packets);
+        }
+        assert_eq!(delivered, vec![(0, data)]);
+        assert!(
+            receiver
+                .input(&original, now)
+                .expect("late original")
+                .packets
+                .is_empty()
+        );
+        assert!(encoder.flush_udp_codes_if(|| true).is_empty());
+    }
+}
+
+#[test]
 fn two_erased_sources_recover_exact_lengths_and_tcp_order() {
     let now = Instant::now();
     let mut encoder = Encoder::default();

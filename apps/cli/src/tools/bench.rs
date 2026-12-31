@@ -140,13 +140,16 @@ pub(crate) async fn echo(
             client
                 .flow_view(id)
                 .and_then(|v| v.datagrams)
-                .map(|d| {
-                    let mut detail = serde_json::json!(d);
-                    detail["enqueued"] = serde_json::json!(client.datagrams_enqueued(id));
-                    detail
-                })
+                .map(|d| serde_json::json!(d))
                 .into_iter()
                 .collect::<Vec<_>>()
+        };
+        let observation = || {
+            client.flow_view(id).map(|v| {
+                serde_json::json!({"business_packets":v.udp,"quic_path":v.download_quality,
+                                  "h3_connection_records":client.native_datagram_observation(id),
+                                  "negotiated_payload":v.negotiated_payload})
+            })
         };
         let mut completed = 0;
         let mut latencies = Vec::new();
@@ -160,7 +163,8 @@ pub(crate) async fn echo(
                 .await
                 .map_err(|_| {
                     let stats = counters();
-                    format!("UDP echo timed out after {completed} verified payload bytes; delivery is unknown and was not replayed; local_datagrams={}", serde_json::to_string(&stats).unwrap_or_default())
+                    let udp = observation();
+                    format!("UDP echo timed out after {completed} verified payload bytes; delivery is unknown and was not replayed; local_udp={}; local_datagrams={}", serde_json::to_string(&udp).unwrap_or_default(), serde_json::to_string(&stats).unwrap_or_default())
                 })??;
             if reply != data {
                 return Err("UDP echo payload mismatch".into());
@@ -171,11 +175,12 @@ pub(crate) async fn echo(
             completed += data.len();
         }
         let datagrams = counters();
+        let udp = observation();
         verified_path(&client, flow.flow_id(), protocol, carrier, true)?;
         flow.close().await;
         latencies.sort_by(f64::total_cmp);
         Ok(
-            serde_json::json!({"path":path,"setup_seconds":setup,"elapsed_seconds":started.elapsed().as_secs_f64(),"rtt_p95_ms_first_4096":latencies[latencies.len()*95/100],"local_datagrams":datagrams}),
+            serde_json::json!({"path":path,"setup_seconds":setup,"elapsed_seconds":started.elapsed().as_secs_f64(),"rtt_p95_ms_first_4096":latencies[latencies.len()*95/100],"local_udp":udp,"local_datagrams":datagrams}),
         )
     } else {
         let tunnel = client

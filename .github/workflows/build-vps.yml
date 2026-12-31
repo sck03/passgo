@@ -43,6 +43,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends musl-tools
       - name: Build static VPS binary
         run: bash scripts/build-vps.sh '${{ matrix.arch }}'
+      - name: Verify service-owned log files with real Unix permissions
+        run: sudo -n python3 -B scripts/test_log_ownership.py --core target/${{ matrix.arch }}-unknown-linux-musl/release/passgo
       - name: Validate the complete published archive through the installer
         run: bash scripts/install-vps.sh --verify-archive "dist/vps/passgo-vps-${{ matrix.arch }}.tar.gz" --version "vps-${PASSGO_ARTIFACT}"
         env:

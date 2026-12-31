@@ -8,7 +8,7 @@ use std::{
     collections::HashMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 use tokio::{
@@ -51,8 +51,37 @@ pub(crate) struct RouteTable {
     send_capacity: usize,
     inbox_budget: Arc<crate::datagram::ConnectionBudget>,
     entries: Mutex<HashMap<u64, crate::datagram::Inbox>>,
+    counters: NativeRoutingCounters,
+}
+#[derive(Default)]
+struct NativeRoutingCounters {
+    received: AtomicU64,
+    matched: AtomicU64,
+    unmatched: AtomicU64,
+    malformed: AtomicU64,
+}
+/// Connection-wide HTTP/3 records, independent of business UDP delivery.
+#[derive(Clone, Copy, serde::Serialize)]
+pub struct NativeDatagramObservation {
+    pub quic_udp_received: u64,
+    pub quic_datagram_frames: u64,
+    pub received_records: u64,
+    pub matched_records: u64,
+    pub unmatched_records: u64,
+    pub malformed_records: u64,
 }
 impl RouteTable {
+    pub(crate) fn observation(&self, conn: &quinn::Connection) -> NativeDatagramObservation {
+        let stats = conn.stats();
+        NativeDatagramObservation {
+            quic_udp_received: stats.udp_rx.datagrams,
+            quic_datagram_frames: stats.frame_rx.datagram,
+            received_records: self.counters.received.load(Ordering::Relaxed),
+            matched_records: self.counters.matched.load(Ordering::Relaxed),
+            unmatched_records: self.counters.unmatched.load(Ordering::Relaxed),
+            malformed_records: self.counters.malformed.load(Ordering::Relaxed),
+        }
+    }
     pub fn inbox(
         &self,
     ) -> (
@@ -78,6 +107,7 @@ pub(crate) fn routes(conn: &quinn::Connection) -> Routes {
         send_capacity,
         inbox_budget: Arc::new(crate::datagram::ConnectionBudget::new(send_capacity)),
         entries: Mutex::new(HashMap::new()),
+        counters: NativeRoutingCounters::default(),
     })
 }
 pub(crate) struct Route {
@@ -512,14 +542,19 @@ pub(crate) async fn deliver(
 pub(crate) fn datagram_router(conn: quinn::Connection, routes: Routes) -> AbortHandle {
     tokio::spawn(async move {
         while let Ok(raw) = conn.read_datagram().await {
+            routes.counters.received.fetch_add(1, Ordering::Relaxed);
             let Ok(d) = h3_datagram::datagram::Datagram::decode(raw) else {
+                routes.counters.malformed.fetch_add(1, Ordering::Relaxed);
                 conn.close(0x33u32.into(), b"invalid datagram");
                 break;
             };
             let id = d.stream_id().into_inner();
             let route = routes.lock().ok().and_then(|m| m.get(&id).cloned());
             if let Some(route) = route {
+                routes.counters.matched.fetch_add(1, Ordering::Relaxed);
                 route.deliver(d.into_payload());
+            } else {
+                routes.counters.unmatched.fetch_add(1, Ordering::Relaxed);
             }
         }
     })

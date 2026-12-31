@@ -9,6 +9,14 @@ use tokio::time;
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn downstream_erasure(modes: &[bool], delay_pair: bool) {
+    downstream_erasure_with(modes, delay_pair, 4, 900).await;
+}
+
+pub(super) async fn single_source_erasure(length: usize) {
+    downstream_erasure_with(&[false, true], false, 1, length).await;
+}
+
+async fn downstream_erasure_with(modes: &[bool], delay_pair: bool, count: usize, length: usize) {
     let fixture = support::Fixture::new(false).await;
     for &repair in modes {
         let ca = std::fs::read(&fixture.ca).unwrap();
@@ -108,20 +116,20 @@ pub(super) async fn downstream_erasure(modes: &[bool], delay_pair: bool) {
             let (_, remote) = target.recv_from(&mut [0; 8]).await.unwrap();
             stage.set("originals and seal");
             time::pause();
-            for seq in 0..4u8 {
-                target.send_to(&[seq; 900], remote).await.unwrap();
+            for seq in 0..count as u8 {
+                target.send_to(&vec![seq; length], remote).await.unwrap();
             }
-            let originals = collect_page(&mut origin, &relay, repair).await;
+            let originals = collect_page(&mut origin, &relay, repair, count).await;
             stage.set("surviving originals");
-            let mut seen = [false; 4];
+            let mut seen = vec![false; count];
             let mut receive = async |flow: &mut passgo_core::client::UdpTunnel, expected: u8| {
                 let data = flow.recv().await.unwrap();
-                assert_eq!(data.as_ref(), &[expected; 900]);
+                assert_eq!(data.as_ref(), vec![expected; length].as_slice());
                 assert!(!std::mem::replace(&mut seen[expected as usize], true));
             };
             // Send each survivor once. An application read acknowledges that
             // the receiver processed the page, not just its transport inbox.
-            for i in if delay_pair { 2..3 } else { 1..4 } {
+            for i in if delay_pair { 2..3 } else { 1..count } {
                 relay.send_native(&originals[i]).await.unwrap();
                 receive(&mut flow, i as u8).await;
             }
@@ -158,7 +166,14 @@ pub(super) async fn downstream_erasure(modes: &[bool], delay_pair: bool) {
             if !delay_pair {
                 time::resume();
             }
-            assert_eq!(seen, [repair, true, true, true]);
+            let mut expected = vec![true; count];
+            expected[0] = repair;
+            assert_eq!(seen, expected);
+            if repair && count == 1 {
+                // This is the held original's first late delivery, after its
+                // repair already delivered the business packet exactly once.
+                relay.send_native(&originals[0]).await.unwrap();
+            }
             stage.set("duplicate check");
             assert!(
                 time::timeout(Duration::from_millis(150), flow.recv())
@@ -177,16 +192,24 @@ pub(super) async fn downstream_erasure(modes: &[bool], delay_pair: bool) {
     fixture.server.shutdown().await;
 }
 
-async fn collect_page(origin: &mut Stream, relay: &Stream, repair: bool) -> [Frame; 4] {
-    let mut originals = [None, None, None, None];
+async fn collect_page(
+    origin: &mut Stream,
+    relay: &Stream,
+    repair: bool,
+    count: usize,
+) -> Vec<Frame> {
+    let mut originals = vec![None; count];
     let mut sealed = false;
-    for _ in 0..4 + usize::from(repair) {
+    for index in 0..count + usize::from(repair) {
+        if count == 1 && repair && index == count && !sealed {
+            time::advance(Duration::from_millis(6)).await;
+        }
         let event = origin.recv().await.unwrap();
         let frame = event.frame;
         if !event.native {
             assert!(repair && !sealed && frame.op == "SEAL");
             assert_eq!((frame.uint(0).unwrap(), frame.uint(1).unwrap()), (0, 0));
-            assert_eq!(frame.get(2).unwrap().a().unwrap().len(), 4);
+            assert_eq!(frame.get(2).unwrap().a().unwrap().len(), count);
             relay.send(&frame).await.unwrap();
             sealed = true;
             continue;
@@ -203,5 +226,5 @@ async fn collect_page(origin: &mut Stream, relay: &Stream, repair: bool) -> [Fra
         assert!(originals[seq as usize].replace(frame).is_none());
     }
     assert_eq!(repair, sealed);
-    originals.map(Option::unwrap)
+    originals.into_iter().map(Option::unwrap).collect()
 }

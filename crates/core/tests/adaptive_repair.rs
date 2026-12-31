@@ -30,7 +30,14 @@ async fn folio_udp_accepts_delayed_originals_after_the_repair_deadline() {
 
 #[path = "adaptive_repair/downstream.rs"]
 mod downstream;
-use downstream::downstream_erasure;
+use downstream::{downstream_erasure, single_source_erasure};
+
+#[tokio::test]
+async fn folio_sparse_udp_repairs_empty_tiny_and_regular_single_symbols_once() {
+    for length in [0, 1, 900] {
+        single_source_erasure(length).await;
+    }
+}
 
 #[tokio::test]
 async fn udp_long_path_does_not_pay_for_late_cancellation_records() {

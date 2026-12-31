@@ -43,7 +43,27 @@ fn open(path: &Path, append: bool, new: bool) -> io::Result<File> {
         o.mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    o.open(path)
+    let file = o.open(path)?;
+    #[cfg(unix)]
+    if new {
+        use std::os::unix::fs::MetadataExt;
+        let directory = fs::symlink_metadata(path.parent().ok_or_else(invalid)?)?;
+        if !directory.is_dir() || directory.file_type().is_symlink() {
+            return Err(invalid());
+        }
+        let created = file.metadata()?;
+        if created.uid() != directory.uid() || created.gid() != directory.gid() {
+            // A privileged manual reader/pruner must not replace a service-owned
+            // private file with one the service cannot subsequently open.
+            // Change the opened file, preserving O_NOFOLLOW/create_new safety.
+            rustix::fs::fchown(
+                &file,
+                Some(rustix::fs::Uid::from_raw(directory.uid())),
+                Some(rustix::fs::Gid::from_raw(directory.gid())),
+            )?;
+        }
+    }
+    Ok(file)
 }
 fn read(path: &Path, max: usize) -> io::Result<Vec<u8>> {
     regular(path)?;

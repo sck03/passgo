@@ -252,6 +252,18 @@ impl Client {
             .get(&id)
             .map(FlowRecord::snapshot)
     }
+    /// Read the active connection outside the flow-table lock. The counters are
+    /// connection-scoped and must not be presented as business packet counts.
+    pub fn native_datagram_observation(
+        &self,
+        id: u64,
+    ) -> Option<passgo_transport::NativeDatagramObservation> {
+        let connection = {
+            let flows = self.flows.read().expect("flows lock");
+            flows.get(&id)?.download.as_ref()?.upgrade()?
+        };
+        connection.native_datagram_observation()
+    }
     /// Detailed bench-only counter, outside the bounded all-flow IPC snapshot.
     pub fn datagrams_enqueued(&self, id: u64) -> Option<u64> {
         let flows = self.flows.read().expect("flows lock");

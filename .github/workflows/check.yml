@@ -72,6 +72,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           cargo build --locked -p passgo
+          sudo -n python3 -B scripts/test_log_ownership.py --core target/debug/passgo
           cc -std=c11 -Os -Wall -Wextra -Werror platforms/openwrt/network.c -o .local/tests/passgo-network
           cc -std=c11 -Os -shared -fPIC -Wall -Wextra -Werror platforms/openwrt/nft_trace.c -ldl -pthread -o .local/tests/passgo-nft-trace.so
           python -B scripts/test_openwrt_kernel.py --core target/debug/passgo --collector .local/tests/passgo-network --compiler-library .local/tests/passgo-nft-trace.so

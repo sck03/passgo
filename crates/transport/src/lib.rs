@@ -19,7 +19,7 @@ mod socket;
 pub mod tls;
 mod url_test;
 use bytes::Bytes;
-pub use channel::{Event, Stream};
+pub use channel::{Event, NativeDatagramObservation, Stream};
 pub use datagram::{DatagramBudget, DatagramCounters, DatagramPressure};
 pub use h2_transport::{serve as serve_h2, serve_with_parameters as serve_h2_with_parameters};
 pub use h3_transport::{
@@ -209,6 +209,13 @@ impl ClientTls {
     }
 }
 impl ClientConnection {
+    /// Passive receive observations; this never creates a request or probe.
+    pub fn native_datagram_observation(&self) -> Option<NativeDatagramObservation> {
+        match &self.inner {
+            ClientInner::H3 { conn, routes, .. } => Some(routes.observation(conn)),
+            ClientInner::H2(_) => None,
+        }
+    }
     /// Keep a core-supplied lifetime owner until all requests release the connection.
     pub fn hold_capacity(&self, owner: impl Send + Sync + 'static) -> Result<()> {
         self.capacity

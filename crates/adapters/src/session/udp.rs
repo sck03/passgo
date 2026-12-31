@@ -9,14 +9,14 @@ use passgo_transport::Event;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-const SEAL_AFTER: Duration = Duration::from_millis(5);
+pub(super) const REPAIR_DELAY: Duration = Duration::from_millis(5);
 const PARITY_GAP: Duration = Duration::from_millis(2);
 const MAX_LATE: Duration = Duration::from_millis(30);
 const PARITY_WAIT: Duration = Duration::from_millis(2);
 
 // Use the same monotonic clock as the timers driving the session. Only
 // plain instants cross the boundary into the protocol state machine.
-fn repair_now() -> Instant {
+pub(super) fn repair_now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
 
@@ -252,7 +252,7 @@ impl UdpState {
     }
     pub fn pending(&self) -> bool {
         if let Some(state) = &self.mosaic {
-            return state.receiver.pending();
+            return state.receiver.pending() || state.pending_udp();
         }
         self.repair.as_ref().is_some_and(|r| {
             r.opened.is_some() || r.pending_parity.deadline().is_some() || r.repairs.pending()
@@ -261,14 +261,13 @@ impl UdpState {
     pub fn deadline(&self) -> tokio::time::Instant {
         if let Some(state) = &self.mosaic {
             return state
-                .receiver
                 .deadline()
                 .unwrap_or_else(|| Instant::now() + Duration::from_secs(120))
                 .into();
         }
         let deadline = self.repair.as_ref().and_then(|r| {
             [
-                r.opened.map(|at| at + SEAL_AFTER),
+                r.opened.map(|at| at + REPAIR_DELAY),
                 r.pending_parity.deadline(),
                 r.repairs.deadline(),
             ]
@@ -358,7 +357,7 @@ impl UdpRepair {
         ))
         .await?;
         let xor = std::mem::take(&mut self.xor);
-        if count > 1 && self.adaptive.parity_allowed() {
+        if self.adaptive.parity_allowed() {
             let now = repair_now();
             self.expire(link, now);
             if !self
@@ -376,7 +375,7 @@ impl UdpRepair {
     async fn tick(&mut self, link: &Link) -> Result<()> {
         if self
             .opened
-            .is_some_and(|t| repair_now().duration_since(t) >= SEAL_AFTER)
+            .is_some_and(|t| repair_now().duration_since(t) >= REPAIR_DELAY)
         {
             self.seal(link).await?;
         }
@@ -393,6 +392,7 @@ impl UdpRepair {
 impl UdpState {
     pub async fn tick(&mut self, link: &Link) -> Result<Packets> {
         if let Some(state) = &mut self.mosaic {
+            state.flush_udp_codes(link).await?;
             let (effects, _) = state.tick(link)?;
             return Ok(Packets::repaired(
                 effects.packets,

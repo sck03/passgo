@@ -98,6 +98,7 @@ pub struct Encoder {
     since_code: usize,
     interval: usize,
     paused: bool,
+    udp: bool,
 }
 impl Default for Encoder {
     fn default() -> Self {
@@ -107,10 +108,30 @@ impl Default for Encoder {
             since_code: 0,
             interval: 8,
             paused: false,
+            udp: false,
         }
     }
 }
 impl Encoder {
+    pub fn udp() -> Self {
+        Self {
+            udp: true,
+            ..Self::default()
+        }
+    }
+    pub fn pending_udp(&self) -> bool {
+        self.udp && self.since_code != 0
+    }
+    /// Close a sparse UDP coding interval without replaying any source record.
+    pub fn flush_udp_codes_if(&mut self, eligible: impl FnOnce() -> bool) -> Vec<Frame> {
+        if !self.pending_udp() {
+            return Vec::new();
+        }
+        self.since_code = self.since_code.max(self.interval);
+        let frames = self.codes_if(eligible);
+        self.since_code = 0;
+        frames
+    }
     pub fn source(
         &mut self,
         message: u64,
@@ -156,7 +177,10 @@ impl Encoder {
     /// Advance the coding schedule even if transport pressure precludes sending
     /// this row pair. Never defer a skipped pair to a different source window.
     pub fn codes_if(&mut self, eligible: impl FnOnce() -> bool) -> Vec<Frame> {
-        if self.paused || self.recent.len() < 2 || self.since_code < self.interval {
+        if self.paused
+            || self.recent.len() < if self.udp { 1 } else { 2 }
+            || self.since_code < self.interval
+        {
             return Vec::new();
         }
         self.since_code = 0;
@@ -169,7 +193,7 @@ impl Encoder {
             .map(|source| source.data.len())
             .max()
             .unwrap_or(0);
-        if length == 0 {
+        if length == 0 && !self.udp {
             return Vec::new();
         }
         let mut rows = [vec![0u8; length], vec![0u8; length]];

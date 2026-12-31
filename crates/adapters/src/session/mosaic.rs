@@ -16,14 +16,54 @@ pub struct MosaicState {
     pub receiver: Receiver,
     encoder: Encoder,
     storage: QueueLease,
+    pending_udp: Option<(Instant, Instant)>,
 }
 impl MosaicState {
     pub fn new(link: &Link) -> Self {
         Self {
             receiver: Receiver::new(link.n.kind, link.n.window.max(INCLUDED), Instant::now()),
-            encoder: Encoder::default(),
+            encoder: if link.n.kind == Kind::Udp {
+                Encoder::udp()
+            } else {
+                Encoder::default()
+            },
             storage: link.budget.queue_budget().storage(),
+            pending_udp: None,
         }
+    }
+    pub(super) fn pending_udp(&self) -> bool {
+        self.pending_udp.is_some()
+    }
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        self.receiver
+            .deadline()
+            .into_iter()
+            .chain(
+                self.pending_udp
+                    .map(|(opened, _)| opened + super::udp::REPAIR_DELAY),
+            )
+            .min()
+    }
+    pub(super) async fn flush_udp_codes(&mut self, link: &Link) -> Result<()> {
+        let Some((opened, original)) = self.pending_udp else {
+            return Ok(());
+        };
+        if super::udp::repair_now() < opened + super::udp::REPAIR_DELAY {
+            return Ok(());
+        }
+        self.pending_udp = None;
+        let eligible = || {
+            link.stream.parity_ready()
+                && (link.n.queue_ms == 0
+                    || original.elapsed() < std::time::Duration::from_millis(link.n.queue_ms))
+        };
+        for code in self.encoder.flush_udp_codes_if(eligible) {
+            if !eligible() {
+                break;
+            }
+            link.parity(&code).await;
+        }
+        Ok(())
     }
     fn reserve(&mut self, wanted: usize) -> bool {
         let available = INCLUDED + self.storage.bytes();
@@ -109,6 +149,7 @@ impl MosaicState {
     ) -> Result<()> {
         if link.n.kind == Kind::Udp && link.n.queue_ms != 0 {
             self.encoder.clear();
+            self.pending_udp = None;
         }
         let payload = passgo_protocol::mosaic::payload_limit(link.stream.native_limit());
         if payload < 512 {
@@ -141,6 +182,7 @@ impl MosaicState {
             };
             if !submitted {
                 self.encoder.clear();
+                self.pending_udp = None;
                 return Ok(());
             }
             let eligible = || {
@@ -154,6 +196,14 @@ impl MosaicState {
                     break;
                 }
                 link.parity(&code).await;
+            }
+        }
+        if link.n.kind == Kind::Udp {
+            if self.encoder.pending_udp() {
+                self.pending_udp
+                    .get_or_insert((super::udp::repair_now(), at));
+            } else {
+                self.pending_udp = None;
             }
         }
         Ok(())
@@ -220,6 +270,65 @@ impl TcpState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test]
+    async fn sparse_udp_timer_repairs_one_source_without_replaying_it_or_generating_idle_codes() {
+        for data in [
+            Bytes::new(),
+            Bytes::from_static(b"x"),
+            Bytes::from(vec![7; 512]),
+        ] {
+            let mut options = crate::session::Options::udp(true);
+            options.repair = true;
+            options.require_repair = true;
+            let mut h = crate::session::test_support::harness_on(
+                passgo_protocol::Protocol::Mosaic,
+                options,
+                passgo_transport::Carrier::H3,
+            )
+            .await;
+            h.remote.activate_datagrams();
+            let mut state = crate::session::udp::UdpState::new(&h.link);
+            state
+                .send(data.clone(), &h.link)
+                .await
+                .expect("original send");
+            let original = h.remote.recv().await.expect("held original");
+            assert!(original.native && original.frame.op == "SOURCE");
+            assert!(state.pending());
+            tokio::time::sleep_until(state.deadline()).await;
+            state.tick(&h.link).await.expect("coding timer");
+            let mut receiver = Receiver::new(Kind::Udp, 4096, Instant::now());
+            let mut delivered = Vec::new();
+            for _ in 0..2 {
+                let code = tokio::time::timeout(std::time::Duration::from_secs(2), h.remote.recv())
+                    .await
+                    .expect("code timeout")
+                    .expect("code");
+                assert!(code.native && code.frame.op == "CODE");
+                delivered.extend(
+                    receiver
+                        .input(&code.frame, Instant::now())
+                        .expect("repair")
+                        .packets,
+                );
+            }
+            assert_eq!(delivered, vec![(0, data)]);
+            assert!(
+                receiver
+                    .input(&original.frame, Instant::now())
+                    .expect("late original")
+                    .packets
+                    .is_empty()
+            );
+            assert!(!state.pending());
+            state.tick(&h.link).await.expect("idle tick");
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), h.remote.recv())
+                    .await
+                    .is_err()
+            );
+        }
+    }
     #[tokio::test]
     async fn reliable_progress_survives_exhausted_optional_repair_storage() {
         let mut h = crate::session::test_support::harness_on(

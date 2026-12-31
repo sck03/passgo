@@ -101,6 +101,78 @@ async fn loopback(carrier: crate::Carrier) -> Loopback {
     }
 }
 
+#[tokio::test]
+async fn native_observations_explain_unknown_routes_and_preserve_valid_delivery() {
+    let Loopback {
+        connection,
+        mut requests,
+        stop,
+        serving,
+    } = loopback(crate::Carrier::H3).await;
+    let mut stream = connection
+        .open(
+            "localhost",
+            "/passgo",
+            &"a".repeat(64),
+            passgo_protocol::Protocol::Anchor,
+        )
+        .await
+        .unwrap();
+    let peer = requests.recv().await.unwrap().stream;
+    stream.activate_datagrams();
+    let frame = Frame::new(
+        passgo_protocol::Protocol::Anchor,
+        "PACKET",
+        vec![V::U(1), V::U(0), V::B(Bytes::from_static(b"valid"))],
+    );
+    let (conn, _) = peer.datagram.as_ref().unwrap();
+    let mut unknown = h3_datagram::datagram::Datagram::new(
+        h3::quic::StreamId::try_from(400u64).unwrap(),
+        frame.encode().unwrap(),
+    )
+    .encode();
+    conn.send_datagram_wait(unknown.copy_to_bytes(unknown.remaining()))
+        .await
+        .unwrap();
+    peer.send_native(&frame).await.unwrap();
+    let received = tokio::time::timeout(std::time::Duration::from_secs(2), stream.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(received.native);
+    assert!(received.frame.fields == frame.fields);
+    let observed = connection.native_datagram_observation().unwrap();
+    assert_eq!(
+        (
+            observed.received_records,
+            observed.matched_records,
+            observed.unmatched_records,
+            observed.malformed_records
+        ),
+        (2, 1, 1, 0)
+    );
+    assert!(observed.quic_datagram_frames >= 2);
+    conn.send_datagram_wait(Bytes::from_static(b"\xff"))
+        .await
+        .unwrap();
+    let crate::ClientInner::H3 { conn: client, .. } = &connection.inner else {
+        unreachable!()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(2), client.closed())
+        .await
+        .unwrap();
+    assert_eq!(
+        connection
+            .native_datagram_observation()
+            .unwrap()
+            .malformed_records,
+        1
+    );
+    drop((stream, peer));
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+}
+
 async fn expiring_packet_stall(
     carrier: crate::Carrier,
     protocol: passgo_protocol::Protocol,
