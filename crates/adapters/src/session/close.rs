@@ -19,40 +19,56 @@ pub async fn respond(link: &mut Link) -> Result<()> {
         .map_err(|_| passgo_transport::Error::Timeout)?
 }
 pub async fn reject(link: &mut Link, reason: passgo_protocol::Error) -> Result<()> {
-    reject_observed(link, reason).await.result
+    let mut report = ResetReport::new(tokio::time::Instant::now());
+    report.exchange(link, reason).await;
+    report.result
 }
 
-/// A local submission is not proof of delivery. Record how far the terminal
-/// exchange got without replacing the original socket/protocol failure.
+/// The initial failure remains authoritative. These timestamps are relative
+/// to its detection and do not imply peer delivery until the HTTP EOF.
 pub struct ResetReport {
+    started: tokio::time::Instant,
+    pub released: Duration,
     pub submitted: Option<Duration>,
-    pub elapsed: Duration,
+    pub finished: Option<Duration>,
     pub result: Result<()>,
 }
-pub(crate) async fn reject_observed(
-    link: &mut Link,
-    reason: passgo_protocol::Error,
-) -> ResetReport {
-    let started = tokio::time::Instant::now();
-    let mut submitted = None;
-    let result = tokio::time::timeout(Duration::from_secs(3), async {
-        link.send(&link.bound("RESET", vec![Value::T(reason.to_string())]))
-            .await?;
-        submitted = Some(started.elapsed());
-        respond_inner(link).await
-    })
-    .await
-    .unwrap_or_else(|_| Err(passgo_transport::Error::Timeout.into()));
-    ResetReport {
-        submitted,
-        elapsed: started.elapsed(),
-        result,
+impl ResetReport {
+    pub fn new(started: tokio::time::Instant) -> Self {
+        Self {
+            started,
+            released: started.elapsed(),
+            submitted: None,
+            finished: None,
+            result: Err(crate::Error::Cancelled),
+        }
+    }
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+    pub async fn exchange(&mut self, link: &mut Link, reason: passgo_protocol::Error) {
+        let deadline = self.started + Duration::from_secs(3);
+        link.stream.stop_datagrams();
+        self.result = tokio::time::timeout_at(deadline, async {
+            link.send(&link.bound("RESET", vec![Value::T(reason.to_string())]))
+                .await?;
+            self.submitted = Some(self.elapsed());
+            link.stream.finish().await?;
+            self.finished = Some(self.elapsed());
+            drain(link).await
+        })
+        .await
+        .unwrap_or_else(|_| Err(passgo_transport::Error::Timeout.into()));
     }
 }
 async fn respond_inner(link: &mut Link) -> Result<()> {
+    link.stream.stop_datagrams();
     link.stream.finish().await?;
+    drain(link).await
+}
+async fn drain(link: &mut Link) -> Result<()> {
     loop {
-        match link.stream.recv().await {
+        match link.stream.recv_control().await {
             Ok(_) => {}
             Err(passgo_transport::Error::Eof) => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -95,7 +111,13 @@ mod tests {
             passgo_transport::Carrier::H3,
         )
         .await;
-        let closing = reject_observed(&mut h.link, passgo_protocol::Error::Dial);
+        let closing = async {
+            let mut report = ResetReport::new(tokio::time::Instant::now());
+            report
+                .exchange(&mut h.link, passgo_protocol::Error::Dial)
+                .await;
+            report
+        };
         tokio::pin!(closing);
         tokio::select! {
             _ = &mut closing => panic!("reset returned before the remote received it"),
@@ -105,9 +127,10 @@ mod tests {
         assert!(
             report
                 .submitted
-                .is_some_and(|delay| delay <= report.elapsed)
+                .is_some_and(|delay| delay <= report.elapsed())
         );
-        assert!(report.elapsed >= Duration::from_secs(3));
+        assert!(report.finished >= report.submitted);
+        assert!(report.elapsed() >= Duration::from_secs(3));
         assert!(matches!(
             report.result,
             Err(crate::Error::Transport(passgo_transport::Error::Timeout))

@@ -48,6 +48,12 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                         let index = item.index;
                         Button::new(("rule", index))
                             .label(item.name.clone())
+                            .tooltip(item.name.clone())
+                            .selected(
+                                view.rule
+                                    .as_ref()
+                                    .is_some_and(|rule| rule.index == Some(index)),
+                            )
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.file(
                                     Action::Rule {
@@ -62,12 +68,12 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             })
             .unwrap_or_default(),
     );
-    let mut body = v_flex()
-        .gap_4()
+    let mut sidebar = v_flex()
+        .gap_3()
         .child(kinds)
         .child(super::profiles::disk_drafts(view, true, cx))
-        .child(offline(view, cx))
         .child(card(view.dark, "规则列表", list));
+    let mut body = v_flex().gap_3();
     if let Some(rule) = &view.rule {
         let tree = v_flex().gap_1().children(rule.rows.iter().map(|row| {
             let selection = row.path.clone();
@@ -143,8 +149,9 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             .child(edit);
     }
     if let Some(page) = &view.rule_page {
-        body = body.child(
+        sidebar = sidebar.child(
             h_flex()
+                .flex_wrap()
                 .gap_2()
                 .child(
                     Button::new("rule-first")
@@ -238,7 +245,20 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 ),
         );
     }
-    body.into_any_element()
+    if view.rule_kind == passgo_control::profile::rules::Kind::Route {
+        let identity = view
+            .snapshot
+            .as_ref()
+            .and_then(|s| s.resources.capabilities.get("process_identity"))
+            .map_or("当前核心的身份采集能力未知", String::as_str);
+        body = body.child(
+            div()
+                .text_sm()
+                .child(format!("进程规则可编辑，命中取决于可信身份。{identity}")),
+        );
+    }
+    body = body.child(offline(view, cx));
+    columns(view.content_width >= 820., sidebar, body).into_any_element()
 }
 
 fn offline(view: &Desktop, cx: &mut Context<Desktop>) -> Div {

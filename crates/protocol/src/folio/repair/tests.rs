@@ -1,6 +1,113 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 use crate::{Protocol, folio::parity};
+const INITIAL_PAGES: usize = tcp_page_credit(crate::WINDOW);
+const MAX_CACHE_BYTES: usize = 2 * crate::WINDOW;
+
+#[test]
+fn tcp_credit_and_udp_storage_grow_with_reserved_bytes() {
+    assert!(tcp_page_credit(1 << 20) > INITIAL_PAGES);
+    let now = Instant::now();
+    let mut tcp = Repairs::new(Kind::Tcp, 1000);
+    let mut udp = Repairs::new(Kind::Udp, 1000);
+    tcp.grow_tcp_window(1 << 20);
+    for id in 0..192 {
+        let bytes = Bytes::from(vec![7; 1000]);
+        let symbol = frame(
+            "SYMBOL",
+            vec![V::U(id), V::U(0), V::U(1000 * id), V::U(1000), V::B(bytes)],
+        );
+        tcp.input(&symbol, true, now).unwrap();
+        let wanted = udp.reservation();
+        udp.set_udp_storage(wanted, 1 << 20);
+        let symbol = frame(
+            "SYMBOL",
+            vec![
+                V::U(id),
+                V::U(0),
+                V::U(id),
+                V::U(1000),
+                V::B(Bytes::from(vec![5; 1000])),
+            ],
+        );
+        assert_eq!(udp.input(&symbol, true, now).unwrap().data.len(), 1);
+        assert!(udp.retained() <= wanted);
+    }
+    assert!(udp.cache_bytes > MAX_CACHE_BYTES);
+    assert_eq!(udp.early.len(), 192);
+    assert_eq!(tcp.early.len(), 192);
+    udp.tick(now + UDP_TTL).unwrap();
+    assert_eq!(udp.retained(), 192 * RECEIPT_BYTES);
+    for id in 0..192 {
+        let seal = frame(
+            "SEAL",
+            vec![V::U(id), V::U(id), V::A(vec![V::U(1000)]), V::from("udp")],
+        );
+        udp.input(&seal, false, now + UDP_TTL).unwrap();
+    }
+    assert_eq!(udp.retained(), 0);
+}
+
+#[test]
+fn storage_exhaustion_preserves_ordered_seals_and_never_replays() {
+    let now = Instant::now();
+    let mut udp = Repairs::new(Kind::Udp, 1000);
+    udp.set_udp_storage(0, 1 << 20);
+    let refused = udp.input(&udp_symbol(0, 0), true, now).unwrap();
+    assert!(refused.data.is_empty() && refused.storage_dropped);
+    udp.input(&udp_seal(0), false, now).unwrap();
+    assert_eq!(udp.retained(), 0);
+    udp.set_udp_storage(4096, 1 << 20);
+    assert!(
+        udp.input(&udp_symbol(0, 0), true, now)
+            .unwrap()
+            .data
+            .is_empty()
+    );
+    udp.input(&udp_seal(1), false, now).unwrap();
+    let first = udp_symbol(1, 0);
+    assert_eq!(udp.input(&first, true, now).unwrap().data.len(), 1);
+    udp.set_udp_storage(udp.retained(), 1 << 20);
+    assert!(udp.input(&first, true, now).unwrap().data.is_empty());
+    let delivered = udp.input(&udp_symbol(1, 1), true, now).unwrap();
+    assert_eq!(delivered.data.len(), 1);
+    assert!(!delivered.storage_dropped);
+    assert_eq!(udp.retained(), 0);
+}
+
+#[test]
+fn shrinking_a_share_does_not_discard_live_receipts_or_restart_expired_repairs() {
+    let now = Instant::now();
+    let mut udp = Repairs::new(Kind::Udp, 1000);
+    for id in 0..256 {
+        udp.set_udp_storage(udp.reservation(), 1 << 20);
+        udp.input(&udp_seal(id), false, now).unwrap();
+    }
+    udp.tick(now + UDP_TTL).unwrap();
+    assert_eq!(receipt_count(&udp), 256);
+    for id in 256..300 {
+        udp.set_udp_storage(udp.receipt_reservation(), 0);
+        let effects = udp.input(&udp_seal(id), false, now + UDP_TTL).unwrap();
+        assert!(!effects.storage_dropped);
+    }
+    assert!(udp.deadline().is_none());
+    for id in (0..300).rev() {
+        for i in 0..2 {
+            let packet = udp_symbol(id, i);
+            assert_eq!(
+                udp.input(&packet, true, now + UDP_TTL).unwrap().data.len(),
+                1
+            );
+            assert!(
+                udp.input(&packet, true, now + UDP_TTL)
+                    .unwrap()
+                    .data
+                    .is_empty()
+            );
+        }
+    }
+    assert_eq!(udp.retained(), 0);
+}
 #[test]
 fn reserved_tcp_windows_extend_repair_storage_without_growing_udp_or_revoking_credit() {
     let mut tcp = Repairs::new(Kind::Tcp, 16000);
@@ -77,13 +184,13 @@ fn udp_seals_can_outrun_originals_without_turning_repair_expiry_into_loss() {
     let now = Instant::now();
     let late = now + Duration::from_millis(350);
     let mut r = Repairs::new(Kind::Udp, 1000);
-    for id in 0..MAX_PAGES as u64 {
+    for id in 0..INITIAL_PAGES as u64 {
         r.input(&udp_seal(id), false, now).unwrap();
     }
     r.tick(late).unwrap();
     assert!(!r.pending());
     assert_eq!(r.deadline(), None);
-    for id in (0..MAX_PAGES as u64).rev() {
+    for id in (0..INITIAL_PAGES as u64).rev() {
         let xor = frame("PARITY", vec![V::U(id), V::B(Bytes::from_static(b"abc"))]);
         for i in [1, 0] {
             let symbol = udp_symbol(id, i);
@@ -163,19 +270,19 @@ fn udp_expiry_remembers_originals_received_on_either_side_of_a_seal() {
 fn udp_receipts_are_bounded_on_both_sides_of_the_seal_window() {
     let mut now = Instant::now();
     let mut r = Repairs::new(Kind::Udp, 1000);
-    let window = MAX_PAGES as u64;
+    let window = INITIAL_PAGES as u64;
     for id in 0..3 * window {
         r.input(&udp_seal(id), false, now).unwrap();
         now += UDP_TTL;
         r.tick(now).unwrap();
-        assert!(receipt_count(&r) <= MAX_PAGES);
+        assert!(receipt_count(&r) <= INITIAL_PAGES);
     }
     for id in 3 * window..4 * window {
         r.input(&udp_symbol(id, 1), true, now).unwrap();
     }
     now += UDP_TTL;
     r.tick(now).unwrap();
-    assert_eq!(receipt_count(&r), 2 * MAX_PAGES);
+    assert_eq!(receipt_count(&r), 2 * INITIAL_PAGES);
     for id in [2 * window - 1, 4 * window] {
         assert!(
             r.input(&udp_symbol(id, 0), true, now)
@@ -414,11 +521,11 @@ fn udp_native_input_cannot_evict_a_hole_or_allocate_beyond_the_window() {
     let now = Instant::now();
     let mut r = Repairs::new(Kind::Udp, 1000);
     r.input(&udp_seal(0), false, now).unwrap();
-    for id in 2..=MAX_PAGES as u64 {
+    for id in 2..=INITIAL_PAGES as u64 {
         r.input(&udp_symbol(id, 0), true, now).unwrap();
     }
-    assert_eq!(r.pages.len() + r.early.len(), MAX_PAGES);
-    for id in [33, 1_000_000] {
+    assert_eq!(r.pages.len() + r.early.len(), INITIAL_PAGES);
+    for id in [INITIAL_PAGES as u64 + 1, 1_000_000] {
         assert!(
             r.input(&udp_symbol(id, 1), true, now)
                 .unwrap()
@@ -442,7 +549,7 @@ fn udp_native_input_cannot_evict_a_hole_or_allocate_beyond_the_window() {
             .control
             .is_empty()
     );
-    assert_eq!(r.pages.len() + r.early.len(), MAX_PAGES);
+    assert_eq!(r.pages.len() + r.early.len(), INITIAL_PAGES);
     assert!(r.pages.contains_key(&0));
     assert!(r.input(&first, true, now).unwrap().data.is_empty());
     assert_eq!(r.input(&udp_symbol(1, 0), true, now).unwrap().data[0].0, 2);
@@ -457,12 +564,12 @@ fn udp_pressure_retains_delivery_bits_when_an_ordered_seal_needs_space() {
     let mut r = Repairs::new(Kind::Udp, 1000);
     r.input(&udp_seal(0), false, now).unwrap();
     r.input(&udp_symbol(0, 0), true, now).unwrap();
-    for id in 2..=MAX_PAGES as u64 {
+    for id in 2..=INITIAL_PAGES as u64 {
         r.input(&udp_symbol(id, 0), true, now).unwrap();
     }
     r.input(&udp_seal(1), false, now).unwrap();
     assert!(!r.pages.contains_key(&0));
-    assert_eq!(r.cache_bytes, (MAX_PAGES - 1) * 3);
+    assert_eq!(r.cache_bytes, (INITIAL_PAGES - 1) * 3);
     assert!(
         r.input(&udp_symbol(0, 0), true, now)
             .unwrap()

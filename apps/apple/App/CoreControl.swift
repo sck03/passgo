@@ -2,6 +2,11 @@ import Foundation
 import NetworkExtension
 
 enum CoreControl {
+    static let version = 3
+    static func encode(_ command: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: ["version": version, "command": command])
+    }
+
     static func request(_ session: NETunnelProviderSession, data: Data) async throws -> Data? {
         let reply = ControlReply()
         return try await withTaskCancellationHandler(operation: {

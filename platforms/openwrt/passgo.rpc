@@ -76,7 +76,7 @@ load_input() {
     json_load "$input"
 }
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"fetch_profile_status":{"job":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"flow_page":{"after":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""},"clear_dns_cache":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"prune_logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"fetch_profile_status":{"job":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"flow_page":{"after":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""},"clear_dns_cache":{"instance":"","generation":""}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
@@ -99,6 +99,7 @@ call)
             json_init; json_add_boolean ok 1; json_add_boolean running 1; json_add_string job "$job"; json_dump
         fi ;;
     preflight) preflight_report ;;
+    prune_logs) "$CORE" logs --role client prune 2>/dev/null || reply 0 LOG_PRUNE_FAILED ;;
     logs)
         if report=$("$CORE" logs --role client read 2>/dev/null) && json_load "$report"; then
             json_add_boolean core_log_available 1

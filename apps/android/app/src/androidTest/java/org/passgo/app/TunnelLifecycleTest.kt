@@ -17,6 +17,15 @@ import java.net.Socket
 
 @RunWith(AndroidJUnit4::class)
 class TunnelLifecycleTest {
+    @Test fun controlReplyVersionMismatchFailsClosed() {
+        val request = CoreControl.encode(JSONObject().put("type", "snapshot"))
+        val reply = JSONObject().put("version", CoreControl.VERSION)
+            .put("snapshot", JSONObject.NULL).put("error", "fixture")
+        assertTrue(Native.validateControl(request, reply.toString().toByteArray()).isEmpty())
+        reply.put("version", CoreControl.VERSION - 1)
+        assertFalse(Native.validateControl(request, reply.toString().toByteArray()).isEmpty())
+    }
+
     @Test fun failedStartHasReadableBoundedDiagnosticsWithoutAnEngine() {
         val attempt = Native.lifecycleBegin()
         assertTrue(attempt > 0)
@@ -102,7 +111,7 @@ class TunnelLifecycleTest {
             networks.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
         }
         fun snapshot() = JSONObject(String(Native.command(TunnelService.handle,
-            """{"version":2,"command":{"type":"snapshot"}}""".toByteArray()))).getJSONObject("snapshot")
+            CoreControl.encode(JSONObject().put("type", "snapshot"))))).getJSONObject("snapshot")
         var first = 0L
         var originalFailure: Throwable? = null
         try {

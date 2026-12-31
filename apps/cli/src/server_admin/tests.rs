@@ -465,14 +465,15 @@ fn check_fixed_vps(config: &passgo_core::config::ClientConfig) {
         }
         multi.validate().unwrap();
         for group in &multi.proxy_groups {
-            let members = group.members(&multi);
             if group.name == "固定 VPS" {
-                assert_eq!(members.len(), 1);
-                assert_eq!(members[0].host, address);
-                assert_eq!(members[0].ports.len(), 1);
+                let selected = group.selected_member().unwrap();
+                let member = multi.nodes.iter().find(|n| n.name == selected).unwrap();
+                assert_eq!(member.host, address);
+                assert_eq!(member.ports.len(), 1);
             } else {
                 assert_eq!(group.strategy, Strategy::Auto);
-                assert_eq!(members.len(), multi.nodes.len());
+                assert_eq!(group.selected_member(), None);
+                assert_eq!(group.proxies.len(), multi.nodes.len());
             }
         }
     }
@@ -482,8 +483,7 @@ fn check_fixed_vps(config: &passgo_core::config::ClientConfig) {
         .find(|g| g.name == "固定 VPS")
         .unwrap();
     assert_eq!(group.strategy, Strategy::Manual);
-    assert_eq!(group.selected.as_deref(), Some("my-vps"));
-    assert_eq!(group.members(config).len(), 1);
+    assert_eq!(group.selected_member(), Some("my-vps"));
     for host in [
         "facebook.com",
         "graph.facebook.com",
@@ -817,20 +817,6 @@ impl Fixture {
         fs::write(license.join("LICENSE-APACHE"), b"fixture license").unwrap();
         files::manifest(&package).unwrap();
         package
-    }
-    fn legacy_release(&self, character: char) -> PathBuf {
-        let release = self
-            .manager
-            .base
-            .join("releases")
-            .join(character.to_string().repeat(40));
-        fs::write(
-            release.join("vps/passgo-server.service"),
-            LEGACY_SERVICE_UNIT,
-        )
-        .unwrap();
-        files::manifest(&release).unwrap();
-        release
     }
     fn profile(&self) -> PathBuf {
         let id = "f".repeat(32);
@@ -1204,83 +1190,29 @@ fn preserve_foreign_shortcut_and_systemd_overrides() {
     assert!(service::ownership(&fixture.manager.unit, true, &state).is_err());
 }
 
-const LEGACY_SERVICE_UNIT: &str = "# PassGo VPS manager v1
-[Unit]
-Description=PassGo shared Rust server
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=passgo-server
-Group=passgo-server
-ExecStart=/opt/passgo-vps/server
-Restart=on-failure
-RestartSec=5
-TimeoutStopSec=20
-KillSignal=SIGTERM
-NoNewPrivileges=true
-ProtectSystem=strict
-ProtectHome=true
-PrivateTmp=true
-PrivateDevices=true
-RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-ReadWritePaths=/var/lib/passgo-server
-UMask=0077
-TasksMax=256
-LimitNOFILE=4096
-MemoryMax=256M
-
-[Install]
-WantedBy=multi-user.target
-";
-
 #[test]
-fn service_migration_replaces_the_exact_legacy_unit_only_during_install() {
-    let fixture = Fixture::new();
-    fixture.manager.install(&fixture.package('a')).unwrap();
-    fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
-    fixture.events.lock().unwrap().clear();
-    for error in [
-        fixture.manager.start(false).unwrap_err(),
-        fixture.manager.stop().unwrap_err(),
+fn service_inherits_deployment_resource_limits() {
+    for key in [
+        "MemoryMax=",
+        "MemoryHigh=",
+        "TasksMax=",
+        "LimitNOFILE=",
+        "LimitAS=",
     ] {
-        assert!(error.to_string().contains("not owned by this installer"));
+        assert!(
+            !service::UNIT_BODY
+                .lines()
+                .any(|line| line.trim_start().starts_with(key)),
+            "{key}"
+        );
     }
-    assert!(
-        fixture
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|event| event.starts_with("systemctl show "))
-    );
-    assert_eq!(
-        files::text(&fixture.manager.unit, 8192).unwrap(),
-        LEGACY_SERVICE_UNIT
-    );
-
-    fixture.manager.install(&fixture.package('b')).unwrap();
-    let updated = files::text(&fixture.manager.unit, 8192).unwrap();
-    assert_eq!(updated, service::UNIT_BODY);
-    assert!(!updated.contains("MemoryMax=") && !updated.contains("MemoryHigh="));
-    assert_eq!(
-        files::pointer(&fixture.manager.base.join("current")).unwrap(),
-        Some("b".repeat(40))
-    );
-    service::ownership(&fixture.manager.unit, true, &BTreeMap::new()).unwrap();
-    fixture.manager.stop().unwrap();
 }
 
 #[test]
-fn service_migration_rejects_missing_ownership_and_systemd_overrides() {
+fn service_rejects_missing_ownership_and_systemd_overrides() {
     let fixture = Fixture::new();
-    fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
-    assert!(
-        service::ownership_for_install(&fixture.manager.unit, false, &BTreeMap::new()).is_err()
-    );
+    fs::write(&fixture.manager.unit, service::UNIT_BODY).unwrap();
+    assert!(service::ownership(&fixture.manager.unit, false, &BTreeMap::new()).is_err());
     for state in [
         BTreeMap::from([("DropInPaths".into(), "/override.conf".into())]),
         BTreeMap::from([(
@@ -1288,22 +1220,22 @@ fn service_migration_rejects_missing_ownership_and_systemd_overrides() {
             "/lib/systemd/system/passgo-server.service".into(),
         )]),
     ] {
-        assert!(service::ownership_for_install(&fixture.manager.unit, true, &state).is_err());
         assert!(service::ownership(&fixture.manager.unit, true, &state).is_err());
         assert_eq!(
             files::text(&fixture.manager.unit, 8192).unwrap(),
-            LEGACY_SERVICE_UNIT
+            service::UNIT_BODY
         );
     }
 }
 
 #[test]
-fn service_migration_preserves_foreign_and_modified_legacy_units() {
+fn service_preserves_foreign_and_modified_units() {
+    let unit = service::UNIT_BODY;
     for body in [
         "foreign service".to_string(),
-        LEGACY_SERVICE_UNIT.replace("MemoryMax=256M", "MemoryMax=512M"),
-        LEGACY_SERVICE_UNIT.replace("\n", "\r\n"),
-        format!("{LEGACY_SERVICE_UNIT}# local override\n"),
+        unit.replace("UMask=0077", "UMask=0077\nMemoryMax=512M"),
+        service::UNIT_BODY.replace("\n", "\r\n"),
+        format!("{unit}# local override\n"),
     ] {
         let fixture = Fixture::new();
         fixture.manager.install(&fixture.package('a')).unwrap();
@@ -1326,11 +1258,9 @@ fn service_migration_preserves_foreign_and_modified_legacy_units() {
     }
 }
 #[test]
-fn failed_upgrade_restores_legacy_unit_and_pointer_before_recovery_restart() {
+fn failed_upgrade_restores_pointer_before_recovery_restart() {
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
-    fixture.legacy_release('a');
-    fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
     fixture.profile();
     fixture.active.store(true, Ordering::SeqCst);
     fixture.fail_restart.store(true, Ordering::SeqCst);
@@ -1344,7 +1274,7 @@ fn failed_upgrade_restores_legacy_unit_and_pointer_before_recovery_restart() {
     assert!(!result.contains("confirmed running"));
     assert_eq!(
         files::text(&fixture.manager.unit, 8192).unwrap(),
-        LEGACY_SERVICE_UNIT
+        service::UNIT_BODY
     );
     assert_eq!(
         files::pointer(&fixture.manager.base.join("current")).unwrap(),
@@ -1378,8 +1308,6 @@ fn failed_upgrade_reports_unknown_when_restore_or_reload_cannot_be_confirmed() {
     for fail_restore in [false, true] {
         let mut fixture = Fixture::new();
         fixture.manager.install(&fixture.package('a')).unwrap();
-        fixture.legacy_release('a');
-        fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
         fixture.profile();
         fixture.active.store(true, Ordering::SeqCst);
         fixture.fail_restart.store(true, Ordering::SeqCst);
@@ -1432,7 +1360,6 @@ fn failed_upgrade_preserves_new_foreign_units_and_overrides_during_recovery() {
     for foreign_unit in [false, true] {
         let mut fixture = Fixture::new();
         fixture.manager.install(&fixture.package('a')).unwrap();
-        fs::write(&fixture.manager.unit, LEGACY_SERVICE_UNIT).unwrap();
         fixture.profile();
         fixture.active.store(true, Ordering::SeqCst);
         fixture.fail_restart.store(true, Ordering::SeqCst);
@@ -1502,10 +1429,9 @@ fn failed_upgrade_preserves_new_foreign_units_and_overrides_during_recovery() {
 }
 
 #[test]
-fn program_rollback_switches_verified_legacy_unit_and_both_pointers() {
+fn program_rollback_checks_release_and_switches_both_pointers() {
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
-    fixture.legacy_release('a');
     fixture.manager.install(&fixture.package('b')).unwrap();
     fixture.events.lock().unwrap().clear();
     fixture.manager.rollback(true).unwrap();
@@ -1519,7 +1445,7 @@ fn program_rollback_switches_verified_legacy_unit_and_both_pointers() {
     );
     assert_eq!(
         files::text(&fixture.manager.unit, 8192).unwrap(),
-        LEGACY_SERVICE_UNIT
+        service::UNIT_BODY
     );
     let events = fixture.events.lock().unwrap();
     assert_eq!(
@@ -1537,7 +1463,7 @@ fn program_rollback_preserves_foreign_units_overrides_and_unverified_targets() {
     for case in ["foreign", "drop-in", "fragment", "checksum", "unit"] {
         let fixture = Fixture::new();
         fixture.manager.install(&fixture.package('a')).unwrap();
-        let target = fixture.legacy_release('a');
+        let target = fixture.manager.base.join("releases").join("a".repeat(40));
         fixture.manager.install(&fixture.package('b')).unwrap();
         match case {
             "foreign" => fs::write(&fixture.manager.unit, "foreign service").unwrap(),
@@ -1588,7 +1514,6 @@ fn program_rollback_preserves_foreign_units_overrides_and_unverified_targets() {
 fn program_rollback_reports_unknown_on_reload_failure() {
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
-    fixture.legacy_release('a');
     fixture.manager.install(&fixture.package('b')).unwrap();
     fixture.fail_reload.store(true, Ordering::SeqCst);
     let error = fixture.manager.rollback(true).unwrap_err().to_string();
@@ -1599,7 +1524,7 @@ fn program_rollback_reports_unknown_on_reload_failure() {
     );
     assert_eq!(
         files::text(&fixture.manager.unit, 8192).unwrap(),
-        LEGACY_SERVICE_UNIT
+        service::UNIT_BODY
     );
 }
 
@@ -1607,7 +1532,6 @@ fn program_rollback_reports_unknown_on_reload_failure() {
 fn program_rollback_reports_unknown_on_partial_pointer_write() {
     let mut fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
-    fixture.legacy_release('a');
     fixture.manager.install(&fixture.package('b')).unwrap();
     let previous = fixture.manager.base.join("previous");
     let runner = std::mem::replace(
@@ -1633,7 +1557,7 @@ fn program_rollback_reports_unknown_on_partial_pointer_write() {
     );
     assert_eq!(
         files::text(&fixture.manager.unit, 8192).unwrap(),
-        LEGACY_SERVICE_UNIT
+        service::UNIT_BODY
     );
 }
 #[test]

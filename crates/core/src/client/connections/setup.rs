@@ -118,9 +118,14 @@ impl<'a> Setup<'a> {
         tls: ClientTls,
         capability_token: Option<&str>,
     ) -> passgo_transport::Result<(Arc<ClientConnection>, Option<bytes::Bytes>)> {
+        let storage = self
+            .client
+            .slots
+            .try_connection(self.carrier, tls.parameters())
+            .ok_or(passgo_transport::Error::Busy)?;
         let count = self.client.connection_count.clone();
         count.fetch_add(1, Ordering::Relaxed);
-        let permit = ConnectionCount(count);
+        let permit = (ConnectionCount(count), storage);
         let name = &node.server_name;
         let verified = || self.verified();
         if let Some(token) = capability_token {

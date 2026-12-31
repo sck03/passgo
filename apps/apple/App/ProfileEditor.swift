@@ -126,7 +126,7 @@ private enum EditorCore {
 struct ProfileEditor: View {
     let active: Bool
     @State private var visible = false
-    @State private var category = "DNS"
+    @State private var category = "网络"
     @State private var selectedNode = 0
     @State private var busy = false
     @State private var profile: ProfileView?
@@ -176,7 +176,12 @@ struct ProfileEditor: View {
         NavigationStack {
             Form {
                 Picker("设置分类", selection: $category) {
-                    ForEach(ProfileSections.categories, id: \.self) { Text($0).tag($0) }
+                    Section("常用") {
+                        ForEach(ProfileSections.common, id: \.self) { Text($0).tag($0) }
+                    }
+                    Section("高级") {
+                        ForEach(ProfileSections.advanced, id: \.self) { Text($0).tag($0) }
+                    }
                 }
                 if category == "节点" {
                     Picker("当前节点", selection: $selectedNode) {

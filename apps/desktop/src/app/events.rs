@@ -35,19 +35,14 @@ impl Desktop {
                             && health.sequence == next.sequence
                             && health.running == next.running
                         {
-                            let mut changed = false;
-                            if let Some(bytes) = health.application_upload_bytes {
-                                changed |= next.application_upload_bytes != bytes;
-                                next.application_upload_bytes = bytes;
-                            }
-                            if let Some(bytes) = health.application_download_bytes {
-                                changed |= next.application_download_bytes != bytes;
-                                next.application_download_bytes = bytes;
-                            }
-                            if let Some(count) = health.active_flows {
-                                changed |= next.flows_total != count;
-                                next.flows_total = count;
-                            }
+                            let mut changed = next.application_upload_bytes
+                                != health.application_upload_bytes
+                                || next.application_download_bytes
+                                    != health.application_download_bytes
+                                || next.flows_total != health.active_flows;
+                            next.application_upload_bytes = health.application_upload_bytes;
+                            next.application_download_bytes = health.application_download_bytes;
+                            next.flows_total = health.active_flows;
                             changed |= self.traffic.update(Instant::now(), next, true);
                             return changed;
                         }

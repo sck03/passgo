@@ -1,70 +1,103 @@
 //! Runtime adapter for the pure coding state. Core retains socket and budget ownership.
 use super::{Link, tcp::TcpState};
-use crate::{Result, resources::WindowReservation};
+use crate::{Result, resources::QueueLease};
 use bytes::Bytes;
 use passgo_protocol::{
     Error, Kind, checked_add,
     mosaic::{Effects, Encoder, Receiver},
     wire::{Frame, Value as V},
 };
-use std::time::Instant;
+use std::{sync::atomic::Ordering, time::Instant};
 
-const INCLUDED: usize = 128 * 1024;
-const RECOVERY: usize = 2 * (16000 + 128 * 33);
+// Prepaid part of the flow reservation. Extra repair storage is borrowed
+// on demand, independently of the TCP credit or UDP packet size.
+const INCLUDED: usize = 2 * passgo_protocol::WINDOW;
 pub struct MosaicState {
     pub receiver: Receiver,
     encoder: Encoder,
-    storage: Option<WindowReservation>,
+    storage: QueueLease,
 }
 impl MosaicState {
     pub fn new(link: &Link) -> Self {
         Self {
             receiver: Receiver::new(link.n.kind, link.n.window.max(INCLUDED), Instant::now()),
             encoder: Encoder::default(),
-            storage: link.budget.window_reservation(),
+            storage: link.budget.queue_budget().storage(),
         }
     }
     fn reserve(&mut self, wanted: usize) -> bool {
-        wanted <= INCLUDED
-            || self
-                .storage
-                .as_mut()
-                .is_some_and(|storage| storage.grow(wanted - INCLUDED))
+        let available = INCLUDED + self.storage.bytes();
+        if wanted <= available || self.storage.resize(wanted - INCLUDED).is_ok() {
+            self.receiver.set_storage(INCLUDED + self.storage.bytes());
+            return true;
+        }
+        // Prefer a new original over history used only by optional coding.
+        // Reclaim a fraction at a time to avoid one failed lease per packet.
+        let before = self.receiver.retained();
+        self.receiver
+            .trim_history((wanted - available).max(before / 8));
+        let reduced = wanted - (before - self.receiver.retained());
+        if reduced <= available || self.storage.resize(reduced - INCLUDED).is_ok() {
+            self.receiver.set_storage(INCLUDED + self.storage.bytes());
+            return true;
+        }
+        self.release_unused();
+        false
     }
     fn release_unused(&mut self) {
-        if let Some(storage) = &mut self.storage {
-            storage.resize(self.receiver.retained().saturating_sub(INCLUDED));
-        }
+        let retained = self.receiver.retained();
+        debug_assert!(retained <= INCLUDED + self.storage.bytes());
+        let _ = self.storage.resize(retained.saturating_sub(INCLUDED));
+        self.receiver.set_storage(INCLUDED + self.storage.bytes());
     }
     pub fn input(&mut self, frame: &Frame, link: &Link) -> Result<Effects> {
         if frame.op == "MAP" {
             self.receiver.announce(frame.uint(0)?)?;
             return Ok(Effects::default());
         }
+        let now = Instant::now();
+        if let Some(sample) = link.stream.path_sample() {
+            self.receiver.set_rtt(sample.rtt);
+        }
+        self.receiver.expire(now);
         let wanted = self.receiver.reservation(frame)?;
         if !self.reserve(wanted) {
             link.stream
                 .datagram_counters
-                .queue_dropped
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                .repair_dropped
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(Effects::default());
         }
-        if let Some(sample) = link.stream.path_sample() {
-            self.receiver.set_rtt(sample.rtt);
-        }
-        let effects = self.receiver.input(frame, Instant::now())?;
+        let effects = self.receiver.input(frame, now)?;
+        link.stream
+            .datagram_counters
+            .repair_peak_bytes
+            .fetch_max(self.receiver.retained(), Ordering::Relaxed);
         self.release_unused();
         Ok(effects)
     }
-    pub fn tick(&mut self, link: &Link) -> Result<(Effects, Option<Frame>)> {
+    pub fn reliable(&mut self, offset: u64, bytes: Bytes) -> Result<Effects> {
+        let effects = self.receiver.reliable(offset, bytes)?;
+        self.release_unused();
+        Ok(effects)
+    }
+    pub fn tick(&mut self, link: &Link) -> Result<(Effects, Vec<Frame>)> {
         let now = Instant::now();
-        if !self.reserve(self.receiver.retained().saturating_add(RECOVERY)) {
-            self.receiver.discard_repair();
+        self.receiver.expire(now);
+        if !self.reserve(self.receiver.tick_reservation()) {
+            let skipped = self.receiver.discard_repair();
+            link.stream
+                .datagram_counters
+                .repair_dropped
+                .fetch_add(skipped as u64, Ordering::Relaxed);
         }
         let effects = self.receiver.repair(now)?;
-        let need = self.receiver.tick(now);
+        let need = self.receiver.needs(now);
+        link.stream
+            .datagram_counters
+            .repair_peak_bytes
+            .fetch_max(self.receiver.retained(), Ordering::Relaxed);
         self.release_unused();
-        let _ = link;
         Ok((effects, need))
     }
     pub async fn send(
@@ -110,21 +143,17 @@ impl MosaicState {
                 self.encoder.clear();
                 return Ok(());
             }
-            for code in self.encoder.codes() {
-                if link.n.kind == Kind::Udp
-                    && link.n.queue_ms != 0
-                    && Instant::now().saturating_duration_since(at)
-                        >= std::time::Duration::from_millis(link.n.queue_ms)
-                {
-                    continue;
+            let eligible = || {
+                link.stream.parity_ready()
+                    && (link.n.kind != Kind::Udp
+                        || link.n.queue_ms == 0
+                        || at.elapsed() < std::time::Duration::from_millis(link.n.queue_ms))
+            };
+            for code in self.encoder.codes_if(eligible) {
+                if !eligible() {
+                    break;
                 }
-                if link
-                    .stream
-                    .native_queued_bytes()
-                    .is_some_and(|bytes| bytes < 2 * passgo_protocol::DATA_CHUNK)
-                {
-                    link.parity(&code).await;
-                }
+                link.parity(&code).await;
             }
         }
         Ok(())
@@ -178,8 +207,11 @@ impl TcpState {
         for (offset, bytes) in effects.data {
             self.queue_bytes(offset, bytes, link.n.window)?;
         }
-        if let Some(need) = need {
+        for need in need {
             link.send(&need).await?;
+            let stats = &link.stream.datagram_counters;
+            stats.needs.fetch_add(1, Ordering::Relaxed);
+            stats.need_bytes.fetch_add(need.uint(1)?, Ordering::Relaxed);
         }
         self.finish_receive(link).await
     }
@@ -231,7 +263,9 @@ mod tests {
         assert!(state.receiver.pending());
         let need = state
             .receiver
-            .tick(Instant::now() + std::time::Duration::from_secs(1))
+            .needs(Instant::now() + std::time::Duration::from_secs(1))
+            .into_iter()
+            .next()
             .expect("TCP hole remains observable");
         assert_eq!(need.op, "NEED");
         assert_eq!(need.uint(0).expect("hole start"), 0);

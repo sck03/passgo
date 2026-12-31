@@ -11,6 +11,12 @@ internal interface ControlTransport {
     suspend fun poll(current: JSONObject?, full: Boolean): JSONObject?
 }
 internal class CoreControl : ControlTransport {
+    companion object {
+        const val VERSION = 3
+        fun encode(command: JSONObject): ByteArray =
+            JSONObject().put("version", VERSION).put("command", command).toString().toByteArray()
+    }
+
     private val writes = Mutex()
     private val reads = Mutex()
     private val probes = Mutex()
@@ -32,7 +38,7 @@ internal class CoreControl : ControlTransport {
         val handle = TunnelService.handle
         check(handle > 0) { "服务未连接" }
         val result = withContext(Dispatchers.IO) {
-            val request = JSONObject().put("version", 2).put("command", command).toString().toByteArray()
+            val request = encode(command)
             val reply = Native.command(handle, request)
             val error = String(Native.validateControl(request, reply))
             check(error.isEmpty()) { error }

@@ -40,16 +40,8 @@ internal fun Dashboard(state: JSONObject?, service: String, active: Boolean, fre
         SectionTitle("出站模式")
         Segments(listOf("rule", "global", "direct"), state?.optString("outbound_mode").orEmpty(), writable,
             { when (it) { "rule" -> "规则"; "global" -> "全局"; else -> "直连" } }, mode)
-        DashboardPair(320, first = {
-            TrafficCard(state, "download", "应用下载")
-        }, second = {
-            TrafficCard(state, "upload", "应用上传")
-        })
-        OutlinedButton(onClick = openConnections, modifier = Modifier.fillMaxWidth()) {
-            Text("活动连接 · ${state?.opt("flows_total") ?: "未知"}")
-        }
         DashboardPair(550, first = {
-            SectionTitle("当前出站")
+            SectionTitle(if (fresh) "当前出站" else "出站状态待核对")
             Text("首选节点 · " + (state?.optJSONArray("nodes")?.optString(0)?.takeIf { it.isNotBlank() } ?: "未配置"))
             Text("节点策略 · " + Diagnostics.label(state?.optString("node_strategy", "待核对") ?: "待核对"))
             val protocol = state?.optJSONArray("protocol_order")?.optString(0)
@@ -63,6 +55,14 @@ internal fun Dashboard(state: JSONObject?, service: String, active: Boolean, fre
                 Text("FakeIP · ${it.opt("used")} / ${it.optInt("capacity")} · ${it.optString("state")}")
             }
         })
+        DashboardPair(320, first = {
+            TrafficCard(state, "download", "应用下载")
+        }, second = {
+            TrafficCard(state, "upload", "应用上传")
+        })
+        OutlinedButton(onClick = openConnections, modifier = Modifier.fillMaxWidth()) {
+            Text("活动连接 · ${state?.opt("flows_total") ?: "未知"}")
+        }
         Text("客户端 v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant)
     }

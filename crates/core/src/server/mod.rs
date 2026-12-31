@@ -26,7 +26,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Capabilities {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<passgo_control::FlowCapacity>,
     pub instance: String,
     pub generation: u64,
@@ -102,7 +102,8 @@ impl Server {
 
     pub async fn start(config: ServerConfig) -> Result<RunningServer> {
         config.validate()?;
-        let policy = Policy::new(config.egress.clone())?;
+        let slots = crate::resources::Pool::server(&config.resources);
+        let policy = Policy::for_server(config.egress.clone(), &slots)?;
         let mut devices = HashMap::new();
         for d in &config.devices {
             devices.insert(d.id.clone(), device(d)?);
@@ -112,11 +113,12 @@ impl Server {
         let h2tls = passgo_transport::tls::server(&cert, &key, b"h2")?;
         let h3tls = passgo_transport::tls::server(&cert, &key, b"h3")?;
         let mut listeners = Vec::new();
-        let slots = crate::resources::Pool::server(&config.resources);
+        let bytes = slots.buffer_limit();
         let parameters = passgo_transport::Parameters::new(
-            config.resources.window_limit(slots.buffer_limit()),
+            config.resources.window_limit(bytes),
             config.resources.congestion,
-        );
+        )
+        .with_budget(bytes);
         let mut addresses = Vec::new();
         for addr in &config.listen {
             let (tcp, quic, actual) = passgo_transport::server_listeners_with_parameters(
@@ -142,8 +144,9 @@ impl Server {
             log_dropped: std::sync::atomic::AtomicU64::new(0),
         });
         server.budget.bind_resources(server.slots.clone());
-        let (incoming, mut rx) = mpsc::channel(32);
-        let pending = Arc::new(Semaphore::new(64));
+        let request_credit = parameters.request_credit() as usize;
+        let (incoming, mut rx) = mpsc::channel(request_credit);
+        let pending = Arc::new(Semaphore::new(request_credit));
         let cancel = CancellationToken::new();
         let mut tasks = tokio::task::JoinSet::new();
         let updater = server.clone();
@@ -161,7 +164,7 @@ impl Server {
                 pending: pending.clone(),
                 reserve_connection: Arc::new(move |carrier| {
                     connection_resources
-                        .try_connection(carrier)
+                        .try_connection(carrier, parameters)
                         .map(|reservation| {
                             Box::new(reservation) as passgo_transport::ConnectionReservation
                         })
@@ -205,7 +208,7 @@ impl Server {
             let g = h3_gateway;
             let c = cancel.clone();
             tasks.spawn(async move {
-                passgo_transport::serve_h3(quic, g, c)
+                passgo_transport::serve_h3_with_parameters(quic, g, c, parameters)
                     .await
                     .map_err(Error::from)
             });
@@ -213,7 +216,6 @@ impl Server {
         let s = server.clone();
         let c = cancel.clone();
         tasks.spawn(async move {
-            let handshakes = Arc::new(Semaphore::new(64));
             let mut requests = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
@@ -222,7 +224,7 @@ impl Server {
                     Some(_) = requests.join_next(), if !requests.is_empty() => {},
                     request = rx.recv() => {
                         let Some(request) = request else { break };
-                        let Ok(permit) = handshakes.clone().try_acquire_owned() else { continue };
+                        let Some(permit) = s.slots.try_ingress(crate::resources::FLOW_METADATA) else { continue };
                         let s = s.clone();
                         let c = c.clone();
                         requests.spawn(async move {
@@ -332,7 +334,11 @@ impl Server {
             .fetch_add(1, std::sync::atomic::Ordering::Release);
         Ok(())
     }
-    async fn handle(self: Arc<Self>, request: Incoming, permit: tokio::sync::OwnedSemaphorePermit) {
+    async fn handle(
+        self: Arc<Self>,
+        request: Incoming,
+        permit: crate::resources::IngressReservation,
+    ) {
         // Cancellation owns the entire request, including dial and detached Anchor leases.
         // A revoked transport must not keep its target socket alive for the lease timeout.
         let revoked = request.identity.cancel.clone();
@@ -368,7 +374,7 @@ impl Server {
     async fn handle_authorized(
         self: Arc<Self>,
         mut request: Incoming,
-        permit: tokio::sync::OwnedSemaphorePermit,
+        permit: crate::resources::IngressReservation,
     ) {
         // The ingress comes from the transport listener, never HTTP authority.
         // Apply it before session control as well as new target allocation.
@@ -457,7 +463,7 @@ impl Server {
             return;
         }
         n.budget_owner = Arc::from(request.identity.id.as_str());
-        let mut log =
+        let log =
             diagnostics::RequestLog::new(&request, n.kind, target.port, n.budget_owner.clone());
         let deadline = tokio::time::Instant::now() + crate::dial::OPEN_TIMEOUT;
         let mut handshake = Some(permit);
@@ -483,7 +489,7 @@ impl Server {
                 return;
             }
         };
-        // The reservation covers DNS/dial. Keep handshake capacity for STATUS/ATTACH.
+        // Release handshake capacity for STATUS/ATTACH before DNS and dial.
         drop(handshake);
         let opening = async {
             match n.kind {
@@ -532,7 +538,7 @@ impl Server {
         } else {
             None
         };
-        let _lease = LeaseGuard {
+        let lease = LeaseGuard {
             server: self.clone(),
             key,
         };
@@ -545,7 +551,7 @@ impl Server {
         };
         // Authorization and target allocation are complete. Arm the inbox
         // before publishing readiness, so an immediate native reply cannot race it.
-        link.stream.activate_datagrams();
+        link.budget.activate_datagrams(&link.stream);
         let reply = match session::ok_frame(&link.n) {
             Ok(reply) => reply,
             Err(error) => {
@@ -559,10 +565,28 @@ impl Server {
         }
         permit.active();
         let idle = Duration::from_secs(self.config.read().expect("server config").udp_idle_secs);
-        if let Err(failure) = flows::run(socket, link, rx, self.policy.clone(), permit, idle).await
+        if let Err(failure) = flows::run(socket, link, rx, self.policy.clone(), &permit, idle).await
         {
-            log.reset = failure.reset;
-            self.record_failure(&log, "forward", &failure.error);
+            // No more STATUS/ATTACH after a terminal target failure.
+            drop(lease);
+            let mut record = diagnostics::ForwardLog {
+                server: &self,
+                context: log,
+                error: failure.error,
+            };
+            if let Some((started, stream)) = failure.reset {
+                let _closing = permit.into_closing();
+                let mut link = stream;
+                let report = record
+                    .context
+                    .reset
+                    .insert(session::close::ResetReport::new(started));
+                report
+                    .exchange(&mut link, session::reason(&record.error))
+                    .await;
+            } else {
+                drop(permit);
+            }
         }
     }
 }

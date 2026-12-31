@@ -12,6 +12,7 @@
 mod control;
 mod fragments;
 mod packet;
+mod queue;
 mod udp;
 use futures_util::{SinkExt, StreamExt};
 use passgo_core::{
@@ -21,72 +22,52 @@ use passgo_core::{
 };
 use passgo_protocol::Target;
 use std::{io, sync::Arc, time::Duration};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    sync::mpsc,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
-/// Platform VPN extensions can feed these bounded channels without embedding a second core.
+pub type PacketInput = queue::PacketSender<Vec<u8>>;
+pub type PacketOutput = queue::PacketReceiver<Vec<u8>>;
+
+/// Each packet keeps its lease until dequeued or discarded, even after shutdown.
 pub struct PacketPort {
-    pub input: mpsc::Sender<Vec<u8>>,
+    pub input: PacketInput,
     pub output: PacketOutput,
-}
-/// The final output owner keeps queued packets charged after the runner stops.
-pub struct PacketOutput {
-    receiver: mpsc::Receiver<Vec<u8>>,
-    _reservation: Arc<dyn Send + Sync>,
-}
-impl PacketOutput {
-    pub async fn recv(&mut self) -> Option<Vec<u8>> {
-        self.receiver.recv().await
-    }
-    pub fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
-        self.receiver.try_recv()
-    }
-    pub fn max_capacity(&self) -> usize {
-        self.receiver.max_capacity()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.receiver.is_empty()
-    }
 }
 pub struct PacketRunner {
     client: Arc<Client>,
     mtu: usize,
-    input: mpsc::Receiver<Vec<u8>>,
-    output: mpsc::Sender<Vec<u8>>,
-    _reservation: Arc<dyn Send + Sync>,
+    slots: usize,
+    input: PacketOutput,
+    output: PacketInput,
+    _reservation: Box<dyn Send + Sync>,
 }
 pub fn packet_port(client: Arc<Client>, mtu: usize) -> io::Result<(PacketPort, PacketRunner)> {
     if !(1280..=fragments::MAX).contains(&mtu) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    // Adapter input/output, stack output and UDP replies retain MTU packets.
-    // TCP/UDP dispatch and virtual-device input can retain reassembled packets.
+    // Only the stack's non-resizable channels and normalization scratch space
+    // need startup credit. External queues and fragment keys pay on demand.
     let packet = std::mem::size_of::<Vec<u8>>();
-    let bytes_per_slot = 4 * (mtu + packet)
+    let bytes_per_slot = mtu
+        + packet
         + 3 * (fragments::MAX + packet)
         + 2 * std::mem::size_of::<std::net::SocketAddr>();
     let (slots, reservation) = client
-        .reserve_packet_queues(bytes_per_slot, fragments::RESERVATION)
+        .reserve_packet_queues(bytes_per_slot, 2 * fragments::MAX)
         .ok_or(io::ErrorKind::OutOfMemory)?;
-    let reservation: Arc<dyn Send + Sync> = reservation.into();
-    let (tx, input) = mpsc::channel(slots);
-    let (output, rx) = mpsc::channel(slots);
+    let (tx, input) = queue::channel(&client);
+    let (output, rx) = queue::channel(&client);
     Ok((
         PacketPort {
             input: tx,
-            output: PacketOutput {
-                receiver: rx,
-                _reservation: reservation.clone(),
-            },
+            output: rx,
         },
         PacketRunner {
             input,
             output,
             client,
             mtu,
+            slots,
             _reservation: reservation,
         },
     ))
@@ -95,7 +76,7 @@ impl PacketRunner {
     pub async fn run(mut self, hijack_dns: bool, cancel: CancellationToken) -> io::Result<()> {
         let mtu = self.mtu;
         let client = self.client;
-        let slots = self.input.max_capacity();
+        let slots = self.slots;
         let sockets = client.clone();
         let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
             .reserve_tcp_buffers(move || sockets.reserve_tun_tcp(mtu))
@@ -114,7 +95,7 @@ impl PacketRunner {
         let ingress = client.clone();
         tasks.spawn(async move {
             let mut limiter = control::Limiter::default();
-            let mut fragments = fragments::Reassembler::default();
+            let mut fragments = fragments::Reassembler::new(ingress.ingress_budget());
             let mut cleanup = tokio::time::interval(Duration::from_secs(1));
             cleanup.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
@@ -141,7 +122,7 @@ impl PacketRunner {
                             && limiter.admit()
                             && let Some(reply) = control::too_big(&p, mtu)
                         {
-                            ingress.enqueue_ingress(&feedback, reply.len(), reply);
+                            feedback.enqueue(&ingress, reply.capacity(), || reply);
                         }
                     }
                 }
@@ -195,7 +176,6 @@ impl PacketRunner {
             client,
             hijack_dns,
             mtu,
-            slots,
         ));
         let result = tokio::select! {_=cancel.cancelled()=>Ok(()),done=tasks.join_next()=>match done{Some(Ok(r))=>r,Some(Err(e))=>Err(io::Error::other(e)),None=>Ok(())}};
         tasks.abort_all();
@@ -248,6 +228,8 @@ pub async fn serve(
         builder = builder.ipv6(v6.addr(), v6.prefix_len());
     }
     #[cfg(windows)]
+    let _rings;
+    #[cfg(windows)]
     {
         let dll = config.wintun_dll.as_ref().ok_or_else(|| {
             io::Error::new(
@@ -258,9 +240,15 @@ pub async fn serve(
         if !dll.is_absolute() || !dll.is_file() {
             return Err(io::ErrorKind::InvalidInput.into());
         }
+        // Wintun requires a power of two in [128 KiB, 64 MiB] per ring.
+        let budget = client.ingress_budget();
+        let ring = budget.share().clamp(1 << 17, 1 << 26).next_power_of_two();
+        _rings = budget
+            .try_reserve_storage(ring * 2)
+            .map_err(|_| io::ErrorKind::OutOfMemory)?;
         builder = builder
             .wintun_file(dll.to_string_lossy().into_owned())
-            .ring_capacity(1 << 20)
+            .ring_capacity(ring as u32)
             .with(|b| {
                 b.reuse_dev(false).persist(false);
             });

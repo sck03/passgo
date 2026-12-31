@@ -47,7 +47,7 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
     val writer = session.writer
     var errorField by session.errorField
     var reloading by remember { mutableStateOf(false) }
-    var category by rememberSaveable { mutableStateOf("DNS") }
+    var category by rememberSaveable { mutableStateOf(ProfileFields.common.first()) }
     var selectedNode by rememberSaveable { mutableStateOf(0) }
     var clearingCache by remember { mutableStateOf(false) }
     val categories=ProfileFields.categories
@@ -138,7 +138,10 @@ internal fun ProfileEditor(store: ProfileStore, enabled: Boolean) {
             Box(contentAlignment = androidx.compose.ui.Alignment.TopCenter) {
             Column(Modifier.widthIn(max = 760.dp).fillMaxHeight().padding(horizontal = 16.dp)) {
                 PrimaryScrollableTabRow(selectedTabIndex=categories.indexOf(category)) {
-                    categories.forEach { name -> Tab(selected=category==name,onClick={category=name},text={Text(name)}) }
+                    categories.forEach { name ->
+                        val group = if (name in ProfileFields.common) "常用" else "高级"
+                        Tab(selected = category == name, onClick = { category = name }, text = { Text("$group · $name") })
+                    }
                 }
                 LazyColumn(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {

@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn local_listeners_share_one_budget_and_release_closed_peers() {
-    let config: ClientConfig = toml::from_str(
+    let mut config: ClientConfig = toml::from_str(
         r#"listen=["127.0.0.1:0"]
 [[nodes]]
 name="fixture"
@@ -20,6 +20,7 @@ token_env="TOKEN"
 "#,
     )
     .unwrap();
+    config.resources.buffer_bytes = 4 << 20;
     let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
     let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -31,7 +32,14 @@ token_env="TOKEN"
         tokio::spawn(socks::serve(second, client.clone(), cancel.clone())),
     ];
     let mut held = Vec::new();
-    for _ in 0..64 {
+    let mut leases = Vec::new();
+    while let Some(lease) = client.try_admit_ingress() {
+        leases.push(lease);
+    }
+    let capacity = leases.len();
+    assert!(capacity > 64);
+    drop(leases);
+    for _ in 0..capacity {
         held.push(TcpStream::connect(a).await.unwrap());
     }
     tokio::time::timeout(Duration::from_secs(1), async {

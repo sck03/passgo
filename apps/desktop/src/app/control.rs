@@ -59,7 +59,7 @@ impl Desktop {
             Page::Rules => self.file(
                 Action::Rules {
                     kind: self.rule_kind,
-                    offset: 0,
+                    offset: self.rule_page.as_ref().map_or(0, |page| page.offset),
                 },
                 cx,
             ),

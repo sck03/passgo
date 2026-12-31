@@ -12,7 +12,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::{runtime::Runtime, sync::mpsc};
+use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
 mod packets;
 pub use packets::{pg_input_batch, pg_output_batch};
@@ -201,7 +201,7 @@ struct Engine {
     runtime: Runtime,
     client: Arc<Client>,
     cancel: CancellationToken,
-    input: mpsc::Sender<Vec<u8>>,
+    input: passgo_net::PacketInput,
     output: tokio::sync::Mutex<passgo_net::PacketOutput>,
     mtu: usize,
     settings: Vec<u8>,

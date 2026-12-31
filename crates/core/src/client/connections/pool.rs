@@ -11,8 +11,17 @@ impl Client {
         let generation = self.tls_configs.generation();
         let mut tls_key = key.at_port(0);
         tls_key.protocol = None;
+        let bytes = self.slots.buffer_limit();
+        let window = if key.window == 0 {
+            bytes / 8
+        } else {
+            key.window.min(bytes / 8)
+        };
+        let parameters =
+            passgo_transport::Parameters::new(window.max(passgo_protocol::WINDOW), key.congestion)
+                .with_budget(bytes);
         if let Some(tls) = self.tls_configs.get(&tls_key) {
-            return Ok(tls);
+            return Ok(tls.with_parameters(parameters));
         }
         // Disk I/O and parsing never hold the cache lock. The key includes
         // configuration/network revisions; old flows retain their own trust.
@@ -21,19 +30,12 @@ impl Client {
         } else {
             node.ca_pem.as_ref().map(|pem| pem.as_bytes().to_vec())
         };
-        let window = if key.window == 0 {
-            self.slots.buffer_limit() / 8
-        } else {
-            key.window.min(self.slots.buffer_limit() / 8)
-        };
-        let tls = passgo_transport::ClientTls::new(ca.as_deref(), carrier)?.with_parameters(
-            passgo_transport::Parameters::new(window.max(passgo_protocol::WINDOW), key.congestion),
-        );
+        let tls = passgo_transport::ClientTls::new(ca.as_deref(), carrier)?;
         if self.budget.under_memory_pressure() {
-            return Ok(tls);
+            return Ok(tls.with_parameters(parameters));
         }
         self.tls_configs.insert(tls_key, tls.clone(), 1, generation);
-        Ok(tls)
+        Ok(tls.with_parameters(parameters))
     }
     pub(in crate::client) async fn connection(
         &self,
@@ -276,7 +278,9 @@ impl Client {
     ) {
         let mut pool = self.pool.lock().await;
         // An in-flight dial or refresh must not restore an invalidated entry.
-        if self.pool_epoch.load(Ordering::Acquire) == epoch {
+        if self.pool_epoch.load(Ordering::Acquire) == epoch
+            && key.current(&self.state.read().expect("state lock"))
+        {
             let entries = pool.entry(key.into()).or_default();
             entries.retain(|(c, ..)| c.strong_count() > 0);
             let weak = Arc::downgrade(conn);
@@ -322,4 +326,32 @@ impl Capabilities {
         }
         Ok(caps)
     }
+}
+
+#[cfg(test)]
+#[test]
+fn capacity_reports_allow_dynamic_limits_and_validate_usage() {
+    let report = Capabilities {
+        instance: "a".repeat(32),
+        generation: 1,
+        protocols: vec![Protocol::Anchor],
+        tcp: true,
+        udp: true,
+        anchor_attach: true,
+        folio_repair: false,
+        resources: Some(passgo_control::FlowCapacity {
+            pending_limit: 2048,
+            ..Default::default()
+        }),
+    };
+    let bytes = serde_json::to_vec(&report).expect("encode");
+    let decoded = Capabilities::decode(&bytes).expect("adaptive capacity");
+    assert!(decoded.resources == report.resources);
+    let mut invalid = report;
+    invalid
+        .resources
+        .as_mut()
+        .expect("resources")
+        .connection_buffer_used = 1;
+    assert!(Capabilities::decode(&serde_json::to_vec(&invalid).expect("encode")).is_err());
 }

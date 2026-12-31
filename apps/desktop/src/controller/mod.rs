@@ -630,7 +630,23 @@ mod tests {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                 }
                 if matches!(request.command, Command::Health) {
-                    return serde_json::from_value(serde_json::json!({"version":VERSION,"snapshot":null,"error":null,"health":{"instance":"fixture","generation":1,"running":false}})).expect("health fixture");
+                    return Response {
+                        version: VERSION,
+                        snapshot: None,
+                        error: None,
+                        probe: None,
+                        health: Some(passgo_control::HealthView {
+                            instance: "fixture".into(),
+                            generation: 1,
+                            running: false,
+                            sequence: 1,
+                            network_generation: 1,
+                            active_flows: 0,
+                            application_upload_bytes: 0,
+                            application_download_bytes: 0,
+                            saved_file_matches: None,
+                        }),
+                    };
                 }
                 Response::ok(passgo_control::Snapshot {
                     instance: "fixture".into(),

@@ -63,9 +63,15 @@ impl Store {
     }
     #[cfg(feature = "client")]
     pub fn save(&self, config: &ClientConfig) -> Result<()> {
-        let text = super::document::encode_for_path(&self.path, config)
-            .map_err(|_| Error::Config("cannot encode configuration"))?;
+        let text = self.render(config)?;
         self.save_text(&text)
+    }
+    pub(super) fn render(&self, config: &ClientConfig) -> Result<String> {
+        let bytes = read_bytes(&self.path)?;
+        if Sha256::digest(&bytes)[..] != *self.digest.lock().expect("configuration digest") {
+            return Err(Error::Config("configuration changed on disk"));
+        }
+        super::document::editing::render(&self.path, &bytes, config)
     }
     pub fn save_text(&self, text: &str) -> Result<()> {
         let _guard = Self::owner_for(&self.path, Some(self))?;

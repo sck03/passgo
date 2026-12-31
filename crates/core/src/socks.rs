@@ -12,7 +12,6 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream, UdpSocket},
-    sync::OwnedSemaphorePermit,
 };
 use tokio_util::sync::CancellationToken;
 pub async fn serve(
@@ -107,7 +106,7 @@ async fn reply(socket: &mut TcpStream, code: u8, addr: SocketAddr) -> Result<()>
 async fn handle(
     mut socket: TcpStream,
     client: Arc<Client>,
-    permit: OwnedSemaphorePermit,
+    permit: crate::resources::IngressReservation,
 ) -> Result<()> {
     socket.set_nodelay(true)?;
     let mut first = [0];

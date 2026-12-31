@@ -4,6 +4,7 @@ use super::{ClientConfig, MAX_CONFIG};
 use crate::{Error, Result};
 use serde_json::Value;
 pub(super) mod bounded;
+pub(super) mod editing;
 mod rules;
 
 fn invalid() -> Error {
@@ -86,6 +87,7 @@ pub fn with_source(bytes: &[u8], url: &str) -> Result<String> {
 /// Persist using the destination format, including when editing an existing TOML profile.
 pub fn encode_for_path(path: &std::path::Path, config: &ClientConfig) -> Result<String> {
     let mut raw = serde_json::to_value(config).map_err(|_| invalid())?;
+    omit_defaults(&mut raw)?;
     let object = raw.as_object_mut().ok_or_else(invalid)?;
     if let Some(nodes) = object.remove("nodes") {
         object.insert("proxies".into(), nodes);
@@ -110,7 +112,49 @@ pub fn encode_for_path(path: &std::path::Path, config: &ClientConfig) -> Result<
     if text.len() > MAX_CONFIG {
         return Err(Error::Config("configuration too large"));
     }
+    verify(&decode(text.as_bytes())?, config)?;
     Ok(text)
+}
+pub(super) fn verify(restored: &ClientConfig, expected: &ClientConfig) -> Result<()> {
+    if serde_json::to_value(restored).map_err(|_| invalid())?
+        != serde_json::to_value(expected).map_err(|_| invalid())?
+    {
+        return Err(Error::Config("configuration round trip changed semantics"));
+    }
+    Ok(())
+}
+
+// Obtain defaults from the decoder. A default changed in the schema must not
+// silently turn a non-default user setting into an omitted field.
+fn omit_defaults(raw: &mut Value) -> Result<()> {
+    static DEFAULTS: std::sync::LazyLock<Option<Value>> = std::sync::LazyLock::new(|| {
+        let model: ClientConfig = serde_json::from_value(serde_json::json!({
+            "listen": [], "nodes": [{"name":"","host":"","port":0,"server_name":""}]
+        }))
+        .ok()?;
+        serde_json::to_value(model).ok()
+    });
+    let defaults = DEFAULTS.as_ref().ok_or_else(invalid)?;
+    let fields = raw.as_object_mut().ok_or_else(invalid)?;
+    fields.retain(|key, value| {
+        matches!(key.as_str(), "listen" | "nodes") || defaults.get(key) != Some(value)
+    });
+    for section in ["resources", "routing"] {
+        if let Some(Value::Object(map)) = fields.get_mut(section) {
+            map.retain(|key, value| defaults[section].get(key) != Some(value));
+        }
+    }
+    if let Some(Value::Array(nodes)) = fields.get_mut("nodes") {
+        for node in nodes {
+            let map = node.as_object_mut().ok_or_else(invalid)?;
+            for key in ["port_strategy", "token_env"] {
+                if map.get(key) == defaults["nodes"][0].get(key) {
+                    map.remove(key);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Node-only feeds are strict; full profiles may contribute nodes, never policy.
@@ -161,17 +205,19 @@ pub(super) fn raw(bytes: &[u8]) -> Result<Value> {
     let text = std::str::from_utf8(bytes)
         .map_err(|_| invalid())?
         .trim_start_matches('\u{feff}');
-    let toml = text
-        .lines()
-        .map(str::trim)
-        .find(|s| !s.is_empty() && !s.starts_with('#'))
-        .is_some_and(|s| {
-            s.starts_with('[') || s.split_once('=').is_some_and(|(key, _)| !key.contains(':'))
-        });
-    let raw = if toml {
+    let raw = if is_toml(text) {
         bounded::toml(text)?
     } else {
         bounded::decode(text.as_bytes())?
     };
     keys(raw, false, 0)
+}
+
+fn is_toml(text: &str) -> bool {
+    text.lines()
+        .map(str::trim)
+        .find(|s| !s.is_empty() && !s.starts_with('#'))
+        .is_some_and(|s| {
+            s.starts_with('[') || s.split_once('=').is_some_and(|(key, _)| !key.contains(':'))
+        })
 }

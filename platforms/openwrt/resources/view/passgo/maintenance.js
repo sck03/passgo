@@ -85,6 +85,15 @@ return view.extend({
         settings.appendChild(data.settings?.profile?editor.render(data.settings,s=>s==='updates',{datasets:true}):
             E('p',{'class':'pg-status-note'},'数据集设置无法读取，请先检查配置文件。'));
         draw(data);
+        var pruneStatus=E('p',{'class':'pg-status-note',role:'status'});
+        var prune=pg.button('清理过期日志',async function(){
+            if(!window.confirm('立即按当前保留策略清理过期和超出存储容量的核心日志？操作不可撤销。'))return;
+            pruneStatus.textContent='正在清理…';
+            try{
+                await pg.call('prune_logs');
+                pruneStatus.textContent='已完成本次清理。';
+            }catch(error){pruneStatus.textContent='未确认清理结果，请只读核对。';throw error;}
+        },'pg-action pg-reset');
         return pg.page('监控维护',null,[
             pg.section('插件更新','核心与界面使用同一个 PassGo 软件包。',[
                 coreInfo,E('div',{'class':'pg-actions'},[
@@ -93,6 +102,11 @@ return view.extend({
                 ]),E('p',{'class':'pg-status-note'},'本页尚不提供自动核心安装。请使用匹配设备架构、附带校验清单的完整包升级；文件版本、运行实例与接管确认分别核对。')]),
             pg.section('规则数据集',null,[rulesInfo,E('div',{'class':'pg-actions'},[
                 update,pg.button('刷新状态',refresh,'cbi-button cbi-button-neutral')]),feedback,settings]),
+            pg.section('日志维护',null,[
+                pg.setting('查看日志',E('a',{'class':'pg-action pg-open',href:L.url('admin','services','passgo','maintenance','logs')},'打开运行日志'),'按级别、来源筛选，原始详情仅在本机显示。'),
+                pg.setting('手动清理',[prune,pruneStatus],'按保留策略处理核心日志，核心停止时仍可使用。'),
+                pg.setting('自动策略',E('span',{},'跟随核心运行'),'受管核心运行期间每分钟检查一次，停止或停用后撤销本产品的维护任务。')
+            ]),
             pg.section('使用帮助',null,[
                 pg.table([
                     ['节点链路不可用','核对实际网络、到节点地址族、证书和独立引导 DNS；新业务可在 OPEN 前选择合格的 H2/H3 路径。'],

@@ -144,12 +144,14 @@ return view.extend({
         };
         this.revision=data.revision;
         var page=pg.page('网关设置',null,[
-            pg.section('设备控制',null,[pg.setting('仅接管指定设备',modes,'按 IP、网段或 MAC 地址匹配设备。排除列表始终生效。'),
-                E('div',{'class':'pg-device-grid'},[include.element,exclude.element])]),
-            pg.section('网络选项',null,[
+            pg.section('局域网接管','接管经过本路由器并匹配设备范围的流量。',[
                 pg.setting('LAN 接口',interfaceMode,data.lan_device?'当前接口：'+data.lan_device:null),interfaces.element,interfaceStatus,
-                ...dns,recovery,E('details',{'class':'pg-fold'},[E('summary',{},'内核直连例外'),
-                    E('p',{'class':'pg-help'},'仅支持静态目的 IP 或网段。命中后不进入 TUN，不计核心上行预算或流量统计。'),bypass.element])])
+                pg.setting('仅接管指定设备',modes,'按 IP、网段或 MAC 地址匹配设备。排除列表始终生效。'),
+                E('div',{'class':'pg-device-grid'},[include.element,exclude.element]),...dns]),
+            pg.section('路由器本机',null,[
+                pg.setting('本机代理入口',E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','profiles')},'配置入站与 TUN'),
+                    '混合代理使用本机回环监听。局域网接管范围只针对转发设备。'),recovery]),
+            pg.section('绕过设置','仅支持静态目的 IP 或网段。命中后不进入 TUN，不计核心上行预算或流量统计。',[bypass.element])
         ],confirmation.element,true);
         page.appendChild(E('div',{'class':'pg-actions'},[
             gate.button('保存并应用',()=>this.save(true),'cbi-button-apply pg-primary'),

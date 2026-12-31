@@ -26,7 +26,7 @@ pub(super) const FIELDS: &[(&str, &str, &str, bool)] = &[
     ),
     (
         "resources.pending",
-        "等待队列上限（0–16）",
+        "等待队列上限（留空自动，0 禁止排队）",
         "资源限制",
         false,
     ),

@@ -1,5 +1,4 @@
 //! One bounded admission owner, with optional identity quotas and cancellable FIFO waits.
-#[cfg(any(feature = "client", test))]
 use crate::config::ClientResources;
 use crate::{NATIVE_PACKET, Negotiated, STREAM_PACKET};
 use crate::{Result, config::ServerResources};
@@ -13,6 +12,10 @@ use std::{
     time::Duration,
 };
 use tokio::sync::Notify;
+
+mod capacity;
+mod queue;
+pub use queue::{QueueBudget, QueueLease, QueuePressure};
 
 #[derive(Default, Clone, Copy)]
 struct Counts {
@@ -47,7 +50,8 @@ struct Waiting {
 #[derive(Default)]
 struct State {
     total: Counts,
-    #[cfg(any(feature = "client", test))]
+    queued: usize,
+    queues: usize,
     ingress_bytes: usize,
     groups: HashMap<Arc<str>, Counts>,
     waiting: VecDeque<Waiting>,
@@ -55,11 +59,11 @@ struct State {
 }
 pub struct Pool {
     limit: usize,
-    buffer_limit: usize,
+    capacity: capacity::Capacity,
     group_limit: Option<usize>,
     overrides: BTreeMap<String, usize>,
-    pending_limit: usize,
-    group_pending: usize,
+    pending_limit: Option<usize>,
+    group_pending: Option<usize>,
     timeout: Duration,
     state: Mutex<State>,
     changed: Notify,
@@ -73,7 +77,6 @@ pub struct Permit {
 }
 /// Ingress queues and control sockets may exist before a target is known.
 /// They share the client byte budget, but cannot consume the half kept for forwarding.
-#[cfg(any(feature = "client", test))]
 pub struct IngressReservation {
     pool: Arc<Pool>,
     bytes: usize,
@@ -96,7 +99,7 @@ impl WindowReservation {
             return initial + self.bytes / weight;
         }
         let next =
-            desired.min(self.bytes + self.pool.buffer_limit.saturating_sub(state.total.bytes));
+            desired.min(self.bytes + self.pool.buffer_limit().saturating_sub(state.total.bytes));
         let next = next - next % weight;
         if next > self.bytes {
             state.total.bytes += next - self.bytes;
@@ -121,7 +124,7 @@ impl WindowReservation {
             return true;
         }
         let mut state = self.pool.state.lock().expect("resource state");
-        if additional > self.pool.buffer_limit.saturating_sub(state.total.bytes)
+        if additional > self.pool.buffer_limit().saturating_sub(state.total.bytes)
             || self.pool.has_buffer_waiter(&state)
         {
             return false;
@@ -148,7 +151,6 @@ impl Drop for ConnectionReservation {
         self.pool.changed.notify_waiters();
     }
 }
-#[cfg(any(feature = "client", test))]
 impl Drop for IngressReservation {
     fn drop(&mut self) {
         let mut s = self.pool.state.lock().expect("resource state");
@@ -178,7 +180,7 @@ impl Drop for Ticket {
 }
 impl Pool {
     pub fn buffer_limit(&self) -> usize {
-        self.buffer_limit
+        self.capacity.get()
     }
     pub fn window(self: &Arc<Self>) -> WindowReservation {
         WindowReservation {
@@ -186,49 +188,56 @@ impl Pool {
             bytes: 0,
         }
     }
-    #[cfg(any(feature = "client", test))]
     pub fn client(c: &ClientResources) -> Arc<Self> {
-        Self::new(
-            c.flows,
-            None,
-            BTreeMap::new(),
-            c.pending,
-            c.pending,
-            c.queue_ms,
-            c.buffer_limit(),
+        Self::monitored(
+            Self::new(
+                c.flows,
+                None,
+                BTreeMap::new(),
+                c.pending,
+                c.pending,
+                c.queue_ms,
+                c.buffer_limit(),
+            ),
+            false,
+            c.buffer_bytes == 0,
         )
     }
     pub fn server(c: &ServerResources) -> Arc<Self> {
-        Self::new(
-            c.flows,
-            c.device_flows,
-            c.device_overrides.clone(),
-            c.pending,
-            if c.device_pending == 0 {
-                c.pending
-            } else {
-                c.device_pending
-            },
-            c.queue_ms,
-            c.buffer_limit(),
+        Self::monitored(
+            Self::new(
+                c.flows,
+                c.device_flows,
+                c.device_overrides.clone(),
+                c.pending,
+                if c.device_pending == 0 {
+                    c.pending
+                } else {
+                    Some(c.device_pending)
+                },
+                c.queue_ms,
+                c.buffer_limit(),
+            ),
+            true,
+            c.buffer_bytes == 0,
         )
     }
     fn new(
         limit: usize,
         group_limit: Option<usize>,
         overrides: BTreeMap<String, usize>,
-        pending_limit: usize,
-        group_pending: usize,
+        pending_limit: impl Into<Option<usize>>,
+        group_pending: impl Into<Option<usize>>,
         ms: u64,
         buffer_limit: usize,
     ) -> Arc<Self> {
         Arc::new(Self {
             limit,
-            buffer_limit,
+            capacity: capacity::Capacity::fixed(buffer_limit),
             group_limit,
             overrides,
-            pending_limit,
-            group_pending,
+            pending_limit: pending_limit.into(),
+            group_pending: group_pending.into(),
             timeout: Duration::from_millis(ms),
             state: Mutex::new(State::default()),
             changed: Notify::new(),
@@ -243,10 +252,11 @@ impl Pool {
     pub fn try_connection(
         self: &Arc<Self>,
         carrier: passgo_transport::Carrier,
+        parameters: passgo_transport::Parameters,
     ) -> Option<ConnectionReservation> {
         let bytes = 384 * 1024
             + if carrier == passgo_transport::Carrier::H3 {
-                passgo_transport::Parameters::DATAGRAM_RESERVATION
+                2 * parameters.datagram_bytes()
             } else {
                 0
             };
@@ -261,10 +271,10 @@ impl Pool {
         ));
         // A new carrier may recover an existing lease while OPEN waits for bytes.
         // Yield once admission is ready, without blocking that recovery path.
-        if bytes > self.buffer_limit.saturating_sub(state.total.bytes)
+        if bytes > self.buffer_limit().saturating_sub(state.total.bytes)
             || bytes
                 > self
-                    .buffer_limit
+                    .buffer_limit()
                     .saturating_sub(headroom)
                     .saturating_sub(state.total.connection_bytes)
             || self.first_ready(&state).is_some()
@@ -278,23 +288,21 @@ impl Pool {
             bytes,
         })
     }
-    #[cfg(any(feature = "client", test))]
     /// Split idle storage between both directions. Keep headroom for a burst
     /// of new flows, then reduce the share as concurrency and pressure rise.
     /// This is an estimate only. Admission rechecks the exact charge atomically.
     pub fn direction_share(&self, ingress: bool) -> usize {
         let s = self.state.lock().expect("resource state");
-        let mut free = self.buffer_limit.saturating_sub(s.total.bytes);
+        let mut free = self.buffer_limit().saturating_sub(s.total.bytes);
         if ingress {
-            free = free.min((self.buffer_limit / 2).saturating_sub(s.ingress_bytes));
+            free = free.min((self.buffer_limit() / 2).saturating_sub(s.ingress_bytes));
         }
-        free / 2 / (64 + s.total.used)
+        (free / 2 / (s.total.used + 1)).min((free / 4).saturating_mul(FLOW_METADATA).isqrt())
     }
-    #[cfg(any(feature = "client", test))]
     pub fn try_ingress(self: &Arc<Self>, bytes: usize) -> Option<IngressReservation> {
         let mut s = self.state.lock().expect("resource state");
-        if bytes > self.buffer_limit / 2 - s.ingress_bytes
-            || bytes > self.buffer_limit - s.total.bytes
+        if bytes > (self.buffer_limit() / 2).saturating_sub(s.ingress_bytes)
+            || bytes > self.buffer_limit().saturating_sub(s.total.bytes)
             || self.has_buffer_waiter(&s)
         {
             return None;
@@ -313,14 +321,14 @@ impl Pool {
                 .is_none_or(|limit| s.groups.get(key).map_or(0, |g| g.used) < limit)
     }
     fn available(&self, s: &State, key: &str, bytes: usize) -> bool {
-        self.count_available(s, key) && bytes <= self.buffer_limit.saturating_sub(s.total.bytes)
+        self.count_available(s, key) && bytes <= self.buffer_limit().saturating_sub(s.total.bytes)
     }
     fn has_buffer_waiter(&self, s: &State) -> bool {
         // Let released bytes accumulate for queued admission even before it fits.
         // A count quota or impossible size must not freeze unrelated storage.
         s.waiting
             .iter()
-            .any(|w| w.bytes <= self.buffer_limit && self.count_available(s, &w.key))
+            .any(|w| w.bytes <= self.buffer_limit() && self.count_available(s, &w.key))
     }
     fn first_ready(&self, s: &State) -> Option<u64> {
         s.waiting
@@ -361,9 +369,11 @@ impl Pool {
             if self.available(&s, &key, bytes) && self.first_ready(&s).is_none() {
                 return Ok(self.grant(&mut s, key, kind, bytes));
             }
-            if self.timeout.is_zero() || self.pending_limit == 0 {
+            let pending = self.pending_capacity();
+            let group = self.group_capacity();
+            if self.timeout.is_zero() || pending == 0 {
                 return Err(if self.limit != 0 && s.total.used >= self.limit
-                    || bytes > self.buffer_limit.saturating_sub(s.total.bytes)
+                    || bytes > self.buffer_limit().saturating_sub(s.total.bytes)
                 {
                     Reject::GlobalLimit
                 } else {
@@ -371,9 +381,8 @@ impl Pool {
                 }
                 .into());
             }
-            if s.waiting.len() >= self.pending_limit
-                || (self.group_pending < self.pending_limit
-                    && s.waiting.iter().filter(|w| w.key == key).count() >= self.group_pending)
+            if s.waiting.len() >= pending
+                || (group < pending && s.waiting.iter().filter(|w| w.key == key).count() >= group)
             {
                 return Err(Reject::QueueLimit.into());
             }
@@ -408,7 +417,7 @@ impl Pool {
                     self.changed.notify_waiters();
                     return permit;
                 }
-                changed.await;
+                self.capacity.wait(changed).await;
             }
         };
         tokio::time::timeout(self.timeout, waiting)
@@ -420,17 +429,22 @@ impl Pool {
         let g = key.map_or(s.total, |key| {
             s.groups.get(key).copied().unwrap_or_default()
         });
+        let buffer_limit = self.buffer_limit();
+        let pending_limit = self.pending_limit.unwrap_or(buffer_limit / FLOW_METADATA);
         passgo_control::FlowCapacity {
             global_limit: self.limit,
             global_used: s.total.used,
-            buffer_limit: self.buffer_limit,
+            buffer_limit,
             buffer_used: s.total.bytes,
             connection_buffer_used: s.total.connection_bytes,
-            pending_limit: self.pending_limit,
+            pending_limit,
             pending_used: s.waiting.len(),
             device_limit: key.and_then(|k| self.quota(k)),
             device_used: g.used,
-            device_pending_limit: self.group_pending,
+            device_pending_limit: self
+                .group_pending
+                .unwrap_or(pending_limit)
+                .min(pending_limit),
             device_pending_used: key.map_or(s.waiting.len(), |k| {
                 s.waiting.iter().filter(|w| w.key.as_ref() == k).count()
             }),
@@ -442,6 +456,24 @@ impl Pool {
     }
 }
 impl Permit {
+    /// The target and its flow state have already gone away. Transfer only
+    /// HTTP control and task storage to the terminal exchange. This releases
+    /// the device and global flow counts before waiting for a remote EOF.
+    pub fn into_closing(mut self) -> WindowReservation {
+        let bytes = self.bytes.min(FLOW_METADATA + 2 * WINDOW);
+        let mut state = self.pool.state.lock().expect("resource state");
+        state
+            .groups
+            .get_mut(&self.key)
+            .expect("resource owner")
+            .bytes -= bytes;
+        self.bytes -= bytes;
+        drop(state);
+        WindowReservation {
+            pool: self.pool.clone(),
+            bytes,
+        }
+    }
     /// Before OPEN we covered all offered paths. Only return excess after OK.
     #[cfg(any(feature = "client", test))]
     pub fn negotiated(&mut self, n: &Negotiated) {
@@ -517,13 +549,22 @@ pub fn reservation(kind: Kind, protocol: Option<Protocol>, repair: bool, native:
         }
         Kind::Tcp => 4 * WINDOW + 2 * 16384,
         Kind::Udp => {
-            16 * if native { NATIVE_PACKET } else { STREAM_PACKET } + 2 * WINDOW + STREAM_PACKET + 1
+            // Only the active read and write buffers are committed up front.
+            // Every queued packet owns its incremental storage separately.
+            2 * if native { NATIVE_PACKET } else { STREAM_PACKET } + 2 * WINDOW + STREAM_PACKET + 1
         }
     };
     let repair = repair && matches!(protocol, None | Some(Protocol::Folio | Protocol::Mosaic));
+    let repair_storage = match (repair, kind, protocol) {
+        (false, _, _) => 0,
+        // UDP Folio tables and delayed parity own incremental leases. The
+        // in-progress XOR symbol and one page fit in the active flow allowance.
+        (true, Kind::Udp, Some(Protocol::Folio)) => 2 * NATIVE_PACKET + 1024,
+        _ => 5 * WINDOW,
+    };
     buffers
         + FLOW_METADATA
-        + if repair { 2 * 128 * 1024 + WINDOW } else { 0 }
+        + repair_storage
         + if matches!(protocol, None | Some(Protocol::Weave)) {
             2 * WINDOW + 32768
         } else {
@@ -536,7 +577,7 @@ pub fn negotiated_reservation(n: &Negotiated) -> usize {
         && (n.p != Protocol::Anchor || !n.allowed.contains(&Mode::StreamDgram));
     let bytes = reservation(n.kind, Some(n.p), n.repair, native);
     if native && n.kind == Kind::Udp {
-        bytes - 16 * NATIVE_PACKET.saturating_sub(n.max_packet)
+        bytes - 2 * NATIVE_PACKET.saturating_sub(n.max_packet)
     } else {
         bytes
     }
@@ -699,12 +740,17 @@ mod tests {
             assert!(futures_util::poll!(&mut waiting).is_pending());
             // STATUS/ATTACH on a new carrier must reach the detached flow,
             // which keeps its existing permit while another OPEN waits.
-            let connection = pool.try_connection(carrier).expect("recovery carrier");
+            let connection = pool
+                .try_connection(carrier, passgo_transport::Parameters::default())
+                .expect("recovery carrier");
             assert_eq!(pool.view(None).global_used, 2);
             assert_eq!(pool.view(None).detached, 1);
             assert_eq!(pool.view(None).pending_used, 1);
             drop(releasing);
-            assert!(pool.try_connection(carrier).is_none());
+            assert!(
+                pool.try_connection(carrier, passgo_transport::Parameters::default())
+                    .is_none()
+            );
             let admitted = waiting.await.expect("released bytes admit queued flow");
             owner.active();
             assert_eq!(pool.view(None).detached, 0);
@@ -761,7 +807,10 @@ mod tests {
     async fn connection_storage_shares_the_flow_budget_without_consuming_flow_or_device_counts() {
         let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 2 * 1024 * 1024);
         let h2 = pool
-            .try_connection(passgo_transport::Carrier::H2)
+            .try_connection(
+                passgo_transport::Carrier::H2,
+                passgo_transport::Parameters::default(),
+            )
             .expect("H2 reservation");
         assert_eq!(pool.view(None).global_used, 0);
         assert_eq!(pool.view(None).buffer_used, 384 * 1024);
@@ -773,7 +822,10 @@ mod tests {
         drop(flow);
         assert_eq!(pool.view(None).buffer_used, 0);
         let h3 = pool
-            .try_connection(passgo_transport::Carrier::H3)
+            .try_connection(
+                passgo_transport::Carrier::H3,
+                passgo_transport::Parameters::default(),
+            )
             .expect("released storage");
         drop(h3);
         assert_eq!(pool.view(None).buffer_used, 0);
@@ -783,7 +835,9 @@ mod tests {
         for carrier in [passgo_transport::Carrier::H2, passgo_transport::Carrier::H3] {
             let pool = Pool::new(0, None, BTreeMap::new(), 0, 0, 0, 4 * 1024 * 1024);
             let mut connections = Vec::new();
-            while let Some(connection) = pool.try_connection(carrier) {
+            while let Some(connection) =
+                pool.try_connection(carrier, passgo_transport::Parameters::default())
+            {
                 connections.push(connection);
             }
             assert!(!connections.is_empty());

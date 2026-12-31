@@ -50,6 +50,10 @@ pub(super) fn edit(
     ] {
         let key = format!("resources.{name}");
         let text = values[&key].trim();
+        if name == "pending" && text.is_empty() {
+            json["resources"][name] = serde_json::Value::Null;
+            continue;
+        }
         validate_field(&key, text)?;
         json["resources"][name] = serde_json::json!(
             text.parse::<u64>()
@@ -282,10 +286,12 @@ fn validate_field(key: &str, value: &str) -> Result<()> {
         }
     }
     let range = match key {
-        "resources.flows" => Some((0, (usize::MAX / 16) as u64)),
-        "resources.buffer_bytes" | "resources.window_bytes" => Some((0, (usize::MAX / 16) as u64)),
-        "resources.streams" => Some((0, (usize::MAX / 16) as u64)),
-        "resources.pending" => Some((0, 16)),
+        "resources.pending" if value.trim().is_empty() => None,
+        "resources.flows"
+        | "resources.buffer_bytes"
+        | "resources.window_bytes"
+        | "resources.streams"
+        | "resources.pending" => Some((0, (usize::MAX / 16) as u64)),
         "resources.queue_ms" => Some((0, 2000)),
         "tun.mtu" => Some((1280, 9000)),
         "dns.cache_capacity" => Some((0, 512)),

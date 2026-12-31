@@ -44,7 +44,7 @@ internal fun LazyListScope.measurementHistory(measurements: JSONObject) {
 
 @Composable
 internal fun Choice(label: String, value: String, values: List<String>, enabled: Boolean = true,
-    display: (String) -> String = { it }, select: (String) -> Unit) {
+    display: (String) -> String = { it }, available: (String) -> Boolean = { true }, select: (String) -> Unit) {
     var expanded by remember { mutableStateOf(false) }
     Box {
         TextButton(onClick = { expanded = true }, enabled = enabled && values.isNotEmpty(),
@@ -55,7 +55,7 @@ internal fun Choice(label: String, value: String, values: List<String>, enabled:
         }
         DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
             values.forEach { candidate ->
-                DropdownMenuItem(text = { Text(display(candidate)) }, onClick = { select(candidate); expanded = false })
+                DropdownMenuItem(text = { Text(display(candidate)) }, enabled = available(candidate), onClick = { select(candidate); expanded = false })
             }
         }
     }

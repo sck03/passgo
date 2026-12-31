@@ -11,8 +11,14 @@ use std::{
 };
 
 const SOURCES: usize = 16;
-const KNOWN: usize = 64;
-const META_COST: usize = 128;
+const META_COST: usize = 192;
+const MIN_FRAGMENT: usize = 512;
+const MAX_PACKET: usize = crate::session::STREAM_PACKET;
+
+type Window = (u64, usize);
+
+mod recovery;
+mod storage;
 pub fn payload_limit(native: usize) -> usize {
     native
         .saturating_sub(512)
@@ -28,7 +34,7 @@ struct Meta {
 }
 impl Meta {
     fn assembly_cost(&self) -> usize {
-        self.total + (self.total.div_ceil(512) + 1) * META_COST
+        assembly_cost(self.total)
     }
     fn value(&self) -> V {
         V::A(vec![
@@ -147,11 +153,16 @@ impl Encoder {
             };
         }
     }
-    pub fn codes(&mut self) -> Vec<Frame> {
+    /// Advance the coding schedule even if transport pressure precludes sending
+    /// this row pair. Never defer a skipped pair to a different source window.
+    pub fn codes_if(&mut self, eligible: impl FnOnce() -> bool) -> Vec<Frame> {
         if self.paused || self.recent.len() < 2 || self.since_code < self.interval {
             return Vec::new();
         }
         self.since_code = 0;
+        if !eligible() {
+            return Vec::new();
+        }
         let length = self
             .recent
             .iter()
@@ -192,6 +203,10 @@ impl Encoder {
     }
 }
 
+fn assembly_cost(total: usize) -> usize {
+    total + (total.div_ceil(MIN_FRAGMENT) + 1) * META_COST
+}
+
 struct Coding {
     metadata: Vec<Meta>,
     rows: [Option<Bytes>; 2],
@@ -199,7 +214,7 @@ struct Coding {
 }
 struct Assembly {
     total: usize,
-    pieces: BTreeMap<usize, Bytes>,
+    pieces: BTreeMap<usize, (u64, Bytes)>,
     received: usize,
     at: Instant,
 }
@@ -219,13 +234,19 @@ pub struct Receiver {
     // The first few overlapping windows can grow before their start moves.
     // Only rows covering exactly the same source range can be combined.
     coding: BTreeMap<(u64, usize), Coding>,
-    high_source: u64,
+    ready: BTreeSet<Window>,
+    known_order: BTreeSet<(Instant, u64)>,
+    coding_order: BTreeSet<(Instant, Window)>,
+    assembly_order: BTreeSet<(Instant, u64)>,
+    cache_bytes: usize,
     pending: BTreeMap<u64, Bytes>,
+    pending_bytes: usize,
     assemblies: BTreeMap<u64, Assembly>,
-    retired: BTreeSet<u64>,
-    high_message: u64,
+    retired: crate::anchor::ReplayWindow,
     ttl: Duration,
     need_after: Instant,
+    need_interval: Duration,
+    requested_end: u64,
     repair_at: Option<Instant>,
 }
 impl Receiver {
@@ -239,13 +260,19 @@ impl Receiver {
             final_offset: None,
             known: BTreeMap::new(),
             coding: BTreeMap::new(),
-            high_source: 0,
+            ready: BTreeSet::new(),
+            known_order: BTreeSet::new(),
+            coding_order: BTreeSet::new(),
+            assembly_order: BTreeSet::new(),
+            cache_bytes: 0,
             pending: BTreeMap::new(),
+            pending_bytes: 0,
             assemblies: BTreeMap::new(),
-            retired: BTreeSet::new(),
-            high_message: 0,
+            retired: crate::anchor::ReplayWindow::default(),
             ttl: Duration::from_millis(100),
             need_after: now + Duration::from_millis(30),
+            need_interval: Duration::from_millis(30),
+            requested_end: 0,
             repair_at: None,
         }
     }
@@ -261,78 +288,23 @@ impl Receiver {
         self.announced = end;
         Ok(())
     }
-    pub fn discard_repair(&mut self) {
-        self.coding.clear();
-        self.repair_at = None;
-    }
     pub fn set_rtt(&mut self, rtt: Duration) {
+        self.need_interval = rtt.clamp(Duration::from_millis(2), Duration::from_millis(30));
         self.ttl = rtt
             .saturating_mul(2)
             .clamp(Duration::from_millis(100), Duration::from_secs(2));
     }
-    pub fn retained(&self) -> usize {
-        self.known
-            .values()
-            .map(|s| s.data.len() + META_COST)
-            .sum::<usize>()
-            + self
-                .pending
-                .values()
-                .map(|b| b.len() + META_COST)
-                .sum::<usize>()
-            + self
-                .assemblies
-                .values()
-                .map(|a| a.total + (a.total.div_ceil(512) + 1) * META_COST)
-                .sum::<usize>()
-            + self
-                .coding
-                .values()
-                .map(|c| {
-                    c.rows.iter().flatten().map(Bytes::len).sum::<usize>()
-                        + c.metadata.len() * META_COST
-                })
-                .sum::<usize>()
-    }
-    /// Runtime reserves this conservative increment before input can retain bytes.
-    pub fn reservation(&self, frame: &Frame) -> Result<usize> {
-        let additional = match frame.op.as_str() {
-            "SOURCE" => {
-                let source = Source::decode(frame)?;
-                self.validate(&source.meta)?;
-                2 * source.data.len()
-                    + META_COST
-                    + if self.kind == Kind::Udp
-                        && !self.assemblies.contains_key(&source.meta.message)
-                    {
-                        source.meta.assembly_cost()
-                    } else {
-                        0
-                    }
-            }
-            "CODE" => {
-                let count = frame.get(2)?.a()?.len();
-                if count == 0 || count > SOURCES {
-                    return Err(Error::Protocol);
-                }
-                frame.data(3)?.len() + count * META_COST
-            }
-            _ => 0,
-        };
-        self.retained()
-            .checked_add(additional + 2 * (16000 + META_COST * 33))
-            .ok_or(Error::Limit)
-    }
     fn validate(&self, meta: &Meta) -> Result<()> {
         if meta.length > crate::DATA_CHUNK
-            || meta.total > 16000
+            || meta.total > MAX_PACKET
             || meta.offset > meta.total
             || meta.length > meta.total - meta.offset
         {
             return Err(Error::TooLarge);
         }
         if self.kind == Kind::Tcp {
-            if meta.offset != 0
+            if meta.length == 0
+                || meta.offset != 0
                 || meta.total != meta.length
                 || checked_add(meta.message, meta.length)? > self.credit
                 || self
@@ -341,7 +313,9 @@ impl Receiver {
             {
                 return Err(Error::Offset);
             }
-        } else if meta.length < 512 && meta.offset + meta.length != meta.total {
+        } else if (meta.length == 0 && meta.total != 0)
+            || (meta.length < MIN_FRAGMENT && meta.offset + meta.length != meta.total)
+        {
             return Err(Error::Protocol);
         }
         Ok(())
@@ -371,9 +345,6 @@ impl Receiver {
                     return Err(Error::Protocol);
                 }
                 let window = (start, metadata.len());
-                if !self.coding.contains_key(&window) && self.coding.len() >= SOURCES {
-                    return Ok(effects);
-                }
                 if self
                     .coding
                     .range((start, 1)..=(start, SOURCES))
@@ -381,15 +352,27 @@ impl Receiver {
                 {
                     return Err(Error::Protocol);
                 }
-                let code = self.coding.entry(window).or_insert_with(|| Coding {
-                    metadata,
-                    rows: [None, None],
-                    at: now,
-                });
-                if code.rows[row].as_ref().is_some_and(|old| *old != bytes) {
-                    return Err(Error::Protocol);
+                if let Some(old) = self.coding.get(&window).and_then(|c| c.rows[row].as_ref()) {
+                    if *old != bytes {
+                        return Err(Error::Protocol);
+                    }
+                    return Ok(effects);
                 }
+                let cost = self.row_cost(window, bytes.len());
+                if self.retained().saturating_add(cost) > self.ceiling {
+                    return Err(Error::Limit);
+                }
+                self.cache_bytes += cost;
+                let code = self.coding.entry(window).or_insert_with(|| {
+                    self.coding_order.insert((now, window));
+                    Coding {
+                        metadata,
+                        rows: [None, None],
+                        at: now,
+                    }
+                });
                 code.rows[row] = Some(bytes);
+                self.ready.insert(window);
             }
             "MAP" if self.kind == Kind::Tcp => {
                 self.announce(frame.uint(0)?)?;
@@ -401,78 +384,86 @@ impl Receiver {
     }
     fn accept(&mut self, source: Source, now: Instant, effects: &mut Effects) -> Result<()> {
         self.validate(&source.meta)?;
-        if source.id < self.high_source.saturating_sub(KNOWN as u64) {
-            return Ok(());
-        }
         if let Some(old) = self.known.get(&source.id) {
             if old.meta != source.meta || old.data != source.data {
                 return Err(Error::Protocol);
             }
             return Ok(());
         }
-        self.high_source = self.high_source.max(source.id);
+        let charge = source.data.len() + META_COST;
+        if self.retained().saturating_add(charge) > self.ceiling {
+            return Err(Error::Limit);
+        }
+        self.cache_bytes += charge;
         if self.kind == Kind::Tcp {
             self.insert_bytes(source.meta.message, source.data.clone(), effects)?;
-        } else {
-            self.high_message = self.high_message.max(source.meta.message);
-            let floor = self.high_message.saturating_sub(128);
-            self.retired.retain(|id| *id >= floor);
-            self.assemblies.retain(|id, _| *id >= floor);
-            if source.meta.message >= floor && !self.retired.contains(&source.meta.message) {
-                if !self.assemblies.contains_key(&source.meta.message)
-                    && self.retained() + source.meta.assembly_cost() > self.ceiling
-                {
-                    return Err(Error::Limit);
-                }
-                let packet = self
-                    .assemblies
-                    .entry(source.meta.message)
-                    .or_insert_with(|| Assembly {
-                        total: source.meta.total,
-                        pieces: BTreeMap::new(),
-                        received: 0,
-                        at: now,
-                    });
-                if packet.total != source.meta.total {
-                    return Err(Error::Protocol);
-                }
-                let end = source.meta.offset + source.data.len();
-                if packet
-                    .pieces
-                    .iter()
-                    .any(|(&at, bytes)| at < end && at + bytes.len() > source.meta.offset)
-                {
-                    return Err(Error::Protocol);
-                }
-                if packet.pieces.len() >= 32 {
-                    return Err(Error::Limit);
-                }
-                packet.received += source.data.len();
-                packet
-                    .pieces
-                    .insert(source.meta.offset, source.data.clone());
-                if packet.received == packet.total {
-                    let packet = self
-                        .assemblies
-                        .remove(&source.meta.message)
-                        .expect("complete packet");
-                    let mut bytes = Vec::with_capacity(packet.total);
-                    let mut next = 0;
-                    for (at, piece) in packet.pieces {
-                        if at != next {
-                            return Err(Error::Protocol);
-                        }
-                        next += piece.len();
-                        bytes.extend_from_slice(&piece);
-                    }
-                    effects.packets.push((source.meta.message, bytes.into()));
-                    self.retired.insert(source.meta.message);
+        } else if !self.retired.contains(source.meta.message) {
+            self.fragment(&source, now, effects)?;
+        }
+        let id = source.id;
+        self.known_order.insert((now, id));
+        self.known.insert(id, source);
+        // Only windows covering this source can become decodable.
+        if !self.coding.is_empty() {
+            let lower = id.saturating_sub((SOURCES - 1) as u64);
+            for (&window @ (start, count), _) in self.coding.range((lower, 1)..=(id, SOURCES)) {
+                if id - start < count as u64 {
+                    self.ready.insert(window);
                 }
             }
         }
-        self.known.insert(source.id, source);
-        while self.known.len() > KNOWN {
-            self.known.pop_first();
+        Ok(())
+    }
+
+    fn fragment(&mut self, source: &Source, now: Instant, effects: &mut Effects) -> Result<()> {
+        let meta = &source.meta;
+        if !self.assemblies.contains_key(&meta.message) {
+            let cost = meta.assembly_cost();
+            if self.retained().saturating_add(cost) > self.ceiling {
+                return Err(Error::Limit);
+            }
+            self.cache_bytes += cost;
+            self.assembly_order.insert((now, meta.message));
+        }
+        let packet = self
+            .assemblies
+            .entry(meta.message)
+            .or_insert_with(|| Assembly {
+                total: meta.total,
+                pieces: BTreeMap::new(),
+                received: 0,
+                at: now,
+            });
+        if packet.total != meta.total {
+            return Err(Error::Protocol);
+        }
+        let end = meta.offset + source.data.len();
+        if let Some((&at, (id, bytes))) = packet.pieces.range(..end).next_back()
+            && at + bytes.len() > meta.offset
+        {
+            if *id == source.id && at == meta.offset && bytes == &source.data {
+                return Ok(());
+            }
+            return Err(Error::Protocol);
+        }
+        // Non-final fragments carry at least MIN_FRAGMENT bytes. Validated
+        // lengths and disjoint offsets bound metadata even for empty packets.
+        packet.received += source.data.len();
+        packet
+            .pieces
+            .insert(meta.offset, (source.id, source.data.clone()));
+        if packet.received == packet.total {
+            let packet = self.retire_packet(meta.message);
+            let bytes = if packet.pieces.len() == 1 {
+                packet.pieces.into_values().next().expect("one fragment").1
+            } else {
+                let mut bytes = Vec::with_capacity(packet.total);
+                for (_, piece) in packet.pieces.into_values() {
+                    bytes.extend_from_slice(&piece);
+                }
+                bytes.into()
+            };
+            effects.packets.push((meta.message, bytes));
         }
         Ok(())
     }
@@ -493,9 +484,16 @@ impl Receiver {
             data = data.slice((self.next - offset) as usize..);
             offset = self.next;
         }
-        let mut uncovered = Vec::new();
-        let mut cursor = offset;
-        for (&at, old) in self.pending.range(..end) {
+        // At most one predecessor and one successor can overlap the edges.
+        // Merge an arbitrary number of covered fragments into one record.
+        // This also bounds the metadata added by a single source or fill.
+        let start = self
+            .pending
+            .range(..offset)
+            .next_back()
+            .map_or(offset, |(&at, _)| at);
+        let (mut left, mut right) = (offset, end);
+        for (&at, old) in self.pending.range(start..end) {
             let old_end = checked_add(at, old.len())?;
             if old_end <= offset {
                 continue;
@@ -507,27 +505,37 @@ impl Receiver {
             {
                 return Err(Error::Protocol);
             }
-            if cursor < at {
-                uncovered.push((
-                    cursor,
-                    data.slice((cursor - offset) as usize..(at - offset) as usize),
-                ));
+            if at <= offset {
+                left = old_end;
             }
-            cursor = cursor.max(old_end);
-        }
-        if cursor < end {
-            uncovered.push((cursor, data.slice((cursor - offset) as usize..)));
-        }
-        for (at, bytes) in uncovered {
-            if self.retained() + bytes.len() + META_COST > self.ceiling && at != self.next {
-                continue;
+            if old_end >= end {
+                right = at;
             }
-            self.pending.insert(at, bytes);
         }
-        while let Some(data) = self.pending.remove(&self.next) {
-            let offset = self.next;
-            self.next = checked_add(self.next, data.len())?;
-            effects.data.push((offset, data));
+        if left >= right {
+            return Ok(());
+        }
+        data = data.slice((left - offset) as usize..(right - offset) as usize);
+        if left > self.next && self.retained().saturating_add(data.len() + META_COST) > self.ceiling
+        {
+            return Err(Error::Limit);
+        }
+        while let Some((&at, _)) = self.pending.range(left..right).next() {
+            let old = self.pending.remove(&at).expect("covered fragment");
+            self.pending_bytes -= old.len() + META_COST;
+        }
+        if left == self.next {
+            self.next = right;
+            effects.data.push((left, data));
+            while let Some(bytes) = self.pending.remove(&self.next) {
+                self.pending_bytes -= bytes.len() + META_COST;
+                let offset = self.next;
+                self.next = checked_add(offset, bytes.len())?;
+                effects.data.push((offset, bytes));
+            }
+        } else {
+            self.pending_bytes += data.len() + META_COST;
+            self.pending.insert(left, data);
         }
         Ok(())
     }
@@ -548,108 +556,6 @@ impl Receiver {
         self.announced = end;
         Ok(())
     }
-    fn recover(&mut self, now: Instant, effects: &mut Effects) -> Result<()> {
-        let windows: Vec<_> = self.coding.keys().copied().collect();
-        for window @ (start, _) in windows {
-            let Some(code) = self.coding.get(&window) else {
-                continue;
-            };
-            let mut missing = Vec::new();
-            for (index, meta) in code.metadata.iter().enumerate() {
-                if let Some(source) = self.known.get(&(start + index as u64)) {
-                    if &source.meta != meta {
-                        return Err(Error::Protocol);
-                    }
-                } else {
-                    missing.push(index);
-                }
-            }
-            if missing.is_empty() {
-                self.coding.remove(&window);
-                continue;
-            }
-            let rows = code.rows.iter().flatten().count();
-            if missing.len() > 2 || missing.len() > rows {
-                continue;
-            }
-            let mut residual = code.rows.clone().map(|row| row.map(|bytes| bytes.to_vec()));
-            for (index, _) in code.metadata.iter().enumerate() {
-                if let Some(source) = self.known.get(&(start + index as u64)) {
-                    for (row, bytes) in residual.iter_mut().enumerate() {
-                        if let Some(bytes) = bytes {
-                            for (at, &byte) in source.data.iter().enumerate() {
-                                bytes[at] ^= if row == 0 {
-                                    byte
-                                } else {
-                                    multiply(byte, (index + 1) as u8)
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-            let mut recovered = Vec::new();
-            if missing.len() == 1 {
-                let index = missing[0];
-                let row = usize::from(residual[0].is_none());
-                let mut bytes = residual[row].take().expect("one repair row");
-                if row == 1 {
-                    let coefficient = inverse((index + 1) as u8);
-                    for byte in &mut bytes {
-                        *byte = multiply(*byte, coefficient);
-                    }
-                }
-                recovered.push((index, bytes));
-            } else {
-                let first = residual[0].take().expect("two repair rows");
-                let second = residual[1].take().expect("two repair rows");
-                let a = (missing[0] + 1) as u8;
-                let b = (missing[1] + 1) as u8;
-                let divisor = inverse(a ^ b);
-                let x: Vec<u8> = first
-                    .iter()
-                    .zip(&second)
-                    .map(|(&p, &q)| multiply(q ^ multiply(b, p), divisor))
-                    .collect();
-                let y: Vec<u8> = first.iter().zip(&x).map(|(&p, &x)| p ^ x).collect();
-                recovered.push((missing[0], x));
-                recovered.push((missing[1], y));
-            }
-            let metadata = code.metadata.clone();
-            self.coding.remove(&window);
-            for (index, mut bytes) in recovered {
-                let meta = metadata[index].clone();
-                if bytes[meta.length..].iter().any(|byte| *byte != 0) {
-                    return Err(Error::Protocol);
-                }
-                bytes.truncate(meta.length);
-                self.accept(
-                    Source {
-                        id: start + index as u64,
-                        meta,
-                        data: bytes.into(),
-                    },
-                    now,
-                    effects,
-                )?;
-            }
-            break;
-        }
-        self.repair_at = self
-            .coding
-            .iter()
-            .any(|(&(start, _), code)| {
-                let missing = code
-                    .metadata
-                    .iter()
-                    .enumerate()
-                    .filter(|(index, _)| !self.known.contains_key(&(start + *index as u64)))
-                    .count();
-                missing > 0 && missing <= 2 && missing <= code.rows.iter().flatten().count()
-            })
-            .then_some(now);
-        Ok(())
-    }
     pub fn repair(&mut self, now: Instant) -> Result<Effects> {
         self.expire(now);
         let mut effects = Effects::default();
@@ -659,55 +565,65 @@ impl Receiver {
     pub fn pending(&self) -> bool {
         self.next < self.announced
             || !self.assemblies.is_empty()
-            || self.kind == Kind::Udp && !self.coding.is_empty()
+            || self.kind == Kind::Udp && (!self.coding.is_empty() || !self.known.is_empty())
     }
     pub fn deadline(&self) -> Option<Instant> {
         if self.repair_at.is_some() {
             return self.repair_at;
         }
-        if self.kind == Kind::Tcp && self.next < self.announced {
-            return Some(self.need_after);
-        }
-        self.assemblies
-            .values()
-            .map(|a| a.at + self.ttl)
-            .chain(self.coding.values().map(|c| c.at + self.ttl))
-            .min()
+        let need = (self.kind == Kind::Tcp
+            && self.next.max(self.requested_end) < self.need_limit())
+        .then_some(self.need_after);
+        [need, self.expiry()].into_iter().flatten().min()
     }
-    pub fn tick(&mut self, now: Instant) -> Option<Frame> {
+    fn need_limit(&self) -> u64 {
+        let credit = self.credit.saturating_sub(self.next);
+        let span = (credit / 4).max(crate::DATA_CHUNK as u64);
+        self.announced.min(self.next.saturating_add(span))
+    }
+    pub fn awaiting_fill(&self) -> bool {
+        self.requested_end > self.next
+    }
+    /// NEED and FILL_BYTES both travel on the ordered reliable stream.
+    /// A single high-water mark covers all outstanding ranges. Existing
+    /// sources between requested gaps remain pinned until the cursor advances.
+    pub fn needs(&mut self, now: Instant) -> Vec<Frame> {
         self.expire(now);
-        if self.kind == Kind::Tcp && self.next < self.announced && now >= self.need_after {
-            self.need_after = now + Duration::from_millis(30);
+        let mut batch = Vec::new();
+        let mut cursor = self.next.max(self.requested_end);
+        if self.kind != Kind::Tcp || cursor >= self.need_limit() || now < self.need_after {
+            return batch;
+        }
+        self.need_after = now + self.need_interval;
+        // Yield to socket writes and ACKs between batches. The transport may
+        // not have room for a whole application window in both directions.
+        let limit = self.need_limit();
+        let mut work = crate::DATA_CHUNK;
+        while cursor < limit && work >= META_COST {
+            if let Some((&at, bytes)) = self.pending.range(..=cursor).next_back() {
+                let end = at + bytes.len() as u64;
+                if end > cursor {
+                    cursor = end;
+                    continue;
+                }
+            }
+            // Do not split a hole just to align with the scheduling quantum.
             let end = self
                 .pending
-                .first_key_value()
-                .map_or(self.announced, |(&at, _)| at)
-                .min(self.announced);
-            if end > self.next {
-                return Some(Frame::new(
-                    Protocol::Mosaic,
-                    "NEED",
-                    vec![
-                        V::U(self.next),
-                        V::U((end - self.next).min(crate::DATA_CHUNK as u64)),
-                    ],
-                ));
-            }
+                .range(cursor..)
+                .next()
+                .map_or(self.announced, |(&at, _)| at.min(self.announced));
+            let len = (end - cursor).min(crate::DATA_CHUNK as u64);
+            batch.push(Frame::new(
+                Protocol::Mosaic,
+                "NEED",
+                vec![V::U(cursor), V::U(len)],
+            ));
+            work -= META_COST;
+            cursor += len;
+            self.requested_end = cursor;
         }
-        None
-    }
-    fn expire(&mut self, now: Instant) {
-        let expired: Vec<u64> = self
-            .assemblies
-            .iter()
-            .filter_map(|(&id, a)| (now.saturating_duration_since(a.at) >= self.ttl).then_some(id))
-            .collect();
-        for id in expired {
-            self.assemblies.remove(&id);
-            self.retired.insert(id);
-        }
-        self.coding
-            .retain(|_, code| now.saturating_duration_since(code.at) < self.ttl);
+        batch
     }
 }
 

@@ -68,6 +68,40 @@ class ControllerRaceTest {
 
     @Test fun oldReadCannotInvalidateMutationFailureReconciliation() { race(true) }
     @Test fun displayDuringMutationDoesNotAcknowledgeTheMutation() { race(false) }
+
+    private fun resumeWithOutstanding(kind: Int) = runBlocking {
+        val delayed = CompletableDeferred<JSONObject>()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
+        var requests = 0
+        val transport = object : ControlTransport {
+            override suspend fun request(command: JSONObject): JSONObject {
+                requests++
+                return delayed.await()
+            }
+            override suspend fun poll(current: JSONObject?, full: Boolean) = snapshot(3)
+        }
+        try {
+            val controller = ClientController(transport, scope, { 7L }, { kind })
+            controller.refresh(true)
+            controller.send(if (kind == 1) "diagnostics" else "test_node")
+            if (kind == 1) controller.send("flow_page")
+            controller.foreground()
+            assertFalse(controller.fresh)
+            delayed.complete(snapshot(4))
+            assertFalse(controller.fresh)
+            assertEquals(3, controller.state!!.getInt("generation"))
+            assertEquals(1, requests)
+            assertFalse(controller.measuring)
+            controller.refresh(true)
+            assertTrue(controller.fresh)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test fun foregroundRejectsEarlierReadsAndDiscardsQueuedReads() { resumeWithOutstanding(1) }
+    @Test fun foregroundRejectsEarlierMeasurements() { resumeWithOutstanding(2) }
+
     @Test fun connectionsExplicitlyReadTheFirstPageAndKeepTheCurrentCursor() = runBlocking {
         val requests = mutableListOf<JSONObject>()
         var next = snapshot()

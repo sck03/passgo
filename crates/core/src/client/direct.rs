@@ -130,7 +130,8 @@ mod tests {
             buffer_bytes: 4 << 20,
             ..Default::default()
         });
-        let initial = initial(pool.direction_share(false), 8192);
+        let initial = initial(32 * 1024, 8192);
+        assert!(initial < 8192);
         let mut buf = Buffer::new(
             &pool,
             Capacity {

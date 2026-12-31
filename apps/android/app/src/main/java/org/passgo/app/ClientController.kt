@@ -33,6 +33,11 @@ internal class ClientController(
         reading = false
         while (!reading && waiting.isNotEmpty()) waiting.remove(waiting.keys.first())?.invoke()
     }
+    fun foreground() {
+        waiting.clear()
+        revision.advance()
+        fresh = false
+    }
     fun disconnected() {
         waiting.clear()
         state = null

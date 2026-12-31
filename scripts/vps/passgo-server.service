@@ -23,8 +23,6 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 ReadWritePaths=/var/lib/passgo-server
 UMask=0077
-TasksMax=256
-LimitNOFILE=4096
 
 [Install]
 WantedBy=multi-user.target

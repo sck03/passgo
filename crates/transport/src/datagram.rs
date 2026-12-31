@@ -1,12 +1,49 @@
-//! Bounded request inboxes; admit raw bytes before decoding a native frame.
+//! Per-request datagram handoff. Inactive requests never allocate a queue item.
 use crate::{Event, Result};
 use bytes::Bytes;
 use passgo_protocol::wire::Frame;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+use std::{
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+    time::Instant,
 };
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::mpsc;
+
+/// Implemented by the runtime. A successful charge transfers exactly one
+/// reservation to the inbox, including when its receiver closes concurrently.
+pub trait DatagramBudget: Send + Sync {
+    fn try_charge(&self, bytes: usize) -> std::result::Result<(), DatagramPressure>;
+    fn release(&self, bytes: usize);
+}
+
+pub enum DatagramPressure {
+    Shared,
+    FairShare,
+}
+
+/// Standalone HTTP transports without a runtime share the configured QUIC
+/// queue size. PassGo installs its process-wide budget before activation.
+pub(crate) struct ConnectionBudget(AtomicUsize);
+impl ConnectionBudget {
+    pub fn new(bytes: usize) -> Self {
+        Self(AtomicUsize::new(bytes))
+    }
+}
+impl DatagramBudget for ConnectionBudget {
+    fn try_charge(&self, bytes: usize) -> std::result::Result<(), DatagramPressure> {
+        self.0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_sub(bytes)
+            })
+            .map(|_| ())
+            .map_err(|_| DatagramPressure::Shared)
+    }
+    fn release(&self, bytes: usize) {
+        self.0.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
 
 /// Request-local observations. Sent means accepted by QUIC, not delivered.
 #[derive(Default)]
@@ -14,84 +51,113 @@ pub struct DatagramCounters {
     pub sent: AtomicU64,
     pub received: AtomicU64,
     pub enqueued: AtomicU64,
-    pub queue_dropped: AtomicU64,
     pub byte_dropped: AtomicU64,
+    pub fair_dropped: AtomicU64,
+    pub closed_dropped: AtomicU64,
+    pub repair_dropped: AtomicU64,
     pub inactive_dropped: AtomicU64,
     pub too_large: AtomicU64,
     pub send_failed: AtomicU64,
     pub send_wait_micros: AtomicU64,
+    pub queued_bytes: AtomicUsize,
+    pub peak_bytes: AtomicUsize,
+    pub max_queue_micros: AtomicU64,
+    pub needs: AtomicU64,
+    pub need_bytes: AtomicU64,
+    pub repair_bytes: AtomicU64,
+    pub repair_peak_bytes: AtomicUsize,
 }
 
 pub(crate) struct Datagram {
     bytes: Bytes,
-    _reservation: OwnedSemaphorePermit,
+    budget: Arc<dyn DatagramBudget>,
+    counters: Arc<DatagramCounters>,
+    at: Instant,
 }
 impl Datagram {
+    fn charge(size: usize) -> usize {
+        // Includes channel block space, the QUIC buffer owner and framing.
+        size.saturating_add(std::mem::size_of::<Self>() + 64)
+    }
     pub fn decode(self) -> Result<Event> {
+        self.counters.max_queue_micros.fetch_max(
+            self.at.elapsed().as_micros().min(u64::MAX as u128) as u64,
+            Ordering::Relaxed,
+        );
         Ok(Event {
             frame: Frame::decode(&self.bytes)?,
             native: true,
         })
     }
 }
+impl Drop for Datagram {
+    fn drop(&mut self) {
+        let charge = Self::charge(self.bytes.len());
+        self.counters
+            .queued_bytes
+            .fetch_sub(charge, Ordering::Relaxed);
+        self.budget.release(charge);
+    }
+}
 #[derive(Clone)]
 pub(crate) struct Inbox {
-    tx: mpsc::Sender<Datagram>,
-    budget: Arc<Semaphore>,
-    max_bytes: usize,
+    tx: mpsc::UnboundedSender<Datagram>,
+    fallback: Arc<ConnectionBudget>,
+    pub budget: Arc<OnceLock<Arc<dyn DatagramBudget>>>,
     pub active: Arc<AtomicBool>,
     pub counters: Arc<DatagramCounters>,
 }
 pub(crate) fn channel(
-    budget: Arc<Semaphore>,
-    max_bytes: usize,
-    payload: usize,
-) -> (Inbox, mpsc::Receiver<Datagram>) {
-    // Bound tiny/empty records as well as payload bytes. All active requests
-    // draw from one connection budget, and dequeue/drop releases the permits.
-    let records = max_bytes.div_ceil(payload.clamp(512, 1200)).max(1);
-    let (tx, rx) = mpsc::channel(records);
+    fallback: Arc<ConnectionBudget>,
+) -> (Inbox, mpsc::UnboundedReceiver<Datagram>) {
+    // A channel item cannot be constructed without owning its byte charge.
+    let (tx, rx) = mpsc::unbounded_channel();
     (
         Inbox {
             tx,
-            budget,
-            max_bytes,
+            fallback,
+            budget: Arc::default(),
             active: Arc::new(AtomicBool::new(false)),
-            counters: Arc::new(DatagramCounters::default()),
+            counters: Arc::default(),
         },
         rx,
     )
 }
 impl Inbox {
     pub fn deliver(&self, bytes: Bytes) {
-        self.counters.received.fetch_add(1, Ordering::Relaxed);
+        let c = &self.counters;
+        c.received.fetch_add(1, Ordering::Relaxed);
         if !self.active.load(Ordering::Acquire) {
-            self.counters
-                .inactive_dropped
-                .fetch_add(1, Ordering::Relaxed);
+            c.inactive_dropped.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if bytes.len() > self.max_bytes {
-            self.counters.too_large.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        let Ok(slot) = self.tx.try_reserve() else {
-            self.counters.queue_dropped.fetch_add(1, Ordering::Relaxed);
-            return;
-        };
-        let Ok(reservation) = self
+        let budget = self
             .budget
-            .clone()
-            .try_acquire_many_owned(bytes.len().max(1) as u32)
-        else {
-            self.counters.byte_dropped.fetch_add(1, Ordering::Relaxed);
+            .get()
+            .cloned()
+            .unwrap_or_else(|| self.fallback.clone());
+        let charge = Datagram::charge(bytes.len());
+        if let Err(reason) = budget.try_charge(charge) {
+            match reason {
+                DatagramPressure::Shared => &c.byte_dropped,
+                DatagramPressure::FairShare => &c.fair_dropped,
+            }
+            .fetch_add(1, Ordering::Relaxed);
             return;
-        };
-        self.counters.enqueued.fetch_add(1, Ordering::Relaxed);
-        slot.send(Datagram {
+        }
+        let queued = c.queued_bytes.fetch_add(charge, Ordering::Relaxed) + charge;
+        c.peak_bytes.fetch_max(queued, Ordering::Relaxed);
+        let item = Datagram {
             bytes,
-            _reservation: reservation,
-        });
+            budget,
+            counters: c.clone(),
+            at: Instant::now(),
+        };
+        if self.tx.send(item).is_ok() {
+            c.enqueued.fetch_add(1, Ordering::Relaxed);
+        } else {
+            c.closed_dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -99,60 +165,32 @@ impl Inbox {
 mod tests {
     use super::*;
     #[test]
-    fn request_inboxes_share_credit_and_return_it_on_drop() {
-        let low = crate::Parameters::default().datagram_bytes();
-        let high = crate::Parameters::new(1024 * 1024, crate::Congestion::Cubic).datagram_bytes();
-        assert!(low < high && high * 3 <= crate::Parameters::DATAGRAM_RESERVATION);
-        let shared = Arc::new(Semaphore::new(low));
-        let (a, first) = channel(shared.clone(), low, 1200);
-        let (b, second) = channel(shared.clone(), low, 1200);
+    fn shared_credit_covers_empty_records_and_returns_on_drop_and_close() {
+        let bytes = Datagram::charge(0) * 2048;
+        let shared = Arc::new(ConnectionBudget::new(bytes));
+        let (a, mut first) = channel(shared.clone());
+        let (b, second) = channel(shared.clone());
+        a.deliver(Bytes::from_static(b"early"));
+        assert_eq!(a.counters.inactive_dropped.load(Ordering::Relaxed), 1);
         for inbox in [&a, &b] {
             inbox.active.store(true, Ordering::Release);
         }
-        a.deliver(Bytes::from(vec![0; low]));
-        b.deliver(Bytes::from_static(b"later"));
-        assert!(second.is_empty());
-        drop(first);
-        b.deliver(Bytes::from_static(b"later"));
-        assert_eq!(second.len(), 1);
-        drop(second);
-        assert_eq!(shared.available_permits(), low);
-    }
-
-    #[test]
-    fn unauthenticated_count_bytes_and_drop_are_bounded() {
-        let bytes = crate::Parameters::default().datagram_bytes();
-        let (inbox, mut received) = channel(Arc::new(Semaphore::new(bytes)), bytes, 1200);
-        let records = received.max_capacity();
-        inbox.deliver(Bytes::from_static(b"unauthenticated"));
-        assert_eq!(received.len(), 0);
-        assert_eq!(inbox.budget.available_permits(), bytes);
-        inbox.active.store(true, Ordering::Release);
-        for _ in 0..records + 1 {
-            inbox.deliver(Bytes::new());
+        for _ in 0..2048 {
+            a.deliver(Bytes::new());
         }
-        assert_eq!(received.len(), records);
-        assert_eq!(
-            inbox.counters.received.load(Ordering::Relaxed),
-            records as u64 + 2
-        );
-        assert_eq!(
-            inbox.counters.enqueued.load(Ordering::Relaxed),
-            records as u64
-        );
-        assert_eq!(inbox.counters.inactive_dropped.load(Ordering::Relaxed), 1);
-        assert_eq!(inbox.counters.queue_dropped.load(Ordering::Relaxed), 1);
-        assert_eq!(inbox.budget.available_permits(), bytes - records);
-        while received.try_recv().is_ok() {}
-        inbox.deliver(Bytes::from(vec![0; bytes / 2]));
-        inbox.deliver(Bytes::from(vec![0; bytes / 2]));
-        inbox.deliver(Bytes::from_static(b"over budget"));
-        assert_eq!(received.len(), 2);
-        assert_eq!(inbox.counters.byte_dropped.load(Ordering::Relaxed), 1);
-        assert_eq!(inbox.budget.available_permits(), 0);
-        drop(received);
-        assert_eq!(inbox.budget.available_permits(), bytes);
-        inbox.deliver(Bytes::from_static(b"closed"));
-        assert_eq!(inbox.budget.available_permits(), bytes);
+        assert_eq!(first.len(), 2048);
+        assert_eq!(a.counters.peak_bytes.load(Ordering::Relaxed), bytes);
+        b.deliver(Bytes::new());
+        assert!(second.is_empty());
+        assert_eq!(b.counters.byte_dropped.load(Ordering::Relaxed), 1);
+        drop(first.try_recv().expect("item"));
+        b.deliver(Bytes::new());
+        assert_eq!(second.len(), 1);
+        drop(first);
+        drop(second);
+        b.deliver(Bytes::new());
+        assert_eq!(b.counters.closed_dropped.load(Ordering::Relaxed), 1);
+        assert_eq!(shared.0.load(Ordering::Relaxed), bytes);
+        assert_eq!(a.counters.queued_bytes.load(Ordering::Relaxed), 0);
     }
 }

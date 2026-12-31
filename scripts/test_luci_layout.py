@@ -26,7 +26,7 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
       source:{host:i?'192.0.2.10':'2001:db8::10',port:51234+i},ingress:'tun',network:i===2?'udp':'tcp',connected_peer:i?null:'[2001:db8::20]:443'},
     application_upload_bytes:12500*(i+1),application_download_bytes:920000*(i+1)}));
   const core={instance:'a'.repeat(32),generation:2,network_generation:1,running:true,nodes,flows,active_flows:3,
-    protocol_catalog:protocols.map(key=>({key,label:key.toUpperCase(),description:key})),
+    protocol_catalog:protocols.map(key=>({key,label:key.toUpperCase(),description:key,selection:{enabled:key!==protocols[1],selectable:key!==protocols[1],reason:key===protocols[1]?'PROTOCOL_PORTS_REQUIRED':null}})),
     strategy_catalog:[['manual','手动选择'],['fallback','按顺序回退'],['urltest','延迟优选'],['auto','自动选择']].map(([key,label])=>({key,label})),
     node_strategy:'manual',protocol_order:[protocols.at(-1),protocols[0]],protocol_strategy:'manual',outbound_mode:'rule',node_family:'auto',
     events:[{id:23,flow_id:3,reason:'FLOW_CLOSED'},{id:22,reason:'NETWORK_CHANGED'}],
@@ -91,6 +91,7 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
         fields:[{key:'name',label:'规则名称',value:'办公域名'},{key:'action',label:'动作',value:'proxy'},{key:'node',label:'节点',value:''}]}};
       if (a.type==='explain')return {version:1,explanation:{rule:'办公域名',host:a.host,action:'proxy',trace:[{path:'/rules/1',result:'yes'}]}};
     }
+    if (method==='prune_logs')return {ok:true};
     if (method==='status')return {core,gateway};
     if (method==='flow_page')return {...core,flows_total:core.flows.length,flows_after:arg?.after?Number(arg.after):null,flows_next:null};
     if (method==='core_diagnostics')return {...core,backpressure:{},resources:{...core.resources,remote:{node:nodes[0],carrier:'h3',age_ms:50,capacity:{global_used:3,global_limit:64,device_used:3,device_limit:null}}}};
@@ -156,7 +157,7 @@ def exercise(page, name, index):
         assert table.get_by_label('接管设备地址').count() == 1
     if name in ('gateway', 'overview'):
         assert button('确认本次网关配置').is_enabled()
-    if name == 'gateway' and index == 1:
+    if name == 'gateway' and index == 0:
         page.get_by_label('LAN 接口选择', exact=True).select_option('auto')
         assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == []
         page.get_by_label('LAN 接口选择', exact=True).select_option('manual')
@@ -238,7 +239,12 @@ def exercise(page, name, index):
         row.locator('summary').click()
         row.locator('pre').wait_for()
         assert 'SETUP_TIMEOUT' in row.locator('pre').inner_text()
+    if name == 'maintenance' and index == 2:
+        button('清理过期日志').click()
+        assert page.get_by_text('已完成本次清理。').is_visible()
     if name == 'proxies' and index == 1:
+        disabled = page.get_by_role('combobox', name='默认协议', exact=True).locator('option:disabled')
+        assert disabled.count() == 1 and '需先补全节点专用端口' in disabled.text_content()
         page.get_by_role('checkbox').uncheck()
         button('恢复核心值').click()
         assert page.get_by_role('checkbox').is_checked()
@@ -288,7 +294,7 @@ def main():
     views = {m['action']['path'].split('/')[-1]:m['title'] for m in menu.values() if m['action']['type'] == 'view'}
     top = {path.rsplit('/',1)[-1]:item['title'] for path,item in menu.items() if path.count('/') == 3}
     assert list(top) == ['overview','proxies','profiles','gateway','rules','maintenance']
-    counts = dict(overview=1, gateway=2, proxies=3, profiles=7, rules=2, connections=2, logs=1, maintenance=3)
+    counts = dict(overview=1, gateway=3, proxies=3, profiles=7, rules=2, connections=2, logs=1, maintenance=4)
     assert views.keys() == counts.keys()
     parser = argparse.ArgumentParser()
     parser.add_argument('--screenshots', action='store_true')

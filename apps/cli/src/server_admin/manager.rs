@@ -205,7 +205,7 @@ impl Manager {
         let Package { revision, entries } = Self::verify_package(&package)?;
         let installed = self.installed()?;
         let state = self.platform.info()?;
-        let original_unit = service::ownership_for_install(&self.unit, installed, &state)?;
+        let had_unit = service::ownership(&self.unit, installed, &state)?;
         super::logs::validate(self)?;
         if !installed
             && [&self.base, &self.config, &self.data]
@@ -283,8 +283,11 @@ impl Manager {
             Ok(())
         })();
         if let Err(error) = published {
-            if active && let (Some(old), Some(unit)) = (&previous, &original_unit) {
-                return match self.recover_install(old, unit, &revision) {
+            if active
+                && had_unit
+                && let Some(old) = &previous
+            {
+                return match self.recover_install(old, &revision) {
                     Ok(()) => Err(format!(
                         "upgrade failed; previous installation confirmed running: {error}"
                     )
@@ -315,7 +318,7 @@ impl Manager {
         self.platform
             .checked(Command::new("systemctl").arg("daemon-reload"), 30)
     }
-    fn recover_install(&self, previous: &str, unit: &str, attempted: &str) -> Result<()> {
+    fn recover_install(&self, previous: &str, attempted: &str) -> Result<()> {
         // Do not overwrite an external unit, override or concurrent program switch.
         service::ownership(&self.unit, self.installed()?, &self.platform.info()?)?;
         let current = files::pointer(&self.base.join("current"))?;
@@ -323,11 +326,8 @@ impl Manager {
             return Err("program pointer changed during installation".into());
         }
         files::atomic(&self.base.join("current"), previous.as_bytes(), 0o644)?;
-        files::atomic(&self.unit, unit.as_bytes(), 0o644)?;
         self.reload_service()?;
-        if service::ownership_for_install(&self.unit, self.installed()?, &self.platform.info()?)?
-            .as_deref()
-            != Some(unit)
+        if !service::ownership(&self.unit, self.installed()?, &self.platform.info()?)?
             || files::pointer(&self.base.join("current"))?.as_deref() != Some(previous)
         {
             return Err("restored installation changed before recovery".into());
@@ -535,14 +535,8 @@ impl Manager {
             service::ownership(&self.unit, true, &self.platform.info()?)?;
             files::read(&self.unit, 8192)?;
             let release = root.join("releases").join(&previous);
-            let entries = files::verify(&release)?;
-            if !entries.contains_key("passgo") || !entries.contains_key("vps/passgo-server.service")
-            {
-                return Err("incomplete VPS rollback release".into());
-            }
-            let unit = files::text(&release.join("vps/passgo-server.service"), 8192)?;
-            if !service::known_unit(&unit) {
-                return Err("rollback service unit is not a known installer asset".into());
+            if Self::verify_package(&release)?.revision != previous {
+                return Err("rollback package revision differs from its directory".into());
             }
             if let Some(profile) = self.active()? {
                 self.check_as_service(&release.join("passgo"), &profile)?;
@@ -550,7 +544,6 @@ impl Manager {
             service::ownership(&self.unit, self.installed()?, &self.platform.info()?)?;
             files::read(&self.unit, 8192)?;
             let switched = (|| -> Result<()> {
-                files::atomic(&self.unit, unit.as_bytes(), 0o644)?;
                 files::atomic(&root.join("current"), previous.as_bytes(), 0o644)?;
                 files::atomic(&root.join("previous"), current.as_bytes(), 0o644)?;
                 self.reload_service()

@@ -20,9 +20,9 @@ async fn monitor_exits_on_stopped_or_replaced_core() {
                     error: None,
                     probe: None,
                     health: Some(HealthView {
-                        active_flows: None,
-                        application_upload_bytes: None,
-                        application_download_bytes: None,
+                        active_flows: 0,
+                        application_upload_bytes: 0,
+                        application_download_bytes: 0,
                         saved_file_matches: None,
                         sequence: 1,
                         network_generation: 1,

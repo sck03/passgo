@@ -39,6 +39,7 @@
           "test_node",
           "update_rules",
           "update_subscription",
+          "prune_logs",
           "release_memory",
           "clear_dns_cache"
         ]

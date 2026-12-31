@@ -20,6 +20,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
             flows_used: 1024,
             flows_limit: 1024,
             flow_buffer_used: 128 * 1024 * 1024,
+            connection_buffer_used: usize::MAX,
             flow_buffer_limit: 128 * 1024 * 1024,
             pending_used: 16,
             pending_limit: 16,
@@ -80,7 +81,7 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
             },
             ..Default::default()
         },
-        nodes: vec![node.clone(); 16],
+        nodes: vec![node.clone(); 16].into(),
         flows_total: 1024,
         flows_after: Some(u64::MAX - 100),
         flows_next: Some(u64::MAX - 50),
@@ -110,7 +111,17 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
         reason: "R".repeat(128),
         rule_update_status: "R".repeat(128),
         subscription_update_status: "S".repeat(128),
-        protocol_catalog: passgo_control::protocol_catalog(),
+        protocol_catalog: {
+            let mut catalog = passgo_control::protocol_catalog();
+            for item in std::sync::Arc::make_mut(&mut catalog) {
+                item.selection = Some(ProtocolSelection {
+                    enabled: false,
+                    selectable: false,
+                    reason: Some("PROTOCOL_PORTS_REQUIRED".into()),
+                });
+            }
+            catalog
+        },
         protocol_order: passgo_control::protocol_catalog()
             .iter()
             .map(|p| p.key.clone())
@@ -131,15 +142,40 @@ fn maximum_bounded_telemetry_fits_one_control_message() {
                 }),
                 negotiated_window: Some(usize::MAX / 16),
                 selection_reason: "A".repeat(64),
-                datagrams: Some(DatagramView {
+                udp: Some(UdpView {
                     sent: u64::MAX,
                     received: u64::MAX,
-                    inactive_dropped: Some(u64::MAX),
+                    dropped: u64::MAX,
+                    fair_share_dropped: u64::MAX,
+                    stale_dropped: u64::MAX,
+                    send_waits: u64::MAX,
+                    send_queue_bytes: usize::MAX,
+                    reply_queue_bytes: usize::MAX,
+                    send_peak_bytes: usize::MAX,
+                    reply_peak_bytes: usize::MAX,
+                }),
+                datagrams: Some(DatagramView {
+                    detail: DatagramDetail {
+                        enqueued: u64::MAX,
+                        byte_dropped: u64::MAX,
+                        fair_dropped: u64::MAX,
+                        closed_dropped: u64::MAX,
+                        repair_dropped: u64::MAX,
+                        queued_bytes: usize::MAX,
+                        peak_bytes: usize::MAX,
+                        max_queue_micros: u64::MAX,
+                        needs: u64::MAX,
+                        need_bytes: u64::MAX,
+                        repair_bytes: u64::MAX,
+                        repair_peak_bytes: usize::MAX,
+                    },
+                    sent: u64::MAX,
+                    received: u64::MAX,
+                    inactive_dropped: u64::MAX,
                     queue_dropped: u64::MAX,
                     too_large: u64::MAX,
                     send_failed: u64::MAX,
                     send_wait_micros: u64::MAX,
-                    application_dropped: u64::MAX,
                 }),
                 negotiated_payload: Some(16000),
                 id: u64::MAX,

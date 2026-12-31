@@ -91,7 +91,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         }),
     };
     let serving = tokio::spawn(passgo_transport::serve_h3(endpoint, gateway, stop.clone()));
-    let key = PoolKey::fixture("key").at_port(node.port);
+    let key = PoolKey::at_endpoint(&client.state(), &node, Carrier::H3, node.port);
     let acquire = || {
         client.connection(
             &key,
@@ -252,7 +252,7 @@ async fn random_pool_reuse_follows_the_selected_port() {
     config.nodes[0].ca_pem = Some(cert.cert.pem());
     let node = config.nodes[0].clone();
     let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
-    let key = PoolKey::fixture("random");
+    let key = PoolKey::at_endpoint(&client.state(), &node, Carrier::H3, node.port);
     let token = "ab".repeat(32);
     let acquire = |port| {
         let key = key.at_port(port);
@@ -337,7 +337,7 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
         anchor_attach: true,
         folio_repair: false,
     };
-    let key = PoolKey::fixture("key").at_port(node.port);
+    let key = PoolKey::at_endpoint(&client.state(), &node, Carrier::H2, node.port);
     client.pool.lock().await.insert(
         key.clone(),
         vec![(

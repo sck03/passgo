@@ -1,4 +1,6 @@
 #![allow(clippy::unwrap_used)]
+#[path = "udp_burst/matrix.rs"]
+mod matrix;
 mod support;
 use bytes::Bytes;
 use passgo_core::client::FlowOptions;
@@ -69,7 +71,7 @@ async fn reply_burst() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
 }
 
 #[tokio::test]
-async fn a_ready_udp_consumer_survives_reply_bursts_with_the_existing_queue_bound() {
+async fn a_ready_udp_consumer_survives_reply_bursts() {
     let fixture = support::Fixture::new(false).await;
     for carrier in [Carrier::H3, Carrier::H2] {
         for (protocol, repair) in [
@@ -105,9 +107,9 @@ async fn a_ready_udp_consumer_survives_reply_bursts_with_the_existing_queue_boun
                         .find(|f| f.id == flow.flow_id())
                         .unwrap();
                     panic!(
-                        "ready consumer lost a burst packet: {protocol:?}/{carrier:?}/repair={repair}, received={}, application_dropped={:?}",
+                        "ready consumer lost a burst packet: {protocol:?}/{carrier:?}/repair={repair}, received={}, reply_drops={:?}",
                         received.len(),
-                        observed.datagrams.as_ref().map(|d| d.application_dropped)
+                        observed.udp.as_ref().map(|u| u.dropped)
                     );
                 };
                 assert_eq!(packet.len(), 800);
@@ -119,15 +121,15 @@ async fn a_ready_udp_consumer_survives_reply_bursts_with_the_existing_queue_boun
                     "a reply must never be duplicated"
                 );
             }
-            if let Some(observed) = client
-                .snapshot()
+            let snapshot = client.snapshot();
+            let observed = snapshot
                 .flows
                 .iter()
                 .find(|f| f.id == flow.flow_id())
-                .and_then(|f| f.datagrams.as_ref())
-            {
-                assert_eq!(observed.application_dropped, 0);
-                assert_eq!(observed.queue_dropped, 0);
+                .unwrap();
+            assert_eq!(observed.udp.as_ref().unwrap().dropped, 0);
+            if let Some(records) = &observed.datagrams {
+                assert_eq!(records.queue_dropped, 0);
             }
             peer.await.unwrap();
             flow.close().await;
@@ -158,19 +160,13 @@ async fn a_stopped_udp_consumer_stays_bounded_and_the_association_can_close() {
                     .iter()
                     .find(|f| f.id == flow.flow_id())
                     .unwrap()
-                    .datagrams
+                    .udp
                     .as_ref()
                     .unwrap();
-                if observed.application_dropped == 57 {
-                    // Mosaic counts physical fragments/repair symbols here;
-                    // 57 dropped plus seven unique queued business packets is
-                    // the exact application boundary. Raw receipt is not delivery.
-                    if protocol == Protocol::Mosaic {
-                        assert!(observed.received >= 64);
-                    } else {
-                        assert_eq!(observed.received, 64);
-                    }
-                    assert_eq!(observed.queue_dropped, 0);
+                assert_eq!(observed.dropped, 0);
+                if observed.received == 64 {
+                    assert!(observed.reply_queue_bytes >= 64 * 800);
+                    assert!(observed.reply_queue_bytes <= snapshot.resources.flow_buffer_used);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -179,7 +175,7 @@ async fn a_stopped_udp_consumer_stays_bounded_and_the_association_can_close() {
         .await
         .expect("slow consumers must not stall the receive driver");
         let mut received = HashSet::new();
-        for _ in 0..7 {
+        for _ in 0..64 {
             let packet = flow.recv().await.unwrap();
             assert!(received.insert(u64::from_be_bytes(packet[..8].try_into().unwrap())));
         }

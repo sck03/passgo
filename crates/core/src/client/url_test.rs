@@ -137,9 +137,10 @@ impl Client {
         let Some(config) = &state.config.url_test else {
             return Response::error("URLTEST_CONFIG_REQUIRED");
         };
-        let Some(node) = state.config.nodes.iter().find(|n| n.name == name) else {
+        let Some(index) = state.catalog.index(name) else {
             return Response::error("NODE");
         };
+        let node = &state.config.nodes[index as usize];
         let Some(&protocol) = state
             .config
             .protocols
@@ -340,12 +341,12 @@ impl Client {
                     .config
                     .proxy_groups
                     .iter()
-                    .find(|group| &group.name == target)
+                    .position(|group| &group.name == target)
                     .map_or(target != &node.name, |group| {
-                        group
-                            .members(&state.config)
-                            .iter()
-                            .all(|member| member.name != node.name)
+                        !state
+                            .catalog
+                            .index(&node.name)
+                            .is_some_and(|i| state.catalog.members(group).contains(&i))
                     })
             }) || rule.protocol.is_some_and(|v| v != protocol)
                 || rule.requirements.apply(&mut options).is_err()

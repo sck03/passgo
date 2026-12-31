@@ -99,26 +99,69 @@ fn detail(flow: &FlowView, reason: &str) -> Div {
             q.rtt_ms, q.sent_packets, q.lost_packets, q.datagram_mtu
         ));
     }
-    if let Some(d) = &flow.datagrams {
-        lines.push(format!(
-            "UDP 提交 {} · 匹配接收 {} · 激活前丢弃 {}",
-            d.sent,
-            d.received,
-            d.inactive_dropped.map_or("未知".into(), |n| n.to_string())
-        ));
-        lines.push(format!(
-            "队列丢弃 {} · 超长 {} · 发送失败 {} · 应用丢弃 {}",
-            d.queue_dropped, d.too_large, d.send_failed, d.application_dropped
-        ));
-        lines.push(format!(
-            "发送等待 {} μs；提交与匹配接收不代表端到端交付。",
-            d.send_wait_micros
-        ));
-    }
+    packet_details(flow, &mut lines);
     v_flex()
         .gap_2()
         .children(lines.into_iter().map(|line| div().text_sm().child(line)))
 }
+fn packet_details(flow: &FlowView, lines: &mut Vec<String>) {
+    if let Some(u) = &flow.udp {
+        lines.push(format!(
+            "UDP 业务包 · 提交 {} · 回包入队 {} · 回包丢弃 {}（含公平份额 {}）· 旧路径丢弃 {}",
+            u.sent, u.received, u.dropped, u.fair_share_dropped, u.stale_dropped
+        ));
+        lines.push(format!(
+            "出站等待 {} 次 · 出站 / 回包占用 {} / {} B · 峰值 {} / {} B",
+            u.send_waits,
+            u.send_queue_bytes,
+            u.reply_queue_bytes,
+            u.send_peak_bytes,
+            u.reply_peak_bytes
+        ));
+    } else if flow
+        .endpoints
+        .as_ref()
+        .is_some_and(|e| e.network.eq_ignore_ascii_case("udp"))
+    {
+        lines.push("UDP 业务包统计未采集".into());
+    }
+    if flow.carrier.eq_ignore_ascii_case("h2") {
+        if flow.mode == "stream-dgram" {
+            lines.push("H2 流内封装".into());
+        }
+        return;
+    }
+    let Some(d) = &flow.datagrams else {
+        if flow.carrier.eq_ignore_ascii_case("h3") {
+            lines.push("H3 传输记录未采集".into());
+        }
+        return;
+    };
+    lines.push(format!(
+        "H3 传输记录 · 提交 {} · 匹配 {} · 激活前丢弃 {} · 排队丢弃 {}",
+        d.sent, d.received, d.inactive_dropped, d.queue_dropped
+    ));
+    lines.push(format!(
+        "超长 {} · 发送失败 {} · 等待 {} μs",
+        d.too_large, d.send_failed, d.send_wait_micros
+    ));
+    let t = &d.detail;
+    lines.push(format!(
+        "入队 {} · 字节不足 {} · 公平份额 {} · 请求关闭 {} · 修复存储不足 {}",
+        t.enqueued, t.byte_dropped, t.fair_dropped, t.closed_dropped, t.repair_dropped
+    ));
+    lines.push(format!(
+        "占用 {} B · 峰值 {} B · 最长排队 {} μs",
+        t.queued_bytes, t.peak_bytes, t.max_queue_micros
+    ));
+    if t.repair_peak_bytes > 0 || t.needs > 0 || t.repair_bytes > 0 {
+        lines.push(format!(
+            "NEED {} 次 / {} B · 修复占用 {} B · 峰值 {} B",
+            t.needs, t.need_bytes, t.repair_bytes, t.repair_peak_bytes
+        ));
+    }
+}
+
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let filter = view.input_filter.read(cx).value().to_lowercase();
     let s = view.snapshot.as_ref();

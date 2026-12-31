@@ -57,14 +57,12 @@ struct DashboardView: View {
                     }.pickerStyle(.segmented).disabled(!model.confirmed || model.busy)
                 } else { LabeledContent("出站模式", value: "未确认") }
             }
+            Section { statusPanels }
             Section {
                 traffic
                 Button(action: openConnections) {
                     LabeledContent("活动连接", value: (model.snapshot["flows_total"] as? NSNumber)?.stringValue ?? "未知")
                 }
-            }
-            Section {
-                statusPanels
             }
             if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
         }.formStyle(.grouped)

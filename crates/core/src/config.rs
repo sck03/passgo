@@ -303,6 +303,13 @@ fn test_tolerance() -> u64 {
 }
 
 impl ClientConfig {
+    #[cfg(feature = "client")]
+    pub(crate) fn can_enable(&self, protocol: Protocol) -> bool {
+        self.nodes.iter().all(|node| {
+            node.protocol_ports.is_empty() || node.protocol_ports.contains_key(&protocol)
+        })
+    }
+
     /// Runtime constraints are shared by startup, hot apply and subscription commits.
     /// A managed socket policy cannot protect libc's bootstrap DNS lookups.
     pub fn validate_runtime(&self, managed: bool) -> Result<()> {

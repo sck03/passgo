@@ -20,9 +20,11 @@ pub mod tls;
 mod url_test;
 use bytes::Bytes;
 pub use channel::{Event, Stream};
-pub use datagram::DatagramCounters;
+pub use datagram::{DatagramBudget, DatagramCounters, DatagramPressure};
 pub use h2_transport::{serve as serve_h2, serve_with_parameters as serve_h2_with_parameters};
-pub use h3_transport::{endpoint as h3_endpoint, serve as serve_h3};
+pub use h3_transport::{
+    endpoint as h3_endpoint, serve as serve_h3, serve_with_parameters as serve_h3_with_parameters,
+};
 use passgo_protocol::Protocol;
 use serde::{Deserialize, Serialize};
 pub use socket::{
@@ -201,6 +203,9 @@ impl ClientTls {
     pub fn with_parameters(mut self, parameters: Parameters) -> Self {
         self.parameters = parameters;
         self
+    }
+    pub fn parameters(&self) -> Parameters {
+        self.parameters
     }
 }
 impl ClientConnection {

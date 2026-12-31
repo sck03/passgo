@@ -68,16 +68,11 @@ fn packet_queues_follow_the_budget_and_release_their_charge() {
     assert!(packet_port(small.clone(), 1279).is_err());
     assert_eq!(small.snapshot().resources.flow_buffer_used, 0);
     let (port, runner) = packet_port(small.clone(), 1500).unwrap();
-    let slots = port.input.max_capacity();
-    assert_eq!(port.output.max_capacity(), slots);
-    assert!(packet_port(large, 1500).unwrap().0.input.max_capacity() > slots);
     let reserved = small.snapshot().resources.flow_buffer_used;
-    // Three internal queues can retain full reassembled packets, even with a
-    // smaller interface MTU. The reply queue and fragment metadata also count.
-    let queue_bytes = 4 * (1500 + std::mem::size_of::<Vec<u8>>())
-        + 3 * (9000 + std::mem::size_of::<Vec<u8>>())
-        + 2 * std::mem::size_of::<std::net::SocketAddr>();
-    assert!(reserved > slots * queue_bytes + 16 * 9000);
+    let other = packet_port(large.clone(), 1500).unwrap();
+    assert!(large.snapshot().resources.flow_buffer_used > reserved);
+    drop(other);
+    assert_eq!(large.snapshot().resources.flow_buffer_used, 0);
     let mut adapters = Vec::new();
     loop {
         let before = small.snapshot().resources.flow_buffer_used;
@@ -85,7 +80,7 @@ fn packet_queues_follow_the_budget_and_release_their_charge() {
             Ok(adapter) => {
                 adapters.push(adapter);
                 assert!(
-                    adapters.len() < 32,
+                    adapters.len() < (2 << 20) / (2 * 9000),
                     "packet storage must exhaust the budget"
                 );
             }
@@ -102,6 +97,32 @@ fn packet_queues_follow_the_budget_and_release_their_charge() {
     drop((port, runner));
     assert_eq!(small.snapshot().resources.flow_buffer_used, 0);
 }
+#[tokio::test]
+async fn packet_port_charges_empty_packets_and_refunds_on_cancel_and_close() {
+    let client = configured_client(4 << 20, 0);
+    let (port, runner) = packet_port(client.clone(), 1500).unwrap();
+    let reserved = client.snapshot().resources.flow_buffer_used;
+    for _ in 0..8192 {
+        port.input.enqueue_packet(&client, &[]);
+    }
+    assert_eq!(client.snapshot().resources.udp_ingress.queue_full, 0);
+    assert!(client.snapshot().resources.flow_buffer_used >= reserved + 8192 * 128);
+    while client.snapshot().resources.udp_ingress.queue_full == 0 {
+        port.input.enqueue_packet(&client, &[1; 1500]);
+    }
+    let charged = client.snapshot().resources.flow_buffer_used;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), port.input.send(vec![1; 1500]))
+            .await
+            .is_err()
+    );
+    assert_eq!(client.snapshot().resources.flow_buffer_used, charged);
+    drop(runner);
+    assert_eq!(client.snapshot().resources.flow_buffer_used, 0);
+    port.input.enqueue_packet(&client, &[]);
+    assert_eq!(client.snapshot().resources.udp_ingress.queue_closed, 1);
+    assert!(port.input.send(vec![1]).await.is_err());
+}
 async fn receive(port: &mut PacketPort) -> Vec<u8> {
     tokio::time::timeout(Duration::from_secs(3), port.output.recv())
         .await
@@ -117,14 +138,13 @@ async fn udp_replies_keep_empty_datagrams_and_outlive_initial_queue_slots() {
         let address = socket.local_addr().unwrap();
         let core = configured_client(4 << 20, 0);
         let (mut port, runner) = packet_port(core.clone(), 1500).unwrap();
-        let slots = port.input.max_capacity();
         let cancel = CancellationToken::new();
         let task = tokio::spawn(runner.run(false, cancel.clone()));
         let header = if v6 { 48 } else { 28 };
         let mut data = vec![0; 1500];
         // Consume and replenish each queue repeatedly; capacity is a bound on
         // retained storage, never a limit on the number or total bytes relayed.
-        for sequence in 0..slots * 3 + 2 {
+        for sequence in 0usize..128 {
             let payload = vec![
                 sequence as u8;
                 if sequence.is_multiple_of(2) {
@@ -557,14 +577,15 @@ async fn dns_tcp_half_close_preserves_answers_and_rejects_truncated_messages() {
     ] {
         tokio::time::timeout(Duration::from_secs(10), async {
             let client = configured_client(4 << 20, 8192);
-            // Leave one admission slot so its return observes DNS task completion.
-            let mut held = Vec::new();
-            while let Some(permit) = client.try_admit_ingress() {
-                held.push(permit);
-            }
-            drop(held.pop().unwrap());
             let (mut port, runner) = packet_port(client.clone(), 1500).unwrap();
             let baseline = client.snapshot().resources.flow_buffer_used;
+            // A DNS task owns a separate admission lease while it waits for
+            // input. Observe it without starving the packet queues.
+            let probe = client.reserve_tun_tcp(1500).unwrap();
+            let with_socket = client.snapshot().resources.flow_buffer_used;
+            let permit = client.try_admit_ingress().unwrap();
+            let with_task = client.snapshot().resources.flow_buffer_used;
+            drop((permit, probe));
             let cancel = CancellationToken::new();
             let task = tokio::spawn(runner.run(true, cancel.clone()));
             let mut syn = Vec::new();
@@ -580,7 +601,7 @@ async fn dns_tcp_half_close_preserves_answers_and_rejects_truncated_messages() {
                     break u32::from_be_bytes(packet[24..28].try_into().unwrap()).wrapping_add(1);
                 }
             };
-            while client.try_admit_ingress().is_some() {
+            while client.snapshot().resources.flow_buffer_used < with_task {
                 tokio::task::yield_now().await;
             }
             let segment = |sequence, acknowledgement, window, fin: bool, payload: &[u8]| {
@@ -599,15 +620,12 @@ async fn dns_tcp_half_close_preserves_answers_and_rejects_truncated_messages() {
                 .send(segment(101, remote, 0, true, &request))
                 .await
                 .unwrap();
-            let _completed = loop {
-                if let Some(permit) = client.try_admit_ingress() {
-                    break permit;
-                }
+            while client.snapshot().resources.flow_buffer_used >= with_task {
                 tokio::task::yield_now().await;
-            };
+            }
             assert_eq!(client.snapshot().resources.flows_used, 0);
             if successful {
-                assert!(client.snapshot().resources.flow_buffer_used > baseline);
+                assert!(client.snapshot().resources.flow_buffer_used >= with_socket);
                 let local = 102 + request.len() as u32;
                 port.input
                     .send(segment(local, remote, 65535, false, &[]))
@@ -754,8 +772,9 @@ async fn oversized_valid_packet_gets_local_feedback_and_count_without_opening_fl
     .unwrap();
     cancel.cancel();
     task.await.unwrap().unwrap();
-    assert_eq!(client.snapshot().resources.flow_buffer_used, reserved);
     // The runner is gone, but an unread output packet still owns its storage.
+    let remaining = client.snapshot().resources.flow_buffer_used;
+    assert!(remaining >= reply.len() && remaining < reserved);
     drop(port.output);
     assert_eq!(client.snapshot().resources.flow_buffer_used, 0);
 }

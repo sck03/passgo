@@ -122,7 +122,17 @@ import NetworkExtension
         }
     }
     private var lastSnapshot = Date.distantPast
-    func poll(connections: Bool, first: Bool) async {
+    private var observeCounters = false
+
+    /// Ignore replies started in a previous foreground session. Re-read the
+    /// tunnel's actual state before enabling mutations, even after a short pause.
+    func foreground() {
+        refreshStatus()
+        lastSnapshot = .distantPast
+    }
+
+    func poll(connections: Bool, first: Bool, dashboard: Bool) async {
+        observeCounters = dashboard && !connections
         if connections && confirmed && !snapshot.isEmpty {
             let after: Any = first ? NSNull() : (snapshot["flows_after"] ?? NSNull())
             await command("flow_page", values: ["after":after], automatic: true)
@@ -164,7 +174,7 @@ import NetworkExtension
         do {
             var command = values; command["type"] = type
             if !read || type == "diagnostics" || type == "flow_page" { command["expected_generation"] = snapshot["generation"]; command["expected_instance"] = snapshot["instance"] }
-            let data = try JSONSerialization.data(withJSONObject: ["version": 2, "command": command])
+            let data = try CoreControl.encode(command)
             let response = try await CoreControl.request(session, data: data)
             try Task.checkCancellation()
             guard connected, revision == connectionRevision, observedWrite == writeRevision else { return }
@@ -181,7 +191,7 @@ import NetworkExtension
                 if !unchanged {
                     readingRevision = nil
                     await self.command("snapshot", automatic: automatic)
-                } else if type == "health" {
+                } else if type == "health" && observeCounters {
                     var update: [String:Any] = [:]
                     for field in ["active_flows", "application_upload_bytes", "application_download_bytes"] {
                         let key = field == "active_flows" ? "flows_total" : field
@@ -215,16 +225,17 @@ import NetworkExtension
                     next["resources"] = resources
                 }
             }
-            snapshot = next
+            if !(snapshot as NSDictionary).isEqual(to: next) { snapshot = next }
             if type == "upload_limit" && (limitDraft, limitUnit) == submittedLimit { limitDraft = ""; limitBase = nil }
-            confirmed = true
+            if !confirmed { confirmed = true }
             lastSnapshot = Date()
-            status = next["running"] as? Bool == true ? "运行中" : "已停止"
+            let updated = next["running"] as? Bool == true ? "运行中" : "已停止"
+            if status != updated { status = updated }
             if let measured = object["probe"] as? [String: Any] {
                 let source = measured["cached"] as? Bool == true ? "缓存结果" : "本次测量"
                 probe = "\(measured["node"] ?? "") / \(measured["protocol"] ?? "") / \(measured["carrier"] ?? "")：\(measured["delay_ms"] ?? 0) ms（\(source)，来源：\(measured["source"] ?? "未知")，返回时样本年龄 \(measured["age_ms"] ?? 0) ms；HTTP 响应，UDP 质量另计）"
             }
-            if type != "snapshot" { error = "" }
+            if !automatic && type != "snapshot" && !error.isEmpty { error = "" }
         } catch is CancellationError {
             if mutation && connected && revision == connectionRevision && observedWrite == writeRevision {
                 confirmed = false

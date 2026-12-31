@@ -3,7 +3,34 @@ import Foundation
     static func wait(_ semaphore: DispatchSemaphore) {
         precondition(semaphore.wait(timeout: .now() + 3) == .success, "callback timed out")
     }
+    static func diagnostics() {
+        let unavailable: LiveDiagnostics.Record = [
+            "key": "mosaic", "selection": ["enabled": false, "selectable": false, "reason": "PROTOCOL_PORTS_REQUIRED"]
+        ]
+        let options = LiveDiagnostics.protocols(["protocol_catalog": [unavailable]])
+        precondition(options.count == 1 && !options[0].selectable && options[0].status.contains("端口"))
+        for carrier in ["H2", "H3"] {
+            let path: LiveDiagnostics.Record = ["carrier": carrier, "native_udp": true, "folio_repair": true]
+            precondition(LiveDiagnostics.delivery(path).contains("Folio") == (carrier == "H3"))
+        }
+        let flow: LiveDiagnostics.Record = [
+            "carrier": "H2", "mode": "stream-dgram",
+            "udp": ["sent": 31, "received": 30, "dropped": 1], "datagrams": ["detail": ["enqueued": 99]]
+        ]
+        let packets = LiveDiagnostics.packets(flow).joined()
+        precondition(packets.contains("回包入队 30") && packets.contains("流内封装") && !packets.contains("99"))
+        let events: [LiveDiagnostics.Record] = [
+            ["flow_id": 1, "reason": "ANCHOR_RECOVERY_FAILED"],
+            ["flow_id": 2, "reason": "EXPIRED stage=probe"],
+            ["flow_id": 1, "reason": "EXPIRED stage=open cause=cancelled"]
+        ]
+        let lines = LiveDiagnostics.events(["events": events])
+        precondition(lines.count == 2 && lines[1].contains("探测"))
+        precondition(lines[0].contains("已取消") && lines[0].contains("EXPIRED") && lines[0].contains("ANCHOR_RECOVERY_FAILED"))
+    }
+
     static func main() {
+        diagnostics()
         precondition(ProfileSections.category("proxy_groups") == "节点组")
         precondition(ProfileSections.category("profile_source") == "订阅")
         precondition(ProfileSections.category("future_section") == "其他")

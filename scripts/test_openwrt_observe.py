@@ -11,6 +11,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+CONTROL_VERSION = 3
 if os.name != 'nt' and not shutil.which('cc'):
     raise RuntimeError('A POSIX C compiler is required; observer tests were not executed.')
 
@@ -56,8 +57,9 @@ class Observer(unittest.TestCase):
         fields[0] = 'S'; fields[11] = '4'; fields[12] = '2'; fields[19] = str(birth)
         (self.process / 'stat').write_text(f'{self.pid} (name with ) spaces) ' + ' '.join(fields))
     def response(self):
-        return {'version': 2, 'error': None, 'snapshot': None, 'probe': None,
+        return {'version': CONTROL_VERSION, 'error': None, 'snapshot': None, 'probe': None,
                 'health': {'instance': 'b' * 32, 'generation': 1, 'network_generation': 1,
+                           'sequence': 1,
                            'running': True, 'active_flows': 0, 'application_upload_bytes': 0,
                            'application_download_bytes': 0}}
     def run_peer(self, body=None, framed=True, mutate=None, chunked=False):
@@ -72,7 +74,7 @@ class Observer(unittest.TestCase):
                 with conn:
                     request = b''
                     while not request.endswith(b'\n'): request += conn.recv(4096)
-                    self.assertEqual(json.loads(request), {'version': 2, 'command': {'type': 'health'}})
+                    self.assertEqual(json.loads(request), {'version': CONTROL_VERSION, 'command': {'type': 'health'}})
                     if mutate: mutate()
                     payload = body + (b'\n' if framed else b'')
                     for offset in range(0, len(payload), 3 if chunked else len(payload)):
@@ -117,9 +119,14 @@ class Observer(unittest.TestCase):
         self.assertEqual(result['process']['pss_bytes'], 18 * 1024)
         self.assertEqual(result['process']['cpu_ticks'], 6)
         self.assertEqual(result['gateway']['confirmation'], 'confirmed')
-    def test_unknown_version_truncated_frame_and_large_message_are_not_success(self):
-        wrong = self.response(); wrong['version'] = 1
-        for body, framed in [(json.dumps(wrong).encode(), True), (b'{"version":2}', True),
+    def test_old_and_unknown_versions_are_not_success(self):
+        for version in (1, CONTROL_VERSION - 1, CONTROL_VERSION + 1, str(CONTROL_VERSION), None):
+            with self.subTest(version=version):
+                wrong = self.response(); wrong['version'] = version
+                value = self.run_peer(json.dumps(wrong).encode())
+                self.assertIsNone(value['core']); self.assertIsNone(value['process'])
+    def test_truncated_frame_and_large_message_are_not_success(self):
+        for body, framed in [(json.dumps({'version': CONTROL_VERSION}).encode(), True),
                              (json.dumps(self.response()).encode(), False), (b'x' * 65537, True)]:
             value = self.run_peer(body, framed)
             self.assertIsNone(value['core']); self.assertIsNone(value['process'])

@@ -49,18 +49,17 @@ pub struct Event {
 }
 pub(crate) struct RouteTable {
     send_capacity: usize,
-    inbox_budget: Arc<tokio::sync::Semaphore>,
+    inbox_budget: Arc<crate::datagram::ConnectionBudget>,
     entries: Mutex<HashMap<u64, crate::datagram::Inbox>>,
 }
 impl RouteTable {
     pub fn inbox(
         &self,
-        payload: usize,
     ) -> (
         crate::datagram::Inbox,
-        mpsc::Receiver<crate::datagram::Datagram>,
+        mpsc::UnboundedReceiver<crate::datagram::Datagram>,
     ) {
-        crate::datagram::channel(self.inbox_budget.clone(), self.send_capacity, payload)
+        crate::datagram::channel(self.inbox_budget.clone())
     }
 
     pub fn lock(
@@ -77,7 +76,7 @@ pub(crate) fn routes(conn: &quinn::Connection) -> Routes {
     let send_capacity = conn.datagram_send_buffer_space();
     Arc::new(RouteTable {
         send_capacity,
-        inbox_budget: Arc::new(tokio::sync::Semaphore::new(send_capacity)),
+        inbox_budget: Arc::new(crate::datagram::ConnectionBudget::new(send_capacity)),
         entries: Mutex::new(HashMap::new()),
     })
 }
@@ -167,7 +166,7 @@ pub struct Stream {
     pub carrier: crate::Carrier,
     pub(crate) tx: mpsc::Sender<Outgoing>,
     pub(crate) rx: mpsc::Receiver<Result<Event>>,
-    pub(crate) native_rx: Option<mpsc::Receiver<crate::datagram::Datagram>>,
+    pub(crate) native_rx: Option<mpsc::UnboundedReceiver<crate::datagram::Datagram>>,
     pub(crate) native_active: Arc<AtomicBool>,
     pub(crate) datagram: Option<(quinn::Connection, h3::quic::StreamId)>,
     pub(crate) _route: Option<Route>,
@@ -229,6 +228,15 @@ impl Stream {
             .as_ref()
             .and_then(|connection| connection.failure_reason())
     }
+    pub fn activate_with_budget(&self, budget: Arc<dyn crate::DatagramBudget>) {
+        if let Some(route) = &self._route
+            && let Ok(routes) = route.routes.lock()
+            && let Some(inbox) = routes.get(&route.id)
+        {
+            let _ = inbox.budget.set(budget);
+            self.activate_datagrams();
+        }
+    }
     /// Admit bounded native bytes after local authorization. A client waiting
     /// for OPEN/ATTACH must use recv_control until the peer's reply is validated.
     pub fn activate_datagrams(&self) {
@@ -237,22 +245,28 @@ impl Stream {
             Ordering::Release,
         );
     }
+    /// Terminal exchanges consume only ordered control frames. Release queued
+    /// native records immediately and stop admitting new ones on this request.
+    pub fn stop_datagrams(&mut self) {
+        self.native_active.store(false, Ordering::Release);
+        self.native_rx = None;
+        if let Some(paired) = &mut self.paired {
+            paired.stop_datagrams();
+        }
+    }
     pub fn native_limit(&self) -> usize {
         self.datagram
             .as_ref()
             .map_or(0, |(conn, _)| native_limit(conn))
     }
-    /// Snapshot of queued native payload across this QUIC connection, not
-    /// bytes in flight or a reservation. Sending still uses send_datagram_wait.
-    pub fn native_queued_bytes(&self) -> Option<usize> {
-        let (conn, _) = self.datagram.as_ref()?;
-        Some(
-            self._route
-                .as_ref()?
-                .routes
-                .send_capacity
-                .saturating_sub(conn.datagram_send_buffer_space()),
-        )
+    /// Shed optional redundancy before originals on a congested connection.
+    pub fn parity_ready(&self) -> bool {
+        self.datagram
+            .as_ref()
+            .zip(self._route.as_ref())
+            .is_some_and(|((conn, _), route)| {
+                conn.datagram_send_buffer_space() >= route.routes.send_capacity / 2
+            })
     }
     pub async fn send(&self, frame: &Frame) -> Result<()> {
         self.send_encoded(frame.record()?).await

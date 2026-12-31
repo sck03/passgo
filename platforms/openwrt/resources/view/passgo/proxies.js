@@ -6,7 +6,23 @@ return view.extend({
     load:function(){return Promise.all([pg.status(),pg.configuration().catch(function(){return {};})]).then(function(v){v[0].saved=v[1];return v[0];});},
     render:function(value){
         var c=value.core || {}, modeRows=[], nodeRows=[], protocolRows=[], networkRows=[], measureRows=[];
-        var protocolOptions=(c.protocol_catalog || []).map(function(p){return[p.key,p.label];});
+        function protocolOption(p){
+            var choice=p.selection;
+            var status=choice?.selectable?(choice.enabled?'已启用':'可添加并启用'):
+                choice?.reason==='PROTOCOL_PORTS_REQUIRED'?'不可选，需先补全节点专用端口':'当前不可选，请检查配置';
+            return [p.key,p.label+' · '+status,choice?.selectable?null:status];
+        }
+        var protocolOptions=(c.protocol_catalog || []).map(protocolOption);
+        var catalogueBody=E('dl');
+        function updateCatalogue(snapshot){
+            var items=snapshot.protocol_catalog || [];
+            catalogueBody.replaceChildren(...items.flatMap(p=>[
+                E('dt',{},protocolOption(p)[1]),E('dd',{},p.description || '暂无说明')
+            ]));
+        }
+        function selectable(key){
+            return c.protocol_catalog?.some(p=>p.key===key && p.selection?.selectable===true);
+        }
         var confirmed=E('span',{'class':'pg-count','role':'status'},'核心版本 '+(c.generation || '未知'));
         var strategyOptions=(c.strategy_catalog || []).map(item=>[item.key,item.label,item.unavailable]);
         function strategyLabel(value){
@@ -28,8 +44,16 @@ return view.extend({
             var resetProbe=changed || next.network_generation!==c.network_generation || next.running!==c.running || !!c.url_test!==!!next.url_test;
             stale=stale || !next.instance || (c.instance && next.instance!==c.instance) ||
                 JSON.stringify((next.nodes || []).slice().sort())!==JSON.stringify((c.nodes || []).slice().sort()) ||
-            JSON.stringify(next.strategy_catalog)!==JSON.stringify(c.strategy_catalog) ||
+                JSON.stringify(next.strategy_catalog)!==JSON.stringify(c.strategy_catalog) ||
                 JSON.stringify(groupMembers(next))!==JSON.stringify(groupMembers(c));
+            if(!stale && JSON.stringify(c.protocol_catalog)!==JSON.stringify(next.protocol_catalog)){
+                var prior=protocolInput.value;
+                protocolOptions=(next.protocol_catalog || []).map(protocolOption);
+                protocolInput.replaceChildren(...protocolOptions.map(([key,label,reason])=>
+                    E('option',{value:key,disabled:reason?'':null,title:reason},label)));
+                protocolInput.value=prior;
+                updateCatalogue(next);
+            }
             if(changed){
                 var options=measurementOptions(next), previous=probeProtocol.value;
                 probeProtocol.replaceChildren(...options.map(([key,label])=>E('option',{value:key},label)));
@@ -85,8 +109,11 @@ return view.extend({
                 policy.setAttribute('aria-label',kind==='node'?'节点选择策略':'协议选择策略');
                 controls.push(policy);
             }
-            var button=bind(label,controls,values[kind],()=>[kind,select.value,policy?.value || '']);
+            var valid=kind==='protocol'?()=>selectable(select.value):null;
+            var button=bind(label,controls,values[kind],()=>[kind,select.value,policy?.value || ''],null,valid);
+            select.setAttribute('aria-label',label);
             target.push(pg.setting(label,controls.concat(button),hint));
+            return select;
         }
 
         add(modeRows,'默认出站','mode',[['rule','按规则'],['global','全局代理'],['direct','直连']],c.outbound_mode,null,'切换模式不会改写规则文件。');
@@ -110,7 +137,7 @@ return view.extend({
             nodeRows.push(pg.setting(group.name,[select,bind(group.name,[select],read,()=>['group',group.name,select.value],'应用组选择')]));
         });
 
-        add(protocolRows,'默认协议','protocol',protocolOptions,String((c.protocol_order || [])[0] || '').toLowerCase(),c.protocol_strategy || 'auto','推荐自动选择：按真实业务响应、有效速率及失败情况选择新连接，保留冷却和切换容差。按需测速向配置的 URL 发送请求，比较响应延迟；需要 URLTest 设置。两者均先检查业务要求，已有连接保持原路径。');
+        var protocolInput=add(protocolRows,'默认协议','protocol',protocolOptions,String((c.protocol_order || [])[0] || '').toLowerCase(),c.protocol_strategy || 'auto','推荐自动选择：按真实业务响应、有效速率及失败情况选择新连接，保留冷却和切换容差。按需测速向配置的 URL 发送请求，比较响应延迟；需要 URLTest 设置。两者均先检查业务要求，已有连接保持原路径。');
         add(networkRows,'到节点地址族','family',[['auto','自动'],['ipv4-only','仅 IPv4'],['ipv6-only','仅 IPv6']],c.node_family,null,'改变后仅影响新建连接。');
         var adaptive=E('input',{type:'checkbox',checked:c.adaptive_upload?'':null});
         var adaptiveButton=bind('大流自适应退让',[adaptive],values.adaptive,()=>['adaptive',String(adaptive.checked),'']);
@@ -121,7 +148,7 @@ return view.extend({
         function measurementOptions(snapshot){
             return (snapshot.protocol_order || []).map(function(key){
                 key=key.toLowerCase();
-                return protocolOptions.find(option=>option[0]===key) || [key,key];
+                return [key,snapshot.protocol_catalog?.find(p=>p.key===key)?.label || key];
             });
         }
         var probeProtocol=pg.select(measurementOptions(c),String((c.protocol_order || [])[0] || '').toLowerCase());
@@ -190,7 +217,17 @@ return view.extend({
                         p.fresh?'读取时有效':'过期或未完成',(p.source || '未知')+' / '+(p.reason || '—')];
                 })):E('p',{'class':'pg-empty'},'暂无测量样本'));
             } else samples.replaceChildren();
-            var paths=(c.paths || []).filter(p=>p.quality);
+            var observed=c.paths || [];
+            if(observed.length){
+                samples.appendChild(pg.grid('承载能力',['节点','承载','数据报能力'],observed.map(p=>{
+                    var carrier=String(p.carrier || '').toUpperCase();
+                    var capability=carrier==='H2'?'H2 流内封装':'原生 UDP 未确认';
+                    if(carrier==='H3' && p.native_udp===true)
+                        capability=p.folio_repair===true?'已协商 H3 数据报，支持 Folio 修复':'已协商 H3 数据报';
+                    return [p.node,carrier,capability];
+                })));
+            }
+            var paths=observed.filter(p=>p.quality);
             if(paths.length) {
                 function exact(value){return Number.isSafeInteger(value)?String(value):'未知';}
                 samples.appendChild(E('h3',{},'QUIC 路径测量'));
@@ -219,7 +256,8 @@ return view.extend({
             fields.forEach(f=>f.reset());sync();confirmed.textContent='核心版本 '+c.generation;
         },'pg-action pg-reset');
         var selection=E('p',{'class':'pg-status-note'},[c.selection_policy || '请刷新核心以查看选路说明']);
-        var catalogue=E('details',{'class':'pg-fold'},[E('summary',{},'协议能力说明'),E('dl',{},(c.protocol_catalog || []).flatMap(protocol=>[E('dt',{},protocol.label),E('dd',{},protocol.description)]))]);
+        updateCatalogue(c);
+        var catalogue=E('details',{'class':'pg-fold'},[E('summary',{},'协议能力说明'),catalogueBody]);
 
         return pg.page('代理管理',null,[
             pg.section('出站与节点','策略更新只影响新连接，规则指定的出口优先。',modeRows.concat(nodeRows)),

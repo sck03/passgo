@@ -48,9 +48,9 @@ impl Client {
     pub(super) fn health(&self) -> passgo_control::HealthView {
         let state = self.state.read().expect("state lock");
         passgo_control::HealthView {
-            active_flows: self.flows.read().ok().map(|flows| flows.len()),
-            application_upload_bytes: Some(self.traffic.upload.load(Ordering::Relaxed)),
-            application_download_bytes: Some(self.traffic.download.load(Ordering::Relaxed)),
+            active_flows: self.flows.read().unwrap_or_else(|e| e.into_inner()).len(),
+            application_upload_bytes: self.traffic.upload.load(Ordering::Relaxed),
+            application_download_bytes: self.traffic.download.load(Ordering::Relaxed),
             instance: self.instance.clone(),
             generation: state.generation,
             running: state.running,

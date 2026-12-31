@@ -10,12 +10,8 @@ use std::{
     },
 };
 #[cfg(any(feature = "client", test))]
-use tokio::sync::Semaphore;
-#[cfg(any(feature = "client", test))]
 use tokio_util::sync::CancellationToken;
 
-#[cfg(any(feature = "client", test))]
-const WRITERS: usize = 8;
 #[derive(Default)]
 struct Maps {
     forward: HashMap<Arc<str>, u32>,
@@ -29,7 +25,7 @@ pub struct FakeIp {
     maps: RwLock<Maps>,
     journal: Mutex<Journal>,
     #[cfg(any(feature = "client", test))]
-    writers: Arc<Semaphore>,
+    append: Arc<tokio::sync::Mutex<()>>,
     capacity: u32,
     range: ipnet::Ipv4Net,
     failed: AtomicBool,
@@ -63,7 +59,7 @@ impl FakeIp {
                 file: None,
             }),
             #[cfg(any(feature = "client", test))]
-            writers: Arc::new(Semaphore::new(WRITERS)),
+            append: Arc::default(),
             capacity: capacity.min(131070),
             range: Self::IPV4_POOL,
             failed: AtomicBool::new(false),
@@ -167,16 +163,19 @@ impl FakeIp {
         if let Some(id) = self.lookup(&host)? {
             return Ok(self.address(id, v6));
         }
-        let permit = self
-            .writers
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| Error::Cancelled)?;
+        // The journal has one append position. Await it before scheduling disk
+        // work instead of parking multiple blocking threads on the same file.
+        let writer = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+            _ = network.cancelled() => return Err(Error::Cancelled),
+            writer = self.append.clone().lock_owned() => writer,
+        };
+        if let Some(id) = self.lookup(&host)? {
+            return Ok(self.address(id, v6));
+        }
         tokio::task::spawn_blocking(move || {
-            // A cancelled async caller cannot release this permit while its
-            // non-cancellable blocking worker is still waiting on the journal.
-            let _permit = permit;
+            let _writer = writer;
             self.allocate_host(host, v6, || cancel.is_cancelled() || network.is_cancelled())
         })
         .await
@@ -410,12 +409,11 @@ mod tests {
             ));
         }
         tokio::time::timeout(Duration::from_secs(2), async {
-            // Wait for actual blocking workers, not just permits acquired by
-            // async callers whose workers may not have been scheduled yet.
+            // Only the active append may occupy a blocking thread.
             while map
                 .journal_waiters
                 .load(std::sync::atomic::Ordering::SeqCst)
-                != WRITERS
+                != 1
             {
                 tokio::task::yield_now().await;
             }
@@ -425,16 +423,14 @@ mod tests {
         cancel.cancel();
         jobs.abort_all();
         while jobs.join_next().await.is_some() {}
-        assert_eq!(map.writers.available_permits(), 0);
+        assert!(map.append.try_lock().is_err());
         assert_eq!(map.reverse(ip).as_deref(), Some("existing.example"));
         release.send(()).unwrap();
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while map.writers.available_permits() != WRITERS {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), map.append.lock())
+                .await
+                .unwrap(),
+        );
         writer.join().unwrap();
         assert_eq!(
             map.allocate("next.example", false).unwrap(),

@@ -3,6 +3,8 @@ use crate::Result;
 use bytes::Bytes;
 use passgo_protocol::folio::{AdaptiveRepair, PathSample, Repairs, fold_parity};
 use passgo_protocol::{anchor::ReplayWindow, wire::Value as V, *};
+use passgo_runtime::budget::Budget;
+use passgo_runtime::resources::{QueueBudget, QueueLease};
 use passgo_transport::Event;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -11,9 +13,6 @@ const SEAL_AFTER: Duration = Duration::from_millis(5);
 const PARITY_GAP: Duration = Duration::from_millis(2);
 const MAX_LATE: Duration = Duration::from_millis(30);
 const PARITY_WAIT: Duration = Duration::from_millis(2);
-const MAX_PARITY: usize = 8;
-// One maximum-sized page already waiting on the shared QUIC connection.
-const BACKLOG: usize = 8 * super::NATIVE_PACKET;
 
 // Use the same monotonic clock as the timers driving the session. Only
 // plain instants cross the boundary into the protocol state machine.
@@ -33,14 +32,12 @@ struct Pending {
     page: u64,
     due: Instant,
     bytes: Bytes,
+    _storage: QueueLease,
 }
 impl Pending {
-    fn eligible(queued: Option<usize>, now: Instant, until: Instant) -> bool {
-        now < until && queued.is_some_and(|bytes| bytes < BACKLOG)
-    }
     async fn send(self, link: &Link) -> bool {
         let until = (self.due + MAX_LATE).min(repair_now() + PARITY_WAIT);
-        let eligible = || Self::eligible(link.stream.native_queued_bytes(), repair_now(), until);
+        let eligible = || repair_now() < until && link.stream.parity_ready();
         if !eligible() {
             return false;
         }
@@ -58,7 +55,7 @@ impl Pending {
     }
 }
 
-/// At most eight native payloads. No per-page tasks, no timer on idle flows.
+/// Delayed redundancy borrows from the shared pool. No work on idle flows.
 #[derive(Default)]
 struct ParityQueue(VecDeque<Pending>);
 impl ParityQueue {
@@ -67,12 +64,14 @@ impl ParityQueue {
         while self.0.pop_front_if(|p| now >= p.due + MAX_LATE).is_some() {}
         before - self.0.len()
     }
-    fn schedule(&mut self, page: u64, bytes: Bytes, now: Instant) -> bool {
-        if self.0.len() == MAX_PARITY {
+    fn schedule(&mut self, budget: &QueueBudget, page: u64, bytes: Bytes, now: Instant) -> bool {
+        let Ok(storage) = budget.try_reserve(bytes.len()) else {
             return false;
-        }
+        };
+
         self.0.push_back(Pending {
             page,
+            _storage: storage,
             due: now + PARITY_GAP,
             bytes,
         });
@@ -91,10 +90,51 @@ impl ParityQueue {
     }
 }
 
+// An ordered association needs only a cursor. Allocate a map and a
+// budget owner on the first gap, preserving the epoch's loss sample.
+#[derive(Default)]
+struct History {
+    next: u64,
+    sparse: Option<Box<(ReplayWindow, QueueLease)>>,
+}
+impl History {
+    fn accept(&mut self, seq: u64, budget: &Budget) -> bool {
+        if seq > MAX_COUNTER || seq < self.next {
+            return false;
+        }
+        if self.sparse.is_none() && seq == self.next {
+            self.next += 1;
+            return true;
+        }
+        let (window, storage) = self
+            .sparse
+            .get_or_insert_with(|| {
+                Box::new((
+                    ReplayWindow::ordered(self.next),
+                    budget.queue_budget().storage(),
+                ))
+            })
+            .as_mut();
+        let fresh = window.accept(seq, |bytes| storage.resize(bytes).is_ok());
+        if storage.bytes() > window.retained() {
+            let _ = storage.resize(window.retained());
+        }
+        fresh
+    }
+
+    #[cfg(any(feature = "client", test))]
+    fn settled_count(&self) -> Option<u32> {
+        match &self.sparse {
+            Some(state) => state.0.settled_count(),
+            None => (self.next >= 64).then_some(32),
+        }
+    }
+}
+
 pub struct UdpState {
     mosaic: Option<Box<super::mosaic::MosaicState>>,
     seq: u64,
-    seen: ReplayWindow,
+    seen: History,
     repair: Option<Box<UdpRepair>>,
     pub closed: bool,
 }
@@ -109,8 +149,8 @@ pub enum Packets {
 impl Packets {
     pub const EMPTY: Self = Self::Single(None);
 
-    fn repaired(mut data: Vec<(u64, Bytes)>, seen: &mut ReplayWindow) -> Self {
-        data.retain(|(seq, _)| seen.accept(*seq));
+    fn repaired(mut data: Vec<(u64, Bytes)>, seen: &mut History, budget: &Budget) -> Self {
+        data.retain(|(seq, _)| seen.accept(*seq, budget));
         Self::Repaired(data.into_iter())
     }
 
@@ -142,6 +182,8 @@ struct UdpRepair {
     count: usize,
     xor: Bytes,
     opened: Option<Instant>,
+    storage: QueueBudget,
+    table: QueueLease,
     pending_parity: ParityQueue,
     repairs: Repairs,
     adaptive: AdaptiveRepair,
@@ -154,6 +196,7 @@ impl UdpRepair {
         let mut repairs = Repairs::new(Kind::Udp, link.n.max_packet);
         repairs.set_udp_done(useful_done(sample));
         let mut adaptive = AdaptiveRepair::udp();
+        let storage = link.budget.queue_budget();
         if let Some(sample) = sample {
             adaptive.observe(sample, now);
         }
@@ -164,6 +207,8 @@ impl UdpRepair {
             count: 0,
             xor: Bytes::new(),
             opened: None,
+            table: storage.storage(),
+            storage,
             pending_parity: ParityQueue::default(),
             repairs,
             adaptive,
@@ -175,6 +220,15 @@ impl UdpRepair {
             link.budget.optional_unconfirmed();
         }
     }
+    fn release_unused(&mut self, link: &Link) {
+        let held = self.repairs.retained();
+        debug_assert!(held <= self.table.bytes());
+        let _ = self.table.resize(held);
+        link.stream
+            .datagram_counters
+            .repair_peak_bytes
+            .fetch_max(held, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 impl UdpState {
     pub fn new(link: &Link) -> Self {
@@ -182,7 +236,7 @@ impl UdpState {
             seq: 0,
             mosaic: (link.n.p == Protocol::Mosaic && link.n.repair)
                 .then(|| Box::new(super::mosaic::MosaicState::new(link))),
-            seen: ReplayWindow::default(),
+            seen: History::default(),
             repair: (link.n.p == Protocol::Folio && link.n.repair)
                 .then(|| Box::new(UdpRepair::new(link))),
             closed: false,
@@ -194,7 +248,7 @@ impl UdpState {
     }
     pub fn reset_epoch(&mut self) {
         self.seq = 0;
-        self.seen = ReplayWindow::default();
+        self.seen = History::default();
     }
     pub fn pending(&self) -> bool {
         if let Some(state) = &self.mosaic {
@@ -307,7 +361,10 @@ impl UdpRepair {
         if count > 1 && self.adaptive.parity_allowed() {
             let now = repair_now();
             self.expire(link, now);
-            if !self.pending_parity.schedule(self.page, xor, now) {
+            if !self
+                .pending_parity
+                .schedule(&self.storage, self.page, xor, now)
+            {
                 link.budget.optional_unconfirmed();
             }
         }
@@ -337,17 +394,26 @@ impl UdpState {
     pub async fn tick(&mut self, link: &Link) -> Result<Packets> {
         if let Some(state) = &mut self.mosaic {
             let (effects, _) = state.tick(link)?;
-            return Ok(Packets::repaired(effects.packets, &mut self.seen));
+            return Ok(Packets::repaired(
+                effects.packets,
+                &mut self.seen,
+                &link.budget,
+            ));
         }
         let Some(repair) = &mut self.repair else {
             return Ok(Packets::EMPTY);
         };
         let effects = repair.repairs.tick(repair_now())?;
+        repair.release_unused(link);
         for f in effects.control {
             link.send(&f).await?;
         }
         repair.tick(link).await?;
-        Ok(Packets::repaired(effects.data, &mut self.seen))
+        Ok(Packets::repaired(
+            effects.data,
+            &mut self.seen,
+            &link.budget,
+        ))
     }
     pub async fn receive(&mut self, event: Event, link: &Link) -> Result<Packets> {
         let f = event.frame;
@@ -361,7 +427,11 @@ impl UdpState {
                 return Err(Error::Protocol.into());
             }
             let effects = state.input(&f, link)?;
-            return Ok(Packets::repaired(effects.packets, &mut self.seen));
+            return Ok(Packets::repaired(
+                effects.packets,
+                &mut self.seen,
+                &link.budget,
+            ));
         }
         if let Some(r) = &mut self.repair
             && ["SYMBOL", "SEAL", "PARITY"].contains(&f.op.as_str())
@@ -374,11 +444,30 @@ impl UdpState {
                     .set_udp_done(useful_done(link.stream.path_sample()));
                 r.sampled_done = now;
             }
+            let wanted = r.repairs.reservation();
+            // A reliable SEAL must advance even if only receipt space remains.
+            // Count actual state-machine discards, never a failed preflight.
+            if r.table.resize(wanted).is_err() {
+                let _ = r.table.resize(r.repairs.receipt_reservation());
+            }
+            r.repairs
+                .set_udp_storage(r.table.bytes(), r.storage.share());
             let effects = r.repairs.input(&f, event.native, now)?;
+            r.release_unused(link);
+            if effects.storage_dropped {
+                link.stream
+                    .datagram_counters
+                    .repair_dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             for f in effects.control {
                 link.send(&f).await?;
             }
-            return Ok(Packets::repaired(effects.data, &mut self.seen));
+            return Ok(Packets::repaired(
+                effects.data,
+                &mut self.seen,
+                &link.budget,
+            ));
         }
         let fields = link.fields(&f)?;
         match f.op.as_str() {
@@ -391,7 +480,9 @@ impl UdpState {
                 if b.len() > link.n.max_packet {
                     return Err(Error::TooLarge.into());
                 }
-                Ok(Packets::Single(self.seen.accept(seq).then(|| b.clone())))
+                Ok(Packets::Single(
+                    self.seen.accept(seq, &link.budget).then(|| b.clone()),
+                ))
             }
             "DONE" if !event.native => {
                 let r = self.repair.as_mut().ok_or(Error::Protocol)?;
@@ -418,19 +509,20 @@ mod tests {
 
     #[test]
     fn repair_reuses_storage_and_filters_before_delivery_in_wire_order() {
-        let mut seen = ReplayWindow::default();
-        assert!(seen.accept(2));
+        let budget = Budget::new(0);
+        let mut seen = History::default();
+        assert!(seen.accept(2, &budget));
         let data = [3, 2, 1, 3, 4]
             .map(|n| (n, Bytes::from(vec![n as u8])))
             .to_vec();
         let storage = data.as_ptr();
-        let mut packets = Packets::repaired(data, &mut seen);
+        let mut packets = Packets::repaired(data, &mut seen, &budget);
         assert!(matches!(&packets, Packets::Repaired(it) if it.as_slice().as_ptr() == storage));
         assert!(!packets.is_empty());
-        assert!(!seen.accept(4));
+        assert!(!seen.accept(4, &budget));
         assert!(packets.by_ref().map(|b| b[0]).eq([3, 1, 4]));
         assert!(packets.is_empty());
-        assert!(Packets::repaired(vec![(3, Bytes::new())], &mut seen).is_empty());
+        assert!(Packets::repaired(vec![(3, Bytes::new())], &mut seen, &budget).is_empty());
     }
 
     #[tokio::test]
@@ -502,45 +594,57 @@ mod tests {
     }
 
     #[test]
-    fn stale_batch_releases_slots_and_backlog_only_sheds_optional_data_until_drained() {
+    fn stale_parity_releases_shared_storage_even_for_empty_records() {
+        let pool = passgo_runtime::resources::Pool::client(&Default::default());
+        let budget = pool.queue(false);
         let mut q = ParityQueue::default();
         let now = Instant::now();
         let end = now + PARITY_GAP + MAX_LATE;
-        for id in 0..7 {
-            assert!(q.schedule(id, Bytes::new(), now));
+        for id in 0..64 {
+            assert!(q.schedule(&budget, id, Bytes::new(), now));
         }
-        assert!(q.schedule(7, Bytes::new(), now + PARITY_GAP));
+        let used = budget.used();
+        assert!(used > 0);
+        assert!(q.schedule(&budget, 64, Bytes::new(), now + PARITY_GAP));
         assert_eq!(q.expire(end - Duration::from_nanos(1)), 0);
-        assert_eq!(q.expire(end), 7);
-        assert!(q.schedule(8, Bytes::new(), end));
-        assert_eq!(q.ready(end).expect("fresh parity").page, 7);
+        assert_eq!(q.expire(end), 64);
+        assert!(budget.used() < used);
+        assert_eq!(q.ready(end).expect("fresh parity").page, 64);
         assert!(q.ready(end).is_none());
-        assert!(Pending::eligible(Some(BACKLOG - 1), now, end));
-        assert!(!Pending::eligible(Some(BACKLOG), now, end));
-        assert!(!Pending::eligible(None, now, end));
-        assert!(Pending::eligible(Some(0), now, end));
-        assert!(!Pending::eligible(Some(0), end, end));
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]
-    fn delayed_parity_is_bounded_and_done_cancels_only_its_own_page() {
+    fn delayed_parity_yields_to_pressure_and_done_cancels_only_its_own_page() {
+        let pool =
+            passgo_runtime::resources::Pool::client(&passgo_runtime::config::ClientResources {
+                buffer_bytes: 4 << 20,
+                ..Default::default()
+            });
+        let budget = pool.queue(false);
         let now = Instant::now();
         let mut queue = ParityQueue::default();
         let sources = [Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
-        for id in 0..MAX_PARITY as u64 {
-            assert!(queue.schedule(id, parity(&sources).expect("parity"), now));
+        for id in 0..32 {
+            assert!(queue.schedule(&budget, id, parity(&sources).expect("parity"), now));
         }
-        assert!(!queue.schedule(100, parity(&sources).expect("parity"), now));
+        let pressure = pool
+            .queue(false)
+            .try_reserve_storage((4 << 20) - budget.used())
+            .expect("fill remaining pool");
+        assert!(!queue.schedule(&budget, 100, parity(&sources).expect("parity"), now));
+        drop(pressure);
         queue.done(1);
         queue.done(1);
         queue.done(100);
         assert!(queue.ready(now).is_none());
         assert_eq!(queue.deadline(), Some(now + PARITY_GAP));
-        for id in (0..MAX_PARITY as u64).filter(|id| *id != 1) {
+        for id in (0..32).filter(|id| *id != 1) {
             let pending = queue.ready(now + PARITY_GAP).expect("due");
             assert_eq!(pending.page, id);
             assert_eq!(pending.bytes, parity(&sources).expect("parity"));
         }
         assert!(queue.deadline().is_none());
+        assert_eq!(budget.used(), 0);
     }
 }

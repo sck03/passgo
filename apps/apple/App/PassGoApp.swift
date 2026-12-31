@@ -18,6 +18,8 @@ private struct ContentView: View {
     @State private var selection = 0
     @State private var showConnections = false
     @State private var flowFilter = ""
+    @State private var inspectedNode = ""
+    @State private var inspectedFlow: String?
     @State private var tools = ToolSelection()
     private let titles = ["仪表盘", "代理", "配置", "工具"]
     private let symbols = ["gauge", "network", "doc.text", "wrench.and.screwdriver"]
@@ -26,7 +28,7 @@ private struct ContentView: View {
     @ViewBuilder private func page(_ index: Int) -> some View {
         switch index {
         case 0: DashboardView(model: model, openConnections: { showConnections = true })
-        case 1: ProxiesView(model: model)
+        case 1: ProxiesView(model: model, inspectedNode: $inspectedNode)
         case 2: profiles
         default: ToolsView(selection: $tools, model: model, openConnections: { showConnections = true })
         }
@@ -54,16 +56,19 @@ private struct ContentView: View {
                 }
             }
         }
-        .sheet(isPresented: $showConnections) {
-            ConnectionsView(model: model, flowFilter: $flowFilter)
+        .fullScreenCover(isPresented: $showConnections) {
+            ConnectionsView(model: model, flowFilter: $flowFilter, inspectedFlow: $inspectedFlow)
         }
         .formStyle(.grouped)
         .tint(.indigo)
         .task { await model.load() }
-        .task(id: scene == .active ? (showConnections ? 2 : 1) : 0) {
+        .onChange(of: scene) { phase in
+            if phase == .active { model.foreground() }
+        }
+        .task(id: scene == .active ? (showConnections ? 5 : selection + 1) : 0) {
             var first = true
             while !Task.isCancelled && scene == .active {
-                await model.poll(connections: showConnections, first: first)
+                await model.poll(connections: showConnections, first: first, dashboard: selection == 0)
                 first = false
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
@@ -78,7 +83,13 @@ private struct ContentView: View {
             }
             Section("配置文件与备份") { ProfileImport(active: model.active) }
             ProfileEditor(active: model.active)
-            RuleEditor(active: model.active)
+            Section("路由规则") {
+                RuleEditor(active: model.active)
+                let resources = model.snapshot["resources"] as? [String: Any]
+                let capabilities = resources?["capabilities"] as? [String: String]
+                Text(capabilities?["process_identity"] ?? "进程规则可编辑，当前核心的进程识别能力待确认")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
             Section("节点凭据") {
                 SecureField("节点认证信息（JSON）", text: Binding(get: { secrets }, set: {
                     if ProfileStore.acceptsSecrets($0) { secrets = $0 }
@@ -113,6 +124,10 @@ private struct ContentView: View {
 
 private struct ProxiesView: View {
     @ObservedObject var model: Model
+    @Binding var inspectedNode: String
+    @Environment(\.dynamicTypeSize) private var typeSize
+    private var selected: String? { nodes.contains(inspectedNode) ? inspectedNode : nodes.first }
+    private var catalog: [LiveDiagnostics.ProtocolOption] { LiveDiagnostics.protocols(model.snapshot) }
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
 
     private struct Member: Identifiable {
@@ -166,22 +181,60 @@ private struct ProxiesView: View {
         }.disabled(member == nil)
     }
     var body: some View {
-        Form {
-            nodeSection
-            protocolSection
-            ForEach(choices) { entry in
-                if let reason = entry.reason { Text(entry.label + " · " + reason).font(.footnote) }
-            }
-            ForEach(groups) { group in groupSection(group) }
-        }.formStyle(.grouped).disabled(!model.connected || !model.confirmed || model.busy)
-    }
-    private var nodeSection: some View {
-        Section("默认节点") {
-            strategyMenu("node", title: "节点策略", member: nodes.first)
-            Menu("手动节点 · " + (nodes.first ?? "未知")) {
-                ForEach(nodes, id: \.self) { name in
-                    Button(name) { Task { await model.command("select_node", values: ["name": name, "strategy": "manual"]) } }
+        GeometryReader { bounds in
+            let split = bounds.size.width >= 680 && !typeSize.isAccessibilitySize
+            HStack(spacing: 0) {
+                if split {
+                    List {
+                        Section("查看节点") {
+                            ForEach(nodes, id: \.self) { name in
+                                Button { inspectedNode = name } label: {
+                                    HStack {
+                                        Text(name).fixedSize(horizontal: false, vertical: true)
+                                        Spacer()
+                                        if selected == name { Image(systemName: "checkmark") }
+                                    }
+                                }.accessibilityAddTraits(selected == name ? .isSelected : [])
+                            }
+                        }
+                    }.frame(width: bounds.size.width * 0.36)
                 }
+                Form {
+                    Section("默认节点") {
+                        strategyMenu("node", title: "节点策略", member: nodes.first)
+                        LabeledContent("当前首选", value: nodes.first ?? "未配置")
+                        if !split {
+                            Menu("查看节点 · " + (selected ?? "未知")) {
+                                ForEach(nodes, id: \.self) { name in
+                                    Button(name) { inspectedNode = name }
+                                }
+                            }
+                        }
+                    }
+                    if let selected { nodeDetails(selected) }
+                    protocolSection
+                    ForEach(choices) { entry in
+                        if let reason = entry.reason { Text(entry.label + " · " + reason).font(.footnote) }
+                    }
+                    ForEach(groups) { group in groupSection(group) }
+                    if !model.error.isEmpty { Text(model.error).foregroundStyle(.red) }
+                }.formStyle(.grouped).disabled(!model.connected || !model.confirmed || model.busy)
+            }
+        }
+    }
+    private func nodeDetails(_ name: String) -> some View {
+        let pinned = model.snapshot["node_strategy"] as? String == "manual" && nodes.first == name
+        let paths = (model.snapshot["paths"] as? [[String: Any]] ?? []).filter { $0["node"] as? String == name }
+        return Section("节点详情") {
+            Text(name).font(.headline).textSelection(.enabled)
+            Button(pinned ? "已固定此节点" : "固定为默认节点") {
+                Task { await model.command("select_node", values: ["name": name, "strategy": "manual"]) }
+            }.disabled(pinned)
+            if paths.isEmpty { Text("尚无路径观测").foregroundStyle(.secondary) }
+            ForEach(paths.indices, id: \.self) { index in
+                let path = paths[index]
+                Text("\(path["carrier"] ?? "未知") · \(LiveDiagnostics.delivery(path)) · \(path["reason"] ?? "未知")")
+                    .font(.footnote)
             }
         }
     }
@@ -189,14 +242,16 @@ private struct ProxiesView: View {
         Section("默认协议") {
             strategyMenu("protocol", title: "协议策略", member: firstProtocol)
             Menu("手动协议 · " + ControlContract.protocolLabel(firstProtocol ?? "未知")) {
-                ForEach(ControlContract.protocols, id: \.key) { descriptor in
-                    Button(descriptor.label) { Task { await model.command("select", values: ["protocol": descriptor.key, "strategy": "manual"]) } }
+                ForEach(catalog) { entry in
+                    Button(entry.label + " · " + entry.status) {
+                        Task { await model.command("select", values: ["protocol": entry.id, "strategy": "manual"]) }
+                    }.disabled(!entry.selectable)
                 }
-            }
+            }.disabled(catalog.isEmpty)
             DisclosureGroup("协议能力说明") {
-                ForEach(ControlContract.protocols,id:\.key) {descriptor in
-                    Text(descriptor.label).font(.headline)
-                    Text(descriptor.description).font(.footnote).foregroundStyle(.secondary)
+                ForEach(catalog) { entry in
+                    Text(entry.label + " · " + entry.status).font(.headline)
+                    Text(entry.description).font(.footnote).foregroundStyle(.secondary)
                 }
             }
         }
@@ -297,36 +352,82 @@ private struct ToolsView: View {
 private struct ConnectionsView: View {
     @ObservedObject var model: Model
     @Binding var flowFilter: String
+    @Binding var inspectedFlow: String?
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var typeSize
+
     var body: some View {
         NavigationStack {
-            List {
+            GeometryReader { bounds in
+                let split = bounds.size.width >= 680 && !typeSize.isAccessibilitySize
                 let visible = flows
-                Text("本页 \(visible.count) 条，共 \(model.snapshot["flows_total"] ?? "未知") 条；筛选作用于本页")
-                HStack {
-                    Button("首页") { Task { await model.command("flow_page", values: ["after":NSNull()]) } }
-                    Button("下一页") { Task { await model.command("flow_page", values: ["after":model.snapshot["flows_next"] ?? NSNull()]) } }
-                        .disabled(!(model.snapshot["flows_next"] is NSNumber))
-                }.buttonStyle(.borderless).disabled(!model.confirmed || model.busy)
-                if !model.confirmed { Text("核心状态待核对") }
-                else if visible.isEmpty { Text(flowFilter.isEmpty ? "暂无活动连接" : "无匹配连接") }
-                ForEach(visible) { item in
-                    DisclosureGroup {
-                        connectionRow(item)
-                    } label: {
-                        VStack(alignment: .leading) {
-                            Text("#\(item.number) · \(target(item.flow))").font(.headline)
-                            Text("来源 \(source(item.flow))").font(.subheadline).foregroundStyle(.secondary)
-                            Text("\(item.flow["node"] ?? "未知") · \(item.flow["protocol"] ?? "未知") / \(item.flow["carrier"] ?? "未知")").font(.caption).foregroundStyle(.secondary)
-                            Text("↑ \(trafficText(item.flow, "application_upload_bytes"))   ↓ \(trafficText(item.flow, "application_download_bytes"))").monospacedDigit()
+                HStack(spacing: 0) {
+                    connectionList(visible, split: split)
+                        .frame(width: split ? bounds.size.width * 0.45 : nil)
+                    if split {
+                        Form {
+                            if let item = visible.first(where: { $0.id == inspectedFlow }) {
+                                Section("连接详情") {
+                                    connectionLabel(item)
+                                    connectionRow(item)
+                                }
+                            } else {
+                                Text("选择左侧连接查看详情").foregroundStyle(.secondary)
+                            }
                         }
                     }
                 }
-            }.searchable(text: $flowFilter, prompt: "目标、来源、节点或协议")
+            }
+            .searchable(text: $flowFilter, prompt: "目标、来源、节点或协议")
             .navigationTitle("活动连接")
             .toolbar { ToolbarItem(placement: .confirmationAction) { Button("完成") { dismiss() } } }
         }
     }
+
+    private func connectionList(_ visible: [Connection], split: Bool) -> some View {
+        List {
+            Text("本页 \(visible.count) 条，共 \(model.snapshot["flows_total"] ?? "未知") 条；筛选作用于本页")
+            HStack {
+                Button("首页") { Task { await model.command("flow_page", values: ["after": NSNull()]) } }
+                Button("下一页") {
+                    let cursor = model.snapshot["flows_next"]
+                    Task { await model.command("flow_page", values: ["after": cursor ?? NSNull()]) }
+                }.disabled(!(model.snapshot["flows_next"] is NSNumber))
+            }.buttonStyle(.borderless).disabled(!model.confirmed || model.busy)
+            if !model.confirmed { Text("核心状态待核对") }
+            else if visible.isEmpty { Text(flowFilter.isEmpty ? "暂无活动连接" : "无匹配连接") }
+            ForEach(visible) { item in
+                if split {
+                    Button { inspectedFlow = item.id } label: {
+                        HStack {
+                            connectionLabel(item)
+                            if inspectedFlow == item.id { Image(systemName: "checkmark") }
+                        }
+                    }.accessibilityAddTraits(inspectedFlow == item.id ? .isSelected : [])
+                } else {
+                    DisclosureGroup(isExpanded: Binding(
+                        get: { inspectedFlow == item.id },
+                        set: { expanded in
+                            if expanded { inspectedFlow = item.id }
+                            else if inspectedFlow == item.id { inspectedFlow = nil }
+                        }
+                    )) { connectionRow(item) } label: { connectionLabel(item) }
+                }
+            }
+        }
+    }
+
+    private func connectionLabel(_ item: Connection) -> some View {
+        VStack(alignment: .leading) {
+            Text("#\(item.number) · \(target(item.flow))").font(.headline)
+            Text("来源 \(source(item.flow))").font(.subheadline).foregroundStyle(.secondary)
+            Text("\(item.flow["node"] ?? "未知") · \(item.flow["protocol"] ?? "未知") / \(item.flow["carrier"] ?? "未知")")
+                .font(.caption).foregroundStyle(.secondary)
+            Text("↑ \(trafficText(item.flow, "application_upload_bytes"))   ↓ \(trafficText(item.flow, "application_download_bytes"))")
+                .monospacedDigit()
+        }.fixedSize(horizontal: false, vertical: true)
+    }
+
     private struct Connection: Identifiable {
         let instance: String
         let number: UInt64
@@ -372,9 +473,6 @@ private struct ConnectionsView: View {
         let carrier = flow["carrier"] as? String ?? "未知"
         return "\(protocolName) / \(carrier) · \(node) → \(target)"
     }
-    private func udpCount(_ counters: [String: Any], _ key: String) -> String {
-        (counters[key] as? NSNumber)?.stringValue ?? "未知"
-    }
     @ViewBuilder private func connectionRow(_ item: Connection) -> some View {
         let flow = item.flow
         if let endpoints = flow["endpoints"] as? [String: Any] {
@@ -393,11 +491,8 @@ private struct ConnectionsView: View {
         if let payload = flow["negotiated_payload"] as? Int {
             Text("\(flow["mode"] ?? "未知") 协商载荷上限 \(payload) B")
         }
-        if let d = flow["datagrams"] as? [String: Any] {
-            Text("提交 \(udpCount(d, "sent")) · 匹配 \(udpCount(d, "received")) · 激活前丢弃 \(udpCount(d, "inactive_dropped"))")
-            Text("队列丢弃 \(udpCount(d, "queue_dropped")) · 应用丢弃 \(udpCount(d, "application_dropped")) · 超限 \(udpCount(d, "too_large"))")
-            Text("发送失败 \(udpCount(d, "send_failed")) · 发送等待 \(udpCount(d, "send_wait_micros")) μs")
-        }
+        let rows = LiveDiagnostics.packets(flow)
+        ForEach(rows.indices, id: \.self) { index in Text(rows[index]).monospacedDigit() }
         Button("关闭连接") { Task {
             guard model.snapshot["instance"] as? String == item.instance else { return }
             await model.command("close_flow", values: ["flow_id": item.number])
@@ -499,7 +594,7 @@ private extension ToolsView {
                 let path = paths[index]
                 Text("\(path["node"] ?? "") / \(path["carrier"] ?? "")：\(path["reason"] ?? "未知")")
                 Text("原生载荷上限 \((path["native_payload"] as? Int).map(String.init) ?? "未知") B；可靠载包本地上限 \((path["reliable_payload"] as? Int).map(String.init) ?? "未知") B（未知/过期见原因，关联以协商值为准）；\(path["udp_reason"] ?? "未测量")")
-                Text("对端协议 \((path["protocols"] as? [String] ?? []).joined(separator: " / "))；原生 UDP \((path["native_udp"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，修复 \((path["folio_repair"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")，续接 \((path["anchor_resume"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")")
+                Text("对端协议 \((path["protocols"] as? [String] ?? []).joined(separator: " / "))；\(LiveDiagnostics.delivery(path))，续接 \((path["anchor_resume"] as? Bool).map { $0 ? "支持" : "不支持" } ?? "未验证")")
                 if let quality = path["quality"] as? [String: Any] {
                     Text("QUIC RTT \(quality["rtt_ms"] ?? "未知") ms，累计丢失/发送 \(quality["lost_packets"] ?? "未知")/\(quality["sent_packets"] ?? "未知")，UDP 载荷 MTU \(quality["datagram_mtu"] ?? "未知") B；不等于业务数据报丢包率")
                 }
@@ -512,10 +607,10 @@ private extension ToolsView {
                 Text("\(item["layer"] ?? "")：冷却 \(item["cooling_scopes"] ?? 0) 个业务作用域，等待确认 \(item["awaiting_confirmation_scopes"] ?? 0)；不代表节点整体不可用")
             }
         }.disabled(cooldowns.isEmpty)
-        let events = model.snapshot["events"] as? [[String: Any]] ?? []
+        let events = LiveDiagnostics.events(model.snapshot)
         DisclosureGroup("最近原因码 · \(events.count)") {
             ForEach(events.indices, id: \.self) { index in
-                Text(events[index]["reason"] as? String ?? "未知")
+                Text(events[index]).textSelection(.enabled)
             }
         }.disabled(events.isEmpty)
     }

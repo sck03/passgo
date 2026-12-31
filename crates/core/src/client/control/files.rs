@@ -54,7 +54,6 @@ impl Client {
         command: Command,
         state: &ClientState,
     ) -> std::result::Result<(ClientConfig, Option<[u8; 32]>), &'static str> {
-        let credentials = self.credentials.clone();
         let store = self.store.clone();
         let active = state.active_revision.clone();
         tokio::task::spawn_blocking(move || {
@@ -94,7 +93,6 @@ impl Client {
             config
                 .validate_runtime(passgo_socket::managed())
                 .map_err(|_| "INVALID_CONFIG")?;
-            validate_secrets(&config, &credentials).map_err(|_| "INVALID_CONFIG")?;
             Ok((config, reviewed))
         })
         .await

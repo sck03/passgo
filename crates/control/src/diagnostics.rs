@@ -151,6 +151,21 @@ pub fn summary(message: &str) -> String {
             (Some("target-open"), _) => "服务端连接目标失败，请用请求编号核对 VPS 日志".into(),
             _ => "无法连接目标，请检查网络或目标服务".into(),
         },
+        "EXPIRED" | "OPEN_EXPIRED" => match (field(message, "stage"), field(message, "cause")) {
+            (Some("cancel" | "cancelled"), _)
+            | (_, Some("cancelled" | "canceled" | "CANCELLED")) => "请求已取消".into(),
+            (Some("recovery" | "attach" | "resume"), _) => "连接恢复期限已过".into(),
+            (Some("probe" | "url-test" | "urltest"), _) => "探测期限已过".into(),
+            (
+                Some(
+                    "target-open" | "direct-connect" | "node-connect" | "handshake" | "open"
+                    | "download-bind",
+                ),
+                _,
+            ) => "建立连接的期限已过".into(),
+            _ if code == "OPEN_EXPIRED" => "建立连接的期限已过".into(),
+            _ => "请求期限已过，请查看技术详情".into(),
+        },
         "TIMEOUT" | "OPEN_TIMEOUT" => "连接超时，请检查网络和目标服务".into(),
         _ if code.starts_with("ANCHOR_RECOVERY_") => "连接恢复未完成，请查看技术详情".into(),
         _ => "程序诊断信息，请查看技术详情".into(),
@@ -160,6 +175,20 @@ pub fn summary(message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn expired_uses_the_reported_stage_and_never_guesses_recovery() {
+        for (message, expected) in [
+            ("EXPIRED", "请求期限"),
+            ("EXPIRED stage=forward", "请求期限"),
+            ("EXPIRED stage=recovery", "恢复期限"),
+            ("EXPIRED stage=recovery cause=cancelled", "已取消"),
+            ("EXPIRED stage=probe", "探测期限"),
+            ("OPEN_EXPIRED", "建立连接"),
+        ] {
+            assert!(summary(message).contains(expected), "{message}");
+        }
+    }
+
     #[test]
     fn startup_failures_show_stage_and_action_without_reflecting_values() {
         let text = summary(

@@ -94,6 +94,13 @@ impl TcpState {
         )
     }
     fn from_parts(reader: Reader, writer: Writer, link: &Link) -> Result<Self> {
+        // Peer's PMTU can differ. Validate against the authenticated record
+        // contract and fund page metadata before credit is published.
+        let mut repairs = Repairs::new(
+            Kind::Tcp,
+            super::NATIVE_PACKET.min(link.n.max_record.saturating_sub(128)),
+        );
+        repairs.grow_tcp_window(link.n.window.min(WINDOW));
         Ok(Self {
             mosaic: (link.n.p == Protocol::Mosaic && link.n.repair)
                 .then(|| Box::new(super::mosaic::MosaicState::new(link))),
@@ -114,13 +121,7 @@ impl TcpState {
             confirmed_tx: 0,
             pages: BTreeMap::new(),
             next_page: 0,
-            // Incoming datagrams are bounded by the authenticated transport and
-            // record contract, not this endpoint's current transmit-path MTU.
-            // PMTU discovery and asymmetric paths can enlarge peer symbols.
-            repairs: Repairs::new(
-                Kind::Tcp,
-                super::NATIVE_PACKET.min(link.n.max_record.saturating_sub(128)),
-            ),
+            repairs,
             adaptive: AdaptiveRepair::default(),
             pending_fin: None,
             buffer: link.budget.buffer(),
@@ -217,7 +218,7 @@ impl TcpState {
                 return Err(Error::ModeUnavailable.into());
             }
             cap = cap.min(payload * self.adaptive.sources());
-            if self.pages.len() >= passgo_protocol::folio::MAX_REPAIR_PAGES {
+            if self.pages.len() >= passgo_protocol::folio::tcp_page_credit(self.send_window) {
                 cap = 0
             }
         }
@@ -271,6 +272,7 @@ impl TcpState {
     }
     pub async fn process(&mut self, input: Input, link: &mut Link) -> Result<()> {
         let committed = self.committed_upload(&link.n);
+        let accepted = self.accepted;
         let awaiting = self.awaiting_feedback(link);
         let budget_before = link.local_budget_wait();
         let result = self.process_inner(input, link).await;
@@ -280,7 +282,10 @@ impl TcpState {
             .checked_add(wait)
             .unwrap_or_else(tokio::time::Instant::now);
         result?;
-        if self.committed_upload(&link.n) > committed || !awaiting {
+        if self.committed_upload(&link.n) > committed
+            || !awaiting
+            || self.mosaic.is_some() && self.accepted > accepted && self.tx.next == committed
+        {
             self.feedback_progress = tokio::time::Instant::now();
         } else if self.awaiting_feedback(link)
             && tokio::time::Instant::now() >= self.feedback_progress + Duration::from_secs(30)
@@ -363,6 +368,10 @@ impl TcpState {
                     let effects =
                         self.repairs
                             .input(&f, event.native, std::time::Instant::now())?;
+                    link.stream.datagram_counters.repair_peak_bytes.fetch_max(
+                        self.repairs.retained(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                     self.effects(effects, link).await?;
                     return self.finish_receive(link).await;
                 }
@@ -398,14 +407,27 @@ impl TcpState {
                             page.parity = None;
                         }
                     }
-                    _ => self.receive_reliable(&f, &link.n)?,
+                    _ => {
+                        self.receive_reliable(&f, &link.n)?;
+                        if f.op == "FILL_BYTES" {
+                            link.stream.datagram_counters.repair_bytes.fetch_add(
+                                f.data(1)?.len() as u64,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                        }
+                    }
                 }
             }
         }
         self.finish_receive(link).await
     }
     fn awaiting_feedback(&self, link: &Link) -> bool {
-        self.tx.next > self.committed_upload(&link.n) || self.tx.fin.is_some() && !self.tx.fin_acked
+        self.tx.next > self.committed_upload(&link.n)
+            || self.tx.fin.is_some() && !self.tx.fin_acked
+            || self
+                .mosaic
+                .as_ref()
+                .is_some_and(|m| m.receiver.awaiting_fill())
     }
     async fn send_bytes(&mut self, data: Bytes, link: &mut Link) -> Result<()> {
         if link.n.p != Protocol::Quota {
@@ -526,7 +548,12 @@ impl TcpState {
             if proposed > self.window.current()
                 && let Some(storage) = &mut self.receive_storage
             {
-                let accepted = storage.grow_window(proposed, WINDOW, 2);
+                let weight = if link.n.p == Protocol::Folio && link.n.repair {
+                    3
+                } else {
+                    2
+                };
+                let accepted = storage.grow_window(proposed, WINDOW, weight);
                 if accepted > self.window.current() {
                     self.window.grow(accepted, self.rx.written, now);
                 }

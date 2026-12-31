@@ -3,7 +3,7 @@ use bytes::Bytes;
 mod adaptive;
 mod repair;
 pub use adaptive::{AdaptiveRepair, PathSample};
-pub use repair::{Effects, MAX_PAGES as MAX_REPAIR_PAGES, Repairs};
+pub use repair::{Effects, Repairs, tcp_page_credit};
 
 /// Fold one already-sent UDP symbol into a running, zero-extended XOR.
 /// Reuse the longer buffer if uniquely owned. Never mutate a caller's shared bytes.

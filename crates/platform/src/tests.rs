@@ -3,7 +3,11 @@ use super::*;
 fn shared_control_metadata_and_reply_validation_need_no_runtime_or_engine() {
     let name = b"flow_page";
     assert_eq!(unsafe { pg_control_kind(name.as_ptr(), name.len()) }, 1);
-    let request = br#"{"version":2,"command":{"type":"snapshot"}}"#;
+    let request = serde_json::to_vec(&Request {
+        version: VERSION,
+        command: Command::Snapshot,
+    })
+    .expect("request");
     let valid = serde_json::to_vec(&Response::ok(passgo_control::Snapshot {
         instance: "instance".into(),
         generation: 1,
@@ -24,7 +28,12 @@ fn shared_control_metadata_and_reply_validation_need_no_runtime_or_engine() {
         },
         0
     );
-    let invalid = br#"{"version":3,"snapshot":null,"error":"CONFLICT"}"#;
+    let invalid = serde_json::to_vec(&serde_json::json!({
+        "version": VERSION - 1,
+        "snapshot": null,
+        "error": "CONFLICT"
+    }))
+    .expect("incompatible reply");
     let n = unsafe {
         pg_control_validate(
             request.as_ptr(),
@@ -315,7 +324,11 @@ dns_hijack = true
         assert_eq!(pg_input_batch(id, out.as_ptr(), 9001), ERROR);
         assert_eq!(pg_input_batch(id, std::ptr::null(), 1), ERROR);
         assert_eq!(pg_output_batch(id, out.as_mut_ptr(), 2), TOO_SMALL);
-        let snapshot = br#"{"version":2,"command":{"type":"snapshot"}}"#;
+        let snapshot = serde_json::to_vec(&Request {
+            version: VERSION,
+            command: Command::Snapshot,
+        })
+        .expect("snapshot request");
         let n = pg_command(
             id,
             snapshot.as_ptr(),
@@ -323,6 +336,7 @@ dns_hijack = true
             out.as_mut_ptr(),
             out.len(),
         );
+        assert!(n > 0, "snapshot command failed: {n}");
         let response: Response = serde_json::from_slice(&out[..n as usize]).expect("platform test");
         assert!(response.snapshot.expect("platform test").running);
         assert!(!String::from_utf8_lossy(&out[..n as usize]).contains(&"ab".repeat(32)));
@@ -334,6 +348,7 @@ dns_hijack = true
             out.as_mut_ptr(),
             out.len(),
         );
+        assert!(network > 0, "network snapshot command failed: {network}");
         let response: Response =
             serde_json::from_slice(&out[..network as usize]).expect("platform test");
         let state = response.snapshot.expect("platform test");

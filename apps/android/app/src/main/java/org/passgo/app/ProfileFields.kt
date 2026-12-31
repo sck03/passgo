@@ -4,7 +4,8 @@ import org.json.JSONObject
 
 /** Schema metadata drives navigation, confirmation and safe draft storage. */
 internal object ProfileFields {
-    val categories = listOf("网络", "DNS", "节点", "节点组", "传输与资源", "TUN", "订阅", "数据集", "其他")
+    val common = listOf("网络", "节点", "节点组")
+    val categories = common + listOf("DNS", "传输与资源", "TUN", "订阅", "数据集", "其他")
     fun fields(profile: JSONObject?): List<JSONObject> {
         val fields = profile?.optJSONArray("fields") ?: return emptyList()
         return (0 until fields.length()).map { fields.getJSONObject(it) }

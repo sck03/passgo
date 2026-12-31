@@ -16,6 +16,14 @@ enum ProfileStore { static func failure(_ text: String) -> Error { NSError(domai
 
 @main enum ControlReplyLifecycle {
     static func main() async throws {
+        let request = try JSONSerialization.jsonObject(with: CoreControl.encode([
+            "type": "diagnostics", "expected_instance": "fixture", "expected_generation": 7
+        ])) as! [String: Any]
+        precondition(request["version"] as? Int == 3)
+        let command = request["command"] as! [String: Any]
+        precondition(command["type"] as? String == "diagnostics")
+        precondition(command["expected_instance"] as? String == "fixture" && command["expected_generation"] as? Int == 7)
+
         let cancelled = ControlReply()
         cancelled.finish(.failure(CancellationError()))
         do {

@@ -17,10 +17,6 @@ pub(crate) fn insert(headers: &mut http::HeaderMap, trace: TraceId) {
     }
 }
 pub(crate) fn read(headers: &http::HeaderMap) -> Result<TraceId> {
-    // Diagnostic headers are optional for wire v1 peers from earlier releases.
-    if !headers.contains_key(HEADER) {
-        return Ok(TraceId::default());
-    }
     if headers.get_all(HEADER).iter().count() != 1 {
         return Err(Error::Http);
     }
@@ -38,7 +34,7 @@ mod tests {
     #[test]
     fn trace_is_exactly_one_bounded_identifier() {
         let mut headers = http::HeaderMap::new();
-        assert!(read(&headers).is_ok_and(|parsed| parsed == TraceId::default()));
+        assert!(read(&headers).is_err());
         let id = TraceId::new();
         insert(&mut headers, id);
         assert!(read(&headers).is_ok_and(|parsed| parsed == id));
@@ -52,7 +48,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn legacy_connects_work_and_malformed_traces_do_not_poison_either_carrier() {
+    async fn missing_and_malformed_traces_do_not_poison_either_carrier() {
         use crate::*;
         tokio::time::timeout(Duration::from_secs(10), async {
             let cert =
@@ -130,7 +126,7 @@ mod tests {
                             stream.recv_response().await.expect("response").status()
                         }
                     };
-                    if case == 1 {
+                    if case != 2 {
                         assert_eq!(status, http::StatusCode::BAD_REQUEST);
                         assert!(requests.try_recv().is_err());
                     } else {
@@ -145,6 +141,6 @@ mod tests {
             h3.await.expect("H3 task").expect("H3 server");
         })
         .await
-        .expect("legacy CONNECT deadline");
+        .expect("CONNECT trace deadline");
     }
 }

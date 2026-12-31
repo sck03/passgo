@@ -34,12 +34,28 @@ function details(flow, core) {
         add('节点入口端口',flow.node_port);
         add('下行端口',flow.download_port);
     }
-    if(flow.datagrams){
-        var d=flow.datagrams;
-        [['已提交',d.sent],['收到的匹配记录',d.received],['激活前丢弃',d.inactive_dropped],['队列丢弃',d.queue_dropped],['应用丢弃',d.application_dropped],['过大',d.too_large],['发送失败',d.send_failed]].forEach(function(item){add('数据报 · '+item[0],item[1]);});
-        add('计数范围','匹配记录不等于应用交付；发送成功不代表对端收到。');
-        if(d.send_wait_micros)add('数据报发送等待',d.send_wait_micros+' μs');
+    var u=flow.udp, carrier=String(flow.carrier || '').toUpperCase();
+    function counts(label,record,items){
+        items.forEach(([name,key,unit])=>add(label+' · '+name,record[key]==null?'未知':record[key]+(unit || '')));
     }
+    if(u){
+        counts('UDP 业务包',u,[['已提交','sent'],['回包入队','received'],['回包丢弃','dropped'],
+            ['其中公平份额不足','fair_share_dropped'],['旧路径丢弃','stale_dropped'],['出站等待次数','send_waits']]);
+        counts('UDP 队列',u,[['出站占用','send_queue_bytes',' B'],['出站峰值','send_peak_bytes',' B'],
+            ['回包占用','reply_queue_bytes',' B'],['回包峰值','reply_peak_bytes',' B']]);
+    }else if(flow.endpoints?.network?.toLowerCase()==='udp')add('UDP 业务包','未采集');
+    if(carrier==='H2' && flow.mode==='stream-dgram')add('UDP 承载','H2 流内封装');
+    if(carrier==='H3' && flow.datagrams?.detail){
+        var d=flow.datagrams, t=d.detail;
+        counts('H3 传输记录',d,[['已提交','sent'],['收到的匹配记录','received'],['激活前丢弃','inactive_dropped'],
+            ['队列丢弃','queue_dropped'],['过大','too_large'],['发送失败','send_failed'],['发送等待','send_wait_micros',' μs']]);
+        counts('H3 队列',t,[['入队','enqueued'],['字节不足','byte_dropped'],['公平份额不足','fair_dropped'],
+            ['请求关闭','closed_dropped'],['修复存储不足','repair_dropped'],['占用','queued_bytes',' B'],
+            ['峰值','peak_bytes',' B'],['最长排队','max_queue_micros',' μs']]);
+        if(t.needs || t.repair_peak_bytes)counts('缺口修复',t,[['NEED 次数','needs'],['NEED 字节','need_bytes',' B'],
+            ['修复占用','repair_bytes',' B'],['修复峰值','repair_peak_bytes',' B']]);
+        add('计数范围','匹配记录不等于应用交付；发送成功不代表对端收到。');
+    }else if(carrier==='H3')add('H3 传输记录','未采集');
     return facts.length?pg.table(facts):E('p',{'class':'pg-count'},'暂无额外技术参数');
 }
 return view.extend({

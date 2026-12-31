@@ -1,5 +1,71 @@
 use super::*;
 
+/// Immutable presentation data shared by all pages of a configuration.
+pub(super) struct Catalog {
+    protocols: passgo_control::ProtocolCatalog,
+    groups: Arc<[passgo_control::NodeGroupView]>,
+    nodes: Arc<[String]>,
+    order: Arc<[String]>,
+    indices: HashMap<String, u8>,
+}
+
+impl Catalog {
+    pub(super) fn new(config: &ClientConfig) -> Arc<Self> {
+        let indices: HashMap<_, _> = config
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.name.clone(), index as u8))
+            .collect();
+        let groups = config
+            .proxy_groups
+            .iter()
+            .map(|group| {
+                let index = |name: &String| indices.get(name.as_str()).copied();
+                passgo_control::NodeGroupView {
+                    name: group.name.clone(),
+                    strategy: group.strategy.key().into(),
+                    member_indices: group.proxies.iter().filter_map(index).collect(),
+                    selected_index: group
+                        .selected_member()
+                        .and_then(|name| indices.get(name).copied()),
+                }
+            })
+            .collect();
+        let mut protocols = passgo_control::protocol_catalog();
+        for view in Arc::make_mut(&mut protocols) {
+            let Some(protocol) = Protocol::parse(&view.key) else {
+                continue;
+            };
+            let selectable = config.can_enable(protocol);
+            view.selection = Some(passgo_control::ProtocolSelection {
+                enabled: config.protocols.contains(&protocol),
+                selectable,
+                reason: (!selectable).then(|| "PROTOCOL_PORTS_REQUIRED".into()),
+            });
+        }
+        Arc::new(Self {
+            indices,
+            protocols,
+            groups,
+            nodes: config.nodes.iter().map(|n| n.name.clone()).collect(),
+            order: config.protocols.iter().map(|p| p.key().into()).collect(),
+        })
+    }
+
+    pub(super) fn index(&self, name: &str) -> Option<u8> {
+        self.indices.get(name).copied()
+    }
+
+    pub(super) fn members(&self, group: usize) -> &[u8] {
+        let group = &self.groups[group];
+        group
+            .selected_index
+            .as_ref()
+            .map_or(group.member_indices.as_slice(), std::slice::from_ref)
+    }
+}
+
 impl Client {
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot_page(None, false)
@@ -46,38 +112,9 @@ impl Client {
             active_revision: state.active_revision.to_string(),
             pending_revision: state.pending_revision.as_deref().map(str::to_owned),
             process_id: std::process::id(),
-            protocol_catalog: passgo_control::protocol_catalog(),
+            protocol_catalog: state.catalog.protocols.clone(),
             backpressure: None,
-            proxy_groups: config
-                .proxy_groups
-                .iter()
-                .map(|g| passgo_control::NodeGroupView {
-                    name: g.name.clone(),
-                    strategy: g.strategy.key().into(),
-                    member_indices: g
-                        .proxies
-                        .iter()
-                        .filter_map(|name| {
-                            config
-                                .nodes
-                                .iter()
-                                .position(|n| &n.name == name)
-                                .map(|i| i as u8)
-                        })
-                        .collect(),
-                    selected_index: (g.strategy == Strategy::Manual)
-                        .then(|| {
-                            config
-                                .nodes
-                                .iter()
-                                .position(|n| {
-                                    n.name == *g.selected.as_ref().unwrap_or(&g.proxies[0])
-                                })
-                                .map(|i| i as u8)
-                        })
-                        .flatten(),
-                })
-                .collect(),
+            proxy_groups: state.catalog.groups.clone(),
             resources: passgo_control::ResourceView {
                 memory: self.budget.memory_view(),
                 capabilities: passgo_control::ingress_capabilities(),
@@ -90,6 +127,7 @@ impl Client {
                 flows_used: capacity.global_used,
                 flows_limit: capacity.global_limit,
                 flow_buffer_used: capacity.buffer_used,
+                connection_buffer_used: capacity.connection_buffer_used,
                 flow_buffer_limit: capacity.buffer_limit,
                 pending_used: capacity.pending_used,
                 pending_limit: capacity.pending_limit,
@@ -129,12 +167,8 @@ impl Client {
                 "已断开"
             }
             .into(),
-            nodes: config.nodes.iter().map(|n| n.name.clone()).collect(),
-            protocol_order: config
-                .protocols
-                .iter()
-                .map(|p| format!("{p:?}").to_ascii_lowercase())
-                .collect(),
+            nodes: state.catalog.nodes.clone(),
+            protocol_order: state.catalog.order.clone(),
             node_strategy: config.node_strategy.key().into(),
             selection_reasons: passgo_control::selection_reasons(),
             selection_policy: passgo_control::selection_policy(

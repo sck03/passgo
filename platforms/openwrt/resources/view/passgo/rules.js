@@ -5,8 +5,10 @@
 
 // Core owns the tree schema, tri-state semantics, validation and CAS transaction.
 return view.extend({
-    load: function() {return Promise.allSettled([pg.profile({type:'rules',kind:'route',offset:0}),pg.configuration()]).then(function(values){
-        var result=values[0].status==='fulfilled'?values[0].value:{rules:null};result.options=values[1].status==='fulfilled'?values[1].value:{};return result;
+    load: function() {return Promise.allSettled([pg.profile({type:'rules',kind:'route',offset:0}),pg.configuration(),pg.status()]).then(function(values){
+        var result=values[0].status==='fulfilled'?values[0].value:{rules:null};result.options=values[1].status==='fulfilled'?values[1].value:{};
+        result.identity=values[2].status==='fulfilled'?values[2].value.core?.resources?.capabilities?.process_identity:null;
+        return result;
     });},
     render: function(data) {
         var root=E('div'), kind='route', page=data?.rules || null, draft=null, inputs={}, undo=[], redo=[], busy=false;
@@ -204,7 +206,7 @@ return view.extend({
         host.oninput=port.oninput=previewType.onchange=()=>{portRow.hidden=['A','AAAA'].includes(previewType.value);result.replaceChildren();};
         draw();if(!page)work(function(){return load();});
         return pg.page('规则管理',null,[
-            pg.section('规则管理',null,root),
+            pg.section('规则管理',null,[E('p',{'class':'pg-status-note'},'进程规则可编辑。'+(data?.identity || '当前核心的进程识别能力待确认。')),root]),
             pg.section('离线预览','仅匹配已保存配置，不查询 DNS，不连接实际出口。',[
                 pg.setting('域名或 IP',host),portRow,pg.setting('匹配类型',[previewType,preview]),result])
         ],null,false,g=>{locked=pg.transition(g);syncWrites();});

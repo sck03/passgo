@@ -212,18 +212,23 @@ pub fn render(view: &mut Desktop, window: &mut Window, cx: &mut Context<Desktop>
                                     .min_w_0()
                                     .gap_1()
                                     .overflow_x_scroll()
-                                    .children(Page::ALL.map(|page| {
-                                        Button::new(id("compact-page", page as usize))
-                                            .small()
-                                            .ghost()
-                                            .flex_shrink_0()
-                                            .label(page.label())
-                                            .tooltip(page.label())
-                                            .selected(view.page == page)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.navigate(page, cx)
-                                            }))
-                                    })),
+                                    .children(
+                                        Page::PRIMARY
+                                            .into_iter()
+                                            .chain(view.page.primary().secondary())
+                                            .map(|page| {
+                                                Button::new(id("compact-page", page as usize))
+                                                    .small()
+                                                    .ghost()
+                                                    .flex_shrink_0()
+                                                    .label(page.label())
+                                                    .tooltip(page.label())
+                                                    .selected(view.page == page)
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.navigate(page, cx)
+                                                    }))
+                                            }),
+                                    ),
                             )
                         })
                         .when(!strip, |header| {

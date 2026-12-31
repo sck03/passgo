@@ -262,18 +262,35 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let Some(profile) = &view.profile else {
         return columns(view.content_width >= 820., file, source(cx)).into_any_element();
     };
-    let tabs = h_flex()
-        .flex_wrap()
-        .gap_2()
-        .children(Desktop::SECTIONS.map(|(key, label, _)| {
-            Button::new(id("section", key))
-                .label(label)
-                .selected(view.section == key)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.section = key.into();
-                    cx.notify();
-                }))
-        }));
+    let mut tabs = v_flex().gap_2();
+    for (heading, advanced) in [("常用", false), ("高级", true)] {
+        let mut row = h_flex()
+            .flex_wrap()
+            .gap_2()
+            .child(div().text_sm().child(heading));
+        for (key, label, _) in Desktop::SECTIONS {
+            if matches!(key, "nodes" | "proxy_groups" | "tun") == advanced {
+                continue;
+            }
+            row = row.child(
+                Button::new(id("section", key))
+                    .label(label)
+                    .selected(view.section == key)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.section = key.into();
+                        cx.notify();
+                    })),
+            );
+        }
+        if !advanced {
+            row = row.child(
+                Button::new("profile-rules")
+                    .label("有序规则")
+                    .on_click(cx.listener(|this, _, _, cx| this.navigate(Page::Rules, cx))),
+            );
+        }
+        tabs = tabs.child(row);
+    }
     let mut content = v_flex()
         .gap_3()
         .child(file)

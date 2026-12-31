@@ -134,11 +134,11 @@ fn single_owner_and_udp_no_replay() {
     own.close();
     assert!(own.attach(2, [3; 16]).is_err());
     let mut w = ReplayWindow::default();
-    assert!(w.accept(1));
-    assert!(w.accept(0));
-    assert!(!w.accept(1));
-    assert!(w.accept(200));
-    assert!(!w.accept(0));
+    assert!(w.accept(1, |_| true));
+    assert!(w.accept(0, |_| true));
+    assert!(!w.accept(1, |_| true));
+    assert!(w.accept(200, |_| true));
+    assert!(!w.accept(0, |_| true));
 }
 #[test]
 fn absolute_grant_is_idempotent() {

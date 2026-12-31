@@ -98,7 +98,7 @@ impl Client {
         };
         let (_, _, mut stream) = plan.open(self, conn, caps, Some(&context.instance)).await?;
         let attempt = bytes::Bytes::copy_from_slice(&rand::random::<[u8; 16]>());
-        stream.activate_datagrams();
+        self.budget.activate_datagrams(&stream);
         session::send_control(
             &stream,
             &self.budget,

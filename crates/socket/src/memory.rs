@@ -2,15 +2,28 @@
 #[cfg(any(target_os = "linux", target_os = "android", test))]
 mod linux;
 mod resident;
-pub use resident::resident_bytes;
+pub use resident::{process_cpu_micros, resident_bytes};
 
 pub fn budget(server: bool) -> usize {
     let fallback = if server { 64 } else { 32 } * 1024 * 1024;
-    available().map_or(fallback, |bytes| {
-        (bytes / if server { 8 } else { 16 })
-            .max(4 * 1024 * 1024)
-            .min((usize::MAX / 16) as u64) as usize
-    })
+    available().map_or(fallback, |bytes| share(bytes, server))
+}
+
+fn share(bytes: u64, server: bool) -> usize {
+    (bytes / if server { 8 } else { 16 })
+        .max(4 * 1024 * 1024)
+        .min(bytes / 2)
+        .min((usize::MAX / 16) as u64) as usize
+}
+
+#[test]
+fn automatic_share_respects_even_extremely_small_host_allowances() {
+    for server in [true, false] {
+        assert_eq!(share(0, server), 0);
+        assert_eq!(share(2 << 20, server), 1 << 20);
+        assert_eq!(share(8 << 20, server), 4 << 20);
+        assert!(share(1 << 30, server) > share(512 << 20, server));
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

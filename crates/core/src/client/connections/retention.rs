@@ -2,7 +2,6 @@
 use super::*;
 
 const RETAIN_FOR: Duration = Duration::from_secs(2);
-const MAX_WARM: usize = 4;
 
 pub(in crate::client) struct Warm {
     connection: Arc<ClientConnection>,
@@ -16,6 +15,25 @@ impl Drop for Warm {
 }
 
 impl Client {
+    /// Publish a configuration and retire stale cache entries under the same
+    /// locks as insertion. Existing streams still own their original carrier.
+    pub(in crate::client) async fn publish_config(&self, next: ClientState) {
+        let old = self.state();
+        if old.transports == next.transports
+            && next.running
+            && old.running
+            && old.config.carriers == next.config.carriers
+        {
+            *self.state.write().expect("state lock") = next;
+            return;
+        }
+        let mut warm = self.warm.lock().await;
+        let mut pool = self.pool.lock().await;
+        self.pool_epoch.fetch_add(1, Ordering::AcqRel);
+        warm.retain(|key, _| key.current(&next));
+        pool.retain(|key, _| key.current(&next));
+        *self.state.write().expect("state lock") = next;
+    }
     pub(in crate::client) async fn clear_connections(&self) {
         let mut warm = self.warm.lock().await;
         self.pool_epoch.fetch_add(1, Ordering::AcqRel);
@@ -53,7 +71,10 @@ impl Client {
         epoch: u64,
     ) {
         let mut warm = self.warm.lock().await;
-        if self.pool_epoch.load(Ordering::Acquire) != epoch || self.budget.under_memory_pressure() {
+        if self.pool_epoch.load(Ordering::Acquire) != epoch
+            || self.budget.under_memory_pressure()
+            || !key.current(&self.state.read().expect("state lock"))
+        {
             return;
         }
         let mut expires = tokio::time::Instant::now() + RETAIN_FOR;
@@ -64,15 +85,6 @@ impl Client {
             // or DNS lifetime. Reuse the existing sleeper even under bursts.
             entry.expires = expires;
             return;
-        }
-        if warm.len() >= MAX_WARM
-            && !warm.contains_key(key)
-            && let Some(oldest) = warm
-                .iter()
-                .min_by_key(|(_, e)| e.expires)
-                .map(|(k, _)| k.clone())
-        {
-            warm.remove(&oldest);
         }
         let cancel = CancellationToken::new();
         warm.insert(
@@ -156,26 +168,30 @@ mod tests {
         let config: ClientConfig = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TOKEN'").expect("config");
         let client =
             Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).expect("client");
-        for n in 0..5 {
-            client
-                .retain_connection(&PoolKey::fixture(&n.to_string()), &connection, 0)
-                .await;
+        let make_key = |port| {
+            PoolKey::at_endpoint(
+                &client.state(),
+                &client.state().config.nodes[0],
+                Carrier::H2,
+                port,
+            )
+        };
+        let stale = make_key(443);
+        for n in 1..=7 {
+            client.retain_connection(&make_key(n), &connection, 0).await;
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
         {
             let warm = client.warm.lock().await;
-            assert_eq!(warm.len(), 4);
-            assert!(!warm.contains_key(&PoolKey::fixture("0")));
+            assert_eq!(warm.len(), 7);
         }
         client.network_changed().await.expect("network");
         assert!(client.warm.lock().await.is_empty());
         // A dial that began before invalidation cannot repopulate the cache.
-        client
-            .retain_connection(&PoolKey::fixture("late"), &connection, 0)
-            .await;
+        client.retain_connection(&stale, &connection, 0).await;
         assert!(client.warm.lock().await.is_empty());
         client
-            .retain_connection(&PoolKey::fixture("stopped"), &connection, 1)
+            .retain_connection(&make_key(443), &connection, 1)
             .await;
         let snapshot = client.snapshot();
         let response = client
@@ -201,7 +217,11 @@ mod tests {
         // when there is no next request to prune the pool.
         let weak = Arc::downgrade(&connection);
         client
-            .retain_connection(&PoolKey::fixture("expires"), &connection, 2)
+            .retain_connection(
+                &make_key(443),
+                &connection,
+                client.pool_epoch.load(Ordering::Acquire),
+            )
             .await;
         drop(connection);
         assert!(weak.upgrade().is_some());

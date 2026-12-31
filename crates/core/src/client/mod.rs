@@ -2,11 +2,13 @@ mod admission;
 mod capabilities;
 mod connections;
 mod control;
+mod credentials;
 mod direct;
 mod endpoints;
 mod flows;
 mod ingress;
 pub use ingress::{IngressDrop, UdpAssociations, UdpInbox};
+pub use passgo_runtime::resources::{QueueBudget, QueueLease};
 mod bindings;
 mod periodic;
 pub(crate) mod pipe;
@@ -27,6 +29,7 @@ use crate::{
     session::{self, Link, Negotiated},
     *,
 };
+use credentials::{Transports, token};
 pub use flows::{TcpTunnel, TcpWindows};
 use passgo_control::{Command, FlowView, Response, Snapshot};
 use passgo_protocol::{
@@ -50,12 +53,14 @@ type PoolEntry = (Weak<ClientConnection>, Capabilities, Instant, Instant);
 type Pool = HashMap<connections::PoolKey, Vec<PoolEntry>>;
 const PROBE_SLOTS: usize = 4;
 const CONTROL_SLOTS: usize = 16;
-const INGRESS_SLOTS: usize = 64;
 /// Frontends may read credentials from an OS vault; the core never exposes them in snapshots.
 pub type TokenProvider = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 /// One immutable configuration and cancellation domain per admitted flow.
 #[derive(Clone)]
 pub(crate) struct ClientState {
+    catalog: Arc<snapshot::Catalog>,
+    /// Opaque revisions only. Pool keys must never include trust or credentials.
+    transports: Arc<Transports>,
     pub(crate) config: Arc<ClientConfig>,
     pub(crate) generation: u64,
     active_revision: Arc<str>,
@@ -98,7 +103,6 @@ pub struct Client {
     capabilities: RwLock<BTreeMap<(String, String), capabilities::Observation>>,
     pub(crate) dns_cache: std::sync::Mutex<crate::dns::cache::Cache>,
     slots: Arc<crate::resources::Pool>,
-    ingress_slots: Arc<Semaphore>,
     probe_slots: Semaphore,
     tls_configs: crate::cache::Cache<connections::PoolKey, passgo_transport::ClientTls>,
     pub fake_ip: Arc<crate::dns::FakeIp>,
@@ -147,6 +151,11 @@ impl Drop for FlowGuard {
                 "H3" => Some(Carrier::H3),
                 _ => None,
             });
+        let app_drops = self.counters.udp_dropped.load(Ordering::Relaxed);
+        if app_drops > 0 {
+            self.client
+                .event(Some(self.id), &format!("UDP_APP_DROP count={app_drops}"));
+        }
         if let Some(d) = closed
             .as_ref()
             .and_then(|record| record.snapshot().datagrams)
@@ -159,7 +168,6 @@ impl Drop for FlowGuard {
                 ("UDP_QUEUE_DROP", d.queue_dropped),
                 ("UDP_TOO_LARGE", d.too_large),
                 ("UDP_SEND_FAILED", d.send_failed),
-                ("UDP_APP_DROP", d.application_dropped),
             ] {
                 if count != 0 {
                     self.client.event_context(
@@ -221,7 +229,7 @@ impl Client {
         config.routing.prepare(&config.rules, config.dns.as_ref())?;
         config.validate()?;
         config.validate_runtime(passgo_socket::managed())?;
-        validate_secrets(&config, &credentials)?;
+        let transports = credentials::validate(&config, &credentials, None, 1)?;
         let fake_ip = match shared_fake_ip {
             Some(shared) => shared,
             None => Arc::new(
@@ -258,6 +266,8 @@ impl Client {
             credentials,
             budget,
             state: RwLock::new(ClientState {
+                catalog: snapshot::Catalog::new(&config),
+                transports,
                 config: Arc::new(config),
                 generation: 1,
                 active_revision: store
@@ -298,7 +308,6 @@ impl Client {
             capabilities: RwLock::new(BTreeMap::new()),
             dns_cache: std::sync::Mutex::new(crate::dns::cache::Cache::default()),
             slots,
-            ingress_slots: Arc::new(Semaphore::new(INGRESS_SLOTS)),
             probe_slots: Semaphore::new(PROBE_SLOTS),
             tls_configs: crate::cache::Cache::new(32, usize::MAX, Duration::from_secs(5)),
             fake_ip,
@@ -334,8 +343,8 @@ impl Client {
         self.state.read().expect("state lock").cancel.clone()
     }
     /// Bound concurrent ingress setup. Established tunnels use byte reservations.
-    pub fn try_admit_ingress(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.ingress_slots.clone().try_acquire_owned().ok()
+    pub fn try_admit_ingress(&self) -> Option<crate::resources::IngressReservation> {
+        self.slots.try_ingress(16 * 1024)
     }
     pub(crate) fn state(&self) -> ClientState {
         self.state.read().expect("state lock").clone()
@@ -636,29 +645,6 @@ fn authority_at(node: &Node, port: u16) -> String {
     } else {
         format!("{}:{}", node.server_name, port)
     }
-}
-fn token(node: &Node, credentials: &TokenProvider) -> Result<String> {
-    let token = node
-        .token
-        .clone()
-        .or_else(|| credentials(&node.token_env))
-        .ok_or(Error::Config("node token credential missing"))?;
-    if hex::decode(&token).map_or(true, |v| v.len() != 32) {
-        return Err(Error::Config(
-            "node token must be 32 random bytes encoded as hex",
-        ));
-    }
-    Ok(token)
-}
-fn validate_secrets(config: &ClientConfig, credentials: &TokenProvider) -> Result<()> {
-    for node in &config.nodes {
-        token(node, credentials)?;
-        if let Some(path) = &node.ca_file {
-            let ca = passgo_transport::tls::load_ca(path)?;
-            passgo_transport::tls::client(Some(&ca), b"h2")?;
-        }
-    }
-    Ok(())
 }
 fn config_needs_process(config: &ClientConfig) -> bool {
     config

@@ -148,6 +148,7 @@ pub(super) struct Counters {
     pub upload: AtomicU64,
     pub download: AtomicU64,
     pub udp_dropped: AtomicU64,
+    pub udp: std::sync::OnceLock<super::udp::Metrics>,
 }
 #[derive(Default)]
 pub(super) struct Diagnostics {
@@ -174,6 +175,11 @@ impl FlowRecord {
         let mut view = self.view.clone();
         view.application_upload_bytes = self.counters.upload.load(Ordering::Relaxed);
         view.application_download_bytes = self.counters.download.load(Ordering::Relaxed);
+        view.udp = self
+            .counters
+            .udp
+            .get()
+            .map(|m| m.snapshot(self.counters.udp_dropped.load(Ordering::Relaxed)));
         view.download_quality = self
             .download
             .as_ref()
@@ -185,22 +191,35 @@ impl FlowRecord {
                 lost_packets: quality.lost_packets,
                 datagram_mtu: quality.datagram_mtu,
             });
-        view.datagrams = self
-            .datagrams
-            .as_ref()
-            .map(|d| passgo_control::DatagramView {
+        view.datagrams = self.datagrams.as_ref().map(|d| {
+            let detail = passgo_control::DatagramDetail {
+                enqueued: d.enqueued.load(Ordering::Relaxed),
+                byte_dropped: d.byte_dropped.load(Ordering::Relaxed),
+                fair_dropped: d.fair_dropped.load(Ordering::Relaxed),
+                closed_dropped: d.closed_dropped.load(Ordering::Relaxed),
+                repair_dropped: d.repair_dropped.load(Ordering::Relaxed),
+                queued_bytes: d.queued_bytes.load(Ordering::Relaxed),
+                peak_bytes: d.peak_bytes.load(Ordering::Relaxed),
+                max_queue_micros: d.max_queue_micros.load(Ordering::Relaxed),
+                needs: d.needs.load(Ordering::Relaxed),
+                need_bytes: d.need_bytes.load(Ordering::Relaxed),
+                repair_bytes: d.repair_bytes.load(Ordering::Relaxed),
+                repair_peak_bytes: d.repair_peak_bytes.load(Ordering::Relaxed),
+            };
+            passgo_control::DatagramView {
+                queue_dropped: detail
+                    .fair_dropped
+                    .saturating_add(detail.byte_dropped)
+                    .saturating_add(detail.closed_dropped),
+                detail,
                 sent: d.sent.load(Ordering::Relaxed),
                 received: d.received.load(Ordering::Relaxed),
-                inactive_dropped: Some(d.inactive_dropped.load(Ordering::Relaxed)),
-                queue_dropped: d
-                    .queue_dropped
-                    .load(Ordering::Relaxed)
-                    .saturating_add(d.byte_dropped.load(Ordering::Relaxed)),
+                inactive_dropped: d.inactive_dropped.load(Ordering::Relaxed),
                 too_large: d.too_large.load(Ordering::Relaxed),
                 send_failed: d.send_failed.load(Ordering::Relaxed),
                 send_wait_micros: d.send_wait_micros.load(Ordering::Relaxed),
-                application_dropped: self.counters.udp_dropped.load(Ordering::Relaxed),
-            });
+            }
+        });
         view
     }
 }
@@ -223,6 +242,9 @@ impl Client {
         std::mem::take(&mut self.diagnostics.write().expect("diagnostics").log_dropped)
     }
     /// A concurrent measurement must not attribute another flow's counters to itself.
+    pub fn buffer_usage(&self) -> usize {
+        self.slots.view(None).buffer_used
+    }
     pub fn flow_view(&self, id: u64) -> Option<FlowView> {
         self.flows
             .read()
@@ -262,7 +284,7 @@ impl Client {
         if diagnostics.events.len() == 64 {
             diagnostics.events.pop_front();
         }
-        let event = passgo_control::EventView {
+        let mut event = passgo_control::EventView {
             id,
             flow_id,
             reason: reason.into(),
@@ -293,6 +315,13 @@ impl Client {
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => diagnostics.logger = None,
                 Ok(()) => {}
             }
+        }
+        // Keep the compact event self-describing without copying socket or trace details.
+        if matches!(reason, "EXPIRED" | "OPEN_EXPIRED")
+            && let Some(context) = context
+        {
+            event.reason.push_str(" stage=");
+            event.reason.push_str(context.stage);
         }
         diagnostics.events.push_back(event);
         drop(diagnostics);
@@ -332,12 +361,12 @@ pub(super) fn code(error: &Error) -> String {
     }
 }
 impl FlowGuard {
-    pub(super) fn recovering(&self, link: &Link, error: &Error) {
+    pub(super) fn recovering(&mut self, link: &Link, error: &Error) {
         self._permit.detached();
+        self.log_context.stage = "recovery";
         let mut context = self.log_context;
         context.protocol = Some(link.n.p);
         context.carrier = Some(link.stream.carrier);
-        context.stage = "recovery";
         let reason = link
             .stream
             .connection_failure_reason()
@@ -405,8 +434,9 @@ impl FlowGuard {
             total: self.client.traffic.clone(),
         })
     }
-    pub fn reattached(&self, link: &Link) {
+    pub fn reattached(&mut self, link: &Link) {
         self._permit.active();
+        self.log_context.stage = "forward";
         self.datagrams(link);
         let generation = self.client.state().network_generation;
         if let Some(record) = self

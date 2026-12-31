@@ -8,7 +8,6 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -22,6 +21,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.unit.dp
 import org.json.JSONObject
@@ -98,7 +98,7 @@ internal fun ClientScaffold(connectionsOpen: Boolean, showConnections: (Boolean)
                     Segments(tools, tool, true, ClientPage::title) { tool = it }
                 }
                 stateHolder.SaveableStateProvider(page.name) {
-                    Surface(Modifier.widthIn(max = 760.dp).fillMaxSize().padding(if (compact) 2.dp else 8.dp),
+                    Surface(Modifier.widthIn(max = if (page == ClientPage.PROXIES || connectionsOpen) 1120.dp else 760.dp).fillMaxSize().padding(if (compact) 2.dp else 8.dp),
                         shape=RoundedCornerShape(12.dp),color=MaterialTheme.colorScheme.surface) {
                         LazyColumn(Modifier.fillMaxSize(), state = rememberLazyListState(),
                             contentPadding = PaddingValues(if (compact) 12.dp else 20.dp),
@@ -166,11 +166,12 @@ internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map
     val label: (String) -> String = { labels[it] ?: it }
     val groups = state?.optJSONArray("proxy_groups")
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        val options = Protocols.options(state).associateBy { it.key }
         SectionTitle("默认节点")
         Choice("策略", state?.optString("node_strategy").orEmpty(), strategies, enabled && nodes.isNotEmpty(), label) {
             send("select_node", mapOf("name" to nodes.first(), "strategy" to it))
         }
-        Choice("手动指定", nodes.firstOrNull().orEmpty(), nodes, enabled) {
+        NodeList(state, nodes, enabled) {
             send("select_node", mapOf("name" to it, "strategy" to "manual"))
         }
         if (groups != null && groups.length() > 0) {
@@ -194,7 +195,9 @@ internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map
         Choice("策略", state?.optString("protocol_strategy").orEmpty(), strategies, enabled && order.isNotEmpty(), label) {
             send("select", mapOf("protocol" to order.first(), "strategy" to it))
         }
-        Choice("手动指定", order.firstOrNull().orEmpty(), Protocols.keys, enabled, Protocols::label) {
+        Choice("手动指定", order.firstOrNull().orEmpty(), options.keys.toList(), enabled,
+            display = { key -> options[key]?.let { "${it.label} · ${it.status}" } ?: key },
+            available = { key -> options[key]?.selectable == true }) {
             send("select", mapOf("protocol" to it, "strategy" to "manual"))
         }
         entries.filterNot { it.isNull("unavailable") }.forEach { entry ->
@@ -207,8 +210,41 @@ internal fun Strategies(state: JSONObject?, enabled: Boolean, send: (String, Map
             val catalog=state?.optJSONArray("protocol_catalog")
             for(index in 0 until (catalog?.length() ?: 0)) {
                 val protocol=catalog!!.getJSONObject(index)
-                Text(protocol.getString("label"),style=MaterialTheme.typography.titleSmall)
+                Text(protocol.getString("label") + " · " + options[protocol.optString("key")]?.status.orEmpty(),style=MaterialTheme.typography.titleSmall)
                 Text(protocol.getString("description"),style=MaterialTheme.typography.bodySmall)
+            }
+        }
+    }
+}
+
+@Composable
+private fun NodeList(state: JSONObject?, nodes: List<String>, enabled: Boolean, pin: (String) -> Unit) {
+    var inspected by rememberSaveable(state?.optString("instance")) { mutableStateOf("") }
+    val selected = inspected.takeIf { it in nodes } ?: nodes.firstOrNull()
+    val details: @Composable () -> Unit = {
+        if (selected != null) {
+            Text(selected, style = MaterialTheme.typography.titleMedium)
+            val fixed = state?.optString("node_strategy") == "manual" && nodes.firstOrNull() == selected
+            Button(onClick = { pin(selected) }, enabled = enabled && !fixed) {
+                Text(if (fixed) "已固定" else "固定此节点")
+            }
+            DiagnosticGroup("路径与被动观测") { Diagnostics.paths(state, selected) }
+        } else Text("尚未配置节点")
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        if (maxWidth >= (620 * LocalDensity.current.fontScale.coerceAtLeast(1f)).dp) {
+            Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(Modifier.weight(1f)) {
+                    nodes.forEach { name ->
+                        FilterChip(selected = selected == name, onClick = { inspected = name }, label = { Text(name) })
+                    }
+                }
+                Column(Modifier.weight(1.2f)) { details() }
+            }
+        } else {
+            Column {
+                Choice("查看节点", selected.orEmpty(), nodes) { inspected = it }
+                details()
             }
         }
     }
@@ -233,34 +269,65 @@ internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit:
         flows.length() == 0 -> "暂无活动连接"
         else -> "没有匹配的连接"
     }) }
-    items(visible, key = { "$instance:${it.getLong("id")}" }) { flow ->
-        val id = flow.getLong("id")
-        val endpoints = flow.optJSONObject("endpoints")
-        val target = Diagnostics.endpoint(endpoints?.optJSONObject("target")) ?: "目标未提供"
-        val source = Diagnostics.endpoint(endpoints?.optJSONObject("source")) ?: "来源未提供"
-        var expanded by rememberSaveable(instance, id) { mutableStateOf(false) }
-        ListItem(content = { Text("#$id · $target") },
-            supportingContent = { Text("来源 $source\n${flow.optString("node")} · ${flow.optString("protocol")} / ${flow.optString("carrier")}\n↑ ${Diagnostics.traffic(flow,"application_upload_bytes")}   ↓ ${Diagnostics.traffic(flow,"application_download_bytes")}") },
-            trailingContent = { TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起" else "详情") } })
-        if (expanded) {
-            endpoints?.let {
-                Text("${it.optString("network").uppercase(java.util.Locale.ROOT)} · ${it.optString("ingress", "入口未提供")}")
-                if (!it.isNull("connected_peer")) Text("实际连接 IP ${it.getString("connected_peer")}")
+    if (visible.isNotEmpty()) item(key = "flows") {
+        val revision = "$instance:${state?.opt("generation")}:${state?.opt("flows_after")}"
+        var inspected by rememberSaveable(revision) { mutableStateOf<Long?>(null) }
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val wide = maxWidth >= (620 * LocalDensity.current.fontScale.coerceAtLeast(1f)).dp
+            val selected = visible.firstOrNull { it.getLong("id") == inspected } ?: visible.firstOrNull().takeIf { wide }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+                Column(Modifier.weight(1f)) {
+                    visible.forEach { flow ->
+                        val id = flow.getLong("id")
+                        val endpoints = flow.optJSONObject("endpoints")
+                        val target = Diagnostics.endpoint(endpoints?.optJSONObject("target")) ?: "目标未提供"
+                        val source = Diagnostics.endpoint(endpoints?.optJSONObject("source")) ?: "来源未提供"
+                        val chosen = flow == selected
+                        key(instance, id) {
+                            ListItem(content = { Text("#$id · $target") },
+                                supportingContent = { Text("来源 $source\n${flow.optString("node")} · ${flow.optString("protocol")} / ${flow.optString("carrier")}\n↑ ${Diagnostics.traffic(flow,"application_upload_bytes")}   ↓ ${Diagnostics.traffic(flow,"application_download_bytes")}") },
+                                trailingContent = {
+                                    TextButton(onClick = { inspected = if (!wide && chosen) null else id }) {
+                                        Text(if (chosen) { if (wide) "已选" else "收起" } else "详情")
+                                    }
+                                })
+                            if (!wide && chosen) ConnectionDetail(state, flow, enabled) { close(instance, id) }
+                            HorizontalDivider()
+                        }
+                    }
+                }
+                if (wide && selected != null) {
+                    Column(Modifier.weight(1.1f)) {
+                        ConnectionDetail(state, selected, enabled) { close(instance, selected.getLong("id")) }
+                    }
+                }
             }
-                Text("配置版本 ${flow.opt("configuration_generation") ?: "未知"} · 网络版本 ${flow.opt("network_generation") ?: "未知"}")
-            Text("到节点 ${flow.optString("node_family")} · 到目标 ${flow.optString("target_family")}")
-            if (!flow.isNull("node_port")) Text("入口端口 ${flow.opt("node_port")} · 下行端口 ${if (flow.isNull("download_port")) "未知" else flow.opt("download_port")}")
-            if (!flow.isNull("negotiated_window")) Text("协商窗口上界 ${flow.optLong("negotiated_window")} B（按进展增长）")
-            if (flow.optString("download_carrier").isNotEmpty()) Text("下行承载 ${flow.optString("download_carrier")}")
-            if (flow.optString("download_family").isNotEmpty()) Text("下行到节点 ${flow.optString("download_family")}")
-            flow.optJSONObject("download_quality")?.let {q->Text("下行 QUIC RTT ${q.opt("rtt_ms")} ms · 累计丢失/发送 ${q.opt("lost_packets")}/${q.opt("sent_packets")} · 载荷 MTU ${q.opt("datagram_mtu")} B")}
-            if (flow.optString("profile").isNotEmpty()) Text("交付配置 ${flow.optString("profile")}")
-            Text(Diagnostics.selection(flow.optString("selection_reason"), state?.optJSONObject("selection_reasons")))
-            if (!flow.isNull("negotiated_payload")) Text("${flow.optString("mode")} 协商载荷 ${flow.optInt("negotiated_payload")} B")
-            Text(Diagnostics.datagrams(flow.optJSONObject("datagrams")))
-            TextButton(onClick = { close(instance, id) }, enabled = enabled,
-                modifier = Modifier.semantics { contentDescription = "关闭连接 $id" }) { Text("关闭连接") }
         }
-        HorizontalDivider()
+    }
+}
+
+@Composable
+private fun ConnectionDetail(state: JSONObject?, flow: JSONObject, enabled: Boolean, close: () -> Unit) {
+    val endpoints = flow.optJSONObject("endpoints")
+    val id = flow.getLong("id")
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        SectionTitle("连接 #$id")
+        endpoints?.let {
+            Text("${it.optString("network").uppercase(java.util.Locale.ROOT)} · ${it.optString("ingress", "入口未提供")}")
+            if (!it.isNull("connected_peer")) Text("实际连接 IP ${it.getString("connected_peer")}")
+        }
+        Text("配置版本 ${flow.opt("configuration_generation") ?: "未知"} · 网络版本 ${flow.opt("network_generation") ?: "未知"}")
+        Text("到节点 ${flow.optString("node_family")} · 到目标 ${flow.optString("target_family")}")
+        if (!flow.isNull("node_port")) Text("入口端口 ${flow.opt("node_port")} · 下行端口 ${if (flow.isNull("download_port")) "未知" else flow.opt("download_port")}")
+        if (!flow.isNull("negotiated_window")) Text("协商窗口上界 ${flow.optLong("negotiated_window")} B（按进展增长）")
+        if (flow.optString("download_carrier").isNotEmpty()) Text("下行承载 ${flow.optString("download_carrier")}")
+        if (flow.optString("download_family").isNotEmpty()) Text("下行到节点 ${flow.optString("download_family")}")
+        flow.optJSONObject("download_quality")?.let {q->Text("下行 QUIC RTT ${q.opt("rtt_ms")} ms · 累计丢失/发送 ${q.opt("lost_packets")}/${q.opt("sent_packets")} · 载荷 MTU ${q.opt("datagram_mtu")} B")}
+        if (flow.optString("profile").isNotEmpty()) Text("交付配置 ${flow.optString("profile")}")
+        Text(Diagnostics.selection(flow.optString("selection_reason"), state?.optJSONObject("selection_reasons")))
+        if (!flow.isNull("negotiated_payload")) Text("${flow.optString("mode")} 协商载荷 ${flow.optInt("negotiated_payload")} B")
+        Diagnostics.datagrams(flow).takeIf { it.isNotEmpty() }?.let { Text(it) }
+        TextButton(onClick = close, enabled = enabled,
+            modifier = Modifier.semantics { contentDescription = "关闭连接 $id" }) { Text("关闭连接") }
     }
 }

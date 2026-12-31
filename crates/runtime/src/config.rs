@@ -12,7 +12,9 @@ pub struct ClientResources {
     pub buffer_bytes: usize,
     /// Zero chooses a per-flow ceiling from the effective shared budget.
     pub window_bytes: usize,
-    pub pending: usize,
+    /// Missing adapts to the live budget. An explicit zero disables queuing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<usize>,
     pub queue_ms: u64,
     /// Zero uses only negotiated HTTP/QUIC stream credit.
     pub streams: usize,
@@ -24,7 +26,7 @@ impl Default for ClientResources {
             flows: 0,
             buffer_bytes: 0,
             window_bytes: 0,
-            pending: 16,
+            pending: None,
             queue_ms: 2000,
             streams: 0,
         }
@@ -36,7 +38,7 @@ impl ClientResources {
             || !valid_buffer(self.buffer_bytes)
             || !valid_window(self.window_bytes)
             || self.streams > usize::MAX / 16
-            || self.pending > 16
+            || self.pending.is_some_and(|n| n > usize::MAX / 16)
             || self.queue_ms > 2000
         {
             return Err(Error::Config(
@@ -69,7 +71,9 @@ pub struct ServerResources {
     pub device_flows: Option<usize>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub device_overrides: BTreeMap<String, usize>,
-    pub pending: usize,
+    /// Missing adapts to the live budget. An explicit zero disables queuing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pending: Option<usize>,
     /// Zero shares the global wait queue. This does not count active requests.
     pub device_pending: usize,
     pub queue_ms: u64,
@@ -83,7 +87,7 @@ impl Default for ServerResources {
             window_bytes: 0,
             device_flows: None,
             device_overrides: BTreeMap::new(),
-            pending: 16,
+            pending: None,
             device_pending: 0,
             queue_ms: 2000,
         }
@@ -99,8 +103,10 @@ impl ServerResources {
         if self.flows > usize::MAX / 16
             || !valid_buffer(self.buffer_bytes)
             || !valid_window(self.window_bytes)
-            || self.pending > 64
-            || self.device_pending > self.pending
+            || self
+                .pending
+                .is_some_and(|n| n > usize::MAX / 16 || self.device_pending > n)
+            || self.device_pending > usize::MAX / 16
             || self.queue_ms > 2000
             || self.device_flows.is_some_and(|n| n == 0 || n > ceiling)
             || self.device_overrides.len() > 16

@@ -5,11 +5,16 @@ use crate::{
 };
 use bytes::Bytes;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     time::{Duration, Instant},
 };
-pub const MAX_PAGES: usize = 32;
-const MAX_CACHE_BYTES: usize = 128 * 1024;
+// A page owns at most eight symbols plus its map node, descriptor and parity.
+// Account references and payload storage separately, including empty datagrams.
+const PAGE_BYTES: usize = 1024;
+const RECEIPT_BYTES: usize = 128;
+pub const fn tcp_page_credit(window: usize) -> usize {
+    window.div_ceil(PAGE_BYTES)
+}
 const UDP_TTL: Duration = Duration::from_millis(100);
 struct Early {
     symbols: BTreeMap<usize, (u64, Bytes)>,
@@ -97,7 +102,7 @@ enum Feedback {
     },
     Udp {
         done: bool,
-        // Disjoint from live pages. At most MAX_PAGES on either side of next_seal.
+        // Disjoint from live pages. Never reopen an expired repair.
         receipts: BTreeMap<u64, UdpReceipt>,
     },
 }
@@ -115,16 +120,21 @@ pub struct Repairs {
     pages: BTreeMap<u64, Sealed>,
     cache_bytes: usize,
     cache_limit: usize,
+    page_credit: usize,
+    storage: usize,
+    deadlines: BTreeSet<(Instant, u64)>,
 }
 pub struct Effects {
     pub data: Vec<(u64, Bytes)>,
     pub control: Vec<Frame>,
+    pub storage_dropped: bool,
 }
 impl Effects {
     fn new() -> Self {
         Self {
             data: Vec::new(),
             control: Vec::new(),
+            storage_dropped: false,
         }
     }
 }
@@ -139,25 +149,24 @@ impl Repairs {
         !self.pages.is_empty() || !self.early.is_empty()
     }
     pub fn deadline(&self) -> Option<Instant> {
-        let pages = self
-            .pages
-            .values()
-            .filter(|page| self.kind() == Kind::Udp || !page.requested && page.page.missing() != 0)
-            .map(|page| {
-                if self.kind() == Kind::Tcp {
-                    page.request_at
-                } else {
-                    page.at + UDP_TTL
-                }
-            })
-            .min();
-        let ttl = if self.kind() == Kind::Tcp {
-            Duration::from_secs(30)
-        } else {
-            UDP_TTL
-        };
-        let early = self.early.values().map(|page| page.at + ttl).min();
-        pages.into_iter().chain(early).min()
+        self.deadlines.first().map(|&(at, _)| at)
+    }
+    fn deadline_for(&self, id: u64) -> Option<Instant> {
+        if let Some(early) = self.early.get(&id) {
+            return Some(
+                early.at
+                    + if self.kind() == Kind::Udp {
+                        UDP_TTL
+                    } else {
+                        Duration::from_secs(30)
+                    },
+            );
+        }
+        let page = self.pages.get(&id)?;
+        match self.kind() {
+            Kind::Udp => Some(page.at + UDP_TTL),
+            Kind::Tcp => (!page.requested && page.page.missing() != 0).then_some(page.request_at),
+        }
     }
     pub fn expected_end(&self) -> u64 {
         self.next_base
@@ -178,9 +187,13 @@ impl Repairs {
             next_seal: 0,
             next_base: 0,
             early: BTreeMap::new(),
+            deadlines: BTreeSet::new(),
             pages: BTreeMap::new(),
             cache_bytes: 0,
-            cache_limit: MAX_CACHE_BYTES,
+            cache_limit: 2 * crate::WINDOW,
+            page_credit: tcp_page_credit(crate::WINDOW),
+            storage: 2 * crate::WINDOW
+                + (PAGE_BYTES + 2 * RECEIPT_BYTES) * tcp_page_credit(crate::WINDOW),
         }
     }
     /// Only newly sealed TCP pages take this wait; existing absolute deadlines stay fixed.
@@ -190,11 +203,50 @@ impl Repairs {
         }
     }
     /// The runtime has reserved this receive window before publishing credit.
-    /// Data and parity share its conservative allowance; UDP stays fixed.
+    /// Data and parity share the prepaid receive window. Page references
+    /// have a separate allowance, including for tiny symbols.
     pub fn grow_tcp_window(&mut self, window: usize) {
         if self.kind() == Kind::Tcp {
             self.cache_limit = self.cache_limit.max(window.saturating_mul(2));
+            self.page_credit = self.page_credit.max(tcp_page_credit(window));
         }
+    }
+    pub fn retained(&self) -> usize {
+        let receipts = match &self.feedback {
+            Feedback::Udp { receipts, .. } => receipts.len(),
+            _ => 0,
+        };
+        self.cache_bytes
+            + (self.pages.len() + self.early.len()) * PAGE_BYTES
+            + receipts * RECEIPT_BYTES
+    }
+    /// Upper bound for one more record. No allocation is based on a page ID.
+    pub fn reservation(&self) -> usize {
+        self.retained()
+            .saturating_add(PAGE_BYTES)
+            .saturating_add(self.max)
+    }
+    pub fn receipt_reservation(&self) -> usize {
+        self.retained().saturating_add(RECEIPT_BYTES)
+    }
+    /// Supply reserved bytes separately from the permissible reordering span.
+    /// The latter never authorizes allocations or invalidates a live receipt.
+    pub fn set_udp_storage(&mut self, reserved: usize, span_bytes: usize) {
+        if self.kind() == Kind::Udp {
+            self.storage = reserved.max(self.retained());
+            // A transient fall in free bytes cannot revoke validation metadata
+            // already promised to late originals. This span grants no storage.
+            let span = span_bytes.max(self.storage) / PAGE_BYTES;
+            self.page_credit = if self.retained() == 0 {
+                span
+            } else {
+                span.max(self.page_credit)
+            };
+            self.cache_limit = self.storage;
+        }
+    }
+    fn room(&self) -> usize {
+        self.storage.saturating_sub(self.retained())
     }
     /// UDP DONE is only a hint to cancel unsent parity, not an acknowledgement.
     /// Page retirement and TCP feedback never depend on this hint.
@@ -216,8 +268,17 @@ impl Repairs {
         Ok(())
     }
     // UDP can dispense with XOR on pressure. TCP's hard limit remains terminal.
-    fn admit_native(&mut self, old: usize, new: usize) -> Result<bool> {
-        if self.kind() == Kind::Udp && new.saturating_sub(old) > MAX_CACHE_BYTES - self.cache_bytes
+    fn admit_native(&mut self, id: u64, old: usize, new: usize) -> Result<bool> {
+        let extra = new.saturating_sub(old);
+        if self.kind() == Kind::Udp
+            && (extra > self.cache_limit.saturating_sub(self.cache_bytes)
+                || extra.saturating_add(
+                    if self.early.contains_key(&id) || self.pages.contains_key(&id) {
+                        0
+                    } else {
+                        PAGE_BYTES
+                    },
+                ) > self.room())
         {
             return Ok(false);
         }
@@ -262,9 +323,13 @@ impl Repairs {
                 UdpAdmission::Ignore
             };
         }
-        if id - self.next_seal >= MAX_PAGES as u64 {
+        if self.early.contains_key(&id) {
+            return UdpAdmission::Repair;
+        }
+        if id - self.next_seal >= self.page_credit as u64 || self.room() < RECEIPT_BYTES {
             UdpAdmission::Ignore
-        } else if self.early.len() + self.pages.len() == MAX_PAGES && !self.early.contains_key(&id)
+        } else if self.early.len() + self.pages.len() >= self.page_credit
+            || self.room() < PAGE_BYTES
         {
             UdpAdmission::ReceiptOnly
         } else {
@@ -274,6 +339,9 @@ impl Repairs {
     // Called only within the SEAL horizon. Never evict an unrelated page to
     // make room for an original, or restart a receipt's XOR after space frees up.
     fn keep_udp_receipt(&mut self, id: u64) -> Result<&mut UdpReceipt> {
+        if let Some(at) = self.deadline_for(id) {
+            self.deadlines.remove(&(at, id));
+        }
         let Feedback::Udp { receipts, .. } = &mut self.feedback else {
             return Err(Error::Protocol);
         };
@@ -291,34 +359,34 @@ impl Repairs {
     }
     fn retire_udp(&mut self, id: u64) {
         if let Some(page) = self.pages.remove(&id) {
+            self.deadlines.remove(&(page.at + UDP_TTL, id));
             self.cache_bytes -= Self::sealed_bytes(&page);
         }
     }
     fn expire_udp(&mut self, now: Instant) {
-        let Feedback::Udp { receipts, .. } = &mut self.feedback else {
-            return;
-        };
-        // First evidence can arrive out of order, even though SEAL is ordered.
-        self.pages.retain(|&id, page| {
-            if now.saturating_duration_since(page.at) < UDP_TTL {
-                return true;
-            }
-            receipts.insert(id, UdpReceipt::sealed(&page.page, page.page.delivered));
-            self.cache_bytes -= Self::sealed_bytes(page);
-            false
-        });
-        self.early.retain(|&id, page| {
-            if now.saturating_duration_since(page.at) < UDP_TTL {
-                return true;
-            }
-            receipts.insert(id, UdpReceipt::early(page));
-            self.cache_bytes -= Self::early_bytes(page);
-            false
-        });
+        while let Some(&(at, id)) = self.deadlines.first()
+            && at <= now
+        {
+            self.keep_udp_receipt(id).expect("UDP receipt");
+        }
     }
     pub fn input(&mut self, f: &Frame, native: bool, now: Instant) -> Result<Effects> {
-        let mut effects = Effects::new();
         let id = f.uint(0)?;
+        let previous = self.deadline_for(id);
+        let result = self.apply(f, native, now, id);
+        let current = self.deadline_for(id);
+        if previous != current {
+            if let Some(at) = previous {
+                self.deadlines.remove(&(at, id));
+            }
+            if let Some(at) = current {
+                self.deadlines.insert((at, id));
+            }
+        }
+        result
+    }
+    fn apply(&mut self, f: &Frame, native: bool, now: Instant, id: u64) -> Result<Effects> {
+        let mut effects = Effects::new();
         // Validate reliable sequence numbers before moving the retirement floor.
         // A forged far-future SEAL must not loop through an attacker-chosen range.
         if f.op == "SEAL" && (native || id != self.next_seal) {
@@ -330,23 +398,29 @@ impl Repairs {
             if id < floor {
                 return Ok(effects);
             }
-            if id >= floor + MAX_PAGES as u64 {
+            if id - floor >= self.page_credit as u64 {
                 return Err(Error::Limit);
             }
         } else {
             // Input can win the timer race. Never complete an expired page.
-            let at = if id < self.next_seal {
-                self.pages.get(&id).map(|p| p.at)
-            } else {
-                self.early.get(&id).map(|p| p.at)
-            };
-            if at.is_some_and(|t| now.saturating_duration_since(t) >= UDP_TTL) {
+            if self.deadline().is_some_and(|at| at <= now) {
                 self.expire_udp(now);
             }
             if native {
                 match self.udp_admission(id) {
                     UdpAdmission::Repair => {}
                     UdpAdmission::ReceiptOnly if f.op == "SYMBOL" => receipt_only = true,
+                    UdpAdmission::Ignore if id >= self.next_seal => {
+                        effects.storage_dropped = true;
+                        return Ok(effects);
+                    }
+                    UdpAdmission::ReceiptOnly
+                        if id >= self.next_seal
+                            && matches!(&self.feedback, Feedback::Udp {receipts, ..} if !receipts.contains_key(&id)) =>
+                    {
+                        effects.storage_dropped = true;
+                        return Ok(effects);
+                    }
                     _ => return Ok(effects),
                 }
             }
@@ -375,7 +449,9 @@ impl Repairs {
                     let base = offset.checked_sub(i as u64).ok_or(Error::Offset)?;
                     if id >= self.next_seal {
                         let ahead = id - self.next_seal;
-                        if !(self.next_base + ahead..=self.next_base + 8 * ahead).contains(&base)
+                        if !(self.next_base.saturating_add(ahead)
+                            ..=self.next_base.saturating_add(8u64.saturating_mul(ahead)))
+                            .contains(&base)
                             || self
                                 .early
                                 .get(&id)
@@ -385,7 +461,7 @@ impl Repairs {
                             return Err(Error::Offset);
                         }
                     }
-                    if receipt_only || !exists && !self.admit_native(0, b.len())? {
+                    if receipt_only || !exists && !self.admit_native(id, 0, b.len())? {
                         let receipt = self.keep_udp_receipt(id)?;
                         if receipt.original(i, base, length)? {
                             effects.data.push((offset, b));
@@ -450,7 +526,8 @@ impl Repairs {
                     .and_then(|page| page.parity.as_ref())
                     .or_else(|| self.early.get(&id).and_then(|page| page.parity.as_ref()))
                     .map_or(0, Bytes::len);
-                if !self.admit_native(previous, b.len())? {
+                if !self.admit_native(id, previous, b.len())? {
+                    effects.storage_dropped = true;
                     return Ok(effects);
                 }
                 if let Some(sealed) = self.pages.get_mut(&id) {
@@ -507,8 +584,12 @@ impl Repairs {
                                 receipts.remove(&id);
                             }
                         }
-                        if let Some(old) = id.checked_sub(MAX_PAGES as u64) {
-                            receipts.remove(&old);
+                        let floor = next_seal.saturating_sub(self.page_credit as u64);
+                        while receipts
+                            .first_key_value()
+                            .is_some_and(|(&old, _)| old < floor)
+                        {
+                            receipts.pop_first();
                         }
                     }
                 }
@@ -516,18 +597,29 @@ impl Repairs {
                 self.next_seal = next_seal;
                 if kind == Kind::Udp {
                     // Only an ordered, validated SEAL can displace a live page.
-                    if let Some((&oldest, _)) = self.pages.first_key_value() {
-                        if id - oldest >= MAX_PAGES as u64 {
-                            self.retire_udp(oldest);
-                        } else if !expired
-                            && !self.early.contains_key(&id)
-                            && self.pages.len() + self.early.len() == MAX_PAGES
-                        {
-                            self.keep_udp_receipt(oldest)?;
-                        }
+                    let floor = next_seal.saturating_sub(self.page_credit as u64);
+                    while let Some((&oldest, _)) = self.pages.first_key_value()
+                        && oldest < floor
+                    {
+                        self.retire_udp(oldest);
                     }
                     if expired {
                         return Ok(effects);
+                    }
+                    if !self.early.contains_key(&id) {
+                        if self.pages.len() + self.early.len() >= self.page_credit
+                            && let Some((&oldest, _)) = self.pages.first_key_value()
+                        {
+                            self.keep_udp_receipt(oldest)?;
+                        }
+                        if self.room() < PAGE_BYTES {
+                            if self.room() >= RECEIPT_BYTES {
+                                self.keep_udp_receipt(id)?.seal(&page)?;
+                            } else {
+                                effects.storage_dropped = true;
+                            }
+                            return Ok(effects);
+                        }
                     }
                 }
                 let mut parity = None;
@@ -632,22 +724,20 @@ impl Repairs {
     pub fn tick(&mut self, now: Instant) -> Result<Effects> {
         let mut effects = Effects::new();
         if self.kind() == Kind::Tcp {
-            if self
-                .early
-                .values()
-                .any(|page| now.saturating_duration_since(page.at) >= Duration::from_secs(30))
+            while let Some(&(at, id)) = self.deadlines.first()
+                && at <= now
             {
-                return Err(Error::Timeout);
-            }
-            for (id, sealed) in &mut self.pages {
-                if !sealed.requested && sealed.page.missing() != 0 && now >= sealed.request_at {
-                    sealed.requested = true;
-                    effects.control.push(Frame::new(
-                        crate::Protocol::Folio,
-                        "NEED",
-                        vec![V::U(*id), V::U(sealed.page.missing() as u64)],
-                    ));
+                if self.early.contains_key(&id) {
+                    return Err(Error::Timeout);
                 }
+                self.deadlines.pop_first();
+                let sealed = self.pages.get_mut(&id).ok_or(Error::Protocol)?;
+                sealed.requested = true;
+                effects.control.push(Frame::new(
+                    crate::Protocol::Folio,
+                    "NEED",
+                    vec![V::U(id), V::U(sealed.page.missing() as u64)],
+                ));
             }
         } else {
             self.expire_udp(now);

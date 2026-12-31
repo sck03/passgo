@@ -200,8 +200,14 @@ impl Client {
         }
         let mut imported = None;
         let persistent = !matches!(command, Command::Start { .. } | Command::Stop { .. });
+        let validate_edit =
+            persistent && !matches!(command, Command::Apply { .. } | Command::ApplyFile { .. });
+        let validation_error = if matches!(command, Command::UploadLimit { .. }) {
+            "UPLOAD_LIMIT"
+        } else {
+            "INVALID_CONFIG"
+        };
         let preserve_paths = crate::config::impact::preserves_paths(&command);
-        let mut clear_pool = false;
         match command {
             Command::AdaptiveUpload { enabled, .. } => {
                 if next.config.adaptive_upload == enabled {
@@ -221,7 +227,6 @@ impl Client {
                     return Response::ok(self.snapshot());
                 }
                 next.running = false;
-                clear_pool = true;
             }
             Command::Select {
                 protocol, strategy, ..
@@ -229,6 +234,9 @@ impl Client {
                 let Some(p) = Protocol::parse(&protocol) else {
                     return Response::error("PROTOCOL");
                 };
+                if !next.config.can_enable(p) {
+                    return Response::error("PROTOCOL_PORTS_REQUIRED");
+                }
                 let Ok(strategy) = strategy.parse() else {
                     return Response::error("STRATEGY");
                 };
@@ -260,7 +268,7 @@ impl Client {
                     return Response::error("STRATEGY");
                 };
                 let config = Arc::make_mut(&mut next.config);
-                let Some(index) = config.nodes.iter().position(|n| n.name == name) else {
+                let Some(index) = next.catalog.index(&name).map(usize::from) else {
                     return Response::error("NODE");
                 };
                 if index == 0 && config.node_strategy == strategy {
@@ -281,7 +289,6 @@ impl Client {
                     return Response::ok(self.snapshot());
                 }
                 Arc::make_mut(&mut next.config).family = family;
-                clear_pool = true;
             }
             Command::OutboundMode { mode, .. } => {
                 let mode = match mode.as_str() {
@@ -319,11 +326,7 @@ impl Client {
                 if next.config.upload_bytes_per_second == bytes_per_second {
                     return Response::ok(self.snapshot());
                 }
-                let config = Arc::make_mut(&mut next.config);
-                config.upload_bytes_per_second = bytes_per_second;
-                if config.validate().is_err() {
-                    return Response::error("UPLOAD_LIMIT");
-                }
+                Arc::make_mut(&mut next.config).upload_bytes_per_second = bytes_per_second;
             }
             Command::Apply { .. } | Command::ApplyFile { .. } => {
                 let (config, reviewed) = match self.prepare_apply(command, &next).await {
@@ -336,7 +339,6 @@ impl Client {
                 imported = reviewed;
                 next.process_identity = config_needs_process(&config);
                 next.config = Arc::new(config);
-                clear_pool = true;
             }
             _ => return Response::error("REQUEST"),
         }
@@ -346,28 +348,49 @@ impl Client {
         let Some(generation) = next.generation.checked_add(1) else {
             return Response::error("GENERATION_EXHAUSTED");
         };
-        if persistent && let Some(store) = &self.store {
-            let writer = store.clone();
+        if persistent {
+            let writer = self.store.clone();
             let config = next.config.clone();
-            match tokio::task::spawn_blocking(move || match imported {
-                Some(digest) => writer.adopt(digest),
-                None => writer.save(&config),
+            let previous = self.state();
+            let credentials = self.credentials.clone();
+            match tokio::task::spawn_blocking(move || {
+                if validate_edit {
+                    config
+                        .validate()
+                        .and_then(|()| config.validate_runtime(passgo_socket::managed()))
+                        .map_err(|_| validation_error)?;
+                }
+                let transports =
+                    credentials::validate(&config, &credentials, Some(&previous), generation)
+                        .map_err(|_| "INVALID_CONFIG")?;
+                let Some(writer) = writer else {
+                    return Ok(transports);
+                };
+                match imported {
+                    Some(digest) => writer.adopt(digest),
+                    None => writer.save(&config),
+                }
+                .map_err(|error| match error {
+                    Error::Config("configuration changed on disk") => "CONFIG_FILE_CONFLICT",
+                    _ => "CONFIG_SAVE_FAILED",
+                })?;
+                Ok(transports)
             })
             .await
             {
-                Ok(Ok(())) => {}
-                Ok(Err(Error::Config("configuration changed on disk"))) => {
-                    return Response::error("CONFIG_FILE_CONFLICT");
-                }
-                _ => return Response::error("CONFIG_SAVE_FAILED"),
+                Ok(Ok(transports)) => next.transports = transports,
+                Ok(Err(code)) => return Response::error(code),
+                Err(_) => return Response::error("CONFIG_SAVE_FAILED"),
             }
-            next.active_revision = store.revision().into();
-            next.pending_revision = None;
+            if let Some(store) = &self.store {
+                next.active_revision = store.revision().into();
+                next.pending_revision = None;
+            }
+            if !preserve_paths {
+                next.catalog = snapshot::Catalog::new(&next.config);
+            }
         }
-        if clear_pool && !preserve_paths {
-            self.clear_connections().await;
-        }
-        if !preserve_paths {
+        if !preserve_paths || next.transports != self.state().transports {
             self.clear_health().await;
             next.path_generation = generation;
             next.url_tests = Default::default();
@@ -382,7 +405,7 @@ impl Client {
             .set_adaptive(next.config.adaptive_upload, next.network_generation);
         self.budget.set_memory_active(next.running);
         let reschedule = periodic::settings(&old) != periodic::settings(&next);
-        *self.state.write().expect("state lock") = next;
+        self.publish_config(next).await;
         if reschedule {
             self.schedule.send_replace(());
         }

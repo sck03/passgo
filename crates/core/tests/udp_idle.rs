@@ -94,7 +94,10 @@ async fn direct_udp_reuses_a_small_window_and_releases_its_reservation() {
         tunnel.close().await;
         let after = client.snapshot();
         assert_eq!(after.resources.flows_used, 0);
-        assert_eq!(after.resources.flow_buffer_used, 0);
+        assert_eq!(
+            after.resources.flow_buffer_used,
+            after.resources.connection_buffer_used
+        );
         assert_eq!(after.resources.udp_ingress.packets, 1);
         assert_eq!(after.resources.udp_ingress.bytes, 4097);
         assert_eq!(after.application_upload_bytes, 32 * 4096);

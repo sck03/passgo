@@ -63,16 +63,20 @@ impl Client {
         Response::ok(self.snapshot())
     }
     async fn apply_subscription(&self, state: ClientState, bytes: Vec<u8>) -> &'static str {
-        let config = state.config.clone();
+        let Some(generation) = state.generation.checked_add(1) else {
+            return "GENERATION_EXHAUSTED";
+        };
+        let previous = state.clone();
         let credentials = self.credentials.clone();
         let prepared = tokio::task::spawn_blocking(move || -> Result<_> {
-            let next = crate::subscription::merge(&config, &bytes)?;
+            let next = crate::subscription::merge(&previous.config, &bytes)?;
             next.validate_runtime(passgo_socket::managed())?;
-            validate_secrets(&next, &credentials)?;
-            Ok(next)
+            let transports =
+                credentials::validate(&next, &credentials, Some(&previous), generation)?;
+            Ok((next, transports))
         })
         .await;
-        let Ok(Ok(config)) = prepared else {
+        let Ok(Ok((config, transports))) = prepared else {
             return "INVALID_FEED";
         };
         let _serial = self.control_lock.lock().await;
@@ -84,14 +88,14 @@ impl Client {
         {
             return "CONFLICT";
         }
-        if config.nodes == next.config.nodes {
+        let unchanged = config.nodes == next.config.nodes;
+        if unchanged && transports == next.transports {
             return "UNCHANGED";
         }
-        let Some(generation) = next.generation.checked_add(1) else {
-            return "GENERATION_EXHAUSTED";
-        };
         let config = Arc::new(config);
-        if let Some(store) = &self.store {
+        if let Some(store) = &self.store
+            && !unchanged
+        {
             let writer = store.clone();
             let config = config.clone();
             if !matches!(
@@ -103,14 +107,14 @@ impl Client {
             next.active_revision = store.revision().into();
             next.pending_revision = None;
         }
-        self.clear_connections().await;
         self.clear_health().await;
-        *self.dns_cache.lock().expect("DNS cache") = Default::default();
+        next.catalog = snapshot::Catalog::new(&config);
+        next.transports = transports;
         next.config = config;
         next.generation = generation;
         next.path_generation = generation;
         next.url_tests = Default::default();
-        *self.state.write().expect("state lock") = next;
+        self.publish_config(next).await;
         self.event(None, "SUBSCRIPTION_APPLIED");
         "UPDATED"
     }
@@ -180,6 +184,66 @@ url = "https://example.com/feed?secret=hidden"
                 .expect("snapshot")
                 .contains("secret=hidden")
         );
+    }
+    #[tokio::test]
+    async fn identical_feed_rechecks_external_trust_and_only_retires_changed_nodes() {
+        use std::sync::atomic::AtomicBool;
+        let dir = crate::scratch::Scratch::new();
+        let path = dir.path().join("ca.pem");
+        let rotate = || {
+            let cert =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).expect("cert");
+            std::fs::write(&path, cert.cert.pem()).expect("certificate");
+        };
+        rotate();
+        let mut config = configuration();
+        let mut second = config.nodes[0].clone();
+        second.name = "secondary".into();
+        second.token_env = "SECOND".into();
+        config.nodes[0].ca_file = Some(path.clone());
+        config.nodes.push(second);
+        let rotated = Arc::new(AtomicBool::new(false));
+        let flag = rotated.clone();
+        let client = Client::with_credentials(
+            config.clone(),
+            Arc::new(move |key| {
+                let changed = key == "SECOND" && flag.load(Ordering::Acquire);
+                Some(if changed { "ef" } else { "ab" }.repeat(32))
+            }),
+        )
+        .expect("client");
+        config.nodes[0].ca_file = None;
+        let feed = toml::to_string(&config).expect("feed").into_bytes();
+        let initial = client.state();
+        assert_eq!(
+            client
+                .apply_subscription(initial.clone(), feed.clone())
+                .await,
+            "UNCHANGED"
+        );
+        std::fs::write(&path, "invalid").expect("invalid cert");
+        assert_eq!(
+            client
+                .apply_subscription(initial.clone(), feed.clone())
+                .await,
+            "INVALID_FEED"
+        );
+        assert!(Arc::ptr_eq(&initial.transports, &client.state().transports));
+        rotate();
+        assert_eq!(
+            client
+                .apply_subscription(initial.clone(), feed.clone())
+                .await,
+            "UPDATED"
+        );
+        let second = client.state();
+        assert_eq!(second.transports["primary"].revision, 2);
+        assert_eq!(second.transports["secondary"].revision, 1);
+        rotated.store(true, Ordering::Release);
+        assert_eq!(client.apply_subscription(second, feed).await, "UPDATED");
+        let third = client.state();
+        assert_eq!(third.transports["primary"].revision, 2);
+        assert_eq!(third.transports["secondary"].revision, 3);
     }
     #[tokio::test]
     async fn failed_disk_save_and_invalid_feed_preserve_previous_configuration() {

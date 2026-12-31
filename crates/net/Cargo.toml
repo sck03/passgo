@@ -18,6 +18,7 @@ passgo-socket.workspace = true
 [lints]
 workspace = true
 [dev-dependencies]
+passgo-runtime = { workspace = true, features = ["client"] }
 passgo-control.workspace = true
 etherparse = "0.21.1"
 toml.workspace = true

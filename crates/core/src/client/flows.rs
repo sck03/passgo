@@ -39,7 +39,7 @@ async fn forward_proxy(
     io: BoxIo,
     mut link: Link,
     context: Context,
-    guard: &FlowGuard,
+    guard: &mut FlowGuard,
 ) -> Result<TcpWindows> {
     let mut state = TcpState::new(io, &link)?;
     let (initial, _) = state.window_sizes();
@@ -145,15 +145,16 @@ impl TcpTunnel {
     pub async fn forward_io_with_windows(self, io: BoxIo) -> Result<Option<TcpWindows>> {
         let Self { inner, mut guard } = self;
         let io = guard.meter(io);
+        let cancel = guard.cancel.clone();
         let result = tokio::select! { biased;
-            _ = guard.cancel.cancelled() => Err(Error::Cancelled),
+            _ = cancel.cancelled() => Err(Error::Cancelled),
             result = async {
                 match inner {
                     TcpInner::Direct(socket, class, capacity) => {
                         super::direct::forward(io, socket, &guard.client, class, capacity).await?;
                         Ok(None)
                     }
-                    TcpInner::Proxy { link, context } => forward_proxy(io, link, context, &guard).await.map(Some),
+                    TcpInner::Proxy { link, context } => forward_proxy(io, link, context, &mut guard).await.map(Some),
                 }
             } => result,
         };

@@ -1,6 +1,7 @@
 """Actual C/Rust/nft/Health/recovery chain in a disposable Linux network namespace."""
 import argparse,json,os,pathlib,re,shlex,socket,subprocess,sys,tempfile,threading,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
+CONTROL_VERSION = 3
 def call(*args,timeout=15):
     result=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
     if result.returncode:raise RuntimeError('fixture command failed: '+result.stderr[:2048])
@@ -17,7 +18,11 @@ def mock_health(endpoint,hang):
                 chunk=peer.recv(4096)
                 if not chunk:break
                 data+=chunk
-            response={'version':2,'error':None,'health':{'instance':'a'*32,'generation':1,'running':True}}
+            request=json.loads(data)
+            if request!={'version':CONTROL_VERSION,'command':{'type':'health'}}:raise RuntimeError('unexpected Health request')
+            response={'version':CONTROL_VERSION,'error':None,'health':{'instance':'a'*32,'generation':1,
+                'sequence':1,'network_generation':1,'running':True,'active_flows':0,
+                'application_upload_bytes':0,'application_download_bytes':0}}
             peer.sendall(json.dumps(response).encode()+b'\n')
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--core',type=pathlib.Path);parser.add_argument('--collector',type=pathlib.Path);parser.add_argument('--compiler-library',type=pathlib.Path);parser.add_argument('--inside',action='store_true');parser.add_argument('--mock',nargs=2);args=parser.parse_args()

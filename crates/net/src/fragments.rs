@@ -1,65 +1,142 @@
 //! Conservative ingress reassembly, independent of sockets and protocol sessions.
 //! Base IPv4/IPv6 headers only; overlapping/duplicate fragments retire the key.
 use super::packet::checksum;
-use passgo_core::client::IngressDrop as Drop;
+use passgo_core::client::{IngressDrop as Drop, QueueBudget, QueueLease};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
+    net::IpAddr,
+    sync::Arc,
     time::{Duration, Instant},
 };
-const SLOTS: usize = 16;
-const SOURCE_SLOTS: usize = 4;
-// Safety bounds on short-lived deduplication metadata, independent of the
-// number of live payload buffers. Unexpired keys are never evicted for space.
-const RECORDS: usize = 1024;
-const SOURCE_RECORDS: usize = 256;
-const PARTS: usize = 32;
 const TTL: Duration = Duration::from_secs(15);
 pub(crate) const MAX: usize = 9000;
 
 struct Entry {
-    source: std::net::IpAddr,
-    until: Instant,
+    source: IpAddr,
+    _record: QueueLease,
     pending: Option<Box<Pending>>,
 }
 struct Pending {
     header: Vec<u8>,
     data: Vec<u8>,
-    ranges: Vec<(usize, usize)>,
+    blocks: [u64; MAX.div_ceil(8 * 64)],
+    received: usize,
+    furthest: usize,
     end: Option<usize>,
+    _payload: QueueLease,
 }
-// Charge both live reassembly and all admitted keys before creating an adapter.
-// The map/key allowance includes growth slack; this is controlled buffer storage,
-// not an estimate of allocator overhead or total process RSS.
-pub(crate) const RESERVATION: usize = RECORDS
-    * 2 * (std::mem::size_of::<(Vec<u8>, Entry)>() + 37 + 1)
-    + SLOTS * (std::mem::size_of::<Pending>() + MAX + PARTS * std::mem::size_of::<(usize, usize)>())
-    // Normalization/completion can temporarily coexist with the source packet.
-    + 2 * MAX;
-#[derive(Default)]
+impl Pending {
+    fn insert(&mut self, offset: usize, body: &[u8], more: bool) -> bool {
+        let end = offset + body.len();
+        if self.end.is_some_and(|last| !more || end >= last) || !more && self.furthest >= end {
+            return false;
+        }
+        // All starts and non-final ends are 8-byte aligned. Overlap retires
+        // the entire key, so no rollback of bitmap updates is needed.
+        for block in offset / 8..end.div_ceil(8) {
+            let word = &mut self.blocks[block / 64];
+            let mask = 1 << (block % 64);
+            if *word & mask != 0 {
+                return false;
+            }
+            *word |= mask;
+        }
+        self.data[offset..end].copy_from_slice(body);
+        self.received += body.len();
+        self.furthest = self.furthest.max(end);
+        if !more {
+            self.end = Some(end);
+        }
+        true
+    }
+}
+
+type Key = Arc<[u8]>;
+type Source = (QueueBudget, usize);
+// Hash buckets including spare capacity, the longest key and expiry ordering.
+const RECORD_BYTES: usize = 2
+    * (size_of::<(Key, Entry)>() + size_of::<(IpAddr, Source)>() + size_of::<(Instant, Key)>())
+    + 37;
+
 pub struct Reassembler {
-    entries: HashMap<Vec<u8>, Entry>,
-    next_expiry: Option<Instant>,
+    budget: QueueBudget,
+    entries: HashMap<Key, Entry>,
+    sources: HashMap<IpAddr, Source>,
+    expiry: VecDeque<(Instant, Key)>,
 }
 impl Reassembler {
+    pub fn new(budget: QueueBudget) -> Self {
+        Self {
+            budget,
+            entries: HashMap::new(),
+            sources: HashMap::new(),
+            expiry: VecDeque::new(),
+        }
+    }
     pub fn has_pending(&self) -> bool {
         !self.entries.is_empty()
     }
     pub fn expire(&mut self, now: Instant) -> usize {
-        // Retirement never renews a key or turns its expiry into a timeout.
-        if self.next_expiry.is_none_or(|until| until > now) {
-            return 0;
-        }
         let mut expired = 0;
-        self.entries.retain(|_, e| {
-            if e.until > now {
-                true
-            } else {
-                expired += usize::from(e.pending.is_some());
-                false
+        // Keys never renew. Insertion order is also expiration order.
+        while self.expiry.front().is_some_and(|(until, _)| *until <= now) {
+            let (_, key) = self.expiry.pop_front().expect("due key");
+            let e = self.entries.remove(&key).expect("active record");
+            expired += usize::from(e.pending.is_some());
+            let (_, count) = self.sources.get_mut(&e.source).expect("fragment source");
+            *count -= 1;
+            if *count == 0 {
+                self.sources.remove(&e.source);
             }
-        });
-        self.next_expiry = self.entries.values().map(|e| e.until).min();
+        }
+        if self.entries.len() < self.entries.capacity() / 4 {
+            self.entries.shrink_to_fit();
+            self.expiry.shrink_to_fit();
+        }
+        if self.sources.len() < self.sources.capacity() / 4 {
+            self.sources.shrink_to_fit();
+        }
         expired
+    }
+    fn admit(
+        &mut self,
+        source: IpAddr,
+        key: &[u8],
+        header: &[u8],
+        now: Instant,
+    ) -> Result<(), Drop> {
+        let budget = self
+            .sources
+            .get(&source)
+            .map_or_else(|| self.budget.sibling(), |s| s.0.clone());
+        let record = budget
+            .try_reserve(RECORD_BYTES)
+            .map_err(|_| Drop::FragmentLimit)?;
+        let payload = budget
+            .try_reserve(MAX + size_of::<Pending>())
+            .map_err(|_| Drop::FragmentLimit)?;
+        // Prepay completion. Pressure can reject new keys but cannot displace
+        // an active assembly or a deduplication record before its deadline.
+        let key = Key::from(key);
+        self.entries.insert(
+            key.clone(),
+            Entry {
+                source,
+                _record: record,
+                pending: Some(Box::new(Pending {
+                    header: header.to_vec(),
+                    data: vec![0; MAX - header.len()],
+                    blocks: [0; MAX.div_ceil(8 * 64)],
+                    received: 0,
+                    furthest: 0,
+                    end: None,
+                    _payload: payload,
+                })),
+            },
+        );
+        self.sources.entry(source).or_insert((budget, 0)).1 += 1;
+        self.expiry.push_back((now + TTL, key));
+        Ok(())
     }
     pub fn push(
         &mut self,
@@ -140,7 +217,7 @@ impl Reassembler {
                     && (body[12] >> 4 < 5 || (body[12] >> 4) as usize * 4 > body.len()))
         {
             if (version != 6 || offset != 0 || more)
-                && let Some(entry) = self.entries.get_mut(&key)
+                && let Some(entry) = self.entries.get_mut(key.as_slice())
             {
                 entry.pending = None;
             }
@@ -161,64 +238,21 @@ impl Reassembler {
             bytes.copy_from_slice(&packet[8..24]);
             std::net::IpAddr::V6(bytes.into())
         };
-        if !self.entries.contains_key(&key) {
-            let (mut active, mut source_active, mut source_records) = (0, 0, 0);
-            for entry in self.entries.values() {
-                active += usize::from(entry.pending.is_some());
-                if entry.source == source {
-                    source_records += 1;
-                    source_active += usize::from(entry.pending.is_some());
-                }
-            }
-            // Reserve a deduplication record at first acceptance. Completing or
-            // rejecting this key releases its payload, but cannot permit replay.
-            if active >= SLOTS
-                || source_active >= SOURCE_SLOTS
-                || self.entries.len() >= RECORDS
-                || source_records >= SOURCE_RECORDS
-            {
-                return Err(Drop::FragmentLimit);
-            }
-            let until = now + TTL;
-            self.entries.insert(
-                key.clone(),
-                Entry {
-                    source,
-                    until,
-                    pending: Some(Box::new(Pending {
-                        header: header.clone(),
-                        data: vec![0; MAX - header.len()],
-                        ranges: Vec::with_capacity(PARTS),
-                        end: None,
-                    })),
-                },
-            );
-            self.next_expiry = Some(self.next_expiry.map_or(until, |old| old.min(until)));
+        if !self.entries.contains_key(key.as_slice()) {
+            self.admit(source, &key, &header, now)?;
         }
-        let entry = self.entries.get_mut(&key).ok_or(Drop::PacketFragment)?;
+        let entry = self
+            .entries
+            .get_mut(key.as_slice())
+            .ok_or(Drop::PacketFragment)?;
         let Some(pending) = entry.pending.as_mut() else {
             return Err(Drop::PacketFragment);
         };
-        if pending.header != header
-            || pending.ranges.len() >= PARTS
-            || pending
-                .ranges
-                .iter()
-                .any(|(start, stop)| offset < *stop && end > *start)
-            || pending
-                .end
-                .is_some_and(|last| end > last || !more && end != last || more && end >= last)
-            || !more && pending.ranges.iter().any(|(_, stop)| *stop >= end)
-        {
+        if pending.header != header || !pending.insert(offset, body, more) {
             entry.pending = None;
             return Err(Drop::PacketFragment);
         }
-        pending.data[offset..end].copy_from_slice(body);
-        pending.ranges.push((offset, end));
-        if !more {
-            pending.end = Some(end);
-        }
-        if pending.end != Some(pending.ranges.iter().map(|(a, b)| b - a).sum()) {
+        if pending.end != Some(pending.received) {
             return Ok(None);
         }
         let end = pending.end.ok_or(Drop::PacketFragment)?;
@@ -240,6 +274,16 @@ impl Reassembler {
 mod tests {
     use super::*;
     use etherparse::PacketBuilder;
+    use passgo_runtime::{config::ClientResources, resources::Pool};
+    fn pool() -> Arc<Pool> {
+        Pool::client(&ClientResources {
+            buffer_bytes: 4 << 20,
+            ..Default::default()
+        })
+    }
+    fn assembler() -> Reassembler {
+        Reassembler::new(pool().queue(true))
+    }
     fn fragments(v6: bool, id: u16) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
         let mut whole = Vec::new();
         if v6 {
@@ -281,7 +325,7 @@ mod tests {
     fn reorders_then_checks_transport_and_rejects_duplicate_delivery() {
         for v6 in [false, true] {
             let (first, last, whole) = fragments(v6, 1);
-            let mut r = Reassembler::default();
+            let mut r = assembler();
             let now = Instant::now();
             assert!(matches!(r.push(last.clone(), now, 1500), Ok(None)));
             let (mut output, reassembled) = r
@@ -304,131 +348,91 @@ mod tests {
         for v6 in [false, true] {
             let (first, last, _) = fragments(v6, 1);
             let now = Instant::now();
-            let mut r = Reassembler::default();
+            let mut r = assembler();
             assert!(matches!(r.push(first.clone(), now, 1500), Ok(None)));
             assert!(r.push(first.clone(), now, 1500).is_err());
             assert!(r.push(last, now, 1500).is_err());
             assert_eq!(r.expire(now + TTL), 0);
-            for id in 0..SLOTS {
-                assert!(matches!(
-                    r.push(source(fragments(v6, id as u16).0, id as u8), now, 1500),
-                    Ok(None)
-                ));
+            let mut accepted = 0;
+            for id in 0..=u16::MAX {
+                match r.push(fragments(v6, id).0, now, 1500) {
+                    Ok(None) => accepted += 1,
+                    Err(Drop::FragmentLimit) => break,
+                    _ => panic!("invalid disposition"),
+                }
             }
+            assert!(accepted > 16 && accepted < u16::MAX as usize);
+            // Even at saturation, completing a pending key must be possible.
+            assert!(matches!(r.push(fragments(v6, 0).1, now, 1500), Ok(Some(_))));
             assert!(matches!(
-                r.push(fragments(v6, 99).0, now, 1500),
-                Err(Drop::FragmentLimit)
+                r.push(fragments(v6, 0).0, now, 1500),
+                Err(Drop::PacketFragment)
             ));
-            assert_eq!(r.expire(now + TTL), SLOTS);
+            assert!(matches!(
+                r.push(fragments(v6, accepted as u16).0, now, 1500),
+                Ok(None)
+            ));
+            assert_eq!(r.expire(now + TTL), accepted);
+            assert!(r.sources.is_empty());
             assert!(matches!(r.push(first, now + TTL, 1500), Ok(None)));
         }
     }
-    fn source(mut packet: Vec<u8>, source: u8) -> Vec<u8> {
-        if packet[0] >> 4 == 4 {
-            packet[15] = source;
-            packet[10..12].fill(0);
-            let sum = checksum(&packet[..20], 0);
-            packet[10..12].copy_from_slice(&sum.to_be_bytes());
-        } else {
-            packet[23] = source;
-        }
-        packet
-    }
     #[test]
-    fn completed_keys_release_active_slots_and_keep_bounded_deduplication() {
+    fn completed_keys_refund_payload_and_are_not_evicted_for_space() {
         for v6 in [false, true] {
             let now = Instant::now();
-            let mut r = Reassembler::default();
-            for id in 0..SOURCE_RECORDS {
-                let (first, last, _) = fragments(v6, id as u16);
+            let pool = pool();
+            let mut r = Reassembler::new(pool.queue(true));
+            for id in 0..1536 {
+                let (first, last, _) = fragments(v6, id);
                 assert!(matches!(r.push(first, now, 1500), Ok(None)));
+                let charge = pool.view(None).buffer_used;
                 assert!(matches!(r.push(last, now, 1500), Ok(Some(_))));
+                assert!(pool.view(None).buffer_used + MAX <= charge);
             }
+            assert_eq!(r.entries.len(), 1536);
             assert!(r.entries.values().all(|e| e.pending.is_none()));
-            let extra = fragments(v6, SOURCE_RECORDS as u16).0;
-            assert!(matches!(
-                r.push(extra.clone(), now, 1500),
-                Err(Drop::FragmentLimit)
-            ));
-            assert!(matches!(
-                r.push(source(extra.clone(), 42), now, 1500),
-                Ok(None)
-            ));
-            assert_eq!(r.entries.len(), SOURCE_RECORDS + 1);
             assert!(
                 r.push(fragments(v6, 0).0, now + TTL - Duration::from_secs(1), 1500)
                     .is_err()
             );
-            assert_eq!(r.expire(now + TTL), 1);
-            assert!(matches!(r.push(extra, now + TTL, 1500), Ok(None)));
-        }
-    }
-    #[test]
-    fn live_source_quota_is_separate_from_retired_records() {
-        for v6 in [false, true] {
-            let now = Instant::now();
-            let mut r = Reassembler::default();
-            for id in 0..SOURCE_SLOTS {
-                assert!(matches!(
-                    r.push(fragments(v6, id as u16).0, now, 1500),
-                    Ok(None)
-                ));
-            }
-            let (first, last, _) = fragments(v6, SOURCE_SLOTS as u16);
-            assert!(matches!(
-                r.push(first.clone(), now, 1500),
-                Err(Drop::FragmentLimit)
-            ));
-            // Overlap retires one active allocation without forgetting the key.
-            assert!(r.push(fragments(v6, 0).0, now, 1500).is_err());
-            assert!(matches!(r.push(first, now, 1500), Ok(None)));
-            assert!(matches!(r.push(last, now, 1500), Ok(Some(_))));
-            assert!(r.push(fragments(v6, 0).1, now, 1500).is_err());
-            assert_eq!(r.expire(now + TTL), SOURCE_SLOTS - 1);
-        }
-    }
-    #[test]
-    fn full_deduplication_table_never_evicts_or_blocks_existing_assemblies() {
-        for v6 in [false, true] {
-            let now = Instant::now();
-            let mut r = Reassembler::default();
-            let mut tail = None;
-            for id in 0..RECORDS {
-                let (first, last, _) = fragments(v6, id as u16);
-                let address = (id / SOURCE_RECORDS) as u8;
-                assert!(matches!(
-                    r.push(source(first, address), now, 1500),
-                    Ok(None)
-                ));
-                if id + 1 == RECORDS {
-                    tail = Some(source(last, address));
-                } else {
-                    assert!(matches!(
-                        r.push(source(last, address), now, 1500),
-                        Ok(Some(_))
-                    ));
-                }
-            }
-            let extra = source(fragments(v6, RECORDS as u16).0, 99);
-            assert!(matches!(
-                r.push(extra.clone(), now, 1500),
-                Err(Drop::FragmentLimit)
-            ));
-            assert!(r.push(source(fragments(v6, 0).0, 0), now, 1500).is_err());
-            assert!(matches!(
-                r.push(tail.expect("active tail"), now, 1500),
-                Ok(Some(_))
-            ));
-            assert_eq!(r.entries.len(), RECORDS);
             assert_eq!(r.expire(now + TTL), 0);
-            assert!(!r.has_pending());
-            assert!(matches!(r.push(extra, now + TTL, 1500), Ok(None)));
+            assert_eq!(pool.view(None).buffer_used, 0);
+            assert!(matches!(
+                r.push(fragments(v6, 0).0, now + TTL, 1500),
+                Ok(None)
+            ));
         }
+    }
+    #[test]
+    fn more_than_32_fragments_with_partial_last_block_and_a_hole() {
+        let now = Instant::now();
+        let mut r = assembler();
+        let (base, _, _) = fragments(true, 5);
+        let fragment = |index: u16| {
+            let mut p = base[..48].to_vec();
+            let last = index == 128;
+            let len: u16 = if last { 3 } else { 8 };
+            p[4..6].copy_from_slice(&(len + 8).to_be_bytes());
+            p[42..44].copy_from_slice(&(index * 8 + u16::from(!last)).to_be_bytes());
+            p.extend(vec![index as u8; len as usize]);
+            p
+        };
+        for i in (0..=128).rev().filter(|&i| i != 64) {
+            assert!(matches!(r.push(fragment(i), now, 1500), Ok(None)));
+        }
+        let (output, _) = r
+            .push(fragment(64), now, 1500)
+            .ok()
+            .flatten()
+            .expect("complete");
+        assert_eq!(output.len(), 40 + 128 * 8 + 3);
+        assert_eq!(&output[40 + 128 * 8..], &[128; 3]);
     }
     #[test]
     fn checksum_and_header_conflicts_never_create_flows() {
         let now = Instant::now();
-        let mut r = Reassembler::default();
+        let mut r = assembler();
         let (mut first, last, _) = fragments(false, 3);
         first[10] ^= 1;
         assert!(matches!(
@@ -449,7 +453,7 @@ mod tests {
     fn partial_overlap_and_atomic_fragment_isolation() {
         let now = Instant::now();
         let (first, mut tail, _) = fragments(true, 12);
-        let mut r = Reassembler::default();
+        let mut r = assembler();
         assert!(matches!(r.push(first.clone(), now, 1500), Ok(None)));
         tail[42..44].copy_from_slice(&8u16.to_be_bytes());
         assert!(r.push(tail, now, 1500).is_err());

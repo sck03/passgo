@@ -98,7 +98,7 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
     let endpoint = super::endpoint("127.0.0.1:0".parse().unwrap(), server_tls).unwrap();
     let address = endpoint.local_addr().unwrap();
     let stop = CancellationToken::new();
-    let (incoming, _requests) = mpsc::channel(1);
+    let (incoming, mut requests) = mpsc::channel(1);
     let authorized = Arc::new(tokio::sync::Notify::new());
     let observed = authorized.clone();
     let gateway = Gateway {
@@ -211,6 +211,24 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
         "{:?}",
         connection.close_reason()
     );
+    // A stalled peer must not monopolize the shared H3 connection.
+    let mut req = request("localhost", "/passgo", &token, Some(Protocol::Folio)).unwrap();
+    req.extensions_mut().insert(
+        Protocol::Folio
+            .http()
+            .parse::<h3::ext::Protocol>()
+            .ok()
+            .unwrap(),
+    );
+    tokio::time::timeout(Duration::from_secs(3), async {
+        let mut stream = sender.send_request(req).await.unwrap();
+        assert!(stream.recv_response().await.unwrap().status().is_success());
+        let peer = requests.recv().await.unwrap();
+        assert_eq!(peer.protocol, Protocol::Folio);
+        stream.finish().await.unwrap();
+    })
+    .await
+    .expect("CONNECT blocked after a stalled request");
     stop.cancel();
     connection.close(0u32.into(), b"done");
     driving.abort();

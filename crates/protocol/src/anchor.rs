@@ -182,53 +182,8 @@ impl Ownership {
     }
 }
 
-/// Fixed-memory packet replay filter, per direction and per epoch.
-#[derive(Default)]
-pub struct ReplayWindow {
-    high: Option<u64>,
-    bits: u128,
-}
-impl ReplayWindow {
-    /// Receipt count for 32 sequence numbers with 32 newer positions of reorder slack.
-    /// Trailing loss and packets never numbered by the sender are unobservable.
-    pub fn settled_count(&self) -> Option<u32> {
-        self.high
-            .filter(|high| *high >= 63)
-            .map(|_| ((self.bits >> 32) as u32).count_ones())
-    }
-    pub fn accept(&mut self, seq: u64) -> bool {
-        if seq > crate::MAX_COUNTER {
-            return false;
-        }
-        let Some(high) = self.high else {
-            self.high = Some(seq);
-            self.bits = 1;
-            return true;
-        };
-        if seq > high {
-            let shift = seq - high;
-            self.bits = if shift >= 128 {
-                1
-            } else {
-                (self.bits << shift) | 1
-            };
-            self.high = Some(seq);
-            true
-        } else {
-            let delta = high - seq;
-            if delta >= 128 {
-                return false;
-            }
-            let bit = 1u128 << delta;
-            if self.bits & bit != 0 {
-                false
-            } else {
-                self.bits |= bit;
-                true
-            }
-        }
-    }
-}
+mod replay;
+pub use replay::ReplayWindow;
 
 #[cfg(test)]
 mod sender_tests {

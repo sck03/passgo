@@ -100,12 +100,11 @@ impl Client {
                 crate::resources::FLOW_METADATA + 2 * initial
             }
             Path::Direct => {
-                let (window, bytes) = super::udp::direct_capacity(
-                    self.slots.direction_share(false),
-                    options.window_bytes,
-                );
-                options.window_bytes = window;
-                bytes
+                // The socket read buffer and one in-flight write. The two
+                // queues lease their actual bytes for the lifetime of each item.
+                crate::resources::FLOW_METADATA
+                    + 16384
+                    + options.window_bytes.min(crate::session::STREAM_PACKET)
             }
             Path::Proxy(_, pin) => {
                 let protocol = pin.or_else(|| {

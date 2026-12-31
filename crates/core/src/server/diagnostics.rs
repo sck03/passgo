@@ -1,6 +1,20 @@
 //! A single bounded process event sink; request failures never wait for logging I/O.
 use super::*;
 use std::sync::atomic::Ordering;
+
+/// A revoked request can cancel a RESET at any await. Log the original
+/// failure exactly once, after releasing the remaining stream and credit.
+pub(super) struct ForwardLog<'a> {
+    pub(super) server: &'a Server,
+    pub(super) context: RequestLog,
+    pub(super) error: Error,
+}
+impl Drop for ForwardLog<'_> {
+    fn drop(&mut self) {
+        self.server
+            .record_failure(&self.context, "forward", &self.error);
+    }
+}
 pub(super) struct RequestLog {
     trace: passgo_transport::TraceId,
     protocol: Protocol,
@@ -9,7 +23,7 @@ pub(super) struct RequestLog {
     port: u16,
     device: Arc<str>,
     started: std::time::Instant,
-    pub(super) reset: Option<passgo_adapters::session::close::ResetReport>,
+    pub(super) reset: Option<session::close::ResetReport>,
 }
 impl RequestLog {
     pub(super) fn new(request: &Incoming, kind: Kind, port: u16, device: Arc<str>) -> Self {
@@ -80,14 +94,24 @@ impl Server {
                 Ok(()) => "peer-eof",
                 Err(Error::Transport(passgo_transport::Error::Timeout)) => "timeout",
                 Err(Error::Transport(passgo_transport::Error::Closed)) => "transport-closed",
+                Err(Error::Cancelled) => "cancelled",
                 Err(_) => "failed",
             };
-            let submitted = reset
-                .submitted
-                .map_or_else(|| "none".into(), |d| d.as_millis().to_string());
+            let stage = match (reset.submitted, reset.finished) {
+                (None, _) => "submit",
+                (_, None) => "finish",
+                _ => "peer-eof",
+            };
+            let millis = |value: Option<Duration>| {
+                value.map_or_else(|| "none".into(), |d| d.as_millis().to_string())
+            };
+            let total = reset.elapsed();
             reason.push_str(&format!(
-                " reset_submit_ms={submitted} reset_total_ms={} reset_result={outcome}",
-                reset.elapsed.as_millis()
+                " reset_submit_ms={} reset_total_ms={} reset_result={outcome} reset_stage={stage} flow_release_us={} reset_finish_ms={} reset_eof_wait_ms={} reset_cancel_ms={}",
+                millis(reset.submitted), total.as_millis(), reset.released.as_micros(),
+                millis(reset.submitted.map(|t| reset.finished.unwrap_or(total).saturating_sub(t))),
+                millis(reset.finished.map(|t| total.saturating_sub(t))),
+                millis(matches!(reset.result,Err(Error::Cancelled)).then_some(total))
             ));
         }
         let event = passgo_control::EventView {

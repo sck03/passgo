@@ -1,5 +1,6 @@
 """Static wiring guard; native/DOM behavior tests remain separate acceptance evidence."""
 from pathlib import Path
+import re
 
 ROOT = Path(__file__).resolve().parents[1]
 SURFACES = {
@@ -14,7 +15,9 @@ ACTIONS = ('adaptive_upload', 'release_memory', 'clear_dns_cache', 'diagnostics'
 FIELDS = ('sampled_at', 'resident_bytes', 'download_carrier', 'download_family', 'download_quality',
           'node_strategy', 'protocol_strategy', 'protocol_order', 'proxy_groups', 'url_test',
           'selection_policy', 'outbound_mode', 'strategy_catalog', 'query_type', 'trace_truncated',
-          'network_generation', 'bytes_per_second', 'mtu')
+          'network_generation', 'bytes_per_second', 'mtu', 'protocol_catalog', 'selectable',
+          'PROTOCOL_PORTS_REQUIRED', 'process_identity', 'fair_share_dropped', 'stale_dropped',
+          'byte_dropped', 'fair_dropped', 'closed_dropped', 'repair_dropped', 'need_bytes')
 
 # Keep these at the rendering boundary: a codec or an unused helper mentioning
 # a field elsewhere must not satisfy the endpoint adaptation check.
@@ -46,7 +49,18 @@ for name, directory in SURFACES.items():
         require('upload_rates' in text, name, 'core rate units')
 
 contract = (ROOT / 'crates/control/src/lib.rs').read_text(encoding='utf-8')
-require('FLOW_ENDPOINT_PAGE_SIZE: usize = 8;' in contract, 'control', 'bounded endpoint pages')
+version = re.search(r'pub const VERSION: u16 = (\d+);', contract)
+require(version is not None, 'control', 'version declaration')
+for relative, declaration in (
+        ('apps/android/app/src/main/java/org/passgo/app/CoreControl.kt', r'const val VERSION = (\d+)'),
+        ('apps/apple/App/CoreControl.swift', r'static let version = (\d+)'),
+        ('platforms/openwrt/observe.c', r'#define CONTROL_VERSION "(\d+)"'),
+        ('scripts/test_openwrt_observe.py', r'(?m)^CONTROL_VERSION = (\d+)$'),
+        ('scripts/test_openwrt_kernel.py', r'(?m)^CONTROL_VERSION = (\d+)$'),
+        ('scripts/test_daemon_restart.py', r'(?m)^CONTROL_VERSION = (\d+)$')):
+    embedded = re.search(declaration, (ROOT / relative).read_text(encoding='utf-8'))
+    require(embedded is not None and embedded[1] == version[1], relative, 'current control version')
+require('FLOW_ENDPOINT_PAGE_SIZE: usize = 7;' in contract, 'control', 'bounded endpoint pages')
 for name, relative in ENDPOINT_VIEWS.items():
     view = (ROOT / relative).read_text(encoding='utf-8')
     for field in ('endpoints', 'target', 'source', 'connected_peer'):

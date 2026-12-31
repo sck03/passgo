@@ -15,7 +15,6 @@ pub(crate) use setup::connect;
 mod tests;
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_REQUESTS: u32 = 32;
 
 fn configured_transport(parameters: Parameters) -> Arc<quinn::TransportConfig> {
     static CONFIG: std::sync::OnceLock<Arc<quinn::TransportConfig>> = std::sync::OnceLock::new();
@@ -29,7 +28,7 @@ fn configured_transport(parameters: Parameters) -> Arc<quinn::TransportConfig> {
 fn build_transport(parameters: Parameters) -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config
-        .max_concurrent_bidi_streams(MAX_REQUESTS.into())
+        .max_concurrent_bidi_streams(parameters.request_credit().into())
         .max_concurrent_uni_streams(8u32.into())
         .stream_receive_window(parameters.window.into())
         .receive_window(parameters.connection_window().into())
@@ -82,7 +81,7 @@ macro_rules! bridge {
         let (tx, mut outgoing) = mpsc::channel::<channel::Outgoing>(1);
         let (incoming, rx) = mpsc::channel(1);
         let routes: Routes = $routes;
-        let (native, native_rx) = routes.inbox(channel::native_limit(&$conn));
+        let (native, native_rx) = routes.inbox();
         let native_active = native.active.clone();
         let datagram_counters = native.counters.clone();
         let errors = incoming.clone();
@@ -251,13 +250,21 @@ pub async fn serve(
     gateway: Gateway,
     cancel: CancellationToken,
 ) -> Result<()> {
+    serve_with_parameters(endpoint, gateway, cancel, Parameters::default()).await
+}
+pub async fn serve_with_parameters(
+    endpoint: quinn::Endpoint,
+    gateway: Gateway,
+    cancel: CancellationToken,
+    parameters: Parameters,
+) -> Result<()> {
     let local_port = endpoint.local_addr()?.port();
     let pending = gateway.pending.clone();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},incoming=endpoint.accept()=>{
          let Some(incoming)=incoming else{break};let Ok(permit)=pending.clone().try_acquire_owned()else{incoming.refuse();continue};let gateway=gateway.clone();let cancel=cancel.clone();
-         tasks.spawn(async move{tokio::select!{_ = cancel.cancelled()=>{},_ = handle(incoming,gateway,permit,local_port)=>{}}});
+         tasks.spawn(async move{tokio::select!{_ = cancel.cancelled()=>{},_ = handle(incoming,gateway,permit,local_port,parameters)=>{}}});
         }}
     }
     endpoint.close(0u32.into(), b"shutdown");
@@ -271,6 +278,7 @@ async fn handle(
     gateway: Gateway,
     pending: tokio::sync::OwnedSemaphorePermit,
     local_port: u16,
+    parameters: Parameters,
 ) -> Result<()> {
     let conn = tokio::time::timeout(Duration::from_secs(5), incoming)
         .await
@@ -307,7 +315,7 @@ async fn handle(
                 continue;
             }
             Some(result) = resolving.next(), if !resolving.is_empty() => result,
-            result = driver.accept(), if resolving.len() + replies.len() < MAX_REQUESTS as usize => {
+            result = driver.accept(), if resolving.len() + replies.len() < parameters.request_credit() as usize => {
                 let Some(resolver) = result.map_err(|_| Error::Closed)? else { break };
                 resolving.push(tokio::time::timeout(REQUEST_TIMEOUT, resolver.resolve_request()));
                 continue;

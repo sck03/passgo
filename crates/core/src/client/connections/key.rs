@@ -30,7 +30,10 @@ impl PoolKey {
             node: Arc::from(node.name.as_str()),
             carrier: carrier as u8,
             family: state.config.family as u8,
-            path: state.path_generation,
+            path: state
+                .transports
+                .get(&node.name)
+                .map_or(state.generation, |t| t.revision),
             network: state.network_generation,
             streams: state.config.resources.streams,
             window: state.config.resources.window_bytes,
@@ -38,6 +41,19 @@ impl PoolKey {
             port,
             protocol: None,
         }
+    }
+    pub(super) fn current(&self, state: &ClientState) -> bool {
+        state.running
+            && self.network == state.network_generation
+            && state
+                .config
+                .carriers
+                .iter()
+                .any(|c| *c as u8 == self.carrier)
+            && state
+                .transports
+                .get(self.node.as_ref())
+                .is_some_and(|t| t.revision == self.path)
     }
     #[cfg(test)]
     pub fn fixture(node: &str) -> Self {

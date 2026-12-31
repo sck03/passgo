@@ -107,7 +107,7 @@ function checked(result) {
         var invalid=new Error('管理接口回执无效，状态或操作结果尚未确认；请刷新核对，勿重复提交。');
         invalid.code='INVALID_RPC_REPLY';invalid.outcome='unknown';throw invalid;
     }
-    var reasons={CONFIRMATION_REQUIRED:'请先确认本次网关配置，或停止并恢复上次配置。',STOP_UNCONFIRMED:'停止或恢复未完成，请核对运行状态后重试。',BUSY:'正在处理其他操作，未提交，请稍后重试。',STOP_BEFORE_IMPORT:'此操作需要先停止核心，请在运行状态停止后重试。',PROFILE_DOWNLOAD_OR_VALIDATION_FAILED:'完整配置下载或校验失败，原配置保留；请查看运行日志。'};
+    var reasons={LOG_PRUNE_FAILED:'日志清理失败，请核对存储与权限。',CONFIRMATION_REQUIRED:'请先确认本次网关配置，或停止并恢复上次配置。',STOP_UNCONFIRMED:'停止或恢复未完成，请核对运行状态后重试。',BUSY:'正在处理其他操作，未提交，请稍后重试。',STOP_BEFORE_IMPORT:'此操作需要先停止核心，请在运行状态停止后重试。',PROFILE_DOWNLOAD_OR_VALIDATION_FAILED:'完整配置下载或校验失败，原配置保留；请查看运行日志。'};
     if (result.ok === false || result.error) { var error=new Error((result.outcome==='not_committed'?'未提交：':result.outcome==='unknown'?'结果未知待核对：':'')+(result.message || reasons[result.code] || result.code || result.error));error.code=result.code;error.details=result;error.field=result.error_field;error.outcome=['BUSY','CONFIRMATION_REQUIRED'].includes(result.code)?'not_committed':result.outcome;throw error; }
     return result;
 }
@@ -281,7 +281,7 @@ return baseclass.extend({
     call: function(name, args, params) {
         if(name==='fetch_profile')return fetchProfile(args,params);
         var operation=method(name, params).apply(null, args || []).then(checked);
-        if(!['confirm','credentials','save_gateway','start','stop','apply','validate'].includes(name))return operation;
+        if(!['prune_logs','confirm','credentials','save_gateway','start','stop','apply','validate'].includes(name))return operation;
         return operation.then(function(result){
             if(result.ok!==true)throw new Error(name==='validate'?'未取得校验结果':'未取得操作回执，请只读核对，勿重复提交。');
             return result;
@@ -325,6 +325,14 @@ return baseclass.extend({
         var bytes=BigInt(whole+part)*BigInt(scale), power=BigInt(10)**BigInt(part.length);
         if(bytes%power!==BigInt(0) || bytes/power>BigInt("9223372036854775807"))return null;
         return String(bytes/power);
+    },
+    expiry: function(code,fields){
+        if(fields.cause==='cancelled' || ['cancel','cancelled'].includes(fields.stage))return '请求已取消。';
+        if(fields.stage==='recovery')return '连接恢复期限已过。';
+        if(['probe','url-test'].includes(fields.stage))return '探测期限已过。';
+        if(code==='OPEN_EXPIRED' || ['open','target-open','direct-connect','node-connect','handshake'].includes(fields.stage))
+            return '建立连接的期限已过。';
+        return '请求期限已过。';
     },
     select: function(values, current) {
         return E('select', {'class':'cbi-input-select'}, values.map(function(v) {

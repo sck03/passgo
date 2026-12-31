@@ -1,5 +1,4 @@
-#[cfg(any(feature = "client", test))]
-pub(crate) mod close;
+pub(crate) use passgo_adapters::session::close;
 #[cfg(any(feature = "client", test))]
 pub(crate) mod tcp;
 #[cfg(test)]

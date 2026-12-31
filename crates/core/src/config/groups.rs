@@ -43,13 +43,14 @@ fn deserialize_strategy<'de, D: serde::Deserializer<'de>>(
     }
 }
 impl NodeGroup {
-    pub fn members<'a>(&'a self, config: &'a ClientConfig) -> Vec<&'a super::Node> {
-        let selected = self.selected.as_ref().or_else(|| self.proxies.first());
-        self.proxies
-            .iter()
-            .filter(|name| self.strategy != Strategy::Manual || Some(*name) == selected)
-            .filter_map(|name| config.nodes.iter().find(|node| node.name == *name))
-            .collect()
+    /// Only manual groups pin a member. Validation guarantees a non-empty list.
+    pub fn selected_member(&self) -> Option<&str> {
+        if self.strategy != Strategy::Manual {
+            return None;
+        }
+        self.selected
+            .as_deref()
+            .or_else(|| self.proxies.first().map(String::as_str))
     }
 }
 pub fn reserved(name: &str) -> bool {

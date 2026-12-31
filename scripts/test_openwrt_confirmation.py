@@ -131,6 +131,20 @@ sync() {{ step; }}
         self.assertTrue((self.root / 'var/run/passgo-owned/disabled').exists())
         self.assertEqual((self.root / 'etc/passgo/client.toml').read_text(encoding='utf-8'), 'candidate-toml')
 
+    def test_missing_or_corrupt_slot_never_selects_an_unpublished_pair(self):
+        folder = self.root / 'etc/passgo'
+        for suffix in ('', '.uci', '.toml'):
+            (folder / ('confirmed-0' + suffix)).rename(folder / ('confirmed' + suffix))
+        self.candidate('candidate')
+        slot = folder / 'confirmed.slot'
+        slot.unlink()
+        self.run_shell('confirmed_pair', 1)
+        for invalid in ('', '2', '../confirmed'):
+            slot.write_text(invalid)
+            self.run_shell('confirmed_pair', 1)
+            self.run_shell('commit_confirmed "$(cat "$STATE/activation")"', 1)
+            self.assertEqual(slot.read_text(), invalid)
+
     def test_partial_copy_failure_does_not_publish_a_generation(self):
         self.candidate('new')
         self.run_shell('cp() { return 28; }; commit_confirmed "$(cat "$STATE/activation")"', 1)

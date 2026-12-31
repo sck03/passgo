@@ -95,7 +95,15 @@ impl Budget {
             recovery_control_bytes: m.recovery.load(Ordering::Relaxed),
             udp_expired_before_send: m.expired.load(Ordering::Relaxed),
             optional_send_unconfirmed: m.optional_unconfirmed.load(Ordering::Relaxed),
-            pending_jobs: MAX_WAITERS - self.slots.available_permits(),
+            pending_jobs: self
+                .schedule
+                .lock()
+                .expect("exit scheduler")
+                .0
+                .iter()
+                .flat_map(|d| &d.queues)
+                .map(VecDeque::len)
+                .sum(),
             wan_bytes: None,
         }
     }

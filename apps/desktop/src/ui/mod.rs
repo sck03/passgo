@@ -75,6 +75,28 @@ impl Page {
         Self::Logs,
         Self::Settings,
     ];
+    const PRIMARY: [Self; 4] = [
+        Self::Overview,
+        Self::Proxies,
+        Self::Profiles,
+        Self::Settings,
+    ];
+
+    fn primary(self) -> Self {
+        match self {
+            Self::Connections => Self::Overview,
+            Self::Rules => Self::Profiles,
+            Self::Logs => Self::Settings,
+            primary => primary,
+        }
+    }
+
+    fn secondary(self) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|page| *page != self && page.primary() == self)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::Overview => "概览",
@@ -144,5 +166,11 @@ mod tests {
                 .all(|page| page.label().chars().count() == 2)
         );
         assert_eq!(Page::Profiles.label(), "配置");
+        for page in Page::ALL {
+            assert!(Page::PRIMARY.contains(&page.primary()));
+            if page != page.primary() {
+                assert!(page.primary().secondary() == Some(page));
+            }
+        }
     }
 }

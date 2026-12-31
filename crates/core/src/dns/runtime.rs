@@ -16,7 +16,6 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
-    sync::Semaphore,
 };
 use tokio_util::sync::CancellationToken;
 struct Question {
@@ -307,7 +306,6 @@ pub async fn serve_bound(
 ) -> Result<()> {
     let udp = udp.into();
     let tcp = tcp.into();
-    let slots = Arc::new(Semaphore::new(32));
     let mut tasks = tokio::task::JoinSet::new();
     let mut buffer = vec![0; 4097];
     loop {
@@ -320,9 +318,41 @@ pub async fn serve_bound(
              Err(error)=>return Err(error.into()),
          };
          if n>4096 {client.record_ingress_drop(crate::client::IngressDrop::UdpPayload,n);continue}
-         if !peer.ip().is_loopback(){continue}let Ok(slot)=slots.clone().try_acquire_owned()else{continue};let query=Bytes::copy_from_slice(&buffer[..n]);let udp=udp.clone();let c=client.clone();tasks.spawn(async move{let _slot=slot;if let Ok(reply)=resolve_query(c,query,false).await{let _=udp.send_to(&reply,peer).await;}});
+         if !peer.ip().is_loopback() { continue; }
+         let Some(slot) = client.try_admit_ingress() else {
+             client.record_ingress_drop(crate::client::IngressDrop::DnsLimit, n);
+             continue;
+         };
+         let query = Bytes::copy_from_slice(&buffer[..n]);
+         let udp = udp.clone();
+         let c = client.clone();
+         tasks.spawn(async move {
+             let _slot = slot;
+             if let Ok(reply) = resolve_query(c, query, false).await {
+                 let _ = udp.send_to(&reply, peer).await;
+             }
+         });
         },accepted=tcp.accept()=>{
-         let(mut socket,peer)=accepted?;if !peer.ip().is_loopback(){continue}let Ok(slot)=slots.clone().try_acquire_owned()else{continue};let c=client.clone();tasks.spawn(async move{let _slot=slot;let _=tokio::time::timeout(Duration::from_secs(10),async{let n=socket.read_u16().await? as usize;if n>4096{return Err(Error::Protocol(Reject::TooLarge))}let mut query=vec![0;n];socket.read_exact(&mut query).await?;let reply=resolve_query(c,query.into(),true).await?;socket.write_u16(reply.len() as u16).await?;socket.write_all(&reply).await?;Ok(())}).await;});
+         let (mut socket, peer) = accepted?;
+         if !peer.ip().is_loopback() { continue; }
+         let Some(slot) = client.try_admit_ingress() else {
+             client.record_ingress_drop(crate::client::IngressDrop::DnsLimit, 0);
+             continue;
+         };
+         let c = client.clone();
+         tasks.spawn(async move {
+             let _slot = slot;
+             let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                 let n = socket.read_u16().await? as usize;
+                 if n > 4096 { return Err(Error::Protocol(Reject::TooLarge)); }
+                 let mut query = vec![0;n];
+                 socket.read_exact(&mut query).await?;
+                 let reply = resolve_query(c,query.into(),true).await?;
+                 socket.write_u16(reply.len() as u16).await?;
+                 socket.write_all(&reply).await?;
+                 Ok(())
+             }).await;
+         });
         }}
     }
     tasks.abort_all();

@@ -89,6 +89,14 @@ fn value_is_ip_category(value: &str) -> bool {
     value.starts_with("ip:")
 }
 pub(super) fn compact(rule: &Rule, index: usize) -> Option<String> {
+    let line = candidate(rule, index)?;
+    // The shorthand compiler trims operands and recognises reserved targets.
+    // Emit it only if compiling the exact text preserves every rule field.
+    let restored = compile(&line, index).ok()?;
+    (serde_json::to_value(restored).ok()? == serde_json::to_value(rule).ok()?).then_some(line)
+}
+
+fn candidate(rule: &Rule, index: usize) -> Option<String> {
     if rule.name != format!("rule-{}", index + 1)
         || rule.protocol.is_some()
         || !rule.domains.is_empty()

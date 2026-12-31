@@ -1,7 +1,7 @@
 //! Bounded log data and cached filtering, independent of window rendering.
 use gpui_kit::SharedString;
 use passgo_control::EventView;
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Row {
@@ -10,8 +10,7 @@ pub struct Row {
     search: String,
 }
 impl Row {
-    fn new(prefix: &str, message: &str, detail: String) -> Self {
-        let summary = format!("{prefix}{}", passgo_control::diagnostics::summary(message));
+    fn new(summary: String, detail: String) -> Self {
         let search = format!("{summary}\n{detail}").to_lowercase();
         Self {
             summary: summary.into(),
@@ -20,6 +19,60 @@ impl Row {
         }
     }
 }
+/// Input is newest first. Only a recovery warning with an explicit request
+/// identifier can be folded into a later outcome. Keep every original line.
+#[derive(Default)]
+struct Records {
+    rows: Vec<(String, String)>,
+    outcomes: HashMap<String, usize>,
+}
+impl Records {
+    fn push(&mut self, prefix: &str, message: &str, detail: &str, request: Option<String>) {
+        let code = message.split_whitespace().next().unwrap_or_default();
+        if let Some(key) = request {
+            if code.starts_with("ANCHOR_RECOVERY_") {
+                if let Some(index) = self.outcomes.remove(&key) {
+                    let (summary, raw) = &mut self.rows[index];
+                    summary.push_str(" · 含恢复告警");
+                    raw.push('\n');
+                    raw.push_str(detail);
+                    return;
+                }
+            } else if matches!(
+                code,
+                "EXPIRED"
+                    | "TIMEOUT"
+                    | "CANCELLED"
+                    | "DIAL"
+                    | "COMPLETED"
+                    | "TRANSPORT_CLOSED"
+                    | "ANCHOR_REATTACHED"
+                    | "AUTH"
+                    | "DENIED"
+                    | "LIMIT"
+            ) {
+                self.outcomes.insert(key, self.rows.len());
+            }
+        }
+        let summary = passgo_control::diagnostics::summary(message);
+        self.rows
+            .push((format!("{prefix}{summary}"), detail.into()));
+    }
+
+    fn finish(self) -> Vec<Row> {
+        self.rows
+            .into_iter()
+            .map(|(summary, detail)| Row::new(summary, detail))
+            .collect()
+    }
+}
+fn request_id(message: &str) -> Option<String> {
+    let trace = message
+        .split_whitespace()
+        .find_map(|part| part.strip_prefix("trace="))?;
+    (trace.len() == 32 && trace.bytes().all(|b| b.is_ascii_hexdigit())).then(|| trace.to_owned())
+}
+
 #[derive(Default)]
 pub struct Logs {
     loaded: bool,
@@ -34,20 +87,17 @@ impl Logs {
     }
     pub fn set_text(&mut self, text: &str) {
         self.loaded = true;
-        let lines = text
-            .lines()
-            .rev()
-            .take(2048)
-            .map(|line| {
-                let detail = line.chars().take(4096).collect::<String>();
-                let (prefix, message) = detail
-                    .rsplit_once("]: ")
-                    .map_or((String::new(), detail.as_str()), |(prefix, message)| {
-                        (format!("{prefix}] · "), message)
-                    });
-                Row::new(&prefix, message, detail.clone())
-            })
-            .collect();
+        let mut records = Records::default();
+        for line in text.lines().rev().take(2048) {
+            let detail = line.chars().take(4096).collect::<String>();
+            let (prefix, message) = detail
+                .rsplit_once("]: ")
+                .map_or((String::new(), detail.as_str()), |(prefix, message)| {
+                    (format!("{prefix}] · "), message)
+                });
+            records.push(&prefix, message, &detail, request_id(message));
+        }
+        let lines = records.finish();
         if self.lines != lines {
             self.lines = lines;
             self.refilter();
@@ -55,15 +105,17 @@ impl Logs {
     }
     pub fn set_events(&mut self, events: &[EventView]) {
         if !self.loaded {
-            self.lines = events
-                .iter()
-                .rev()
-                .take(2048)
-                .map(|event| {
-                    let detail = event.reason.chars().take(4096).collect::<String>();
-                    Row::new(&format!("{} · ", event.id), &detail, detail.clone())
-                })
-                .collect();
+            let mut records = Records::default();
+            for event in events.iter().rev().take(2048) {
+                let detail = event.reason.chars().take(4096).collect::<String>();
+                records.push(
+                    &format!("{} · ", event.id),
+                    &detail,
+                    &detail,
+                    event.flow_id.map(|v| v.to_string()),
+                );
+            }
+            self.lines = records.finish();
             self.refilter();
         }
     }
@@ -123,6 +175,23 @@ mod tests {
         assert!(rows[0].summary.contains("绑定监听端口"));
         logs.set_filter("os_code=98");
         assert_eq!(logs.visible().len(), 1);
+    }
+
+    #[test]
+    fn recovery_only_joins_a_matching_outcome_and_keeps_both_lines() {
+        let mut logs = Logs::default();
+        let trace = "b".repeat(32);
+        let warning = format!("ANCHOR_RECOVERY_TIMEOUT trace={trace}");
+        let outcome = format!("EXPIRED stage=recovery trace={trace}");
+        logs.set_text(&format!(
+            "ANCHOR_RECOVERY_EOF\n{warning}\nEXPIRED\n{outcome}"
+        ));
+        assert_eq!(logs.visible().len(), 3);
+        logs.set_filter("RECOVERY_TIMEOUT");
+        assert_eq!(logs.visible().len(), 1);
+        assert!(logs.visible()[0].summary.contains("恢复期限"));
+        assert!(logs.visible()[0].detail.contains(&outcome));
+        assert!(logs.visible()[0].detail.contains(&warning));
     }
 
     #[test]

@@ -293,7 +293,7 @@ async fn handle(
     let mut builder = h2::server::Builder::new();
     builder
         .enable_connect_protocol()
-        .max_concurrent_streams(32)
+        .max_concurrent_streams(parameters.request_credit())
         .initial_window_size(parameters.window)
         .initial_connection_window_size(parameters.connection_window())
         .max_header_list_size(8192);

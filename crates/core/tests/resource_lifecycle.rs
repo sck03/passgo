@@ -33,7 +33,10 @@ async fn socks_request(proxy: std::net::SocketAddr, command: u8, port: u16) -> (
 #[tokio::test]
 async fn established_socks_flows_return_setup_permits_and_expand_full_h3_after_refresh() {
     let f = support::Fixture::new(false).await;
-    let client = f.client(Protocol::Quota, Carrier::H3);
+    let mut config = f.config(Protocol::Quota, Carrier::H3);
+    config.resources.streams = 32;
+    let token = f.token.clone();
+    let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy = listener.local_addr().unwrap();
     let cancel = CancellationToken::new();
@@ -80,7 +83,8 @@ async fn established_socks_flows_return_setup_permits_and_expand_full_h3_after_r
     cancel.cancel();
     task.await.unwrap().unwrap();
     drop(live);
-    assert_eq!(client.snapshot().resources.flow_buffer_used, 0);
+    let released = client.snapshot().resources;
+    assert_eq!(released.flow_buffer_used, released.connection_buffer_used);
     f.server.shutdown().await;
 }
 
@@ -149,8 +153,9 @@ async fn negotiated_buffers_follow_replay_delivery_and_repair_requirements() {
             let view = client.snapshot();
             assert_eq!(view.flows[0].mode, "native-dgram");
             flow.close().await;
-            assert_eq!(client.snapshot().resources.flow_buffer_used, 0);
-            view.resources.flow_buffer_used
+            let after = client.snapshot().resources;
+            assert_eq!(after.flow_buffer_used, after.connection_buffer_used);
+            view.resources.flow_buffer_used - view.resources.connection_buffer_used
         }
     };
     let quota = used(Protocol::Quota, false, false).await;
@@ -164,7 +169,7 @@ async fn negotiated_buffers_follow_replay_delivery_and_repair_requirements() {
 }
 
 #[tokio::test]
-async fn default_identity_expands_beyond_peer_credit_and_pages_all_flows() {
+async fn default_identity_reuses_h2_beyond_old_stream_count_and_pages_all_flows() {
     let f = support::Fixture::new(false).await;
     let client = f.client(Protocol::Quota, Carrier::H2);
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -242,8 +247,8 @@ async fn default_identity_expands_beyond_peer_credit_and_pages_all_flows() {
     }
     assert_eq!(seen.len(), 40);
     assert_eq!(
-        snapshot.resources.connections_used, 2,
-        "forty businesses expand past negotiated H2 stream credit"
+        snapshot.resources.connections_used, 1,
+        "the negotiated H2 settings allow forty requests on the same connection"
     );
     assert!(snapshot.resources.remote.is_none());
     let sampled = client
@@ -437,7 +442,7 @@ async fn cancelling_a_server_waiter_releases_its_ticket_without_a_target_dial() 
     for carrier in [Carrier::H2, Carrier::H3] {
         let f = support::Fixture::configured(false, |c| {
             c.resources.flows = 1;
-            c.resources.pending = 1;
+            c.resources.pending = Some(1);
             c.resources.device_pending = 1;
         })
         .await;
@@ -627,6 +632,15 @@ async fn reset_tcp_targets_are_terminal_and_preserve_the_shared_carrier() {
             assert!(event.reason.contains("reset_total_ms="));
             assert!(event.reason.contains("reset_submit_ms="));
             assert!(!event.reason.contains("reset_submit_ms=none"));
+            assert!(event.reason.contains("reset_stage=peer-eof"));
+            assert!(event.reason.contains("flow_release_us="));
+            assert!(event.reason.contains("reset_cancel_ms=none"));
+            for field in ["reset_finish_ms=", "reset_eof_wait_ms="] {
+                assert!(event.reason.split_whitespace().any(|part| {
+                    part.strip_prefix(field)
+                        .is_some_and(|s| s.parse::<u64>().is_ok())
+                }));
+            }
             let snapshot = client.snapshot();
             assert_eq!(snapshot.resources.flows_used, 0);
             assert!(!snapshot.events.iter().any(|event| {

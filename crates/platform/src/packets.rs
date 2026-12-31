@@ -42,8 +42,7 @@ pub unsafe extern "C" fn pg_input_batch(id: u64, data: *const u8, len: usize) ->
             return ERROR;
         };
         for packet in packets {
-            e.client
-                .enqueue_ingress(&e.input, packet.len(), raw[packet].to_vec());
+            e.input.enqueue_packet(&e.client, &raw[packet]);
         }
         len as isize
     })
@@ -107,6 +106,7 @@ pub unsafe extern "C" fn pg_output_batch(id: u64, out: *mut u8, capacity: usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::sync::mpsc;
     #[tokio::test]
     async fn batches_preserve_packet_boundaries_and_never_consume_a_seventeenth_packet() {
         let (tx, mut rx) = mpsc::channel(32);

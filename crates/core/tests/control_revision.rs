@@ -58,15 +58,11 @@ async fn health_is_bounded_and_labels_are_shared_without_changing_json() {
     assert!(health.snapshot.is_none());
     assert!(serde_json::to_vec(&health).unwrap().len() < 512);
     let h = health.health.unwrap();
-    assert_eq!(h.active_flows, Some(a.flows.len()));
-    assert_eq!(h.application_upload_bytes, Some(a.application_upload_bytes));
-    assert_eq!(
-        h.application_download_bytes,
-        Some(a.application_download_bytes)
-    );
-    let old: passgo_control::HealthView =
-        serde_json::from_value(json!({"instance":"legacy","generation":1,"running":true})).unwrap();
-    assert!(old.application_upload_bytes.is_none() && old.active_flows.is_none());
+    assert_eq!(h.active_flows, a.flows.len());
+    assert_eq!(h.application_upload_bytes, a.application_upload_bytes);
+    assert_eq!(h.application_download_bytes, a.application_download_bytes);
+    let incomplete = json!({"instance":h.instance,"generation":1,"running":true});
+    assert!(serde_json::from_value::<passgo_control::HealthView>(incomplete).is_err());
     assert!(json!(a)["resources"]["capabilities"].is_object());
 }
 #[tokio::test]

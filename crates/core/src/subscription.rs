@@ -380,7 +380,7 @@ token_env = "TOKEN"
         expected.nodes[1].port = 8443;
         expected.nodes[1].ports = vec![443];
         assert!(next.nodes == expected.nodes);
-        assert_eq!(next.proxy_groups[0].members(&next)[0].name, "third");
+        assert_eq!(next.proxy_groups[0].selected_member(), Some("third"));
         for invalid in [
             feed("third"),
             feed("unknown"),

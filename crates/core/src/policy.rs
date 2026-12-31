@@ -1,12 +1,17 @@
-use crate::{Error, Result, config::EgressConfig};
+use crate::{
+    Error, Result,
+    config::EgressConfig,
+    resources::{Pool, QueueBudget},
+};
 use passgo_protocol::{Error as Reject, Target, normalize_ip};
 use std::{
     net::{IpAddr, SocketAddr},
     sync::{Arc, RwLock},
     time::Duration,
 };
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 mod io;
+mod lookup;
 mod pgr;
 pub use io::EgressTcp;
 pub use passgo_rules::country::Country;
@@ -30,7 +35,7 @@ pub(crate) struct PreparedPolicy {
 pub struct Policy {
     snapshot: RwLock<Snapshot>,
     changes: watch::Sender<u64>,
-    resolves: Semaphore,
+    resolves: QueueBudget,
 }
 impl passgo_runtime::io::EgressPolicy for Policy {
     fn check(&self, peer: std::net::IpAddr) -> Result<()> {
@@ -42,19 +47,28 @@ impl passgo_runtime::io::EgressPolicy for Policy {
 }
 impl Policy {
     pub fn new(config: EgressConfig) -> Result<Arc<Self>> {
+        Self::for_server(config, &Pool::server(&Default::default()))
+    }
+    pub(crate) fn for_server(config: EgressConfig, slots: &Arc<Pool>) -> Result<Arc<Self>> {
         let prepared = pgr::prepare(&config, None, None)?;
-        Ok(Self::build(config, prepared.countries, prepared.source))
+        Ok(Self::build(
+            config,
+            prepared.countries,
+            prepared.source,
+            slots,
+        ))
     }
     pub fn with_countries(
         config: EgressConfig,
         countries: Option<Arc<dyn Countries>>,
     ) -> Arc<Self> {
-        Self::build(config, countries, None)
+        Self::build(config, countries, None, &Pool::server(&Default::default()))
     }
     fn build(
         config: EgressConfig,
         countries: Option<Arc<dyn Countries>>,
         source: Option<pgr::SourceStamp>,
+        slots: &Arc<Pool>,
     ) -> Arc<Self> {
         let (changes, _) = watch::channel(1);
         Arc::new(Self {
@@ -65,7 +79,7 @@ impl Policy {
                 generation: 1,
             }),
             changes,
-            resolves: Semaphore::new(32),
+            resolves: slots.queue(false),
         })
     }
     pub fn reload(&self, config: EgressConfig) -> Result<()> {
@@ -189,21 +203,10 @@ impl Policy {
             self.check(addr.ip())?;
             return Ok(vec![addr]);
         }
-        let _slot = self
-            .resolves
-            .acquire()
-            .await
-            .map_err(|_| Error::Cancelled)?;
-        let addresses = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::lookup_host((target.host.as_str(), target.port)),
-        )
-        .await
-        .map_err(|_| Reject::Dns)?
-        .map_err(|_| Reject::Dns)?;
+        let addresses = lookup::resolve(&self.resolves, target).await?;
         let mut all = Vec::new();
         let mut had_address = false;
-        for addr in addresses.take(64) {
+        for addr in addresses {
             had_address = true;
             let addr = SocketAddr::new(normalize_ip(addr.ip()), addr.port());
             if self.check(addr.ip()).is_ok() && !all.contains(&addr) {

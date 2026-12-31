@@ -160,7 +160,7 @@ async fn smallest_client_buffer_budget_completes_anchor_head_on_both_carriers() 
         let mut config = f.config(Protocol::Anchor, carrier);
         config.resources.buffer_bytes = 4 * 1024 * 1024;
         config.resources.flows = 1;
-        config.resources.pending = 0;
+        config.resources.pending = Some(0);
         let client = client(config, &f.token, &probe);
         let snapshot = client.snapshot();
         let response = client

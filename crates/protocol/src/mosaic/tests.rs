@@ -26,7 +26,7 @@ fn two_erased_sources_recover_exact_lengths_and_tcp_order() {
             }
         }
     }
-    for code in encoder.codes() {
+    for code in encoder.codes_if(|| true) {
         for (_, bytes) in receiver.input(&code, now).expect("repair").data {
             delivered.extend_from_slice(&bytes);
         }
@@ -66,7 +66,7 @@ fn fragmented_udp_recovers_once_and_expired_fragments_cannot_reopen_a_packet() {
         receiver.input(&frame, now).expect("other packet");
     }
     let mut recovered = Vec::new();
-    for code in encoder.codes() {
+    for code in encoder.codes_if(|| true) {
         recovered.extend(receiver.input(&code, now).expect("code").packets);
     }
     let packet = recovered
@@ -85,7 +85,7 @@ fn fragmented_udp_recovers_once_and_expired_fragments_cannot_reopen_a_packet() {
     );
     let mut expired = Receiver::new(Kind::Udp, 256 * 1024, now);
     expired.input(&first, now).expect("first fragment");
-    assert!(expired.tick(now + Duration::from_millis(200)).is_none());
+    assert!(expired.needs(now + Duration::from_millis(200)).is_empty());
     assert!(
         expired
             .input(&second, now + Duration::from_millis(201))
@@ -103,7 +103,9 @@ fn tcp_manifest_discovers_total_loss_and_reliable_fill_is_not_duplicated() {
         .input(&Frame::new(Protocol::Mosaic, "MAP", vec![V::U(1024)]), now)
         .expect("map");
     let need = receiver
-        .tick(now + Duration::from_millis(31))
+        .needs(now + Duration::from_millis(31))
+        .into_iter()
+        .next()
         .expect("need");
     assert_eq!(need.uint(0).expect("offset"), 0);
     assert_eq!(need.uint(1).expect("length"), 1024);
@@ -163,7 +165,7 @@ fn coding_windows_overlap_without_delaying_originals() {
             .source(id * 512, 0, 512, vec![id as u8; 512].into())
             .expect("immediate original");
         assert_eq!(original.uint(0).expect("id"), id);
-        let codes = encoder.codes();
+        let codes = encoder.codes_if(|| true);
         if let Some(code) = codes.first() {
             starts.push(code.uint(0).expect("base"));
         }
@@ -185,7 +187,7 @@ fn growing_windows_accept_reordered_repairs_and_deliver_each_source_once() {
                     .source(message, 0, 32, vec![index as u8; 32].into())
                     .expect("source"),
             );
-            repairs.extend(encoder.codes());
+            repairs.extend(encoder.codes_if(|| true));
         }
         assert_eq!(repairs.len(), 4);
         for order in [[0, 1, 2, 3], [3, 0, 2, 1]] {
@@ -226,6 +228,117 @@ fn growing_windows_accept_reordered_repairs_and_deliver_each_source_once() {
 }
 
 #[test]
+fn udp_reorders_hundreds_of_fragments_and_refunds_all_storage() {
+    let now = Instant::now();
+    let mut rx = Receiver::new(Kind::Udp, 4 << 20, now);
+    let mut tx = Encoder::default();
+    let mut tails = Vec::new();
+    for message in 0..512 {
+        let head = tx
+            .source(message, 0, 513, Bytes::from(vec![3; 512]))
+            .expect("head");
+        let tail = tx
+            .source(message, 512, 513, Bytes::from_static(b"!"))
+            .expect("tail");
+        let reserved = rx.reservation(&head).expect("preflight");
+        assert!(
+            rx.input(&head, now)
+                .expect("partial packet")
+                .packets
+                .is_empty()
+        );
+        assert!(rx.retained() <= reserved);
+        if message == 0 {
+            rx.trim_history(rx.retained());
+            assert!(
+                rx.input(&head, now)
+                    .expect("duplicate after pressure")
+                    .packets
+                    .is_empty()
+            );
+        }
+        tails.push(tail);
+    }
+    assert!(rx.retained() > 2 * crate::WINDOW);
+    for (message, tail) in tails.iter().enumerate().rev() {
+        let packets = rx.input(tail, now).expect("tail").packets;
+        assert_eq!(packets.len(), 1);
+        assert_eq!(packets[0].0, message as u64);
+        assert_eq!(packets[0].1.len(), 513);
+    }
+    rx.expire(now + rx.ttl);
+    assert_eq!(rx.retained(), 0);
+    assert!(rx.deadline().is_none());
+    let empty = tx.source(512, 0, 0, Bytes::new()).expect("empty packet");
+    assert_eq!(rx.input(&empty, now).expect("empty").packets.len(), 1);
+    let invalid = tx
+        .source(513, 1024, 1024, Bytes::new())
+        .expect("invalid tail");
+    assert!(rx.reservation(&invalid).is_err());
+    assert!(rx.input(&invalid, now).is_err());
+}
+
+#[test]
+fn coding_rows_scale_with_storage_and_do_not_scan_or_pin_unrelated_windows() {
+    let now = Instant::now();
+    let mut rx = Receiver::new(Kind::Udp, 4 << 20, now);
+    let mut tx = Encoder::default();
+    let mut sources = Vec::new();
+    for id in 0..512 {
+        sources.push(
+            tx.source(id, 0, 1, Bytes::from_static(b"x"))
+                .expect("source"),
+        );
+        for code in tx.codes_if(|| true) {
+            let reserved = rx.reservation(&code).expect("preflight");
+            rx.input(&code, now).expect("code");
+            assert!(rx.retained() <= reserved);
+        }
+    }
+    assert!(rx.coding.len() > SOURCES);
+    let mut packets = Vec::new();
+    for source in sources.iter().skip(2) {
+        packets.extend(rx.input(source, now).expect("receive").packets);
+    }
+    while rx.repair_at.is_some() {
+        packets.extend(rx.repair(now).expect("repair").packets);
+    }
+    assert_eq!(packets.len(), sources.len());
+    assert!(rx.coding.is_empty());
+    rx.expire(now + rx.ttl);
+    assert_eq!(rx.retained(), 0);
+}
+
+#[test]
+fn queued_fills_do_not_arm_empty_ticks_or_multiply_pending_metadata() {
+    let now = Instant::now();
+    let mut rx = Receiver::new(Kind::Tcp, 1 << 20, now);
+    rx.set_credit(1 << 20);
+    rx.announce(1 << 20).expect("announce");
+    assert!(!rx.needs(now + Duration::from_millis(30)).is_empty());
+    assert!(rx.awaiting_fill());
+    assert_eq!(rx.deadline(), None);
+    for offset in (2..4096).step_by(2) {
+        rx.reliable(offset, Bytes::from_static(b"a"))
+            .expect("fragment");
+    }
+    rx.reliable(1, Bytes::from(vec![b'a'; 4095]))
+        .expect("overlapping span");
+    assert_eq!(rx.pending.len(), 1);
+    assert!(rx.reliable(0, Bytes::from_static(b"x!")).is_err());
+    assert_eq!(
+        rx.reliable(0, Bytes::from_static(b"x"))
+            .expect("head")
+            .data
+            .len(),
+        2
+    );
+    assert_eq!(rx.next, 4096);
+    assert_eq!(rx.retained(), 0);
+    assert!(rx.deadline().is_some());
+}
+
+#[test]
 fn growing_windows_reject_conflicting_prefixes_and_duplicate_rows() {
     let now = Instant::now();
     let mut encoder = Encoder::default();
@@ -235,7 +348,7 @@ fn growing_windows_reject_conflicting_prefixes_and_duplicate_rows() {
         encoder
             .source(id, 0, 1, Bytes::from_static(b"x"))
             .expect("source");
-        rows.extend(encoder.codes());
+        rows.extend(encoder.codes_if(|| true));
     }
     receiver.input(&rows[0], now).expect("short window");
     let mut bad = rows[2].clone();
@@ -252,6 +365,81 @@ fn growing_windows_reject_conflicting_prefixes_and_duplicate_rows() {
         Err(Error::Protocol)
     ));
     assert_eq!(receiver.coding.len(), 2);
-    receiver.tick(now + Duration::from_secs(1));
+    receiver.needs(now + Duration::from_secs(1));
     assert_eq!(receiver.retained(), 0);
+}
+
+#[test]
+fn skipped_parity_does_not_move_subsequent_coding_windows() {
+    let mut normal = Encoder::default();
+    let mut busy = Encoder::default();
+    for id in 0..32 {
+        for encoder in [&mut normal, &mut busy] {
+            encoder
+                .source(id, 0, 1, Bytes::from_static(b"x"))
+                .expect("source");
+        }
+        let baseline = normal.codes_if(|| true);
+        let actual = busy.codes_if(|| id >= 8);
+        if id < 8 {
+            assert!(actual.is_empty());
+        } else {
+            assert_eq!(baseline.len(), actual.len());
+            for (expected, emitted) in baseline.iter().zip(&actual) {
+                assert_eq!(
+                    expected.record().expect("baseline"),
+                    emitted.record().expect("emitted")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn ordered_needs_pipeline_contiguous_and_fragmented_holes_without_repeats() {
+    let start = Instant::now();
+    for (size, fragmented) in [(1 << 20, false), (1 << 20, true), (8 << 20, false)] {
+        let mut receiver = Receiver::new(Kind::Tcp, 2 * size, start);
+        receiver.set_credit(size as u64);
+        receiver.announce(size as u64).expect("map");
+        receiver.set_rtt(Duration::from_millis(8));
+        if fragmented {
+            for offset in (1024..size).step_by(2048) {
+                receiver
+                    .reliable(offset as u64, Bytes::from(vec![9; 1024]))
+                    .expect("odd block");
+            }
+        }
+        let mut end = 0;
+        let mut now = start + Duration::from_millis(30);
+        let mut count = 0;
+        while receiver.pending() {
+            let needs = receiver.needs(now);
+            assert!(!needs.is_empty());
+            assert!(receiver.needs(now).is_empty());
+            for need in needs {
+                let offset = need.uint(0).expect("offset");
+                let len = need.uint(1).expect("len");
+                assert!(offset >= end && (1..=crate::DATA_CHUNK as u64).contains(&len));
+                end = offset + len;
+                count += 1;
+                receiver
+                    .reliable(offset, Bytes::from(vec![9; len as usize]))
+                    .expect("ordered fill");
+            }
+            now += Duration::from_millis(8);
+        }
+        assert!(now - start < Duration::from_millis(300));
+        assert_eq!(
+            count,
+            if fragmented {
+                512
+            } else {
+                size / crate::DATA_CHUNK
+            }
+        );
+        assert_eq!(receiver.next, size as u64);
+        assert_eq!(receiver.retained(), 0);
+        assert!(!receiver.awaiting_fill());
+    }
 }

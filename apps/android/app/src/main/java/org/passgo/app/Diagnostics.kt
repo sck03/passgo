@@ -28,13 +28,13 @@ internal object Diagnostics {
         }
     }
     fun resources(state: JSONObject?): String = state?.optJSONObject("resources")?.let {
-        "业务 ${it.optInt("flows_used")} 条（含建连，可选配额 ${if(it.optInt("flows_limit")==0) "未设置" else it.optInt("flows_limit")}），缓冲预留 ${traffic(it,"flow_buffer_used")}/${traffic(it,"flow_buffer_limit")}（独立于 RSS），测速 ${it.optInt("measurements_used")}/${it.optInt("measurements_limit")}，配置操作 ${it.optInt("commands_used")}/${it.optInt("commands_limit")}" +
-        "\n等待连接 ${it.opt("pending_used") ?: "未知"}/${it.opt("pending_limit") ?: "未知"}；底层承载 ${it.opt("connections_used") ?: "未知"} 条（含建立中），单条复用 ${it.optInt("streams_per_connection").takeIf { n -> n > 0 }?.let { n -> "$n 条业务" } ?: "协商额度"}" +
+        "业务 ${it.count("flows_used")} 条（含建连，可选配额 ${it.quota("flows_limit")}），缓冲预留 ${traffic(it,"flow_buffer_used")}/${traffic(it,"flow_buffer_limit")}（独立于 RSS），测速 ${it.count("measurements_used")}/${it.count("measurements_limit")}，配置操作 ${it.count("commands_used")}/${it.count("commands_limit")}" +
+        "\n等待连接 ${it.count("pending_used")}/${it.count("pending_limit")}；底层承载 ${it.count("connections_used")} 条（含建立中），单条复用 ${(it.opt("streams_per_connection") as? Number)?.toLong()?.takeIf { n -> n > 0 }?.let { n -> "$n 条业务" } ?: "协商额度"}" +
         (it.optJSONObject("remote")?.let remote@ { r ->
             val c = r.optJSONObject("capacity") ?: return@remote null
-            val global = c.optInt("global_limit").takeIf { n -> n > 0 }?.toString() ?: "未设置"
-            val device = c.optInt("device_limit").takeIf { n -> n > 0 }?.toString() ?: "未设置"
-            "\n上次诊断 ${state.optJSONObject("backpressure")?.opt("sampled_at") ?: "未知"} · 远端 ${r.optString("node")} / ${r.optString("carrier")}，业务 ${c.opt("global_used")} 条（配额 $global），当前身份 ${c.opt("device_used")} 条（配额 $device），缓冲预留 ${traffic(c,"buffer_used")} / ${traffic(c,"buffer_limit")}，其中承载 ${traffic(c,"connection_buffer_used")}（读取时样本年龄 ${r.opt("age_ms")} ms，非实时）"
+            val global = c.quota("global_limit")
+            val device = c.quota("device_limit")
+            "\n上次诊断 ${state.optJSONObject("backpressure")?.opt("sampled_at") ?: "未知"} · 远端 ${r.optString("node")} / ${r.optString("carrier")}，业务 ${c.count("global_used")} 条（配额 $global），当前身份 ${c.count("device_used")} 条（配额 $device），缓冲预留 ${traffic(c,"buffer_used")} / ${traffic(c,"buffer_limit")}，其中承载 ${traffic(c,"connection_buffer_used")}（读取时样本年龄 ${r.opt("age_ms")} ms，非实时）"
         } ?: "\n远端容量尚未采样") +
         "\n" + it.optString("limits", "") + "\n缓冲池：" + (it.optJSONObject("memory")?.let { m -> "缓存 ${traffic(m,"cached_bytes")} / ${traffic(m,"cache_limit_bytes")}；使用中 ${traffic(m,"in_use_bytes")}；缓存保留 ${if(m.isNull("retention_suppressed")) "未知" else if(m.optBoolean("retention_suppressed")) "暂缓" else "允许"}（独立于 RSS）" } ?: "未知") + "\n" + (it.optJSONObject("capabilities")?.let { c -> c.keys().asSequence().sorted().joinToString("\n") { key -> c.optString(key) } } ?: "能力说明未知") + "\n本机 UDP 入口丢弃：" + (it.optJSONObject("udp_ingress")?.let { d ->
             "${d.optLong("packets")} 包 / ${d.optLong("bytes")} B；队列满 ${d.optLong("queue_full")}，队列关闭 ${d.optLong("queue_closed")}，关联缓冲不足 ${d.optLong("flow_limit")}，DNS 名额 ${d.optLong("dns_limit")}；包入口拒绝 ${d.optJSONObject("packet_rejections") ?: "无"}" } ?: "未知")
@@ -75,12 +75,40 @@ internal object Diagnostics {
         "背压采样时间：${b.opt("sampled_at") ?: "未知"}\n进程驻留内存：${traffic(b,"resident_bytes")}（独立于受控预留）\n" + listOf("budget_wait_micros" to "预算等待","transport_send_wait_micros" to "承载提交等待","tcp_window_blocked_micros" to "TCP 窗口等待","tcp_write_pending_micros" to "本地待写时间").joinToString("\n"){(key,label)->"$label · ${b.opt(key) ?: "未知"} μs"} +
             "\n实际写入 ${traffic(b,"tcp_socket_written_bytes")}；待写高水位 ${traffic(b,"tcp_pending_peak_bytes")}\n累计等待可能重叠，不能相加；只代表上次主动读取。"
     } ?: "尚未主动读取"
-    fun datagrams(value: JSONObject?) = value?.let {
-        fun count(key: String) = if (it.isNull(key)) "未知" else it.optString(key)
-        "UDP 提交 ${count("sent")}，匹配 ${count("received")}，激活前丢弃 ${count("inactive_dropped")}，" +
-            "队列丢弃 ${count("queue_dropped")}，应用丢弃 ${count("application_dropped")}，超限 ${count("too_large")}，" +
-            "发送失败 ${count("send_failed")}，发送等待 ${count("send_wait_micros")} μs。未测量链路丢包率。"
-    } ?: "此连接无原生数据报观测"
+    private fun JSONObject.count(key: String) = if (isNull(key)) "未知" else optString(key)
+    private fun JSONObject.quota(key: String) =
+        (opt(key) as? Number)?.let { if (it.toDouble() == 0.0) "未设置" else it.toString() } ?: "未知"
+
+    fun datagrams(flow: JSONObject) = buildList {
+        val udp = flow.optJSONObject("udp")
+        if (udp != null) with(udp) {
+            add("UDP 业务包 · 提交 ${count("sent")} · 回包入队 ${count("received")} · 回包丢弃 ${count("dropped")}（含公平份额 ${count("fair_share_dropped")}）· 旧路径丢弃 ${count("stale_dropped")}")
+            add("出站等待 ${count("send_waits")} 次 · 出站 / 回包占用 ${count("send_queue_bytes")} / ${count("reply_queue_bytes")} B · 峰值 ${count("send_peak_bytes")} / ${count("reply_peak_bytes")} B")
+        } else if (flow.optJSONObject("endpoints")?.optString("network").equals("udp", true)) {
+            add("UDP 业务包统计未采集")
+        }
+        if (flow.optString("carrier").equals("H2", true)) {
+            if (flow.optString("mode") == "stream-dgram") add("H2 流内封装")
+            return@buildList
+        }
+        val records = flow.optJSONObject("datagrams")
+        if (records == null) {
+            if (flow.optString("carrier").equals("H3", true)) add("H3 传输记录未采集")
+            return@buildList
+        }
+        with(records) {
+            add("H3 传输记录 · 提交 ${count("sent")} · 匹配 ${count("received")} · 激活前丢弃 ${count("inactive_dropped")} · 队列丢弃 ${count("queue_dropped")}")
+            add("超长 ${count("too_large")} · 发送失败 ${count("send_failed")} · 等待 ${count("send_wait_micros")} μs")
+        }
+        val detail = records.optJSONObject("detail")
+        if (detail == null) add("H3 入队与丢弃原因未采集")
+        else with(detail) {
+            add("入队 ${count("enqueued")} · 字节不足 ${count("byte_dropped")} · 公平份额 ${count("fair_dropped")} · 请求关闭 ${count("closed_dropped")} · 修复存储不足 ${count("repair_dropped")}")
+            add("占用 ${count("queued_bytes")} B · 峰值 ${count("peak_bytes")} B · 最长排队 ${count("max_queue_micros")} μs")
+            if (optLong("needs") > 0 || optLong("repair_peak_bytes") > 0)
+                add("NEED ${count("needs")} 次 / ${count("need_bytes")} B · 修复占用 ${count("repair_bytes")} B · 峰值 ${count("repair_peak_bytes")} B")
+        }
+    }.joinToString("\n")
     fun endpoint(value: JSONObject?): String? {
         val host = value?.optString("host")?.takeIf { it.isNotEmpty() } ?: return null
         val port = value.opt("port") as? Number ?: return null
@@ -101,13 +129,19 @@ internal object Diagnostics {
         val source = if (it.optBoolean("cached")) "缓存结果" else "本次测量"
         "${it.optString("node")} / ${it.optString("protocol")} / ${it.optString("carrier")}：${it.optLong("delay_ms")} ms（$source，来源：${it.optString("source", "未知")}，返回时样本年龄 ${it.optLong("age_ms")} ms；HTTP 响应，UDP 质量另计）"
     } ?: "未测量"
-    fun paths(state: JSONObject?): String {
+    fun paths(state: JSONObject?, node: String? = null): String {
         val paths = state?.optJSONArray("paths") ?: return "未知"
-        return (0 until paths.length()).joinToString("\n") { i ->
-            val p = paths.getJSONObject(i)
+        return (0 until paths.length()).map { paths.getJSONObject(it) }
+            .filter { node == null || it.optString("node") == node }.joinToString("\n") { p ->
+            val delivery = when {
+                p.optString("carrier").equals("H2", true) -> "UDP 流内封装"
+                p.optString("carrier").equals("H3", true) && p.opt("native_udp") == true ->
+                    "已协商 H3 数据报，Folio 修复 ${capability(p, "folio_repair")}"
+                else -> "未确认原生数据报"
+            }
             val age = if (p.isNull("verified_seconds_ago")) "尚未测量" else "${p.optLong("verified_seconds_ago")} 秒前"
             val quality = p.optJSONObject("quality")?.let { q -> "QUIC RTT ${q.opt("rtt_ms")} ms，累计丢失/发送 ${q.opt("lost_packets")}/${q.opt("sent_packets")}，UDP 载荷 MTU ${q.opt("datagram_mtu")} B；不等于业务数据报丢包率" } ?: "QUIC 路径测量未取得"
-            "${p.optString("node")} / ${p.optString("carrier")}：对端协议 ${p.optJSONArray("protocols") ?: "未知"}；原生 UDP ${capability(p, "native_udp")}，修复 ${capability(p, "folio_repair")}，续接 ${capability(p, "anchor_resume")}；$age · ${p.optString("reason") }\n原生载荷上限 ${p.opt("native_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B；可靠载包本地上限 ${p.opt("reliable_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B（关联以协商值为准）；${p.optString("udp_reason")}\n$quality"
+            "${p.optString("node")} / ${p.optString("carrier")}：对端协议 ${p.optJSONArray("protocols") ?: "未知"}；${delivery}，续接 ${capability(p, "anchor_resume")}；$age · ${p.optString("reason") }\n原生载荷上限 ${p.opt("native_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B；可靠载包本地上限 ${p.opt("reliable_payload")?.takeUnless { it == JSONObject.NULL } ?: "未知"} B（关联以协商值为准）；${p.optString("udp_reason")}\n$quality"
         }.ifEmpty { "尚未测量" }
     }
     fun cooldowns(state: JSONObject?): String {
@@ -117,8 +151,37 @@ internal object Diagnostics {
             "${c.optString("layer")}：冷却 ${c.optInt("cooling_scopes")}，等待确认 ${c.optInt("awaiting_confirmation_scopes")}；最长 ${c.optLong("max_retry_after_ms")} ms · ${c.optString("reason") }"
         }
     }
+    private val terminal = setOf("EXPIRED", "TIMEOUT", "CANCELLED", "DIAL", "COMPLETED",
+        "TRANSPORT_CLOSED", "ANCHOR_REATTACHED", "AUTH", "DENIED", "LIMIT")
     fun events(state: JSONObject?): String {
         val values = state?.optJSONArray("events") ?: return "无记录"
-        return (maxOf(0, values.length() - 8) until values.length()).joinToString("\n") { values.getJSONObject(it).optString("reason") }
+        val rows = mutableListOf<String>()
+        val outcomes = mutableMapOf<Long, Int>()
+        for (index in values.length() - 1 downTo 0) {
+            val event = values.optJSONObject(index) ?: continue
+            val reason = event.optString("reason")
+            val code = reason.substringBefore(' ')
+            val id = (event.opt("flow_id") as? Number)?.toLong()
+            if (id != null && code.startsWith("ANCHOR_RECOVERY_")) {
+                val row = outcomes.remove(id)
+                if (row != null) {
+                    rows[row] += " · 含恢复告警 $reason"
+                    continue
+                }
+            }
+            if (id != null && code in terminal) outcomes[id] = rows.size
+            val title = if (code == "EXPIRED" || code == "OPEN_EXPIRED") {
+                val fields = reason.split(' ')
+                when {
+                    fields.any { it in listOf("cause=cancelled", "stage=cancel", "stage=cancelled") } -> "请求已取消"
+                    "stage=recovery" in fields -> "连接恢复期限已过"
+                    "stage=probe" in fields || "stage=url-test" in fields -> "探测期限已过"
+                    code == "OPEN_EXPIRED" || fields.any { it in listOf("stage=target-open", "stage=direct-connect", "stage=node-connect", "stage=handshake", "stage=open") } -> "建立连接的期限已过"
+                    else -> "请求期限已过"
+                } + " · "
+            } else ""
+            rows.add((id?.let { "#$it · " } ?: "") + title + reason)
+        }
+        return rows.take(8).joinToString("\n").ifBlank { "无记录" }
     }
 }

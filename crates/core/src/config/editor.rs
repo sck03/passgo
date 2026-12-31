@@ -212,7 +212,7 @@ fn execute(path: &Path, action: Action, owner: Option<&Store>) -> Result<View> {
                 store.path().parent().ok_or_else(invalid)?,
                 &confirm_remove,
             )?;
-            let text = super::document::encode_for_path(path, &config)?;
+            let text = store.render(&config)?;
             let response = paging::prepared(&config, &text)?;
             store.save_text(&text)?;
             return Ok(response);
@@ -269,7 +269,7 @@ fn execute(path: &Path, action: Action, owner: Option<&Store>) -> Result<View> {
         None
     };
     let result = (|| {
-        let text = super::document::encode_for_path(path, &config)?;
+        let text = store.render(&config)?;
         let response = paging::prepared(&config, &text)?;
         store.save_text(&text)?;
         Ok(response)

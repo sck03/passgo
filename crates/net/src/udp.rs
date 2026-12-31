@@ -10,7 +10,7 @@ async fn association(
     target: SocketAddr,
     options: FlowOptions,
     mut packets: passgo_core::client::UdpInbox,
-    replies: mpsc::Sender<Reply>,
+    replies: queue::PacketSender<Reply>,
     mtu: usize,
 ) {
     let Ok(address) = Target::new(target.ip().to_string(), target.port()) else {
@@ -28,7 +28,7 @@ async fn association(
             answer = tunnel.recv() => {
                 let Ok(answer) = answer else { break };
                 if answer.len() > mtu - if target.is_ipv6() {48} else {28} { client.record_ingress_drop(IngressDrop::PacketMtu, answer.len()); continue; }
-                client.enqueue_ingress(&replies, answer.len(), (answer.into(), target, source));
+                replies.enqueue(&client, answer.len(), || (answer.to_vec(), target, source));
             },
         }
     }
@@ -40,14 +40,12 @@ pub async fn forward(
     client: Arc<Client>,
     hijack_dns: bool,
     mtu: usize,
-    slots: usize,
 ) -> io::Result<()> {
     let (mut input, mut output) = socket.split();
-    let (replies, mut packets) = mpsc::channel::<Reply>(slots);
+    let (replies, mut packets) = queue::channel::<Reply>(&client);
     // A validated, reassembled ingress datagram may exceed this interface's MTU.
     let mut flows = client.udp_associations::<Flow>(fragments::MAX - 28);
     let mut tasks = tokio::task::JoinSet::new();
-    let dns_slots = Arc::new(Semaphore::new(16));
     loop {
         tokio::select! {
             Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
@@ -55,14 +53,14 @@ pub async fn forward(
             packet = input.next() => {
                 let Some((data, source, target)) = packet else { return Ok(()) };
                 if hijack_dns && target.port() == 53 {
-                    let Ok(permit) = dns_slots.clone().try_acquire_owned() else { client.record_ingress_drop(IngressDrop::DnsLimit, data.len()); continue };
+                    let Some(permit) = client.try_admit_ingress() else { client.record_ingress_drop(IngressDrop::DnsLimit, data.len()); continue };
                     let client = client.clone();
                     let replies = replies.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
                         if let Ok(answer) = dns::resolve_query(client.clone(), data.into(), false).await {
                             if answer.len() > mtu - if target.is_ipv6() {48} else {28} { client.record_ingress_drop(IngressDrop::PacketMtu, answer.len()); return; }
-                            client.enqueue_ingress(&replies, answer.len(), (answer.into(), target, source));
+                            replies.enqueue(&client, answer.len(), || (answer.to_vec(), target, source));
                         }
                     });
                     continue;
@@ -78,4 +76,3 @@ pub async fn forward(
         }
     }
 }
-use tokio::sync::Semaphore;

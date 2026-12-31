@@ -4,6 +4,7 @@ from contextlib import nullcontext
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 EXE = Path(os.environ.get("PASSGO_TEST_BINARY", ROOT / "target/release" / ("passgo.exe" if os.name == "nt" else "passgo")))
+CONTROL_VERSION = 3
 def port():
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));return sock.getsockname()[1]
 def main():
@@ -31,7 +32,7 @@ def main():
             time.sleep(.1)
         raise RuntimeError('daemon state timeout')
     def rpc(s,kind,**values):
-        data=json.dumps({"version":2,"command":dict(type=kind,expected_instance=s['instance'],
+        data=json.dumps({"version":CONTROL_VERSION,"command":dict(type=kind,expected_instance=s['instance'],
             expected_generation=s['generation'],active_revision=s['active_revision'],**values)}).encode()+b'\n'
         if os.name=='nt':
             with open(endpoint,'r+b',buffering=0) as pipe:
@@ -55,7 +56,7 @@ def main():
         # A polling client can still hold an old pipe handle during the handoff.
         with open(endpoint, 'r+b', buffering=0) if os.name == 'nt' else nullcontext() as reader:
             if reader is not None:
-                reader.write(b'{"version":2,"command":{"type":"snapshot"}}\n')
+                reader.write(json.dumps({"version":CONTROL_VERSION,"command":{"type":"snapshot"}}).encode()+b'\n')
             after=call('restart',replacement,expected=before)
         assert after['instance']!=before['instance'] and after['running']
         after=call('restart',original,expected=after)

@@ -2,7 +2,7 @@
 mod capabilities;
 pub mod diagnostics;
 mod protocols;
-pub use protocols::{ProtocolCatalog, ProtocolView, protocol_catalog};
+pub use protocols::{ProtocolCatalog, ProtocolSelection, ProtocolView, protocol_catalog};
 #[cfg(feature = "ipc")]
 pub mod ipc;
 pub mod profile;
@@ -17,16 +17,16 @@ pub use strategy::{
     selection_explanation, selection_policy, selection_reasons, strategy_catalog,
 };
 pub use validation::{OperationKind, operation_kind};
-pub const VERSION: u16 = 2;
+pub const VERSION: u16 = 3;
 /// Desktop defaults shared by the UI and the server's cross-platform exports.
 pub const DESKTOP_WINDOWS_PIPE: &str = r"\\.\pipe\passgo";
 pub const DESKTOP_UNIX_SOCKET: &str = "/tmp/passgo-desktop/control.sock";
 /// Snapshot summary only. The measurement cache and individual results are independent.
 pub const URL_TEST_VIEW_LIMIT: usize = 6;
 /// Leave space for recent events, escaped node names and diagnostics in a 64 KiB response.
-pub const FLOW_PAGE_SIZE: usize = 16;
+pub const FLOW_PAGE_SIZE: usize = 10;
 /// Explicit endpoint pages reserve additional space for validated local metadata.
-pub const FLOW_ENDPOINT_PAGE_SIZE: usize = 8;
+pub const FLOW_ENDPOINT_PAGE_SIZE: usize = 7;
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct FlowEndpointView {
     pub host: String,
@@ -92,6 +92,9 @@ pub struct FlowView {
     pub selection_reason: String,
     #[serde(default)]
     pub datagrams: Option<DatagramView>,
+    /// Business packets, independent of native transport record counters.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub udp: Option<UdpView>,
     #[serde(default)]
     pub negotiated_payload: Option<usize>,
     pub id: u64,
@@ -111,18 +114,46 @@ pub struct FlowView {
     pub network_generation: u64,
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct UdpView {
+    pub sent: u64,
+    pub received: u64,
+    pub dropped: u64,
+    pub fair_share_dropped: u64,
+    pub stale_dropped: u64,
+    pub send_waits: u64,
+    pub send_queue_bytes: usize,
+    pub reply_queue_bytes: usize,
+    pub send_peak_bytes: usize,
+    pub reply_peak_bytes: usize,
+}
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct DatagramView {
+    pub detail: DatagramDetail,
     pub sent: u64,
     /// Matched records/native frames; Mosaic may include fragments and repair symbols.
     /// This is not the number of business packets delivered to the application.
     pub received: u64,
-    #[serde(default)]
-    pub inactive_dropped: Option<u64>,
+    pub inactive_dropped: u64,
     pub queue_dropped: u64,
     pub too_large: u64,
     pub send_failed: u64,
     pub send_wait_micros: u64,
-    pub application_dropped: u64,
+}
+/// Native H3 records and reliable repair traffic, never business UDP packets.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct DatagramDetail {
+    pub enqueued: u64,
+    pub byte_dropped: u64,
+    pub fair_dropped: u64,
+    pub closed_dropped: u64,
+    pub repair_dropped: u64,
+    pub queued_bytes: usize,
+    pub peak_bytes: usize,
+    pub max_queue_micros: u64,
+    pub needs: u64,
+    pub need_bytes: u64,
+    pub repair_bytes: u64,
+    pub repair_peak_bytes: usize,
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct EventView {
@@ -275,6 +306,8 @@ pub struct ResourceView {
     pub flows_used: usize,
     pub flows_limit: usize,
     pub flow_buffer_used: usize,
+    /// Portion of flow_buffer_used owned by active and warm transport connections.
+    pub connection_buffer_used: usize,
     pub flow_buffer_limit: usize,
     #[serde(default)]
     pub connections_used: usize,
@@ -291,7 +324,6 @@ pub struct FlowCapacity {
     pub global_used: usize,
     pub buffer_used: usize,
     pub buffer_limit: usize,
-    #[serde(default)]
     pub connection_buffer_used: usize,
     pub pending_limit: usize,
     pub pending_used: usize,
@@ -311,10 +343,12 @@ impl FlowCapacity {
             && self.global_used <= usize::MAX / 16
             && (self.global_limit == 0 || self.global_used <= self.global_limit)
             && self.buffer_limit <= usize::MAX / 16
-            && self.buffer_used <= self.buffer_limit
+            // A lower host estimate stops new grants, but does not revoke live
+            // credit or already queued requests. These figures are telemetry.
+            && self.buffer_used <= usize::MAX / 16
             && self.connection_buffer_used <= self.buffer_used
-            && self.pending_limit <= 64
-            && self.pending_used <= self.pending_limit
+            && self.pending_limit <= usize::MAX / 16
+            && self.pending_used <= usize::MAX / 16
             && self.device_limit.is_none_or(|n| {
                 n > 0
                     && n <= usize::MAX / 16
@@ -323,7 +357,6 @@ impl FlowCapacity {
             })
             && self.device_used <= self.global_used
             && self.device_pending_limit <= self.pending_limit
-            && self.device_pending_used <= self.device_pending_limit
             && self.device_pending_used <= self.pending_used
             && [self.opening, self.tcp, self.udp, self.detached]
                 .into_iter()
@@ -373,7 +406,7 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backpressure: Option<BackpressureView>,
     #[serde(default)]
-    pub proxy_groups: Vec<NodeGroupView>,
+    pub proxy_groups: std::sync::Arc<[NodeGroupView]>,
     #[serde(default)]
     pub selection_reasons: SharedLabels,
     #[serde(default)]
@@ -405,8 +438,8 @@ pub struct Snapshot {
     pub sequence: u64,
     pub running: bool,
     pub status: String,
-    pub nodes: Vec<String>,
-    pub protocol_order: Vec<String>,
+    pub nodes: std::sync::Arc<[String]>,
+    pub protocol_order: std::sync::Arc<[String]>,
     pub node_strategy: String,
     pub protocol_strategy: String,
     #[serde(default)]
@@ -757,20 +790,15 @@ pub struct Response {
 }
 #[derive(Serialize, Deserialize)]
 pub struct HealthView {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_flows: Option<usize>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub application_upload_bytes: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub application_download_bytes: Option<u64>,
+    pub active_flows: usize,
+    pub application_upload_bytes: u64,
+    pub application_download_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_file_matches: Option<bool>,
     pub instance: String,
     pub generation: u64,
     pub running: bool,
-    #[serde(default)]
     pub sequence: u64,
-    #[serde(default)]
     pub network_generation: u64,
 }
 #[derive(Serialize, Deserialize)]

@@ -12,13 +12,12 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{Notify, Semaphore, mpsc, oneshot},
+    sync::{Notify, oneshot},
     time::{Instant, sleep_until},
 };
 
 #[cfg(test)]
 const QUANTUM: usize = 1024;
-const MAX_WAITERS: usize = 256;
 const WEIGHTS: [usize; 4] = [1, 2, 4, 4];
 
 fn bulk_limit(rate: u64, permille: u64) -> u64 {
@@ -66,6 +65,23 @@ struct Device {
 }
 #[derive(Default)]
 struct Schedule(VecDeque<Device>);
+// A payment is part of the live flow/handshake's prepaid task metadata.
+// The caller cannot enqueue more work while awaiting its own payment. Dropping
+// the future unlinks its job even when the exit is asleep at a very low rate.
+struct Payment<'a> {
+    schedule: &'a Mutex<Schedule>,
+    wait: oneshot::Receiver<()>,
+    paid: bool,
+}
+impl Drop for Payment<'_> {
+    fn drop(&mut self) {
+        if !self.paid {
+            let mut schedule = self.schedule.lock().expect("exit scheduler");
+            self.wait.close();
+            schedule.prune();
+        }
+    }
+}
 impl Schedule {
     fn prune(&mut self) {
         for device in &mut self.0 {
@@ -76,7 +92,6 @@ impl Schedule {
         self.0.retain(|d| d.queues.iter().any(|q| !q.is_empty()));
     }
     fn push(&mut self, job: Job) {
-        self.prune();
         if let Some(device) = self.0.iter_mut().find(|d| d.owner == job.owner) {
             device.queues[job.class].push_back(job);
         } else {
@@ -96,17 +111,6 @@ impl Schedule {
         self.charge_with_quantum(bulk_allowed, QUANTUM)
     }
     fn charge_with_quantum(&mut self, bulk_allowed: bool, quantum: usize) -> (usize, bool) {
-        // Canceled middle entries are removed on insertion or when reaching the
-        // head. Do not scan every waiting job for each service turn.
-        for device in &mut self.0 {
-            for queue in &mut device.queues {
-                while queue.front().is_some_and(|job| job.done.is_closed()) {
-                    queue.pop_front();
-                }
-            }
-        }
-        self.0
-            .retain(|device| device.queues.iter().any(|queue| !queue.is_empty()));
         if !bulk_allowed {
             let Some(index) = self
                 .0
@@ -169,11 +173,18 @@ pub struct Budget {
     rate: Arc<AtomicU64>,
     pub charged: Arc<AtomicU64>,
     changed: Arc<Notify>,
-    slots: Semaphore,
-    sender: OnceLock<mpsc::Sender<Job>>,
+    schedule: Arc<Mutex<Schedule>>,
+    driver: OnceLock<tokio::task::JoinHandle<()>>,
     bulk_rate: Arc<AtomicU64>,
     adaptive: Mutex<adaptive::Controller>,
     adaptive_network: AtomicU64,
+}
+impl Drop for Budget {
+    fn drop(&mut self) {
+        if let Some(driver) = self.driver.take() {
+            driver.abort();
+        }
+    }
 }
 impl Budget {
     pub fn new(rate: u64) -> Arc<Self> {
@@ -184,8 +195,8 @@ impl Budget {
             rate: Arc::new(AtomicU64::new(rate)),
             charged: Arc::new(AtomicU64::new(0)),
             changed: Arc::new(Notify::new()),
-            slots: Semaphore::new(MAX_WAITERS),
-            sender: OnceLock::new(),
+            schedule: Default::default(),
+            driver: OnceLock::new(),
             bulk_rate: Arc::new(AtomicU64::new(rate)),
             adaptive: Mutex::new(adaptive::Controller::default()),
             adaptive_network: AtomicU64::new(0),
@@ -202,6 +213,21 @@ impl Budget {
     }
     pub fn window_reservation(&self) -> Option<crate::resources::WindowReservation> {
         self.resources.get().map(|pool| pool.window())
+    }
+    pub fn queue_budget(&self) -> crate::resources::QueueBudget {
+        self.resources
+            .get_or_init(|| crate::resources::Pool::client(&Default::default()))
+            .queue(false)
+    }
+    pub fn activate_datagrams(&self, stream: &passgo_transport::Stream) {
+        if stream.native_limit() == 0 {
+            return;
+        }
+        if let Some(pool) = self.resources.get() {
+            stream.activate_with_budget(pool.queue(false).datagram_budget());
+        } else {
+            stream.activate_datagrams();
+        }
     }
     pub fn buffer(&self) -> crate::memory::Buffer {
         self.memory.take()
@@ -263,81 +289,73 @@ impl Budget {
             self.publish_bulk_rate(controller.permille);
         }
     }
-    fn sender(&self) -> &mpsc::Sender<Job> {
-        self.sender.get_or_init(|| {
-            let (tx, mut rx) = mpsc::channel::<Job>(MAX_WAITERS);
+    fn start_driver(&self) {
+        self.driver.get_or_init(|| {
             let (rate, charged, changed) = (
                 self.rate.clone(),
                 self.charged.clone(),
                 self.changed.clone(),
             );
             let bulk_rate = self.bulk_rate.clone();
-            // Created only inside an async acquisition; constructing a Client does
-            // not require a runtime. The task exits when the owning Budget drops.
+            let queue = self.schedule.clone();
             tokio::spawn(async move {
-                let mut schedule = Schedule::default();
                 let mut total = Pacer::new(Instant::now());
                 let mut bulk = Pacer::new(Instant::now());
                 let mut turns = 0;
                 loop {
-                    if schedule.0.is_empty() {
-                        let Some(job) = rx.recv().await else { break };
-                        schedule.push(job);
-                    }
-                    // Admit competing devices even when a large transfer has
-                    // already earned enough credit to complete several frames.
-                    for _ in 0..8 {
-                        let Ok(job) = rx.try_recv() else { break };
-                        schedule.push(job);
-                    }
                     let now = Instant::now();
                     let limit = rate.load(Ordering::Relaxed);
                     let bulk_limit = bulk_rate.load(Ordering::Relaxed);
                     let mut wait = total.refresh(now, limit);
                     let bulk_wait = bulk.refresh(now, bulk_limit);
                     let bulk_allowed = bulk_limit >= limit || bulk_wait.is_zero();
-                    if !bulk_allowed
-                        && !schedule
-                            .0
-                            .iter()
-                            .any(|d| d.queues[1..].iter().any(|q| !q.is_empty()))
-                    {
-                        wait = wait.max(bulk_wait);
-                    }
-                    if !wait.is_zero() {
+                    let idle = {
+                        let mut schedule = queue.lock().expect("exit scheduler");
+                        if schedule.0.is_empty() {
+                            true
+                        } else {
+                            if !bulk_allowed
+                                && !schedule
+                                    .0
+                                    .iter()
+                                    .any(|d| d.queues[1..].iter().any(|q| !q.is_empty()))
+                            {
+                                wait = wait.max(bulk_wait);
+                            }
+                            if wait.is_zero() {
+                                let competing = bulk_limit < limit
+                                    && schedule.0.iter().any(|d| !d.queues[0].is_empty());
+                                let chunk = quantum(if competing { bulk_limit } else { limit });
+                                let (n, is_bulk) =
+                                    schedule.charge_with_quantum(bulk_allowed, chunk);
+                                total.charge(n);
+                                if is_bulk {
+                                    bulk.charge(n);
+                                }
+                                charged.fetch_add(n as u64, Ordering::Relaxed);
+                            }
+                            false
+                        }
+                    };
+                    if idle {
+                        turns = 0;
+                        changed.notified().await;
+                    } else if !wait.is_zero() {
                         turns = 0;
                         tokio::select! {
-                            job = rx.recv() => match job {
-                                Some(job) => schedule.push(job),
-                                None => break,
-                            },
                             _ = changed.notified() => {},
                             _ = sleep_until(now + wait) => {},
                         }
-                        continue;
-                    }
-                    // Use the same byte quantum across classes while bulk traffic
-                    // is competing, including turns skipped for its slower clock.
-                    let competing =
-                        bulk_limit < limit && schedule.0.iter().any(|d| !d.queues[0].is_empty());
-                    let chunk = quantum(if competing { bulk_limit } else { limit });
-                    let (n, is_bulk) = schedule.charge_with_quantum(bulk_allowed, chunk);
-                    if n != 0 {
-                        total.charge(n);
-                        if is_bulk {
-                            bulk.charge(n);
+                    } else {
+                        turns += 1;
+                        if turns == 32 {
+                            tokio::task::yield_now().await;
+                            turns = 0;
                         }
-                        charged.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    turns += 1;
-                    if turns == 32 {
-                        tokio::task::yield_now().await;
-                        turns = 0;
                     }
                 }
-            });
-            tx
-        })
+            })
+        });
     }
     pub async fn acquire(&self, n: usize) {
         self.acquire_for(n, local_owner(), Traffic::Normal).await;
@@ -346,30 +364,51 @@ impl Budget {
         if n == 0 {
             return;
         }
-        let _wait = self.wait_for_budget();
-        let _slot = self.slots.acquire().await.expect("budget stays open");
-        let (done, wait) = oneshot::channel();
-        if self
-            .sender()
-            .send(Job {
-                owner,
-                class: class as usize,
-                remaining: n,
-                done,
-            })
-            .await
-            .is_ok()
-        {
-            let _ = wait.await;
+        if self.rate.load(Ordering::Relaxed) == 0 {
+            self.charged.fetch_add(n as u64, Ordering::Relaxed);
+            return;
         }
-        // Dropping the receiver cancels the unscheduled remainder. No global
-        // lock is held during pacing, transport backpressure, or socket I/O.
+        let _wait = self.wait_for_budget();
+        self.start_driver();
+        let (done, wait) = oneshot::channel();
+        let mut payment = Payment {
+            schedule: &self.schedule,
+            wait,
+            paid: false,
+        };
+        self.schedule.lock().expect("exit scheduler").push(Job {
+            owner,
+            class: class as usize,
+            remaining: n,
+            done,
+        });
+        self.changed.notify_one();
+        payment.paid = (&mut payment.wait).await.is_ok();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(start_paused = true)]
+    async fn payments_follow_active_tasks_and_cancel_without_waiting_for_credit() {
+        let budget = Budget::new(1);
+        let mut pending = tokio::task::JoinSet::new();
+        for _ in 0..512 {
+            let budget = budget.clone();
+            pending.spawn(async move { budget.acquire(1024).await });
+        }
+        while budget.metrics().pending_jobs < 512 {
+            tokio::task::yield_now().await;
+        }
+        let before = Instant::now();
+        pending.shutdown().await;
+        assert_eq!(budget.metrics().pending_jobs, 0);
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        budget.set_rate(0);
+        budget.acquire(100).await;
+        assert!(budget.charged.load(Ordering::Relaxed) >= 100);
+    }
     #[test]
     fn local_payments_share_one_backing_allocation() {
         // Keep all handles live: an allocator cannot recycle a freed address.

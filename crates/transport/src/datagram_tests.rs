@@ -112,7 +112,7 @@ async fn authenticated_native_window_survives_delayed_consumer() {
     assert_eq!(
         receiver
             .datagram_counters
-            .queue_dropped
+            .byte_dropped
             .load(std::sync::atomic::Ordering::Relaxed),
         0
     );

@@ -42,8 +42,7 @@ impl Capabilities {
     pub(super) fn supports(&self, p: Protocol, o: &FlowOptions) -> bool {
         self.protocols.contains(&p)
             && (!o.require_repair
-                || p.descriptor().repair
-                    && (!p.descriptor().legacy_repair_flag() || self.folio_repair))
+                || p.descriptor().repair && (p != Protocol::Folio || self.folio_repair))
             && (!o.require_resume || self.anchor_attach)
             && match o.kind {
                 Kind::Tcp => self.tcp,
@@ -182,7 +181,7 @@ impl Client {
         let mut offered = options.clone();
         let packet_limit = offered.bind_protocol(p, stream.native_limit())?;
         let open = session::open_frame(p, target, &offered, packet_limit);
-        stream.activate_datagrams();
+        self.budget.activate_datagrams(&stream);
         session::send_control(&stream, &self.budget, crate::budget::local_owner(), &open).await?;
         let event = tokio::time::timeout(Duration::from_secs(8), stream.recv_control())
             .await
@@ -212,57 +211,35 @@ impl Client {
     ) -> Result<Prepared> {
         let config = &state.config;
         let group =
-            node_filter.and_then(|name| config.proxy_groups.iter().find(|g| g.name == name));
-        let node_strategy = group.map_or(config.node_strategy, |g| g.strategy);
-        let selection = group
-            .map(|g| {
-                (
-                    2,
-                    config
-                        .proxy_groups
-                        .iter()
-                        .position(|n| std::ptr::eq(n, g))
-                        .expect("group") as u8,
-                )
-            })
-            .unwrap_or_else(|| {
-                node_filter.map_or((0, 0), |name| {
-                    (
-                        1,
-                        config
-                            .nodes
-                            .iter()
-                            .position(|n| n.name == name)
-                            .map_or(u8::MAX, |i| i as u8),
-                    )
-                })
-            });
+            node_filter.and_then(|name| config.proxy_groups.iter().position(|g| g.name == name));
+        let node_strategy = group.map_or(config.node_strategy, |i| config.proxy_groups[i].strategy);
+        let selection = match (group, node_filter) {
+            (Some(i), _) => (2, i as u8),
+            (_, Some(name)) => (1, state.catalog.index(name).unwrap_or(u8::MAX)),
+            _ => (0, 0),
+        };
         let scope = selection::Key::new(state, options, selection);
         let goal = options.objective();
-        let members = group.map_or_else(|| config.nodes.iter().collect(), |g| g.members(config));
-        let mut nodes: Vec<_> = members
-            .into_iter()
-            .take(
-                if group.is_none() && config.node_strategy == Strategy::Manual {
-                    1
-                } else {
-                    usize::MAX
-                },
-            )
-            .filter(|n| group.is_some() || node_filter.is_none_or(|name| name == n.name))
-            .map(|n| {
-                (
-                    scope.node(
-                        config
-                            .nodes
-                            .iter()
-                            .position(|v| std::ptr::eq(v, n))
-                            .expect("node") as u8,
-                    ),
-                    n,
-                )
-            })
-            .collect();
+        let candidate = |i: u8| (scope.node(i), &config.nodes[i as usize]);
+        let mut nodes: Vec<_> = if let Some(i) = group {
+            state
+                .catalog
+                .members(i)
+                .iter()
+                .copied()
+                .map(candidate)
+                .collect()
+        } else {
+            let count = if node_strategy == Strategy::Manual {
+                1
+            } else {
+                config.nodes.len()
+            };
+            (0..count as u8)
+                .filter(|i| node_filter.is_none() || *i == selection.1)
+                .map(candidate)
+                .collect()
+        };
         let mut node_reason = self.node_selector.lock().await.rank(
             &scope,
             &mut nodes,

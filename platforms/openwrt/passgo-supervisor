@@ -66,13 +66,13 @@ pair_digest() {
 }
 digest() { pair_digest "$CONFIG" /etc/config/passgo; }
 confirmed_pair() {
-    slot=$(cat /etc/passgo/confirmed.slot 2>/dev/null || true)
+    [ -f /etc/passgo/confirmed.slot ] && [ ! -L /etc/passgo/confirmed.slot ] || return 1
+    slot=$(cat /etc/passgo/confirmed.slot) || return 1
     case "$slot" in
         0|1) confirmed_base=/etc/passgo/confirmed-$slot ;;
-        '') confirmed_base=/etc/passgo/confirmed ;;
         *) return 1 ;;
     esac
-    [ ! -L /etc/passgo/confirmed.slot ] || return 1
+    [ -f "$confirmed_base" ] && [ ! -L "$confirmed_base" ] || return 1
     expected=$(cat "$confirmed_base" 2>/dev/null) || return 1
     [ "${#expected}" = 64 ] && [ "$expected" = "$(pair_digest "$confirmed_base.toml" "$confirmed_base.uci")" ]
 }
@@ -115,7 +115,13 @@ commit_confirmed() {
     [ ! -f "$STATE/stop" ] && [ ! -f /etc/passgo/restore.pending ] || return 1
     owner && [ "$(cat "$STATE/phase")" = active ] || return 1
     confirmation_owner=$tag
-    current=$(cat /etc/passgo/confirmed.slot 2>/dev/null || true)
+    [ ! -L /etc/passgo/confirmed.slot ] || return 1
+    current=
+    if [ -e /etc/passgo/confirmed.slot ]; then
+        [ -f /etc/passgo/confirmed.slot ] || return 1
+        current=$(cat /etc/passgo/confirmed.slot) || return 1
+        [ -n "$current" ] || return 1
+    fi
     case "$current" in 0) next=1 ;; 1|'') next=0 ;; *) return 1 ;; esac
     base=/etc/passgo/confirmed-$next
     for file in "$base" "$base.uci" "$base.toml" /etc/passgo/confirmed.slot.new; do

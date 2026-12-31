@@ -58,14 +58,17 @@ class MainActivity : ComponentActivity() {
             }
         }
         suspend fun refresh(full: Boolean, manual: Boolean = false) = controller.refresh(full, manual)
-        LaunchedEffect(owner, connectionsOpen) {
+        LaunchedEffect(owner) {
             owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
+                controller.foreground()
                 var ticks = 0
                 while (isActive) {
-                    if (controller.pending) { delay(1000); continue }
-                    if (TunnelService.handle > 0) {
-                        controller.refresh(ticks++ % 5 == 0 || connectionsOpen, connections = connectionsOpen)
-                    } else if (controller.state != null) { controller.disconnected() }
+                    if (!controller.pending) {
+                        if (TunnelService.handle > 0) {
+                            val visible = connectionsOpen
+                            controller.refresh(ticks++ % 5 == 0 || visible, connections = visible)
+                        } else if (controller.state != null) controller.disconnected()
+                    }
                     delay(1000)
                 }
             }
@@ -119,7 +122,12 @@ class MainActivity : ComponentActivity() {
                     item(key = "import") { ProfileImport(store, enabled = editable) }
                     item { HorizontalDivider(); SectionTitle("节点与规则") }
                     item(key = "profile") { ProfileEditor(store, enabled = editable) }
-                    item(key = "rules") { RuleEditor(store, enabled = editable) }
+                    item(key = "rules") {
+                        RuleEditor(store, enabled = editable)
+                        Text("进程规则可编辑，命中取决于可信身份。" +
+                            (state?.optJSONObject("resources")?.optJSONObject("capabilities")
+                                ?.optString("process_identity")?.takeIf { it.isNotBlank() } ?: "当前核心的身份采集能力未知"))
+                    }
                     item(key = "apps") { AppRoutingEditor(enabled = editable) }
                     item { HorizontalDivider(); SectionTitle("节点凭据") }
                     item(key = "credentials") {
@@ -212,7 +220,10 @@ class MainActivity : ComponentActivity() {
                     item(key = "cooldowns") { DiagnosticGroup("作用域冷却") { Diagnostics.cooldowns(state) } }
                     item(key = "events") { DiagnosticGroup("最近原因码") { Diagnostics.events(state) } }
                 }
-                ClientPage.LOGS -> item(key = "lifecycle-log") { LifecycleLog() }
+                ClientPage.LOGS -> {
+                    item(key = "recent-events") { DiagnosticGroup("最近请求与结果") { Diagnostics.events(state) } }
+                    item(key = "lifecycle-log") { LifecycleLog() }
+                }
                 ClientPage.CONNECTIONS -> connections(state, connectionFilter, {
                     if (it.length <= 128) connectionFilter = it
                 }, writable, { after -> send("flow_page", mapOf("after" to (after ?: JSONObject.NULL))) }) { instance, id ->

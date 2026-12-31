@@ -23,15 +23,15 @@ pub enum Socket {
 }
 pub struct ForwardFailure {
     pub error: Error,
-    pub reset: Option<session::close::ResetReport>,
+    pub reset: Option<(Instant, Box<Link>)>,
 }
 
-async fn reject(
-    active: &mut Link,
+fn reject(
+    link: &mut Option<Link>,
     error: Error,
-    reset: &mut Option<session::close::ResetReport>,
+    reset: &mut Option<(Instant, Box<Link>)>,
 ) -> Result<()> {
-    *reset = Some(session::close::reject_observed(active, session::reason(&error)).await);
+    *reset = link.take().map(|link| (Instant::now(), Box::new(link)));
     Err(error)
 }
 
@@ -40,7 +40,7 @@ pub async fn run(
     link: Link,
     commands: mpsc::Receiver<LeaseCommand>,
     policy: Arc<dyn EgressPolicy>,
-    permit: crate::resources::Permit,
+    permit: &crate::resources::Permit,
     idle: Duration,
 ) -> std::result::Result<(), ForwardFailure> {
     let mut reset = None;
@@ -175,7 +175,7 @@ async fn attach(
         network_generation: 0,
         budget_wait_micros: Default::default(),
     };
-    link.stream.activate_datagrams();
+    link.budget.activate_datagrams(&link.stream);
     tokio::time::timeout(
         Duration::from_secs(5),
         link.send(&Frame::new(
@@ -199,8 +199,8 @@ async fn tcp(
     first: Link,
     mut commands: mpsc::Receiver<LeaseCommand>,
     policy: Arc<dyn EgressPolicy>,
-    permit: crate::resources::Permit,
-    reset: &mut Option<session::close::ResetReport>,
+    permit: &crate::resources::Permit,
+    reset: &mut Option<(Instant, Box<Link>)>,
 ) -> Result<()> {
     let peer = socket.peer.ip();
     let mut state = TcpState::target(socket, &first)?;
@@ -229,7 +229,7 @@ async fn tcp(
                     Err(e) if n.p == Protocol::Anchor && lost(&e) => {}
                     Err(e) => return Err(e),
                 }
-                deadline = detach(&mut owner, &permit, &mut link);
+                deadline = detach(&mut owner, permit, &mut link);
                 continue;
             }
             enum Next {
@@ -260,7 +260,7 @@ async fn tcp(
                 }
                 Next::Policy => {
                     if let Err(e) = policy.check(peer) {
-                        return reject(active, e, reset).await;
+                        return reject(&mut link, e, reset);
                     }
                 }
                 Next::Command(Some(LeaseCommand::Status { stream })) => {
@@ -268,7 +268,7 @@ async fn tcp(
                 }
                 Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
                     if let Err(error) = policy.check(peer) {
-                        return reject(active, error, reset).await;
+                        return reject(&mut link, error, reset);
                     }
                     match attach(
                         stream,
@@ -289,7 +289,7 @@ async fn tcp(
                                 && let Err(e) = state.resume(cursor, fin, new).await
                             {
                                 if lost(&e) {
-                                    deadline = detach(&mut owner, &permit, &mut link)
+                                    deadline = detach(&mut owner, permit, &mut link)
                                 } else {
                                     return Err(e);
                                 }
@@ -297,7 +297,7 @@ async fn tcp(
                         }
                         Err(e) => {
                             if lost(&e) {
-                                deadline = detach(&mut owner, &permit, &mut link)
+                                deadline = detach(&mut owner, permit, &mut link)
                             }
                         }
                     }
@@ -314,11 +314,11 @@ async fn tcp(
                     };
                     if let Err(e) = result {
                         if n.p == Protocol::Anchor && lost(&e) {
-                            deadline = detach(&mut owner, &permit, &mut link)
+                            deadline = detach(&mut owner, permit, &mut link)
                         } else {
                             // Keep the carrier alive until the terminal reason
                             // reaches the peer. A target error cannot be resumed.
-                            return reject(active, e, reset).await;
+                            return reject(&mut link, e, reset);
                         }
                     }
                 }
@@ -362,7 +362,7 @@ async fn tcp(
                             }
                             Err(e) if lost(&e) => {
                                 // An unsuccessful retry keeps the original lease deadline.
-                                detach(&mut owner, &permit, &mut link);
+                                detach(&mut owner, permit, &mut link);
                             }
                             Err(e) => return Err(e),
                         }
@@ -377,9 +377,9 @@ async fn udp(
     first: Link,
     mut commands: mpsc::Receiver<LeaseCommand>,
     policy: Arc<dyn EgressPolicy>,
-    permit: crate::resources::Permit,
+    permit: &crate::resources::Permit,
     idle: Duration,
-    reset: &mut Option<session::close::ResetReport>,
+    reset: &mut Option<(Instant, Box<Link>)>,
 ) -> Result<()> {
     let peer = socket.peer_addr()?.ip();
     let mut state = UdpState::new(&first);
@@ -430,7 +430,7 @@ async fn udp(
                 }
                 Next::Command(Some(LeaseCommand::Attach { stream, frame })) => {
                     if let Err(error) = policy.check(peer) {
-                        return reject(active, error, reset).await;
+                        return reject(&mut link, error, reset);
                     }
                     match attach(
                         stream,
@@ -450,7 +450,7 @@ async fn udp(
                             state.reset_epoch();
                         }
                         Err(e) if lost(&e) => {
-                            deadline = detach(&mut owner, &permit, &mut link);
+                            deadline = detach(&mut owner, permit, &mut link);
                         }
                         Err(_) => {}
                     }
@@ -493,7 +493,7 @@ async fn udp(
                         }
                         .await;
                         if let Err(error) = sent {
-                            return reject(active, error, reset).await;
+                            return reject(&mut link, error, reset);
                         }
                     }
                     if state.closed {
@@ -502,9 +502,9 @@ async fn udp(
                 }
                 Err(e) => {
                     if n.p == Protocol::Anchor && lost(&e) {
-                        deadline = detach(&mut owner, &permit, &mut link)
+                        deadline = detach(&mut owner, permit, &mut link)
                     } else {
-                        return reject(active, e, reset).await;
+                        return reject(&mut link, e, reset);
                     }
                 }
             }

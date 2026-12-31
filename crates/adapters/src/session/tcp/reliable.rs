@@ -40,9 +40,7 @@ impl TcpState {
             "BYTES" | "FILL_BYTES" if self.mosaic.is_some() => {
                 let state = self.mosaic.as_mut().expect("mosaic state");
                 state.receiver.set_credit(self.rx_limit);
-                let effects = state
-                    .receiver
-                    .reliable(fields[0].u()?, fields[1].b()?.clone())?;
+                let effects = state.reliable(fields[0].u()?, fields[1].b()?.clone())?;
                 for (offset, bytes) in effects.data {
                     self.queue_bytes(offset, bytes, n.window)?;
                 }
@@ -77,7 +75,13 @@ impl TcpState {
                     let accepted = storage.grow_window(
                         window,
                         WINDOW,
-                        if Self::retains_data(n) { 2 } else { 1 },
+                        if n.p == Protocol::Folio && n.repair {
+                            3
+                        } else if Self::retains_data(n) {
+                            2
+                        } else {
+                            1
+                        },
                     );
                     self.send_window = self.send_window.max(accepted);
                     self.tx.grow(self.send_window);

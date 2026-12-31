@@ -44,6 +44,7 @@
 #ifndef PASSGO_BUILD_LABEL
 #define PASSGO_BUILD_LABEL "development"
 #endif
+#define CONTROL_VERSION "3"
 #define MESSAGE_LIMIT 65536
 #define TOKEN_LIMIT 512
 
@@ -182,7 +183,7 @@ static ssize_t health(char *out, pid_t *peer, bool *missing) {
     struct ucred credentials; socklen_t size = sizeof(credentials);
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) || credentials.uid != geteuid()) { close(fd); return -1; }
     *peer = credentials.pid;
-    static const char request[] = "{\"version\":2,\"command\":{\"type\":\"health\"}}\n";
+    static const char request[] = "{\"version\":" CONTROL_VERSION ",\"command\":{\"type\":\"health\"}}\n";
     size_t sent = 0;
     while (sent < sizeof(request) - 1) {
         if (!wait_socket(fd, POLLOUT, deadline)) { close(fd); return -1; }
@@ -226,7 +227,7 @@ static int field(const char *json, const jsmntok_t *tokens, int count, int root,
 static int core_token(const char *json, jsmntok_t *tokens, int count) {
     int version = field(json, tokens, count, 0, "version"), error = field(json, tokens, count, 0, "error");
     int core = field(json, tokens, count, 0, "health");
-    if (version < 0 || tokens[version].type != JSMN_PRIMITIVE || !token_is(json, &tokens[version], "2") || error < 0 || tokens[error].type != JSMN_PRIMITIVE || !token_is(json, &tokens[error], "null") || core < 0 || tokens[core].type != JSMN_OBJECT) return -1;
+    if (version < 0 || tokens[version].type != JSMN_PRIMITIVE || !token_is(json, &tokens[version], CONTROL_VERSION) || error < 0 || tokens[error].type != JSMN_PRIMITIVE || !token_is(json, &tokens[error], "null") || core < 0 || tokens[core].type != JSMN_OBJECT) return -1;
     int instance = field(json, tokens, count, core, "instance"), generation = field(json, tokens, count, core, "generation");
     int running = field(json, tokens, count, core, "running");
     char id[33]; uint64_t number_value;

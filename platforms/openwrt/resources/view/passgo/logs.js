@@ -110,7 +110,7 @@ function entry(raw){
         OPEN_TRANSPORT_CLOSED:'开流期间承载连接中断。',TRANSPORT_CLOSED:'传输连接已结束。',
         OPEN_TIMEOUT:'开流超时，请检查节点链路。',OPEN_TLS:'节点证书验证失败。',OPEN_AUTH:'节点认证失败。',
         SETUP_TIMEOUT:'准备节点连接超时。',SETUP_UNAVAILABLE:'节点连接不可用。',
-        DIAL:forwardFailure,TIMEOUT:'连接无进展，已超时。',EXPIRED:'恢复期限已到，连接已结束。',
+        DIAL:forwardFailure,TIMEOUT:'连接无进展，已超时。',EXPIRED:pg.expiry('EXPIRED',fields),OPEN_EXPIRED:pg.expiry('OPEN_EXPIRED',fields),
         ANCHOR_REATTACHED:'原连接已恢复。',LOG_CAPACITY:'日志事件较多，已合并或丢弃超额事件。',
         RULE_UPDATE_FAILED:'规则更新失败，继续使用当前规则。',RULES_UPDATED:'规则更新完成，新连接使用新规则。'};
     var aliases={AUTH:'OPEN_AUTH',TLS:'OPEN_TLS',DNS:'OPEN_DNS',CAPABILITY:'OPEN_CAPABILITY',
@@ -123,7 +123,7 @@ function entry(raw){
         message='正在恢复原连接，原因：'+(({QUIC_TIMEOUT:'QUIC 连接超时',PEER_CLOSED:'对端关闭了承载',PEER_TRANSPORT_CLOSED:'对端关闭了 QUIC 连接',
             QUIC_PROTOCOL_ERROR:'QUIC 协议错误',LOCAL_CLOSED:'本端关闭了承载',PEER_RESET:'对端重置了承载',TRANSPORT_CLOSED:'可靠承载已结束',TIMEOUT:'承载操作超时'})[cause] || cause)+message.slice(code.length);
     }
-    var stages={'admission':'服务端资源检查','restore-target':'还原目标','routing':'匹配规则','capacity':'本机资源检查',
+    var stages={'probe':'探测','url-test':'按需测量','open':'建立连接','cancel':'取消','cancelled':'取消','admission':'服务端资源检查','restore-target':'还原目标','routing':'匹配规则','capacity':'本机资源检查',
         'direct-connect':'直连解析与建连','node-connect':'节点解析与建连','target-open':'远端目标开流','forward':'收发数据','recovery':'恢复连接或网络',
         'target-resolve':'目标解析','target-authorize':'出口授权','target-dial':'目标连接','target-connect':'目标连接','open-reply':'开流回复',
         'pool-wait':'等待连接池','reuse':'复用连接','tls-config':'准备证书','resolve':'节点解析','handshake':'安全握手',
@@ -191,10 +191,42 @@ function entry(raw){
     if(components.has(fields.component))safeFields.push('component='+fields.component);
     for(var key of ['supervisor_exit_status','core_exit_status'])if(exitCode(fields[key]))safeFields.push(key+'='+fields[key]);
     if(/^-?\d{1,10}$/.test(fields.os_code || ''))safeFields.push('os_code='+fields.os_code);
-    return {key:raw,time:time,order:Number.isFinite(parsed.getTime())?parsed.getTime():0,level:level,
+    var request=null;
+    if(!fields.occurrences || fields.occurrences==='1'){
+        if(/^[a-f0-9]{32}$/.test(fields.trace) && !/^0+$/.test(fields.trace))request='trace:'+fields.trace;
+        else if(!fields.trace && /^[1-9]\d{0,19}$/.test(fields.flow_id))request='flow:'+fields.flow_id;
+    }
+    return {key:raw,code:code,request:request,time:time,order:Number.isFinite(parsed.getTime())?parsed.getTime():0,level:level,
         source:tag==='passgo-supervisor' || own(explanations,parts[4])?'管理':tag==='passgo-core'?'核心':'程序',message:message,
-        technical:Object.keys(fields).length?original.slice(0,4096):'',safeMessage:safeMessage,safeFields:safeFields};
+        technical:(code || Object.keys(fields).length)?original.slice(0,4096):'',safeMessage:safeMessage,safeFields:safeFields};
 }
+// Records are newest first. Never infer a request from timing, node or target.
+function byRequest(records){
+    var outcomes=new Map(),result=[];
+    var terminal=new Set(['EXPIRED','TIMEOUT','CANCELLED','DIAL','COMPLETED','TRANSPORT_CLOSED','ANCHOR_REATTACHED','AUTH','DENIED','LIMIT']);
+    for(var item of records){
+        if(['DAEMON_STARTED','DAEMON_STOPPED','DAEMON_READY'].includes(item.code))outcomes.clear();
+        if(item.request){
+            var key=item.source+':'+item.request;
+            if(item.code.startsWith('ANCHOR_RECOVERY_') && outcomes.has(key)){
+                var row=outcomes.get(key);
+                if(!row.recovered){
+                    row.message+='（含恢复告警）';
+                    row.safeMessage+='（含恢复告警）';
+                    row.recovered=true;
+                }
+                row.technical+='\n'+item.technical;
+                row.key+='\n'+item.key;
+                continue;
+            }
+            if(terminal.has(item.code))outcomes.set(key,item);
+            else if(item.code==='OPENED')outcomes.delete(key);
+        }
+        result.push(item);
+    }
+    return result;
+}
+
 return view.extend({
     load:function(){return pg.call('logs').catch(function(){return {ok:false};});},
     render:function(data){
@@ -219,8 +251,8 @@ return view.extend({
             var input=[lastText,management,startupReport];
             if(input.some((value,index)=>value!==parsedInput[index])){
                 parsedInput=input;
-                parsedLines=[lastText,management].flatMap(text=>text.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).filter(Boolean))
-                    .sort((a,b)=>a.order-b.order).slice(-120).reverse();
+                parsedLines=byRequest([lastText,management].flatMap(text=>text.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).filter(Boolean))
+                    .sort((a,b)=>a.order-b.order).slice(-120).reverse());
                 try{var report=JSON.parse(startupReport);if(report.ready===false || report.ok===false){
                     var record=entry('2000-01-01T00:00:00Z user.error passgo-supervisor: '+report.code+' stage=preflight'+(components.has(report.component)?' component='+report.component:''));
                     parsedLines.unshift({key:'startup:'+startupReport,time:'最近启动检查',order:0,level:'error',source:'管理',
@@ -228,8 +260,8 @@ return view.extend({
                 }}catch(_){}
                 var occurrences=new Map();parsedLines.forEach(item=>{var index=occurrences.get(item.key) || 0;occurrences.set(item.key,index+1);item.key+='\n'+index;});
             }
-            visible=parsedLines.filter(item=>(!level.value || item.level===level.value) && (!source.value || item.source===source.value));
-            count.textContent='显示 '+visible.length+' 条；仅展示最近 120 条运行与管理日志及最近启动检查，筛选与导出均针对当前范围。';
+            visible=parsedLines.filter(item=>(!level.value || item.level===level.value || level.value==='warning' && item.recovered) && (!source.value || item.source===source.value));
+            count.textContent='显示 '+visible.length+' 条；最近 120 条运行与管理日志按请求合并恢复告警，另含最近启动检查，筛选与导出均针对当前范围。';
             if(rendered && visible.length===rendered.length && visible.every((item,index)=>item.key===rendered[index]))return;
             rendered=visible.map(item=>item.key);
             var scroll=output.scrollTop || 0,pinned=scroll<=2,anchor,offset;

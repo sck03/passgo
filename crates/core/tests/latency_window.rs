@@ -1,5 +1,7 @@
 //! Opt-in H2 delayed relay and H3 loopback. No host network changes.
 #![allow(clippy::unwrap_used)]
+#[path = "support/relay.rs"]
+mod relay;
 mod support;
 use passgo_control::BackpressureView;
 use passgo_core::client::{Client, FlowOptions};
@@ -13,7 +15,19 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::{Instant, sleep_until, timeout},
 };
-const BYTES: usize = 1024 * 1024;
+fn payload() -> usize {
+    static BYTES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        let default = match std::env::var("PASSGO_EXPERIMENT_AUDIT").as_deref() {
+            Ok("large") => 64,
+            Ok("path") => 2,
+            Ok(_) => 8,
+            Err(_) => 1,
+        };
+        std::env::var("PASSGO_EXPERIMENT_MIB").map_or(default, |v| v.parse::<usize>().unwrap())
+            << 20
+    })
+}
 const CHUNK: usize = 16 * 1024;
 const QUEUE: usize = 64;
 const APP_BUFFER: usize = 3 * CHUNK;
@@ -88,7 +102,7 @@ async fn target(socket: TcpStream) {
     match read.read_u8().await.unwrap() {
         0 => {
             let count = tokio::io::copy(&mut read, &mut write).await.unwrap();
-            assert_eq!(count, BYTES as u64);
+            assert_eq!(count, payload() as u64);
         }
         1 => {
             receive(&mut read).await;
@@ -111,14 +125,14 @@ enum Direction {
 }
 async fn send(write: &mut (impl AsyncWrite + Unpin)) {
     let mut bytes = vec![0; CHUNK];
-    for i in 0..BYTES / CHUNK {
+    for i in 0..payload() / CHUNK {
         bytes.fill(i as u8);
         write.write_all(&bytes).await.unwrap();
     }
 }
 async fn receive(read: &mut (impl AsyncRead + Unpin)) {
     let mut bytes = vec![0; CHUNK];
-    for i in 0..BYTES / CHUNK {
+    for i in 0..payload() / CHUNK {
         read.read_exact(&mut bytes).await.unwrap();
         assert!(bytes.iter().all(|b| *b == i as u8));
     }
@@ -148,7 +162,7 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(stream: S, direction: Direc
     start.elapsed().as_secs_f64()
 }
 fn mbps(seconds: f64) -> f64 {
-    BYTES as f64 * 8.0 / seconds / 1e6
+    payload() as f64 * 8.0 / seconds / 1e6
 }
 fn delta(before: BackpressureView, after: BackpressureView) -> serde_json::Value {
     json!({
@@ -166,6 +180,7 @@ async fn run_group(
     case: &serde_json::Value,
     flows: &[(Protocol, Peer)],
     direction: Direction,
+    stats: Option<&relay::Stats>,
 ) {
     let shared = flows.len() > 1;
     let mut ready = Vec::new();
@@ -182,24 +197,58 @@ async fn run_group(
         assert_eq!(case["carrier"], flow.carrier);
         ready.push((flow.protocol, tunnel));
     }
+    let relay_before = stats.map(relay::Stats::view);
+    let sampled = matches!(case["set"].as_str(), Some("main" | "path" | "large"));
     let before = client.budget.backpressure();
     let server = &fixture.server.server;
     let remote = server.backpressure();
+    let cpu = passgo_socket::memory::process_cpu_micros();
     // All OPENs finish before any timed payload is released.
     let results =
         futures_util::future::join_all(ready.into_iter().map(|(protocol, tunnel)| async move {
             let (app, core) = tokio::io::duplex(APP_BUFFER);
-            let (seconds, windows) = tokio::join!(
-                exchange(app, direction),
-                tunnel.forward_io_with_windows(Box::new(core)),
-            );
-            (protocol, seconds, windows.unwrap().unwrap())
+            let id = tunnel.flow_id();
+            let exchange = async {
+                tokio::join!(
+                    exchange(app, direction),
+                    tunnel.forward_io_with_windows(Box::new(core))
+                )
+            };
+            tokio::pin!(exchange);
+            let mut last = None;
+            let mut peak_pool = 0;
+            let mut peak_resident = None;
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let (seconds, windows) = loop {
+                tokio::select! {
+                    result = &mut exchange => break result,
+                    _ = interval.tick(), if sampled => {
+                        if let Some(flow) = client.flow_view(id) {
+                            last = flow.datagrams;
+                        }
+                        peak_pool = peak_pool.max(client.buffer_usage());
+                        peak_resident = peak_resident.max(passgo_socket::memory::resident_bytes());
+                    }
+                }
+            };
+            (
+                protocol,
+                seconds,
+                windows.unwrap().unwrap(),
+                last,
+                peak_pool,
+                peak_resident,
+            )
         }))
         .await;
 
+    let elapsed_cpu = cpu
+        .zip(passgo_socket::memory::process_cpu_micros())
+        .map(|(a, b)| b.saturating_sub(a));
     let mut sum = 0.0;
     let mut squares = 0.0;
-    for (protocol, seconds, windows) in &results {
+    for (protocol, seconds, windows, last, pool, rss) in &results {
         let rate = mbps(*seconds);
         sum += rate;
         squares += rate * rate;
@@ -208,7 +257,8 @@ async fn run_group(
         println!(
             "{}",
             json!({"case":case, "protocol":protocol, "direction":format!("{direction:?}"),
-            "shared":shared, "seconds":seconds, "payload_bytes_per_active_direction":BYTES,
+            "shared":shared, "seconds":seconds, "payload_bytes_per_active_direction":payload(),
+            "last_datagrams":last, "sampled_pool_peak":sampled.then_some(pool), "sampled_resident_peak":rss,
             "application_mbps_per_active_direction":rate, "app_buffer_bytes_per_direction":APP_BUFFER,
             "initial_bytes":windows.initial, "negotiated_bytes":windows.negotiated,
             "send_peak_bytes":windows.send_peak, "receive_peak_bytes":windows.receive_peak})
@@ -217,29 +267,72 @@ async fn run_group(
     let mut group = json!({"case":case, "direction":format!("{direction:?}"),
         "protocols":results.iter().map(|r| &r.0).collect::<Vec<_>>(),
         "scope":"group deltas, overlapping waits; transport includes submission",
+        "process_cpu_micros":elapsed_cpu, "pool_after":client.buffer_usage(),
         "client":delta(before,client.budget.backpressure()), "server":delta(remote,server.backpressure())});
     if shared {
         group["jain_equal_payload_goodput"] = json!(sum * sum / (results.len() as f64 * squares));
+    }
+    if let Some((stats, before)) = stats.zip(relay_before) {
+        let after = stats.view();
+        assert_eq!(after["queue_overflows"], 0);
+        for key in ["forwarded", "delay_micros", "queue_overflows"] {
+            group["relay"][key] =
+                json!(after[key].as_u64().unwrap() - before[key].as_u64().unwrap());
+        }
+        for key in ["received", "intentional_drops"] {
+            for (i, side) in ["up", "down"].into_iter().enumerate() {
+                group["relay"][format!("{key}_{side}")] =
+                    json!(after[key][i].as_u64().unwrap() - before[key][i].as_u64().unwrap());
+            }
+        }
     }
     println!("{group}");
     assert!(client.snapshot().flows.is_empty());
 }
 
-async fn run_case(carrier: Carrier, rtt: u64, congestion: Congestion, ceiling: usize) {
+#[derive(Default, Clone, Copy)]
+struct Trial {
+    set: &'static str,
+    mode: &'static str,
+    round: usize,
+    pool: usize,
+}
+
+async fn run_case(
+    carrier: Carrier,
+    rtt: u64,
+    congestion: Congestion,
+    ceiling: usize,
+    trial: Trial,
+) {
     let fixture = support::Fixture::configured(false, |config| {
         config.resources.congestion = congestion;
         config.resources.window_bytes = ceiling;
+        config.resources.buffer_bytes = trial.pool;
     })
     .await;
     let mut flows = Vec::new();
-    for p in Protocol::ALL {
+    let mut order = if trial.set == "pair" {
+        vec![Protocol::Folio, Protocol::Mosaic]
+    } else {
+        Protocol::ALL.to_vec()
+    };
+    let len = order.len();
+    order.rotate_left(trial.round % len);
+    if trial.round / len % 2 == 1 {
+        order.reverse();
+    }
+    for p in order {
         flows.push((p, peer(None, Duration::ZERO).await));
     }
     let mut config = fixture.config(Protocol::Anchor, carrier);
     config.resources.congestion = congestion;
     config.resources.window_bytes = ceiling;
-    let mut case = json!({"carrier":format!("{carrier:?}"),"configured_window_bytes":ceiling});
+    config.resources.buffer_bytes = trial.pool;
+    let mut case = json!({"carrier":format!("{carrier:?}"),"configured_window_bytes":ceiling,
+        "set":trial.set,"mode":trial.mode,"cycle":trial.round+1,"pool":trial.pool});
     let mut relay = None;
+    let mut stats = None;
     if carrier == Carrier::H2 {
         let delay = Duration::from_millis(rtt / 2);
         case["scope"] = json!("loopback delayed TCP relay");
@@ -257,13 +350,36 @@ async fn run_case(carrier: Carrier, rtt: u64, congestion: Congestion, ceiling: u
                 "{}",
                 json!({"scope":"raw TCP control", "direction":format!("{direction:?}"),
                 "configured_relay_rtt_ms":rtt, "relay_queue_payload_bound_per_direction":QUEUE*CHUNK,
-                "payload_bytes_per_active_direction":BYTES, "seconds":seconds,
+                "payload_bytes_per_active_direction":payload(), "seconds":seconds,
                 "application_mbps_per_active_direction":mbps(seconds)})
             );
         }
     } else {
         case["scope"] = json!("loopback QUIC without added delay");
         case["quinn_congestion"] = json!(congestion);
+        if trial.set == "path" {
+            let path = relay::Path {
+                delay: Duration::from_millis(rtt / 2),
+                jitter: Duration::from_millis(if trial.mode == "delay" { 0 } else { 3 }),
+                loss_interval: (trial.mode == "loss").then_some(197),
+            };
+            case["scope"] = json!("delayed loopback QUIC");
+            case["configured_relay_rtt_ms"] = json!(rtt);
+            case["jitter_ms"] = json!(path.jitter.as_millis());
+            case["loss_interval"] = json!(path.loss_interval);
+            let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let address = socket.local_addr().unwrap();
+            let counters = Arc::new(relay::Stats::default());
+            let task = tokio::spawn(relay::run(
+                socket,
+                fixture.server.addresses[0],
+                counters.clone(),
+                path,
+            ));
+            stats = Some(counters);
+            config.nodes[0].port = address.port();
+            relay = Some(Peer { address, task });
+        }
     }
     config.protocol_strategy = passgo_core::config::Strategy::Fallback;
     config.protocols = Protocol::ALL.to_vec();
@@ -281,10 +397,33 @@ async fn run_case(carrier: Carrier, rtt: u64, congestion: Congestion, ceiling: u
     let token = fixture.token.clone();
     let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
     for direction in [Direction::Echo, Direction::Upload, Direction::Download] {
-        for single in flows.chunks(1) {
-            run_group(&fixture, &client, &case, single, direction).await;
+        if trial.set == "pair" && direction != Direction::Download {
+            continue;
         }
-        run_group(&fixture, &client, &case, &flows, direction).await;
+        if trial.set != "large" || trial.round == 0 {
+            for single in flows.chunks(1) {
+                run_group(
+                    &fixture,
+                    &client,
+                    &case,
+                    single,
+                    direction,
+                    stats.as_deref(),
+                )
+                .await;
+            }
+        }
+        if matches!(trial.set, "" | "full" | "large" | "path") {
+            run_group(
+                &fixture,
+                &client,
+                &case,
+                &flows,
+                direction,
+                stats.as_deref(),
+            )
+            .await;
+        }
     }
     drop(client);
     drop(relay);
@@ -294,6 +433,73 @@ async fn run_case(carrier: Carrier, rtt: u64, congestion: Congestion, ceiling: u
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "opt-in local credit and fairness experiment; run with --ignored --nocapture"]
 async fn five_protocol_windows_and_competition() {
+    if let Ok(selected) = std::env::var("PASSGO_EXPERIMENT_AUDIT") {
+        if matches!(selected.as_str(), "path" | "large") {
+            let rounds = std::env::var("PASSGO_EXPERIMENT_ROUNDS")
+                .map_or(3, |s| s.parse::<usize>().unwrap());
+            for round in 0..rounds {
+                let cases: &[(_, _, _)] = if selected == "path" {
+                    &[
+                        ("delay", 20, 0),
+                        ("jitter", 20, 0),
+                        ("loss", 20, 0),
+                        ("constrained", 20, 4 << 20),
+                    ]
+                } else {
+                    &[("auto", 0, 0)]
+                };
+                for &(mode, rtt, pool) in cases {
+                    let trial = Trial {
+                        set: if selected == "path" { "path" } else { "large" },
+                        mode,
+                        round,
+                        pool,
+                    };
+                    timeout(
+                        Duration::from_secs(600),
+                        run_case(Carrier::H3, rtt, Congestion::Cubic, 0, trial),
+                    )
+                    .await
+                    .expect("extended deadline");
+                }
+            }
+            return;
+        }
+        assert!(matches!(
+            selected.as_str(),
+            "all" | "main" | "pair" | "full" | "smoke"
+        ));
+        for (set, rounds) in [("main", 10), ("full", 6), ("pair", 6)] {
+            if selected != "all" && selected != set && selected != "smoke" {
+                continue;
+            }
+            for round in 0..if selected == "smoke" { 1 } else { rounds } {
+                for (mode, window, pool) in [
+                    ("auto", 0, 0),
+                    ("manual512", 512 << 10, 0),
+                    ("shared4", 0, 4 << 20),
+                    ("manual2m", 2 << 20, 0),
+                ] {
+                    if set != "main" && matches!(mode, "shared4" | "manual2m") {
+                        continue;
+                    }
+                    let trial = Trial {
+                        set,
+                        mode,
+                        round,
+                        pool,
+                    };
+                    timeout(
+                        Duration::from_secs(180),
+                        run_case(Carrier::H3, 0, Congestion::Cubic, window, trial),
+                    )
+                    .await
+                    .expect("audit deadline");
+                }
+            }
+        }
+        return;
+    }
     let ceiling = std::env::var("PASSGO_EXPERIMENT_WINDOW")
         .map(|s| s.parse::<usize>().unwrap())
         .unwrap_or(0);
@@ -303,7 +509,7 @@ async fn five_protocol_windows_and_competition() {
     for (carrier, rtt) in [(Carrier::H2, 20), (Carrier::H2, 100), (Carrier::H3, 0)] {
         timeout(
             Duration::from_secs(120),
-            run_case(carrier, rtt, congestion, ceiling),
+            run_case(carrier, rtt, congestion, ceiling, Trial::default()),
         )
         .await
         .expect("loopback experiment deadline");

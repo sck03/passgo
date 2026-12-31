@@ -6,7 +6,7 @@ pub fn ingress_capabilities() -> crate::SharedLabels {
     [
                     ("tcp_udp", "已实现：各协议共用 TCP/UDP 核心；实际载荷受协商限制"),
                     ("icmp", "部分：仅本地 MTU 错误反馈；不支持通用 ICMP 转发或远端 ping"),
-                    ("fragments", "受限：基础 IPv4/IPv6 TCP/UDP 入站重组；全局 16 组、每来源 4 组（含完成/拒绝记录），每组 32 片、9000 B、15 秒；无输出分片"),
+                    ("fragments", "受限：基础 IPv4/IPv6 TCP/UDP 入站重组；按共享字节预算及来源分配，单包最多 9000 B，重组和去重期限 15 秒；无输出分片"),
                     ("ipv6_hop_by_hop", "仅解析并移除 Pad1/零值 PadN，必须紧随基础头；与 Destination 合计最多两个头、256 B；其他选项拒绝"),
                     ("ipv6_destination", "仅解析并移除 Pad1/零值 PadN；与 HBH 合计最多两个头、256 B；其他选项拒绝"),
                     ("ipv6_fragment", "仅紧随基础头的 TCP/UDP 分片；有界重组，原子分片独立；与其他扩展头组合拒绝"),

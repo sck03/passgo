@@ -532,13 +532,14 @@ mock_service() { echo "$1"; return "$START_CODE"; }
             (local / 'etc/config/passgo').write_text('candidate-uci')
             (local / 'etc/passgo/client.toml').write_text('candidate-toml')
             if confirmed:
-                (local / 'etc/passgo/confirmed.uci').write_text('working-uci')
-                (local / 'etc/passgo/confirmed.toml').write_text('working-toml')
+                (local / 'etc/passgo/confirmed.slot').write_text('0\n')
+                (local / 'etc/passgo/confirmed-0.uci').write_text('working-uci')
+                (local / 'etc/passgo/confirmed-0.toml').write_text('working-toml')
                 digest = hashlib.sha256((
                     hashlib.sha256(b'working-toml').hexdigest() + '  ' + path + '/etc/passgo/client.toml\n' +
                     hashlib.sha256(b'working-uci').hexdigest() + '  ' + path + '/etc/config/passgo\n'
                 ).encode()).hexdigest()
-                (local / 'etc/passgo/confirmed').write_text(digest)
+                (local / 'etc/passgo/confirmed-0').write_text(digest)
             script = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text(encoding='utf-8')
             script = script.replace('. /usr/share/libubox/jshn.sh', ':')
             script = script.replace('/etc/init.d/passgo reload', 'mock_reload')

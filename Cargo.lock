@@ -5438,6 +5438,7 @@ dependencies = [
  "passgo-control",
  "passgo-core",
  "passgo-protocol",
+ "passgo-runtime",
  "passgo-socket",
  "passgo-transport",
  "rand 0.10.5",

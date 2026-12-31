@@ -40,9 +40,6 @@ impl Descriptor {
     pub fn fragmented_udp(&self) -> bool {
         self.id == Protocol::Mosaic
     }
-    pub fn legacy_repair_flag(&self) -> bool {
-        self.id == Protocol::Folio
-    }
 }
 #[derive(Clone, Copy)]
 pub enum ControlKind {

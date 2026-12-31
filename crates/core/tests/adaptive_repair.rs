@@ -7,48 +7,16 @@ use passgo_core::{
 use passgo_protocol::{Protocol, Target};
 use passgo_transport::Carrier;
 use std::{
-    collections::VecDeque,
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
-    },
+    sync::{Arc, atomic::Ordering},
     time::Duration,
 };
+#[path = "support/relay.rs"]
+mod relay;
+use relay::{Path, Stats as RelayStats, run as relay_path};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, UdpSocket},
 };
-
-#[derive(Default)]
-struct RelayStats {
-    received: [AtomicU64; 2],
-    dropped: [AtomicU64; 2],
-    forwarded: AtomicU64,
-    overflow: AtomicU64,
-    peak_packets: AtomicUsize,
-    peak_bytes: AtomicUsize,
-    delay_micros: AtomicU64,
-}
-impl RelayStats {
-    fn view(&self) -> serde_json::Value {
-        serde_json::json!({
-            "received": self.received.each_ref().map(|v| v.load(Ordering::Relaxed)),
-            "intentional_drops": self.dropped.each_ref().map(|v| v.load(Ordering::Relaxed)),
-            "forwarded": self.forwarded.load(Ordering::Relaxed),
-            "queue_overflows": self.overflow.load(Ordering::Relaxed),
-            "peak_packets": self.peak_packets.load(Ordering::Relaxed),
-            "peak_bytes": self.peak_bytes.load(Ordering::Relaxed),
-            "delay_micros": self.delay_micros.load(Ordering::Relaxed),
-        })
-    }
-}
-struct Delayed {
-    due: tokio::time::Instant,
-    received: std::time::Instant,
-    destination: SocketAddr,
-    bytes: Vec<u8>,
-}
 
 #[tokio::test]
 async fn folio_udp_repairs_one_real_downstream_erasure_without_replaying_plain_udp() {
@@ -64,54 +32,6 @@ async fn folio_udp_accepts_delayed_originals_after_the_repair_deadline() {
 mod downstream;
 use downstream::downstream_erasure;
 
-async fn relay_path(
-    relay: UdpSocket,
-    server: SocketAddr,
-    stats: Arc<RelayStats>,
-    delay: Duration,
-    inject_loss: bool,
-) {
-    const PACKETS: usize = 128;
-    const BYTES: usize = 128 * 1024;
-    let mut client = None;
-    let mut buffer = vec![0; 65536];
-    let mut delayed: VecDeque<Delayed> = VecDeque::new();
-    let mut queued_bytes = 0;
-    loop {
-        let deadline = delayed.front().map(|p| p.due);
-        tokio::select! { biased;
-            _ = tokio::time::sleep_until(deadline.unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(60))), if deadline.is_some() => {
-                let packet = delayed.pop_front().unwrap();
-                queued_bytes -= packet.bytes.len();
-                relay.send_to(&packet.bytes, packet.destination).await.unwrap();
-                stats.forwarded.fetch_add(1, Ordering::Relaxed);
-                stats.delay_micros.fetch_add(packet.received.elapsed().as_micros().min(u64::MAX as u128) as u64, Ordering::Relaxed);
-            }
-            received = relay.recv_from(&mut buffer) => {
-                let (size, source) = received.unwrap();
-                let direction = usize::from(source == server);
-                let count = stats.received[direction].fetch_add(1, Ordering::Relaxed) + 1;
-                let destination = if source == server { client.unwrap() } else { client = Some(source); server };
-                // Preserve the handshake and the same encrypted-packet loss schedule.
-                if inject_loss && count > 40 && count.is_multiple_of(17) {
-                    stats.dropped[direction].fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                if delayed.len() >= PACKETS || size > BYTES - queued_bytes {
-                    stats.overflow.fetch_add(1, Ordering::Relaxed);
-                    continue;
-                }
-                // Delay each packet independently. A serial sleep would turn
-                // latency into a packet-rate cap amplified by OS timer granularity.
-                delayed.push_back(Delayed { due: tokio::time::Instant::now() + delay, received: std::time::Instant::now(), destination, bytes: buffer[..size].to_vec() });
-                queued_bytes += size;
-                stats.peak_packets.fetch_max(delayed.len(), Ordering::Relaxed);
-                stats.peak_bytes.fetch_max(queued_bytes, Ordering::Relaxed);
-            }
-        }
-    }
-}
-
 #[tokio::test]
 async fn udp_long_path_does_not_pay_for_late_cancellation_records() {
     let fixture = support::Fixture::new(false).await;
@@ -122,8 +42,10 @@ async fn udp_long_path_does_not_pay_for_late_cancellation_records() {
         relay,
         fixture.server.addresses[0],
         stats.clone(),
-        Duration::from_millis(30),
-        false,
+        Path {
+            delay: Duration::from_millis(30),
+            ..Default::default()
+        },
     ));
     let mut config = fixture.config(Protocol::Folio, Carrier::H3);
     config.nodes[0].host = address.ip().to_string();
@@ -191,8 +113,11 @@ async fn folio_tcp_survives_real_packet_loss_and_live_path_reads_send_no_applica
         relay,
         server,
         stats.clone(),
-        Duration::from_millis(2),
-        true,
+        Path {
+            delay: Duration::from_millis(2),
+            loss_interval: Some(17),
+            ..Default::default()
+        },
     ));
     let mut config: ClientConfig = fixture.config(Protocol::Folio, Carrier::H3);
     config.nodes[0].host = address.ip().to_string();
