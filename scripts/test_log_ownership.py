@@ -1,4 +1,4 @@
-"""Real Unix permission regressions for privileged maintenance of owned logs."""
+"""Real Linux permission regressions for privileged maintenance of owned logs."""
 import argparse
 import json
 import os
@@ -34,8 +34,8 @@ class Ownership(unittest.TestCase):
         if not cls.base.is_relative_to(tests.resolve()) or cls.base.is_symlink():
             raise RuntimeError("Ownership fixture escaped the workspace")
         # Leave the temporary ancestor private. A child enters its own working
-        # directory before dropping privileges and uses only relative paths;
-        # it must not need to traverse the runner's private home or workspace.
+        # directory before dropping privileges and inherits the log directory
+        # descriptor; it need not traverse a private runner home or workspace.
         # Keep the exact executable copy root-owned and outside writable dirs.
         os.chmod(cls.base, 0o711)
         cls.core = cls.base / "core"
@@ -72,15 +72,26 @@ class Ownership(unittest.TestCase):
                       level="info", message="preserved service record", pid=1)
         self.private(store / ("seg-" + "1" * 32 + ".jsonl"), (json.dumps(record) + "\n").encode())
 
-    def logs(self, base, action, service=False):
+    def logs(self, base, action, service=False, subdirectory=None):
         identity = dict(user=self.uid, group=self.gid, extra_groups=[]) if service else {}
-        return subprocess.run(["../core", "logs", "--role", "server", "--directory", ".", action],
-                              cwd=base, capture_output=True, text=True, timeout=20, **identity)
+        descriptor = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            directory = f"/proc/self/fd/{descriptor}"
+            if subdirectory is not None:
+                directory += "/" + subdirectory
+            return subprocess.run(["../core", "logs", "--role", "server", "--directory", directory, action],
+                                  cwd=base, capture_output=True, text=True, timeout=20,
+                                  pass_fds=(descriptor,), **identity)
+        finally:
+            os.close(descriptor)
 
     def readable(self, base):
         result = self.logs(base, "read", service=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(json.loads(result.stdout)["ok"])
+        output = json.loads(result.stdout)
+        self.assertTrue(output["ok"])
+        self.assertGreater(output["used_bytes"], 0)
+        self.assertTrue(output["text"])
 
     def owned_files(self, store):
         for path in store.iterdir():
@@ -132,13 +143,23 @@ class Ownership(unittest.TestCase):
                          (after.st_uid, after.st_gid, after.st_mode))
         self.assertEqual(target.read_bytes(), b"foreign file")
 
+    def test_inaccessible_store_reports_permission_denied_instead_of_empty_success(self):
+        base, store = self.directory("inaccessible")
+        self.seed(store)
+        blocked = base / "blocked"
+        blocked.mkdir(mode=0o700)
+        store.rename(blocked / "server")
+        result = self.logs(base, "read", service=True, subdirectory="blocked")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("permission denied", result.stderr.lower())
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--core", required=True, type=Path)
     args = parser.parse_args()
-    if os.name != "posix" or os.geteuid() != 0:
-        parser.error("Run this Unix permission check as root against a project-built core")
+    if sys.platform != "linux" or os.geteuid() != 0:
+        parser.error("Run this Linux permission check as root against a project-built core")
     CORE = args.core.resolve(strict=True)
     result = unittest.main(argv=[sys.argv[0]], exit=False)
     raise SystemExit(0 if result.result.wasSuccessful() else 1)

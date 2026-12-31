@@ -91,7 +91,7 @@ impl Store {
         }
     }
     fn guard(&self, create: bool) -> io::Result<Option<Guard>> {
-        if !self.root.exists() {
+        if !self.root.try_exists()? {
             if !create {
                 return Ok(None);
             }
