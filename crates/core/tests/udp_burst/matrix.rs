@@ -116,7 +116,24 @@ async fn replies(fixture: &Fixture, budget: usize, via: Option<(Protocol, Carrie
         peer.send_to(&[n], addr).await.unwrap();
         assert_eq!(flow.recv().await.unwrap().as_ref(), &[n]);
     }
-    let resumed = client.snapshot();
+    // A receiver on another worker can finish before the sender publishes its
+    // accepted-packet counter. Keep all payload assertions above and wait for
+    // the independent observation within the existing outer case deadline.
+    let resumed = loop {
+        let snapshot = client.snapshot();
+        let udp = snapshot
+            .flows
+            .iter()
+            .find(|f| f.id == flow.flow_id())
+            .unwrap()
+            .udp
+            .as_ref()
+            .unwrap();
+        if udp.received >= 64 || udp.dropped != 0 {
+            break snapshot;
+        }
+        tokio::task::yield_now().await;
+    };
     let current = resumed
         .flows
         .iter()
