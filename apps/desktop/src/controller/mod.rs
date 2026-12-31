@@ -190,6 +190,7 @@ fn run_with_page(
             let mut refresh = true;
             let mut pending_reads = reads::Reads::default();
             let mut flow_page=None;
+            let mut last_snapshot: Option<passgo_control::Snapshot> = None;
             let mut idle_stamp: Option<(String, u64, u64, u64, bool)> = None;
             let mut last_full = std::time::Instant::now();
             let mut interval = tokio::time::interval(Duration::from_secs(2));
@@ -201,7 +202,7 @@ fn run_with_page(
                     let endpoint = endpoint.clone();
                     let explicit = pending_reads.next();
                     let passive = explicit.is_none();
-                    let command = explicit.or_else(|| flow_visible.load(std::sync::atomic::Ordering::Acquire).then(|| flow_page.clone()).flatten()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
+                    let command = explicit.or_else(|| (flow_visible.load(std::sync::atomic::Ordering::Acquire) && last_full.elapsed() < Duration::from_secs(6)).then(|| flow_page.clone()).flatten()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
                     jobs.spawn(async move { (Kind::Read, revision, passive, request(&endpoint, command).await) });
                 }
                 let work = tokio::select! {
@@ -211,7 +212,7 @@ fn run_with_page(
                         continue;
                     }
                     result = jobs.join_next(), if !jobs.is_empty() => {
-                        if let Some(Ok((kind, observed, passive, result))) = result {
+                        if let Some(Ok((kind, observed, passive, mut result))) = result {
                             busy[kind as usize] = false;
                             if kind==Kind::Read && pending_reads.pending() {refresh=true;}
                             if kind == Kind::Operation {
@@ -222,7 +223,19 @@ fn run_with_page(
                             // A read begun before a completed mutation may describe
                             // the old daemon instance. Reconcile instead of publishing it.
                             if !matches!(kind, Kind::Read | Kind::Reconcile) || observed == revision {
-                                if let Ok(response) = &result {
+                                if let Ok(response) = &mut result {
+                                    let paged = response.flow_page.is_some();
+                                    if let Some(page) = response.flow_page.take() {
+                                        if let Some(snapshot) = &mut last_snapshot && page.apply_to(snapshot) {
+                                            response.snapshot = Some(snapshot.clone());
+                                        } else {
+                                            idle_stamp = None;
+                                            flow_page = None;
+                                            refresh = true;
+                                            if !passive { publish(&tx, Err("连接分页所属实例或配置已变化，请重新读取".into()), kind, false); }
+                                            continue;
+                                        }
+                                    }
                                     if let Some(health) = &response.health && passive {
                                         let stamp = (health.instance.clone(), health.generation, health.network_generation, health.sequence, health.running);
                                         if idle_stamp.as_ref() != Some(&stamp) { idle_stamp = None; refresh = true; }
@@ -231,7 +244,8 @@ fn run_with_page(
                                     }
                                     if let Some(snapshot) = &response.snapshot {
                                         flow_page = Some(Command::FlowPage { expected_instance: snapshot.instance.clone(), expected_generation: snapshot.generation, after: snapshot.flows_after });
-                                        last_full = std::time::Instant::now();
+                                        if !paged { last_full = std::time::Instant::now(); }
+                                        last_snapshot = Some(snapshot.clone());
                                         idle_stamp = Some((snapshot.instance.clone(), snapshot.generation, snapshot.network_generation, snapshot.sequence, snapshot.running));
                                     } else {
                                         idle_stamp = None; flow_page = None;
@@ -499,11 +513,31 @@ mod tests {
                     }
                     _ => {}
                 }
-                Response::ok(passgo_control::Snapshot {
+                let snapshot = passgo_control::Snapshot {
                     instance: "fixture".into(),
                     generation: 1,
                     ..Default::default()
-                })
+                };
+                if let Command::FlowPage { after, .. } = request.command {
+                    Response::page(passgo_control::FlowPage {
+                        health: passgo_control::HealthView {
+                            instance: "fixture".into(),
+                            generation: 1,
+                            network_generation: 0,
+                            running: false,
+                            sequence: 0,
+                            active_flows: 0,
+                            application_upload_bytes: 0,
+                            application_download_bytes: 0,
+                            saved_file_matches: None,
+                        },
+                        flows: Vec::new(),
+                        after,
+                        next: None,
+                    })
+                } else {
+                    Response::ok(snapshot)
+                }
             })
         });
         let serving = endpoint.clone();
@@ -632,6 +666,7 @@ mod tests {
                 if matches!(request.command, Command::Health) {
                     return Response {
                         version: VERSION,
+                        flow_page: None,
                         snapshot: None,
                         error: None,
                         probe: None,

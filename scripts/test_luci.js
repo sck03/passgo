@@ -25,7 +25,9 @@ let current={instance:'a'.repeat(32),generation:1,running:false,node_strategy:'f
 current.strategy_catalog=[['manual','手动选择'],['fallback','按顺序回退'],['urltest','延迟优选','请先配置 URLTest'],['auto','自动选择']].map(([key,label,unavailable])=>({key,label,unavailable}));
 current.upload_rates=[{unit:'Mbps',value:'20',scale:125000},{unit:'KiB/s',value:'2441.40625',scale:1024}];
 let failStatus=false;
-const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(read?{core:current}:current);}};
+function flowPageReply(core,args=[]) {return {health:{...core,active_flows:core.flows_total ?? core.flows?.length ?? 0},
+  flows:core.flows || [],after:args[0]==null || args[0]===''?null:Number(args[0]),next:core.flows_next ?? null};}
+const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(method==='flow_page'?flowPageReply(current,args):read?{core:current}:current);}};
 const ui={addNotification:()=>{}};
 global.poll={add() {}};
 const pg=new Function('rpc','ui','baseclass','E',fs.readFileSync('platforms/openwrt/resources/passgo.js','utf8'))(rpc,ui,{extend:x=>x},E);
@@ -830,7 +832,7 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
     const moving=click(pages,'下一页');
     await Promise.resolve();await poll.tick();
     assert.equal(reads,1);
-    finish({...active,flows_after:2,flows_next:null,flows:[{...flow,id:3,configuration_generation:17}]});
+    finish(flowPageReply({...active,flows_after:2,flows_next:null,flows:[{...flow,id:3,configuration_generation:17}]},[2]));
     await moving;
     assert.ok(walk(pages,n=>n.textContent==='关闭连接 3'));
     assert.equal(walk(pages,n=>n.textContent.includes('配置版本')),undefined,'configuration generations do not clutter connection rows');
@@ -841,7 +843,7 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
     let finish,detailReads=0;
     current={...current,flows:[flow],flows_after:null,flows_next:null};
     const active=connections.render({core:current}),old=current;
-    pg.call=(method,...args)=>method==='flow_page' && ++detailReads===1?new Promise(ok=>{finish=()=>ok(old);}):before(method,...args);
+    pg.call=(method,...args)=>method==='flow_page' && ++detailReads===1?new Promise(ok=>{finish=()=>ok(flowPageReply(old,args[0]));}):before(method,...args);
     const pending=poll.tick();await new Promise(setImmediate);
     assert.equal(typeof finish,'function');
     current={...current,flows:[]};await click(active,'关闭连接 1');

@@ -1,7 +1,7 @@
 """Actual C/Rust/nft/Health/recovery chain in a disposable Linux network namespace."""
 import argparse,json,os,pathlib,re,shlex,socket,subprocess,sys,tempfile,threading,time
 ROOT=pathlib.Path(__file__).resolve().parents[1]
-CONTROL_VERSION = 3
+CONTROL_VERSION = 4
 def call(*args,timeout=15):
     result=subprocess.run(args,capture_output=True,text=True,timeout=timeout)
     if result.returncode:raise RuntimeError('fixture command failed: '+result.stderr[:2048])

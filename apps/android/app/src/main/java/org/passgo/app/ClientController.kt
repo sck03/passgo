@@ -63,6 +63,20 @@ internal class ClientController(
         else revision.published()
         return true
     }
+    private fun flowPage(page: JSONObject): JSONObject {
+        val previous = state ?: error("连接状态未知，请重新读取")
+        val health = page.getJSONObject("health")
+        check(listOf("instance", "generation", "network_generation", "running").all { previous.opt(it) == health.opt(it) }
+            && health.getLong("sequence") >= previous.optLong("sequence")) { "连接状态已变化，请重新读取" }
+        return JSONObject(previous, previous.keys().asSequence().toList().toTypedArray())
+            .put("sequence", health.getLong("sequence"))
+            .put("application_upload_bytes", health.getLong("application_upload_bytes"))
+            .put("application_download_bytes", health.getLong("application_download_bytes"))
+            .put("flows_total", health.getLong("active_flows"))
+            .put("flows", page.getJSONArray("flows"))
+            .put("flows_after", page.opt("after") ?: JSONObject.NULL)
+            .put("flows_next", page.opt("next") ?: JSONObject.NULL)
+    }
     fun send(type: String, values: Map<String, Any> = emptyMap(), confirmed: () -> Unit = {}) {
         if (!fresh) { error="核心状态未知待核对；保留当前表单，请先只读刷新"; return }
         val kind = operationKind(type)
@@ -85,7 +99,8 @@ internal class ClientController(
             try {
                 val command = JSONObject().put("type", type).put("expected_instance", instance).put("expected_generation", generation)
                 values.forEach { (key, value) -> command.put(key, value) }
-                val next = control.request(command)
+                val reply = control.request(command)
+                val next = if (type == "flow_page") flowPage(reply) else reply
                 if (!revision.belongsToWrite(ticket, handle()) || state?.optString("instance") != instance) return@launch
                 if (probe && (pending || state?.optLong("generation") != generation || next.optLong("generation") != generation || state?.optLong("network_generation") != next.optLong("network_generation"))) return@launch
                 if (publish(next)) { confirmed(); error = "" }
@@ -136,7 +151,7 @@ internal class ClientController(
                     .put("expected_generation", current.getLong("generation")))
             } else control.poll(current, full)
             if (revision.isCurrent(ticket, handle()) && next != null) {
-                publish(next)
+                publish(if (connections && current != null) flowPage(next) else next)
                 if (manual) error = ""
             }
         } catch (e: CancellationException) {

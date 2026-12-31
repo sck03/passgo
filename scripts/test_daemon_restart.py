@@ -4,7 +4,7 @@ from contextlib import nullcontext
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1]
 EXE = Path(os.environ.get("PASSGO_TEST_BINARY", ROOT / "target/release" / ("passgo.exe" if os.name == "nt" else "passgo")))
-CONTROL_VERSION = 3
+CONTROL_VERSION = 4
 def port():
     with socket.socket() as sock:sock.bind(('127.0.0.1',0));return sock.getsockname()[1]
 def main():

@@ -12,7 +12,7 @@ internal interface ControlTransport {
 }
 internal class CoreControl : ControlTransport {
     companion object {
-        const val VERSION = 3
+        const val VERSION = 4
         fun encode(command: JSONObject): ByteArray =
             JSONObject().put("version", VERSION).put("command", command).toString().toByteArray()
     }
@@ -47,6 +47,7 @@ internal class CoreControl : ControlTransport {
         check(handle == TunnelService.handle) { "服务已经重新连接，请刷新状态" }
         check(result.isNull("error")) { result.optString("error") }
         if (command.optString("type") in listOf("health", "verify_saved_config")) return result.getJSONObject("health")
+        if (command.optString("type") == "flow_page") return result.getJSONObject("flow_page")
         val snapshot = result.getJSONObject("snapshot")
         if (!result.isNull("probe")) snapshot.put("last_probe", result.getJSONObject("probe"))
         return snapshot

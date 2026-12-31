@@ -2,6 +2,7 @@ package org.passgo.app
 
 import kotlinx.coroutines.*
 import org.json.JSONObject
+import org.json.JSONArray
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -9,6 +10,7 @@ class ControllerRaceTest {
     private fun snapshot(generation: Int = 1) = JSONObject()
         .put("instance", "fixture").put("generation", generation)
         .put("network_generation", 1).put("sequence", generation)
+        .put("running", true)
 
     private fun race(readBeforeWrite: Boolean) = runBlocking {
         val read = CompletableDeferred<JSONObject>()
@@ -104,21 +106,27 @@ class ControllerRaceTest {
 
     @Test fun connectionsExplicitlyReadTheFirstPageAndKeepTheCurrentCursor() = runBlocking {
         val requests = mutableListOf<JSONObject>()
-        var next = snapshot()
         val transport = object : ControlTransport {
-            override suspend fun request(command: JSONObject): JSONObject { requests.add(command); return next }
+            override suspend fun request(command: JSONObject): JSONObject {
+                requests.add(command)
+                return JSONObject().put("health", snapshot().put("active_flows", 0)
+                    .put("application_upload_bytes", 0).put("application_download_bytes", 0))
+                    .put("flows", JSONArray()).put("after", command.opt("after") ?: JSONObject.NULL)
+                    .put("next", JSONObject.NULL)
+            }
             override suspend fun poll(current: JSONObject?, full: Boolean) = snapshot()
         }
         val controller = ClientController(transport, this, { 7L }, { 1 })
         controller.refresh(true)
-        next = snapshot().put("flows_after", 8)
         controller.refresh(true, connections = true)
         assertEquals("flow_page", requests[0].getString("type"))
         assertTrue(requests[0].isNull("after"))
         assertEquals("fixture", requests[0].getString("expected_instance"))
         assertEquals(1, requests[0].getInt("expected_generation"))
+        controller.send("flow_page", mapOf("after" to 8))
         controller.refresh(true, connections = true)
         assertEquals(8, requests[1].getInt("after"))
+        assertEquals(8, requests[2].getInt("after"))
     }
     @Test fun endpointSearchUsesProvidedMetadataAndFormatsIpv6() {
         val endpoints = JSONObject().put("target", JSONObject().put("host", "2001:db8::1").put("port", 443))

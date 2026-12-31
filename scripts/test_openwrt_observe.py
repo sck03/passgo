@@ -11,7 +11,7 @@ import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTROL_VERSION = 3
+CONTROL_VERSION = 4
 if os.name != 'nt' and not shutil.which('cc'):
     raise RuntimeError('A POSIX C compiler is required; observer tests were not executed.')
 

@@ -16,6 +16,7 @@ async fn monitor_exits_on_stopped_or_replaced_core() {
             Box::pin(async move {
                 Response {
                     version: VERSION,
+                    flow_page: None,
                     snapshot: None,
                     error: None,
                     probe: None,

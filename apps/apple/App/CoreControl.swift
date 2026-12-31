@@ -2,7 +2,7 @@ import Foundation
 import NetworkExtension
 
 enum CoreControl {
-    static let version = 3
+    static let version = 4
     static func encode(_ command: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: ["version": version, "command": command])
     }

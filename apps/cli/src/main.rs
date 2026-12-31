@@ -716,6 +716,25 @@ async fn control(
             path: config.canonicalize()?.to_string_lossy().into_owned(),
         },
     };
+    if matches!(&command, ControlCommand::FlowPage { .. }) {
+        let response = ipc::request(
+            endpoint,
+            Request {
+                version: VERSION,
+                command: command.clone(),
+            },
+        )
+        .await?;
+        response.validate_for(&command).map_err(str::to_owned)?;
+        if let Some(error) = response.error {
+            return Err(error.into());
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&response.flow_page.ok_or("missing flow page")?)?
+        );
+        return Ok(());
+    }
     println!(
         "{}",
         serde_json::to_string_pretty(&request(endpoint, command).await?)?

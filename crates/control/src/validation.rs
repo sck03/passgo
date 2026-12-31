@@ -32,6 +32,34 @@ impl Response {
                 Err("控制回执不完整，请只读核对")
             };
         }
+        if let Command::FlowPage {
+            expected_instance,
+            expected_generation,
+            after,
+        } = command
+        {
+            let page = self
+                .flow_page
+                .as_ref()
+                .ok_or("连接分页回执不完整，请只读核对")?;
+            if page.health.instance != *expected_instance
+                || page.health.generation != *expected_generation
+            {
+                return Err("实例或版本已变化，请只读核对");
+            }
+            if page.after != *after
+                || page.flows.len() > crate::FLOW_ENDPOINT_PAGE_SIZE
+                || page.flows.len() > page.health.active_flows
+                || page.flows.windows(2).any(|pair| pair[0].id >= pair[1].id)
+                || page.flows.iter().any(|flow| flow.id <= after.unwrap_or(0))
+                || page
+                    .next
+                    .is_some_and(|next| page.flows.last().is_none_or(|flow| next != flow.id))
+            {
+                return Err("连接分页游标无效，请只读核对");
+            }
+            return Ok(());
+        }
         let snapshot = self
             .snapshot
             .as_ref()
@@ -63,6 +91,77 @@ impl Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn page() -> crate::FlowPage {
+        crate::FlowPage {
+            health: crate::HealthView {
+                instance: "fixture".into(),
+                generation: 2,
+                network_generation: 1,
+                sequence: 5,
+                running: true,
+                active_flows: 3,
+                application_upload_bytes: 17,
+                application_download_bytes: 23,
+                saved_file_matches: None,
+            },
+            flows: vec![crate::FlowView {
+                id: 8,
+                node: "A".into(),
+                ..Default::default()
+            }],
+            after: Some(7),
+            next: Some(8),
+        }
+    }
+    #[test]
+    fn flow_page_requires_its_own_reply_and_validates_the_complete_cursor() {
+        let command = Command::FlowPage {
+            expected_instance: "fixture".into(),
+            expected_generation: 2,
+            after: Some(7),
+        };
+        let mut response = Response::page(page());
+        assert!(response.validate_for(&command).is_ok());
+        response.flow_page.as_mut().expect("page").after = None;
+        assert!(response.validate_for(&command).is_err());
+        response = Response::page(page());
+        response.flow_page.as_mut().expect("page").flows[0].id = 7;
+        assert!(response.validate_for(&command).is_err());
+        response = Response::page(page());
+        response.flow_page.as_mut().expect("page").health.generation = 3;
+        assert!(response.validate_for(&command).is_err());
+        assert!(
+            Response::ok(crate::Snapshot::default())
+                .validate_for(&command)
+                .is_err()
+        );
+    }
+    #[test]
+    fn flow_page_merge_preserves_configuration_and_rejects_changed_networks() {
+        let mut snapshot = crate::Snapshot {
+            instance: "fixture".into(),
+            generation: 2,
+            network_generation: 1,
+            sequence: 4,
+            running: true,
+            nodes: std::sync::Arc::from(["A".into()]),
+            node_strategy: "manual".into(),
+            routing_profile: "proxy-all".into(),
+            ..Default::default()
+        };
+        let before = snapshot.clone();
+        let mut stale = page();
+        stale.health.network_generation = 2;
+        assert!(!stale.apply_to(&mut snapshot));
+        assert!(snapshot == before);
+        assert!(page().apply_to(&mut snapshot));
+        assert_eq!(snapshot.nodes, before.nodes);
+        assert_eq!(snapshot.node_strategy, before.node_strategy);
+        assert_eq!(snapshot.routing_profile, before.routing_profile);
+        assert_eq!(snapshot.sequence, 5);
+        assert_eq!(snapshot.flows_after, Some(7));
+        assert_eq!(snapshot.application_download_bytes, 23);
+    }
     #[test]
     fn native_classification_matches_typed_reads_and_reply_checks_reject_stale_state() {
         let commands = [

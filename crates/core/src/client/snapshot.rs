@@ -67,6 +67,36 @@ impl Catalog {
 }
 
 impl Client {
+    pub(super) fn flow_page(&self, after: Option<u64>) -> passgo_control::FlowPage {
+        let state = self.state.read().expect("state lock");
+        let records = self.flows.read().expect("flows");
+        let mut page = records.range((
+            std::ops::Bound::Excluded(after.unwrap_or(0)),
+            std::ops::Bound::Unbounded,
+        ));
+        let flows: Vec<_> = page
+            .by_ref()
+            .take(passgo_control::FLOW_ENDPOINT_PAGE_SIZE)
+            .map(|(_, flow)| flow.endpoint_snapshot())
+            .collect();
+        let next = page.next().and_then(|_| flows.last().map(|flow| flow.id));
+        passgo_control::FlowPage {
+            health: passgo_control::HealthView {
+                active_flows: records.len(),
+                application_upload_bytes: self.traffic.upload.load(Ordering::Relaxed),
+                application_download_bytes: self.traffic.download.load(Ordering::Relaxed),
+                instance: self.instance.clone(),
+                generation: state.generation,
+                running: state.running,
+                sequence: *self.sequence.borrow(),
+                network_generation: state.network_generation,
+                saved_file_matches: None,
+            },
+            flows,
+            after,
+            next,
+        }
+    }
     pub fn snapshot(&self) -> Snapshot {
         self.snapshot_page(None, false)
     }

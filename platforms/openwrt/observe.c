@@ -44,7 +44,7 @@
 #ifndef PASSGO_BUILD_LABEL
 #define PASSGO_BUILD_LABEL "development"
 #endif
-#define CONTROL_VERSION "3"
+#define CONTROL_VERSION "4"
 #define MESSAGE_LIMIT 65536
 #define TOKEN_LIMIT 512
 

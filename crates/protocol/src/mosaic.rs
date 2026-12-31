@@ -9,6 +9,8 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     time::{Duration, Instant},
 };
+mod field;
+use field::{inverse, multiply};
 
 const SOURCES: usize = 16;
 const META_COST: usize = 192;
@@ -649,35 +651,6 @@ impl Receiver {
         }
         batch
     }
-}
-
-fn multiply(mut a: u8, mut b: u8) -> u8 {
-    let mut out = 0;
-    while b != 0 {
-        if b & 1 != 0 {
-            out ^= a;
-        }
-        let high = a & 0x80;
-        a <<= 1;
-        if high != 0 {
-            a ^= 0x1d;
-        }
-        b >>= 1;
-    }
-    out
-}
-fn inverse(value: u8) -> u8 {
-    let mut out = 1;
-    let mut base = value;
-    let mut exponent = 254;
-    while exponent != 0 {
-        if exponent & 1 != 0 {
-            out = multiply(out, base);
-        }
-        base = multiply(base, base);
-        exponent >>= 1;
-    }
-    out
 }
 
 #[cfg(test)]

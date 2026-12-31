@@ -7,8 +7,12 @@
 async function readPage(data, after) {
     if(!data.core)return data;
     var observed=data.core;
-    var core=await pg.call('flow_page',[after==null?'':String(after),observed.instance,String(observed.generation)],['after','instance','generation']);
-    if(core.instance!==observed.instance || core.generation!==observed.generation)throw new Error('连接状态已改变，请重新读取。');
+    var page=await pg.call('flow_page',[after==null?'':String(after),observed.instance,String(observed.generation)],['after','instance','generation']);
+    var health=page.health;
+    if(!health || ['instance','generation','network_generation','running'].some(key=>health[key]!==observed[key]) || health.sequence<observed.sequence || !Array.isArray(page.flows))throw new Error('连接状态已改变，请重新读取。');
+    var core=Object.assign({},observed,{sequence:health.sequence,application_upload_bytes:health.application_upload_bytes,
+        application_download_bytes:health.application_download_bytes,flows_total:health.active_flows,
+        flows:page.flows,flows_after:page.after,flows_next:page.next});
     return Object.assign({},data,{core:core});
 }
 function endpoint(host, port) {

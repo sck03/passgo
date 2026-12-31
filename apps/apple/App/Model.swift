@@ -204,7 +204,24 @@ import NetworkExtension
                 return
             }
 
-            guard var next = object["snapshot"] as? [String: Any],
+            var candidate = object["snapshot"] as? [String: Any]
+            if type == "flow_page" {
+                guard let page = object["flow_page"] as? [String: Any], let health = page["health"] as? [String: Any],
+                      ["instance", "generation", "network_generation", "running"].allSatisfy({
+                          guard let a = health[$0] as? NSObject, let b = snapshot[$0] as? NSObject else { return false }
+                          return a == b
+                      }), let sequence = health["sequence"] as? NSNumber,
+                      sequence.uint64Value >= ((snapshot["sequence"] as? NSNumber)?.uint64Value ?? 0),
+                      let flows = page["flows"] as? [[String:Any]] else { throw ProfileStore.failure("连接状态已变化，请重新读取") }
+                var merged = snapshot
+                for field in ["sequence", "application_upload_bytes", "application_download_bytes"] { merged[field] = health[field] }
+                merged["flows_total"] = health["active_flows"]
+                merged["flows"] = flows
+                merged["flows_after"] = page["after"] ?? NSNull()
+                merged["flows_next"] = page["next"] ?? NSNull()
+                candidate = merged
+            }
+            guard var next = candidate,
                   let instance = next["instance"] as? String, !instance.isEmpty,
                   let generation = next["generation"] as? NSNumber,
                   let nextSequence = (next["sequence"] as? NSNumber)?.uint64Value else {

@@ -13,6 +13,7 @@ impl Client {
             };
             return Response {
                 version: passgo_control::VERSION,
+                flow_page: None,
                 snapshot: None,
                 error: health.is_none().then(|| "CONTROL_BUSY".into()),
                 probe: None,
@@ -54,9 +55,9 @@ impl Client {
             ..
         } = command
         {
-            let snapshot = self.snapshot_page(after, true);
-            return if snapshot.generation == expected_generation {
-                Response::ok(snapshot)
+            let page = self.flow_page(after);
+            return if page.health.generation == expected_generation {
+                Response::page(page)
             } else {
                 Response::error("CONFLICT")
             };

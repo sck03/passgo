@@ -17,7 +17,7 @@ pub use strategy::{
     selection_explanation, selection_policy, selection_reasons, strategy_catalog,
 };
 pub use validation::{OperationKind, operation_kind};
-pub const VERSION: u16 = 3;
+pub const VERSION: u16 = 4;
 /// Desktop defaults shared by the UI and the server's cross-platform exports.
 pub const DESKTOP_WINDOWS_PIPE: &str = r"\\.\pipe\passgo";
 pub const DESKTOP_UNIX_SOCKET: &str = "/tmp/passgo-desktop/control.sock";
@@ -782,13 +782,45 @@ pub struct Request {
 pub struct Response {
     pub version: u16,
     pub snapshot: Option<Snapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow_page: Option<FlowPage>,
     pub error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probe: Option<ProbeView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<HealthView>,
 }
-#[derive(Serialize, Deserialize)]
+/// Sensitive endpoint metadata is confined to an explicit, bounded page.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FlowPage {
+    pub health: HealthView,
+    pub flows: Vec<FlowView>,
+    pub after: Option<u64>,
+    pub next: Option<u64>,
+}
+impl FlowPage {
+    /// Merge only confirmed flow data; a changed core requires a full snapshot.
+    pub fn apply_to(self, snapshot: &mut Snapshot) -> bool {
+        let health = self.health;
+        if snapshot.instance != health.instance
+            || snapshot.generation != health.generation
+            || snapshot.network_generation != health.network_generation
+            || snapshot.running != health.running
+            || snapshot.sequence > health.sequence
+        {
+            return false;
+        }
+        snapshot.sequence = health.sequence;
+        snapshot.application_upload_bytes = health.application_upload_bytes;
+        snapshot.application_download_bytes = health.application_download_bytes;
+        snapshot.flows_total = health.active_flows;
+        snapshot.flows = self.flows;
+        snapshot.flows_after = self.after;
+        snapshot.flows_next = self.next;
+        true
+    }
+}
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HealthView {
     pub active_flows: usize,
     pub application_upload_bytes: u64,
@@ -815,9 +847,20 @@ pub struct ProbeView {
     pub age_ms: u64,
 }
 impl Response {
+    pub fn page(flow_page: FlowPage) -> Self {
+        Self {
+            version: VERSION,
+            flow_page: Some(flow_page),
+            snapshot: None,
+            error: None,
+            probe: None,
+            health: None,
+        }
+    }
     pub fn ok(snapshot: Snapshot) -> Self {
         Self {
             version: VERSION,
+            flow_page: None,
             snapshot: Some(snapshot),
             error: None,
             probe: None,
@@ -827,6 +870,7 @@ impl Response {
     pub fn error(code: &str) -> Self {
         Self {
             version: VERSION,
+            flow_page: None,
             snapshot: None,
             error: Some(code.into()),
             probe: None,

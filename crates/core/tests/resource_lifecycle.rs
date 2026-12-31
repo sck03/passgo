@@ -212,14 +212,14 @@ async fn default_identity_reuses_h2_beyond_old_stream_count_and_pages_all_flows(
             after: None,
         })
         .await
-        .snapshot
+        .flow_page
         .unwrap();
     let mut seen = std::collections::BTreeSet::new();
     let mut page = page;
     loop {
         assert!(!page.flows.is_empty());
         assert!(page.flows.len() <= passgo_control::FLOW_ENDPOINT_PAGE_SIZE);
-        assert_eq!(page.flows_total, 40);
+        assert_eq!(page.health.active_flows, 40);
         let encoded = serde_json::to_string(&page).unwrap();
         assert!(!encoded.contains("private-application") && !encoded.contains("private-process"));
         for flow in &page.flows {
@@ -234,7 +234,7 @@ async fn default_identity_reuses_h2_beyond_old_stream_count_and_pages_all_flows(
             assert!(endpoints.connected_peer.is_none());
         }
         assert!(seen.len() <= 40);
-        let Some(after) = page.flows_next else { break };
+        let Some(after) = page.next else { break };
         page = client
             .command(Command::FlowPage {
                 expected_instance: snapshot.instance.clone(),
@@ -242,7 +242,7 @@ async fn default_identity_reuses_h2_beyond_old_stream_count_and_pages_all_flows(
                 after: Some(after),
             })
             .await
-            .snapshot
+            .flow_page
             .unwrap();
     }
     assert_eq!(seen.len(), 40);
@@ -313,7 +313,7 @@ async fn explicit_connection_pages_report_only_successful_direct_socket_peers() 
             after: None,
         })
         .await
-        .snapshot
+        .flow_page
         .unwrap();
     assert_eq!(page.flows.len(), 2);
     for (flow, peer, network, ingress) in [
