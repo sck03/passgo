@@ -29,12 +29,14 @@ class Ownership(unittest.TestCase):
         if not tests.resolve().is_relative_to(ROOT.resolve()) or tests.is_symlink():
             raise RuntimeError("The test directory must remain inside the workspace")
         cls.temporary = tempfile.TemporaryDirectory(prefix="log-ownership-", dir=tests)
-        cls.base = Path(cls.temporary.name).resolve()
+        cls.base = Path(cls.temporary.name).resolve() / "fixture"
+        cls.base.mkdir(mode=0o711)
         if not cls.base.is_relative_to(tests.resolve()) or cls.base.is_symlink():
             raise RuntimeError("Ownership fixture escaped the workspace")
-        # Build outputs may live under 0700 directories or inherit a 077 umask.
-        # Keep this executable root-owned under a non-writable parent, while
-        # allowing the test account to traverse it and execute the exact copy.
+        # Leave the temporary ancestor private. A child enters its own working
+        # directory before dropping privileges and uses only relative paths;
+        # it must not need to traverse the runner's private home or workspace.
+        # Keep the exact executable copy root-owned and outside writable dirs.
         os.chmod(cls.base, 0o711)
         cls.core = cls.base / "core"
         shutil.copyfile(CORE, cls.core)
@@ -72,8 +74,8 @@ class Ownership(unittest.TestCase):
 
     def logs(self, base, action, service=False):
         identity = dict(user=self.uid, group=self.gid, extra_groups=[]) if service else {}
-        return subprocess.run([str(self.core), "logs", "--role", "server", "--directory", str(base), action],
-                              cwd=ROOT, capture_output=True, text=True, timeout=20, **identity)
+        return subprocess.run(["../core", "logs", "--role", "server", "--directory", ".", action],
+                              cwd=base, capture_output=True, text=True, timeout=20, **identity)
 
     def readable(self, base):
         result = self.logs(base, "read", service=True)
