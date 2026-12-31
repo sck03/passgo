@@ -25,7 +25,7 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
     endpoints:{target:{host:['example.test','203.0.113.20','2001:db8::20'][i],port:443},
       source:{host:i?'192.0.2.10':'2001:db8::10',port:51234+i},ingress:'tun',network:i===2?'udp':'tcp',connected_peer:i?null:'[2001:db8::20]:443'},
     application_upload_bytes:12500*(i+1),application_download_bytes:920000*(i+1)}));
-  const core={instance:'a'.repeat(32),generation:2,network_generation:1,running:true,nodes,flows,active_flows:3,
+  const core={instance:'a'.repeat(32),generation:2,network_generation:1,sequence:3,running:true,nodes,flows,flows_total:3,
     protocol_catalog:protocols.map(key=>({key,label:key.toUpperCase(),description:key,selection:{enabled:key!==protocols[1],selectable:key!==protocols[1],reason:key===protocols[1]?'PROTOCOL_PORTS_REQUIRED':null}})),
     strategy_catalog:[['manual','手动选择'],['fallback','按顺序回退'],['urltest','延迟优选'],['auto','自动选择']].map(([key,label])=>({key,label})),
     node_strategy:'manual',protocol_order:[protocols.at(-1),protocols[0]],protocol_strategy:'manual',outbound_mode:'rule',node_family:'auto',
@@ -93,7 +93,11 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
     }
     if (method==='prune_logs')return {ok:true};
     if (method==='status')return {core,gateway};
-    if (method==='flow_page')return {...core,flows_total:core.flows.length,flows_after:arg?.after?Number(arg.after):null,flows_next:null};
+    if (method==='flow_page')return {health:{instance:core.instance,generation:core.generation,
+      network_generation:core.network_generation,sequence:core.sequence,running:core.running,
+      active_flows:core.flows.length,application_upload_bytes:core.application_upload_bytes,
+      application_download_bytes:core.application_download_bytes},flows:core.flows,
+      after:arg?.after?Number(arg.after):null,next:null};
     if (method==='core_diagnostics')return {...core,backpressure:{},resources:{...core.resources,remote:{node:nodes[0],carrier:'h3',age_ms:50,capacity:{global_used:3,global_limit:64,device_used:3,device_limit:null}}}};
     if (method==='dashboard')return {core,gateway,process:{identity:'123:1',rss_bytes:22*1024*1024,cpu_ticks:10,system_ticks:100,cpu_count:4}};
     if (method==='summary')return {core:{...core,resources:undefined,subscription_configured:undefined},gateway};
