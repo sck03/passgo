@@ -2,6 +2,7 @@ use passgo_control::{Command, Request, Response, VERSION, ipc};
 use std::{sync::mpsc, time::Duration};
 pub mod outbox;
 pub(crate) mod owned;
+mod pages;
 mod reads;
 use reads::periodic as passive_read;
 
@@ -203,7 +204,12 @@ fn run_with_page(
                     let explicit = pending_reads.next();
                     let passive = explicit.is_none();
                     let command = explicit.or_else(|| (flow_visible.load(std::sync::atomic::Ordering::Acquire) && last_full.elapsed() < Duration::from_secs(6)).then(|| flow_page.clone()).flatten()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
-                    jobs.spawn(async move { (Kind::Read, revision, passive, request(&endpoint, command).await) });
+                    let complete_page = matches!(&command, Command::Snapshot) && flow_visible.load(std::sync::atomic::Ordering::Acquire);
+                    let cursor = last_snapshot.as_ref().map(pages::Cursor::from_snapshot);
+                    jobs.spawn(async move {
+                        let result = if complete_page { pages::snapshot(&endpoint, cursor).await } else { request(&endpoint, command).await };
+                        (Kind::Read, revision, passive, result)
+                    });
                 }
                 let work = tokio::select! {
                     work = rx.recv() => match work { Some(work) => work, None => break },
@@ -648,6 +654,188 @@ mod tests {
             .await
             .expect("automatic snapshot reconciliation");
         drop(events);
+        drop(commands);
+        server.abort();
+    }
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn visible_page_keeps_its_cursor_and_endpoints_during_full_refresh() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let endpoint = endpoint("full-page");
+        let full_reads = Arc::new(AtomicU64::new(0));
+        let network = Arc::new(AtomicU64::new(1));
+        let (reads, scope) = (full_reads.clone(), network.clone());
+        let handler: ipc::Handler = Arc::new(move |request| {
+            let (reads, scope) = (reads.clone(), scope.clone());
+            Box::pin(async move {
+                let network = scope.load(Ordering::Acquire);
+                match request.command {
+                    Command::Snapshot => {
+                        let count = reads.fetch_add(1, Ordering::AcqRel) + 1;
+                        Response::ok(passgo_control::Snapshot {
+                            instance: "fixture".into(),
+                            generation: 1,
+                            network_generation: network,
+                            running: true,
+                            sequence: network * 100 + count,
+                            nodes: Arc::from([format!("catalog-{count}")]),
+                            flows_total: 8,
+                            flows: vec![passgo_control::FlowView {
+                                id: 1,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        })
+                    }
+                    Command::FlowPage {
+                        expected_generation,
+                        after,
+                        ..
+                    } => {
+                        assert_eq!(expected_generation, 1);
+                        let ids: Vec<u64> = if after.is_some() {
+                            vec![8]
+                        } else {
+                            (1..=7).collect()
+                        };
+                        Response::page(passgo_control::FlowPage {
+                            health: passgo_control::HealthView {
+                                instance: "fixture".into(),
+                                generation: 1,
+                                network_generation: network,
+                                running: true,
+                                sequence: network * 100 + reads.load(Ordering::Acquire),
+                                active_flows: 8,
+                                application_upload_bytes: 0,
+                                application_download_bytes: 0,
+                                saved_file_matches: None,
+                            },
+                            flows: ids
+                                .into_iter()
+                                .map(|id| passgo_control::FlowView {
+                                    id,
+                                    endpoints: Some(Default::default()),
+                                    ..Default::default()
+                                })
+                                .collect(),
+                            after,
+                            next: after.is_none().then_some(7),
+                        })
+                    }
+                    _ => panic!("unexpected visible-page read"),
+                }
+            })
+        });
+        let serving = endpoint.clone();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server =
+            tokio::spawn(async move { ipc::serve_with_ready(&serving, handler, ready_tx).await });
+        ready_rx.await.expect("control listener");
+        let (commands, rx) = tokio::sync::mpsc::channel(8);
+        let (tx, events) = outbox::channel();
+        run_with_page(
+            endpoint,
+            rx,
+            tx,
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let events = tokio::task::spawn_blocking(move || {
+            loop {
+                if let Event::Core(reply) = events
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("initial page")
+                    && let Some(snapshot) = reply.result.expect("confirmed read").snapshot
+                {
+                    assert!(snapshot.flows.iter().all(|flow| flow.endpoints.is_some()));
+                    break;
+                }
+            }
+            events
+        })
+        .await
+        .expect("initial page reader");
+        commands
+            .send(Work::Control(Command::FlowPage {
+                expected_instance: "fixture".into(),
+                expected_generation: 1,
+                after: Some(7),
+            }))
+            .await
+            .expect("next page");
+        let events = tokio::task::spawn_blocking(move || {
+            loop {
+                if let Event::Core(reply) = events
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("next-page reply")
+                {
+                    let explicit = !reply.passive;
+                    if let Some(snapshot) = reply.result.expect("confirmed read").snapshot
+                        && explicit
+                    {
+                        assert_eq!(snapshot.flows_after, Some(7));
+                        assert_eq!(snapshot.flows[0].id, 8);
+                        break;
+                    }
+                }
+            }
+            events
+        })
+        .await
+        .expect("next page reader");
+        let events = tokio::task::spawn_blocking(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(12);
+            loop {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "full refresh was not observed"
+                );
+                if let Event::Core(reply) = events
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("periodic reply")
+                    && let Some(snapshot) = reply.result.expect("confirmed read").snapshot
+                {
+                    assert_eq!(
+                        snapshot.flows_after,
+                        Some(7),
+                        "full refresh reset the cursor"
+                    );
+                    assert_eq!(snapshot.flows.len(), 1);
+                    assert_eq!(snapshot.flows[0].id, 8);
+                    assert!(snapshot.flows[0].endpoints.is_some());
+                    if snapshot.nodes[0] != "catalog-1" {
+                        break;
+                    }
+                }
+            }
+            events
+        })
+        .await
+        .expect("full refresh preserved the page");
+        network.store(2, Ordering::Release);
+        commands
+            .send(Work::Wake)
+            .await
+            .expect("network reconciliation");
+        tokio::task::spawn_blocking(move || {
+            loop {
+                if let Event::Core(reply) = events
+                    .recv_timeout(Duration::from_secs(3))
+                    .expect("network reply")
+                    && let Some(snapshot) = reply.result.expect("confirmed read").snapshot
+                    && snapshot.network_generation == 2
+                {
+                    assert!(
+                        snapshot.flows_after.is_none(),
+                        "changed network retained an old cursor"
+                    );
+                    assert_eq!(snapshot.flows[0].id, 1);
+                    assert!(snapshot.flows[0].endpoints.is_some());
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("new network reset to its confirmed first page");
         drop(commands);
         server.abort();
     }
