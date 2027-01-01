@@ -190,9 +190,14 @@ async fn expiring_packet_stall(
         .unwrap();
     let mut peer = requests.recv().await.unwrap().stream;
     let first = match protocol {
-        passgo_protocol::Protocol::Anchor => {
-            Frame::new(protocol, "STATUS", vec![V::U(1), V::B(vec![0; 32].into())])
-        }
+        passgo_protocol::Protocol::Anchor => Frame::new(
+            protocol,
+            "STATUS",
+            vec![
+                V::U(passgo_protocol::WIRE_VERSION),
+                V::B(vec![0; 32].into()),
+            ],
+        ),
         passgo_protocol::Protocol::Quota => Frame::new(protocol, "GRANT", vec![V::U(65536)]),
         passgo_protocol::Protocol::Folio
         | passgo_protocol::Protocol::Weave
@@ -404,7 +409,10 @@ async fn a_stalled_record_resets_only_its_request_and_cannot_be_reused_or_delive
     let status = Frame::new(
         passgo_protocol::Protocol::Anchor,
         "STATUS",
-        vec![V::U(1), V::B(vec![0; 32].into())],
+        vec![
+            V::U(passgo_protocol::WIRE_VERSION),
+            V::B(vec![0; 32].into()),
+        ],
     );
     stream.send(&status).await.unwrap();
     let data = Frame::new(

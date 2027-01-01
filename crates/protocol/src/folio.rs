@@ -5,6 +5,25 @@ mod repair;
 pub use adaptive::{AdaptiveRepair, PathSample};
 pub use repair::{Effects, Repairs, tcp_page_credit};
 
+pub fn parity_frame(
+    page: u64,
+    base: u64,
+    lengths: impl IntoIterator<Item = u64>,
+    bytes: Bytes,
+) -> crate::wire::Frame {
+    use crate::wire::{Frame, Value};
+    Frame::new(
+        crate::Protocol::Folio,
+        "PARITY",
+        vec![
+            Value::U(page),
+            Value::U(base),
+            Value::A(lengths.into_iter().take(9).map(Value::U).collect()),
+            Value::B(bytes),
+        ],
+    )
+}
+
 /// Fold one already-sent UDP symbol into a running, zero-extended XOR.
 /// Reuse the longer buffer if uniquely owned. Never mutate a caller's shared bytes.
 pub fn fold_parity(mut accumulated: Bytes, mut symbol: Bytes) -> Result<Bytes> {

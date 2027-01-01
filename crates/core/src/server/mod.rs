@@ -26,6 +26,7 @@ use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Capabilities {
+    pub wire_version: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resources: Option<passgo_control::FlowCapacity>,
     pub instance: String,
@@ -270,6 +271,7 @@ impl Server {
             .map(|c| c.protocols.clone())
             .unwrap_or_default();
         Capabilities {
+            wire_version: passgo_protocol::WIRE_VERSION,
             resources: None,
             instance: self.instance.clone(),
             generation: self.generation.load(std::sync::atomic::Ordering::Acquire),

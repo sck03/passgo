@@ -82,7 +82,11 @@ async fn status(
             &Frame::new(
                 Protocol::Anchor,
                 "STATE",
-                vec![V::U(1), V::U(owner.epoch), V::from(state)],
+                vec![
+                    V::U(passgo_protocol::WIRE_VERSION),
+                    V::U(owner.epoch),
+                    V::from(state),
+                ],
             ),
         )
         .await?;
@@ -104,7 +108,7 @@ async fn attach(
     rx_fin: Option<u64>,
 ) -> Result<(Link, u64, Option<u64>)> {
     let validation = (|| -> Result<_> {
-        if frame.uint(0)? != 1 {
+        if frame.uint(0)? != passgo_protocol::WIRE_VERSION {
             return Err(Reject::Version.into());
         }
         let expected = frame.uint(2)?;
@@ -182,7 +186,7 @@ async fn attach(
             Protocol::Anchor,
             "ATTACHED",
             vec![
-                V::U(1),
+                V::U(passgo_protocol::WIRE_VERSION),
                 V::U(epoch),
                 V::U(rx_cursor),
                 rx_fin.map_or(V::Null, V::U),

@@ -25,7 +25,7 @@ fn value(v: &Value) -> V {
 
 #[test]
 fn all_wire_messages_match_independent_vectors_at_every_split() {
-    let fixture: Value = serde_json::from_str(include_str!("vectors-v1.json")).expect("fixture");
+    let fixture: Value = serde_json::from_str(include_str!("vectors-v2.json")).expect("fixture");
     let mut tags = std::collections::BTreeSet::new();
     for case in fixture["valid"].as_array().expect("vectors") {
         let tag = case["tag"].as_str().expect("tag");
@@ -184,7 +184,7 @@ fn varint_appends_canonical_values_and_rejects_overflow_without_writing()
 
 #[test]
 fn every_wire_field_rejects_wrong_types_and_cardinality() {
-    let fixture: Value = serde_json::from_str(include_str!("vectors-v1.json")).expect("fixture");
+    let fixture: Value = serde_json::from_str(include_str!("vectors-v2.json")).expect("fixture");
     for case in fixture["invalid"].as_array().expect("vectors") {
         let mut decoder = Decoder::default();
         decoder

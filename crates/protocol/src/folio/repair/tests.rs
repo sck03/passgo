@@ -5,6 +5,285 @@ const INITIAL_PAGES: usize = tcp_page_credit(crate::WINDOW);
 const MAX_CACHE_BYTES: usize = 2 * crate::WINDOW;
 
 #[test]
+fn native_udp_metadata_recovers_before_late_seal_without_extending_age() {
+    for data in [
+        Bytes::new(),
+        Bytes::from_static(b"x"),
+        Bytes::from(vec![7; 512]),
+    ] {
+        let now = Instant::now();
+        let mut receiver = Repairs::new(Kind::Udp, 1000);
+        let code = frame(
+            "PARITY",
+            vec![
+                V::U(0),
+                V::U(0),
+                V::A(vec![V::U(data.len() as u64)]),
+                V::B(data.clone()),
+            ],
+        );
+        assert_eq!(
+            receiver
+                .input(&code, true, now)
+                .expect("native metadata")
+                .data,
+            vec![(0, data.clone())]
+        );
+        assert_eq!(
+            receiver.cache_bytes, 0,
+            "completed repair releases payloads"
+        );
+        let late = now + Duration::from_millis(1100);
+        assert!(receiver.tick(late).expect("idle").data.is_empty());
+        let seal = frame(
+            "SEAL",
+            vec![
+                V::U(0),
+                V::U(0),
+                V::A(vec![V::U(data.len() as u64)]),
+                V::from("udp"),
+            ],
+        );
+        assert!(
+            receiver
+                .input(&seal, false, late)
+                .expect("late seal")
+                .data
+                .is_empty()
+        );
+        assert_eq!(receiver.next_seal, 1);
+        let original = frame(
+            "SYMBOL",
+            vec![
+                V::U(0),
+                V::U(0),
+                V::U(0),
+                V::U(data.len() as u64),
+                V::B(data),
+            ],
+        );
+        assert!(
+            receiver
+                .input(&original, true, late)
+                .expect("late original")
+                .data
+                .is_empty()
+        );
+        assert!(
+            receiver
+                .input(&code, true, late)
+                .expect("late code")
+                .data
+                .is_empty()
+        );
+        assert_eq!(receiver.retained(), 0);
+    }
+}
+
+#[test]
+fn native_udp_metadata_repairs_one_missing_source_and_rejects_conflicts() {
+    let now = Instant::now();
+    let mut receiver = Repairs::new(Kind::Udp, 1000);
+    let code = frame(
+        "PARITY",
+        vec![
+            V::U(0),
+            V::U(0),
+            V::A(vec![V::U(2), V::U(1), V::U(0)]),
+            V::B(Bytes::from_static(b"\x03b")),
+        ],
+    );
+    assert!(
+        receiver
+            .input(&code, true, now)
+            .expect("two missing sources")
+            .data
+            .is_empty()
+    );
+    let second = frame(
+        "SYMBOL",
+        vec![
+            V::U(0),
+            V::U(1),
+            V::U(1),
+            V::U(1),
+            V::B(Bytes::from_static(b"a")),
+        ],
+    );
+    assert_eq!(
+        receiver
+            .input(&second, true, now)
+            .expect("second original")
+            .data,
+        vec![(1, Bytes::from_static(b"a"))]
+    );
+    let empty = frame(
+        "SYMBOL",
+        vec![V::U(0), V::U(2), V::U(2), V::U(0), V::B(Bytes::new())],
+    );
+    assert_eq!(
+        receiver
+            .input(&empty, true, now)
+            .expect("repair first")
+            .data,
+        vec![(2, Bytes::new()), (0, Bytes::from_static(b"bb"))]
+    );
+    assert!(
+        receiver
+            .input(&code, true, now)
+            .expect("duplicate parity")
+            .data
+            .is_empty()
+    );
+    assert!(
+        receiver
+            .input(&second, true, now)
+            .expect("late original")
+            .data
+            .is_empty()
+    );
+    let conflict = frame(
+        "SEAL",
+        vec![
+            V::U(0),
+            V::U(0),
+            V::A(vec![V::U(3), V::U(1), V::U(0)]),
+            V::from("udp"),
+        ],
+    );
+    assert!(matches!(
+        receiver.input(&conflict, false, now),
+        Err(Error::Protocol)
+    ));
+    let seal = frame(
+        "SEAL",
+        vec![
+            V::U(0),
+            V::U(0),
+            V::A(vec![V::U(2), V::U(1), V::U(0)]),
+            V::from("udp"),
+        ],
+    );
+    assert!(
+        receiver
+            .input(&seal, false, now)
+            .expect("confirmed metadata")
+            .data
+            .is_empty()
+    );
+}
+
+#[test]
+fn native_tcp_metadata_never_replaces_ordered_seal_confirmation() {
+    let now = Instant::now();
+    let mut receiver = Repairs::new(Kind::Tcp, 1000);
+    let original = frame(
+        "SYMBOL",
+        vec![
+            V::U(0),
+            V::U(1),
+            V::U(2),
+            V::U(1),
+            V::B(Bytes::from_static(b"a")),
+        ],
+    );
+    assert!(
+        receiver
+            .input(&original, true, now)
+            .expect("original")
+            .data
+            .is_empty()
+    );
+    let code = frame(
+        "PARITY",
+        vec![
+            V::U(0),
+            V::U(0),
+            V::A(vec![V::U(2), V::U(1)]),
+            V::B(Bytes::from_static(b"\x03b")),
+        ],
+    );
+    assert!(
+        receiver
+            .input(&code, true, now)
+            .expect("native metadata")
+            .data
+            .is_empty()
+    );
+    let seal = frame(
+        "SEAL",
+        vec![
+            V::U(0),
+            V::U(0),
+            V::A(vec![V::U(2), V::U(1)]),
+            V::from("tcp"),
+        ],
+    );
+    assert_eq!(
+        receiver
+            .input(&seal, false, now)
+            .expect("ordered seal")
+            .data,
+        vec![(0, Bytes::from_static(b"bba"))]
+    );
+}
+
+#[test]
+fn native_metadata_rejects_conflicts_and_never_revives_expired_udp_repair() {
+    let now = Instant::now();
+    let mut receiver = Repairs::new(Kind::Udp, 1000);
+    let code = crate::folio::parity_frame(0, 0, [3, 2], Bytes::from_static(b"abc"));
+    assert!(
+        receiver
+            .input(&code, true, now)
+            .expect("two unknown sources")
+            .data
+            .is_empty()
+    );
+    let altered = crate::folio::parity_frame(0, 0, [3, 2], Bytes::from_static(b"abd"));
+    assert!(matches!(
+        receiver.input(&altered, true, now),
+        Err(Error::Protocol)
+    ));
+    receiver.tick(now + UDP_TTL).expect("expiration");
+    assert!(
+        receiver
+            .input(&code, true, now + UDP_TTL)
+            .expect("late parity")
+            .data
+            .is_empty()
+    );
+    assert!(receiver.early.is_empty());
+    assert_eq!(receiver.cache_bytes, 0);
+    let seal = frame(
+        "SEAL",
+        vec![
+            V::U(0),
+            V::U(0),
+            V::A(vec![V::U(3), V::U(2)]),
+            V::from("udp"),
+        ],
+    );
+    assert!(
+        receiver
+            .input(&seal, false, now + UDP_TTL)
+            .expect("late seal")
+            .data
+            .is_empty()
+    );
+    let oversized = crate::folio::parity_frame(1, 2, [1; 9], Bytes::from_static(b"x"));
+    assert!(matches!(
+        receiver.input(&oversized, true, now + UDP_TTL),
+        Err(Error::TooLarge)
+    ));
+    let wrong_length = crate::folio::parity_frame(1, 2, [3], Bytes::from_static(b"xy"));
+    assert!(matches!(
+        receiver.input(&wrong_length, true, now + UDP_TTL),
+        Err(Error::Protocol)
+    ));
+}
+
+#[test]
 fn tcp_credit_and_udp_storage_grow_with_reserved_bytes() {
     assert!(tcp_page_credit(1 << 20) > INITIAL_PAGES);
     let now = Instant::now();
@@ -160,7 +439,7 @@ fn disabling_udp_cancellation_still_retires_repairs_and_preserves_tcp_done() {
         r.input(&udp_symbol(0, 0), true, now).unwrap();
         let xor = parity(&[Bytes::from_static(b"abc"), Bytes::from_static(b"de")]).unwrap();
         let effects = r
-            .input(&frame("PARITY", vec![V::U(0), V::B(xor)]), true, now)
+            .input(&crate::folio::parity_frame(0, 0, [3, 2], xor), true, now)
             .unwrap();
         if kind == Kind::Udp {
             assert!(effects.control.is_empty());
@@ -191,7 +470,7 @@ fn udp_seals_can_outrun_originals_without_turning_repair_expiry_into_loss() {
     assert!(!r.pending());
     assert_eq!(r.deadline(), None);
     for id in (0..INITIAL_PAGES as u64).rev() {
-        let xor = frame("PARITY", vec![V::U(id), V::B(Bytes::from_static(b"abc"))]);
+        let xor = crate::folio::parity_frame(id, id * 2, [3, 2], Bytes::from_static(b"abc"));
         for i in [1, 0] {
             let symbol = udp_symbol(id, i);
             let effects = r.input(&symbol, true, late).unwrap();
@@ -232,7 +511,7 @@ fn udp_retired_receipts_validate_metadata_and_never_restart_xor() {
     bad.fields[3] = V::U(1);
     bad.fields[4] = V::B(Bytes::from_static(b"d"));
     assert!(matches!(r.input(&bad, true, late), Err(Error::Protocol)));
-    let xor = frame("PARITY", vec![V::U(0), V::B(Bytes::from_static(b"abc"))]);
+    let xor = crate::folio::parity_frame(0, 0, [3, 2], Bytes::from_static(b"abc"));
     assert!(r.input(&xor, true, late).unwrap().data.is_empty());
     assert_eq!(
         r.input(&udp_symbol(0, 1), true, late).unwrap().data.len(),
@@ -350,7 +629,7 @@ fn unsealed_udp_cache_expires_without_reopening_or_skipping_reliable_metadata() 
     let source = udp_symbol(1, 0);
     r.input(&source, true, now).unwrap();
     r.input(
-        &frame("PARITY", vec![V::U(1), V::B(Bytes::from_static(b"abc"))]),
+        &crate::folio::parity_frame(1, 2, [3, 2, 3], Bytes::from_static(b"abc")),
         true,
         now,
     )
@@ -369,12 +648,31 @@ fn unsealed_udp_cache_expires_without_reopening_or_skipping_reliable_metadata() 
     let mut bad = udp_seal(1);
     bad.fields[1] = V::U(1);
     assert!(matches!(r.input(&bad, false, end), Err(Error::Offset)));
-    r.input(&udp_seal(1), false, end).unwrap();
-    assert_eq!(r.expected_end(), 4);
+    let complete = frame(
+        "SEAL",
+        vec![
+            V::U(1),
+            V::U(2),
+            V::A(vec![V::U(3), V::U(2), V::U(3)]),
+            V::from("udp"),
+        ],
+    );
+    r.input(&complete, false, end).unwrap();
+    assert_eq!(r.expected_end(), 5);
     assert!(r.input(&source, true, end).unwrap().data.is_empty());
     assert_eq!(r.cache_bytes, 0);
     assert_eq!(r.pages.len(), 1);
-    assert_eq!(r.input(&udp_symbol(2, 1), true, end).unwrap().data.len(), 1);
+    let next = frame(
+        "SYMBOL",
+        vec![
+            V::U(2),
+            V::U(1),
+            V::U(6),
+            V::U(2),
+            V::B(Bytes::from_static(b"de")),
+        ],
+    );
+    assert_eq!(r.input(&next, true, end).unwrap().data.len(), 1);
 }
 #[test]
 fn udp_first_arrival_fixes_expiry_even_if_seals_are_late_or_ordered_differently() {
@@ -410,8 +708,8 @@ fn udp_byte_pressure_does_not_reset_or_poison_the_next_page() {
     let now = Instant::now();
     let mut r = Repairs::new(Kind::Udp, 1000);
     let payload = Bytes::from(vec![7; 1000]);
-    for id in 0..16 {
-        for i in 0..8 {
+    for id in 0..32 {
+        for i in 0..4 {
             let symbol = frame(
                 "SYMBOL",
                 vec![
@@ -426,29 +724,51 @@ fn udp_byte_pressure_does_not_reset_or_poison_the_next_page() {
         }
     }
     for id in 0..4 {
-        let parity = frame("PARITY", vec![V::U(id), V::B(payload.clone())]);
+        let parity = crate::folio::parity_frame(id, id * 8, [1000; 8], payload.clone());
         r.input(&parity, true, now).unwrap();
     }
     assert_eq!(r.cache_bytes, 131_000);
     let next = frame(
         "SYMBOL",
-        vec![V::U(16), V::U(0), V::U(128), V::U(1000), V::B(payload)],
+        vec![
+            V::U(32),
+            V::U(0),
+            V::U(256),
+            V::U(1000),
+            V::B(payload.clone()),
+        ],
     );
     assert_eq!(r.input(&next, true, now).unwrap().data.len(), 1);
-    assert!(!r.early.contains_key(&16));
+    assert!(!r.early.contains_key(&32));
     assert_eq!(receipt_count(&r), 1);
     assert_eq!(r.cache_bytes, 131_000);
+    let late = now + UDP_TTL;
+    r.tick(late).unwrap();
+    assert_eq!(r.cache_bytes, 0);
+    assert!(!r.pending());
+    for id in 0..=32 {
+        let seal = frame(
+            "SEAL",
+            vec![
+                V::U(id),
+                V::U(id * 8),
+                V::A(vec![V::U(1000); 8]),
+                V::from("udp"),
+            ],
+        );
+        assert!(r.input(&seal, false, late).unwrap().data.is_empty());
+    }
+    assert!(r.input(&next, true, late).unwrap().data.is_empty());
+    let fresh = frame(
+        "SYMBOL",
+        vec![V::U(33), V::U(0), V::U(264), V::U(1000), V::B(payload)],
+    );
+    assert_eq!(r.input(&fresh, true, late).unwrap().data.len(), 1);
     let seal = frame(
         "SEAL",
-        vec![V::U(0), V::U(0), V::A(vec![V::U(1000); 8]), V::from("udp")],
+        vec![V::U(33), V::U(264), V::A(vec![V::U(1000)]), V::from("udp")],
     );
-    assert_eq!(r.input(&seal, false, now).unwrap().control.len(), 1);
-    assert_eq!(r.cache_bytes, 122_000);
-    // Free space must not restart XOR or redeliver the first original.
-    assert!(r.input(&next, true, now).unwrap().data.is_empty());
-    assert_eq!(r.cache_bytes, 122_000);
-    r.tick(now + UDP_TTL).unwrap();
-    assert_eq!(r.cache_bytes, 0);
+    assert!(r.input(&seal, false, late).unwrap().data.is_empty());
     assert!(!r.pending());
 }
 #[test]
@@ -632,7 +952,7 @@ fn repair_cache_has_a_byte_budget_even_with_many_small_pages_and_frees_retired_d
     assert_eq!(r.cache_bytes, 128000);
     for page in 0..3 {
         r.input(
-            &frame("PARITY", vec![V::U(page), V::B(vec![0; 1000].into())]),
+            &crate::folio::parity_frame(page, page * 4000, [1000; 4], vec![0; 1000].into()),
             true,
             now,
         )
@@ -640,7 +960,7 @@ fn repair_cache_has_a_byte_budget_even_with_many_small_pages_and_frees_retired_d
     }
     assert!(matches!(
         r.input(
-            &frame("PARITY", vec![V::U(3), V::B(vec![0; 1000].into())]),
+            &crate::folio::parity_frame(3, 12000, [1000; 4], vec![0; 1000].into()),
             true,
             now
         ),
@@ -752,7 +1072,12 @@ fn every_adaptive_page_size_repairs_one_udp_erasure_without_duplicate_delivery()
         }
         delivered.extend(
             r.input(
-                &frame("PARITY", vec![V::U(0), V::B(parity(&symbols).unwrap())]),
+                &crate::folio::parity_frame(
+                    0,
+                    0,
+                    symbols.iter().map(|s| s.len() as u64),
+                    parity(&symbols).unwrap(),
+                ),
                 true,
                 now,
             )
@@ -771,7 +1096,12 @@ fn every_adaptive_page_size_repairs_one_udp_erasure_without_duplicate_delivery()
         }
         assert!(
             r.input(
-                &frame("PARITY", vec![V::U(0), V::B(parity(&symbols).unwrap())]),
+                &crate::folio::parity_frame(
+                    0,
+                    0,
+                    symbols.iter().map(|s| s.len() as u64),
+                    parity(&symbols).unwrap()
+                ),
                 true,
                 now
             )
@@ -796,7 +1126,7 @@ fn parity_before_symbols_repairs_exact_length_and_late_symbol_is_deduplicated() 
         let parity = parity(&[Bytes::from_static(b"abc"), Bytes::from_static(b"de")]).unwrap();
         assert!(
             r.input(
-                &frame("PARITY", vec![V::U(0), V::B(parity)]),
+                &crate::folio::parity_frame(0, 0, [3, 2], parity),
                 true,
                 Instant::now()
             )

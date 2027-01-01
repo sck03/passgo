@@ -60,7 +60,7 @@ async fn full_business_capacity_preserves_control_admission_and_revocation_recla
                     Protocol::Anchor,
                     "OPEN",
                     vec![
-                        V::U(1),
+                        V::U(passgo_protocol::WIRE_VERSION),
                         wire::encode_target(&target),
                         V::from("tcp"),
                         wire::list(&["stream"]),
@@ -89,7 +89,10 @@ async fn full_business_capacity_preserves_control_admission_and_revocation_recla
             .send(&Frame::new(
                 Protocol::Anchor,
                 "STATUS",
-                vec![V::U(1), V::B(lease.clone().unwrap())],
+                vec![
+                    V::U(passgo_protocol::WIRE_VERSION),
+                    V::B(lease.clone().unwrap()),
+                ],
             ))
             .await
             .unwrap();
@@ -104,7 +107,7 @@ async fn full_business_capacity_preserves_control_admission_and_revocation_recla
             Protocol::Anchor,
             "ATTACH",
             vec![
-                V::U(1),
+                V::U(passgo_protocol::WIRE_VERSION),
                 V::B(lease.unwrap()),
                 V::U(1),
                 V::B(vec![3; 16].into()),

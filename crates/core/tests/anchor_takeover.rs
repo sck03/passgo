@@ -44,7 +44,7 @@ async fn detached_leases_expire_and_release_the_original_sockets() {
             .send(&frame(
                 "OPEN",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     wire::encode_target(&Target::new(addr.ip().to_string(), addr.port()).unwrap()),
                     V::from("tcp"),
                     wire::list(&["stream"]),
@@ -66,7 +66,10 @@ async fn detached_leases_expire_and_release_the_original_sockets() {
         assert!(matches!(closed, Ok(0) | Err(_)));
         let mut status = open(&connection, &f.token).await;
         status
-            .send(&frame("STATUS", vec![V::U(1), V::B(lease)]))
+            .send(&frame(
+                "STATUS",
+                vec![V::U(passgo_protocol::WIRE_VERSION), V::B(lease)],
+            ))
             .await
             .unwrap();
         assert_eq!(recv(&mut status).await.text(0).unwrap(), "EXPIRED");
@@ -95,7 +98,7 @@ async fn restarted_server_cannot_restore_an_old_lease_or_redial_its_target() {
             .send(&frame(
                 "OPEN",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     wire::encode_target(&Target::new(addr.ip().to_string(), addr.port()).unwrap()),
                     V::from("tcp"),
                     wire::list(&["stream"]),
@@ -134,7 +137,7 @@ async fn restarted_server_cannot_restore_an_old_lease_or_redial_its_target() {
             .send(&frame(
                 "ATTACH",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     V::B(lease),
                     V::U(1),
                     V::B(vec![5; 16].into()),
@@ -177,7 +180,7 @@ async fn final_ack_loss_keeps_completed_lease_until_peer_confirms_http_end() {
             .send(&frame(
                 "OPEN",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     wire::encode_target(&Target::new(addr.ip().to_string(), addr.port()).unwrap()),
                     V::from("tcp"),
                     wire::list(&["stream"]),
@@ -220,7 +223,7 @@ async fn final_ack_loss_keeps_completed_lease_until_peer_confirms_http_end() {
             .send(&frame(
                 "ATTACH",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     V::B(lease),
                     V::U(1),
                     V::B(vec![9; 16].into()),
@@ -265,7 +268,7 @@ async fn lost_commit_and_fin_ack_resume_across_carriers_without_a_second_target(
             .send(&frame(
                 "OPEN",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     wire::encode_target(&Target::new(addr.ip().to_string(), addr.port()).unwrap()),
                     V::from("tcp"),
                     wire::list(&["stream"]),
@@ -305,7 +308,7 @@ async fn lost_commit_and_fin_ack_resume_across_carriers_without_a_second_target(
             .send(&frame(
                 "ATTACH",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     V::B(lease),
                     V::U(1),
                     V::B(vec![1; 16].into()),
@@ -396,7 +399,7 @@ async fn udp_attach_keeps_socket_and_cannot_widen_previously_narrowed_modes() {
         .send(&frame(
             "OPEN",
             vec![
-                V::U(1),
+                V::U(passgo_protocol::WIRE_VERSION),
                 wire::encode_target(
                     &Target::new(address.ip().to_string(), address.port()).unwrap(),
                 ),
@@ -426,7 +429,7 @@ async fn udp_attach_keeps_socket_and_cannot_widen_previously_narrowed_modes() {
         frame(
             "ATTACH",
             vec![
-                V::U(1),
+                V::U(passgo_protocol::WIRE_VERSION),
                 V::B(lease.clone()),
                 V::U(epoch),
                 V::B(Bytes::copy_from_slice(&rand::random::<[u8; 16]>())),
@@ -493,7 +496,7 @@ async fn revoking_last_device_closes_detached_lease_without_waiting_for_expiry()
             .send(&frame(
                 "OPEN",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     wire::encode_target(&Target::new(addr.ip().to_string(), addr.port()).unwrap()),
                     V::from("tcp"),
                     wire::list(&["stream"]),
@@ -510,7 +513,10 @@ async fn revoking_last_device_closes_detached_lease_without_waiting_for_expiry()
         for _ in 0..20 {
             let mut status = open(&c, &f.token).await;
             status
-                .send(&frame("STATUS", vec![V::U(1), V::B(lease.clone())]))
+                .send(&frame(
+                    "STATUS",
+                    vec![V::U(passgo_protocol::WIRE_VERSION), V::B(lease.clone())],
+                ))
                 .await
                 .unwrap();
             let response = recv(&mut status).await;
@@ -560,7 +566,7 @@ async fn concurrent_attach_keeps_original_socket_and_replays_only_uncommitted_by
     s.send(&frame(
         "OPEN",
         vec![
-            V::U(1),
+            V::U(passgo_protocol::WIRE_VERSION),
             wire::encode_target(&Target::new(addr.ip().to_string(), addr.port()).unwrap()),
             V::from("tcp"),
             wire::list(&["stream"]),
@@ -599,7 +605,7 @@ async fn concurrent_attach_keeps_original_socket_and_replays_only_uncommitted_by
         s.send(&frame(
             "ATTACH",
             vec![
-                V::U(1),
+                V::U(passgo_protocol::WIRE_VERSION),
                 V::B(lease.clone()),
                 V::U(epoch),
                 V::B(vec![id; 16].into()),

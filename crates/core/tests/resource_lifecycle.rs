@@ -468,7 +468,7 @@ async fn cancelling_a_server_waiter_releases_its_ticket_without_a_target_dial() 
                 Protocol::Anchor,
                 "OPEN",
                 vec![
-                    Value::U(1),
+                    Value::U(passgo_protocol::WIRE_VERSION),
                     wire::encode_target(&target),
                     Value::from("tcp"),
                     wire::list(&["stream"]),

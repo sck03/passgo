@@ -113,7 +113,7 @@ impl Protocol {
             (Self::Weave, "BIND") => ControlKind::Download,
             _ => return Ok(None),
         };
-        if frame.uint(0)? != 1 {
+        if frame.uint(0)? != crate::WIRE_VERSION {
             return Err(crate::Error::Version);
         }
         let session = frame

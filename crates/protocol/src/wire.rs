@@ -234,7 +234,7 @@ impl Frame {
             (Protocol::Folio, "OK") => &[U, T, T, A],
             (Protocol::Folio, "SYMBOL") => &[U, U, U, U, B],
             (Protocol::Folio, "SEAL") => &[U, U, A, T],
-            (Protocol::Folio, "PARITY") => &[U, B],
+            (Protocol::Folio, "PARITY") => &[U, U, A, B],
             (Protocol::Folio, "NEED") => &[U, U],
             (Protocol::Folio, "FILL") => &[U, U, B],
             (Protocol::Folio, "DONE" | "COMMIT") => &[U],

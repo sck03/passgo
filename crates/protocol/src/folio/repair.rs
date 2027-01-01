@@ -19,7 +19,13 @@ const UDP_TTL: Duration = Duration::from_millis(100);
 struct Early {
     symbols: BTreeMap<usize, (u64, Bytes)>,
     parity: Option<Bytes>,
+    descriptor: Option<Descriptor>,
     at: Instant,
+}
+#[derive(Clone, PartialEq, Eq)]
+struct Descriptor {
+    base: u64,
+    lengths: Vec<usize>,
 }
 struct Sealed {
     page: Page,
@@ -30,7 +36,7 @@ struct Sealed {
 }
 // After XOR expires or runs out of space, originals can still arrive once.
 // Keep only validation/duplicate metadata, never a payload or a timer.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct UdpReceipt {
     base: u64,
     lengths: [u16; 8],
@@ -45,6 +51,13 @@ impl UdpReceipt {
             receipt.base = *seq - i as u64;
             receipt.lengths[i] = data.len() as u16;
             receipt.seen |= 1 << i;
+        }
+        if let Some(descriptor) = &page.descriptor {
+            receipt.base = descriptor.base;
+            receipt.count = descriptor.lengths.len() as u8;
+            for (to, &length) in receipt.lengths.iter_mut().zip(&descriptor.lengths) {
+                *to = length as u16;
+            }
         }
         receipt
     }
@@ -61,8 +74,17 @@ impl UdpReceipt {
         }
     }
     fn seal(&mut self, page: &Page) -> Result<()> {
-        if self.seen != 0 && self.base != page.base {
+        if (self.count != 0 || self.seen != 0) && self.base != page.base {
             return Err(Error::Offset);
+        }
+        if self.count != 0
+            && (usize::from(self.count) != page.lengths.len()
+                || self.lengths[..usize::from(self.count)]
+                    .iter()
+                    .map(|&length| usize::from(length))
+                    .ne(page.lengths.iter().copied()))
+        {
+            return Err(Error::Protocol);
         }
         for i in 0..8 {
             if self.seen & (1 << i) != 0
@@ -139,6 +161,117 @@ impl Effects {
     }
 }
 impl Repairs {
+    fn descriptor(&self, frame: &Frame) -> Result<Descriptor> {
+        let values = frame.get(2)?.a()?;
+        if values.is_empty() || values.len() > 8 {
+            return Err(Error::TooLarge);
+        }
+        let limit = if self.kind() == Kind::Udp {
+            self.max.min(u16::MAX as usize)
+        } else {
+            self.max
+        };
+        let lengths = values
+            .iter()
+            .map(|value| {
+                let length = usize::try_from(value.u()?).map_err(|_| Error::TooLarge)?;
+                if length > limit {
+                    return Err(Error::TooLarge);
+                }
+                Ok(length)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let base = frame.uint(1)?;
+        let total = lengths.iter().try_fold(0usize, |total, &length| {
+            total.checked_add(length).ok_or(Error::TooLarge)
+        })?;
+        checked_add(base, total)?;
+        Ok(Descriptor { base, lengths })
+    }
+    fn validate_descriptor(&self, id: u64, descriptor: &Descriptor) -> Result<()> {
+        if let Some(page) = self.pages.get(&id)
+            && (page.page.base != descriptor.base || page.page.lengths != descriptor.lengths)
+        {
+            return Err(Error::Protocol);
+        }
+        if let Some(early) = self.early.get(&id) {
+            if early
+                .descriptor
+                .as_ref()
+                .is_some_and(|old| old != descriptor)
+            {
+                return Err(Error::Protocol);
+            }
+            for (&index, (offset, data)) in &early.symbols {
+                self.validate_symbol(descriptor, index, *offset, data)?;
+            }
+        }
+        if let Feedback::Udp { receipts, .. } = &self.feedback
+            && let Some(receipt) = receipts.get(&id)
+        {
+            let page = Page::new(
+                descriptor.base,
+                descriptor.lengths.clone(),
+                self.max.min(u16::MAX as usize),
+            )?;
+            let mut copy = receipt.clone();
+            copy.seal(&page)?;
+        }
+        Ok(())
+    }
+    fn validate_symbol(
+        &self,
+        descriptor: &Descriptor,
+        index: usize,
+        offset: u64,
+        data: &Bytes,
+    ) -> Result<()> {
+        if descriptor.lengths.get(index) != Some(&data.len()) {
+            return Err(Error::Protocol);
+        }
+        let expected = if self.kind() == Kind::Udp {
+            checked_add(descriptor.base, index)?
+        } else {
+            checked_add(descriptor.base, descriptor.lengths[..index].iter().sum())?
+        };
+        if offset != expected {
+            return Err(Error::Offset);
+        }
+        Ok(())
+    }
+    fn repair_early_udp(&mut self, id: u64, effects: &mut Effects) -> Result<()> {
+        let Some(early) = self.early.get(&id) else {
+            return Ok(());
+        };
+        let Some(descriptor) = &early.descriptor else {
+            return Ok(());
+        };
+        let mut page = Page::new(
+            descriptor.base,
+            descriptor.lengths.clone(),
+            self.max.min(u16::MAX as usize),
+        )?;
+        for (&index, (_, data)) in &early.symbols {
+            page.insert(index, data.clone())?;
+            page.delivered |= 1 << index;
+        }
+        if let Some(parity) = &early.parity
+            && let Some(index) = page.repair(parity.clone())?
+            && let Some(data) = page.take_new(index)
+        {
+            effects.data.push((checked_add(page.base, index)?, data));
+        }
+        if page.missing() == 0 {
+            let receipt = UdpReceipt::sealed(&page, page.delivered);
+            let early = self.early.remove(&id).ok_or(Error::Protocol)?;
+            self.cache_bytes -= Self::early_bytes(&early);
+            self.deadlines.remove(&(early.at + UDP_TTL, id));
+            if let Feedback::Udp { receipts, .. } = &mut self.feedback {
+                receipts.insert(id, receipt);
+            }
+        }
+        Ok(())
+    }
     fn kind(&self) -> Kind {
         match self.feedback {
             Feedback::Tcp { .. } => Kind::Tcp,
@@ -393,6 +526,31 @@ impl Repairs {
             return Err(Error::Protocol);
         }
         let kind = self.kind();
+        let descriptor = if f.op == "PARITY" {
+            if !native {
+                return Err(Error::Protocol);
+            }
+            let descriptor = self.descriptor(f)?;
+            let data = f.data(3)?;
+            if data.len() > self.max
+                || data.len() != descriptor.lengths.iter().copied().max().unwrap_or(0)
+            {
+                return Err(Error::Protocol);
+            }
+            self.validate_descriptor(id, &descriptor)?;
+            if kind == Kind::Udp && id >= self.next_seal {
+                let ahead = id - self.next_seal;
+                if !(self.next_base.saturating_add(ahead)
+                    ..=self.next_base.saturating_add(8u64.saturating_mul(ahead)))
+                    .contains(&descriptor.base)
+                {
+                    return Err(Error::Offset);
+                }
+            }
+            Some(descriptor)
+        } else {
+            None
+        };
         let mut receipt_only = false;
         if let Feedback::Tcp { floor, .. } = self.feedback {
             if id < floor {
@@ -436,6 +594,13 @@ impl Repairs {
                 if i >= 8 || b.len() > self.max || f.uint(3)? != b.len() as u64 {
                     return Err(Error::TooLarge);
                 }
+                if let Some(descriptor) = self
+                    .early
+                    .get(&id)
+                    .and_then(|page| page.descriptor.as_ref())
+                {
+                    self.validate_symbol(descriptor, i, offset, &b)?;
+                }
                 let exists = self
                     .pages
                     .get(&id)
@@ -462,11 +627,13 @@ impl Repairs {
                         }
                     }
                     if receipt_only || !exists && !self.admit_native(id, 0, b.len())? {
+                        let sealed = id < self.next_seal;
                         let receipt = self.keep_udp_receipt(id)?;
                         if receipt.original(i, base, length)? {
                             effects.data.push((offset, b));
                         }
-                        if receipt.complete()
+                        if sealed
+                            && receipt.complete()
                             && let Feedback::Udp { receipts, .. } = &mut self.feedback
                         {
                             receipts.remove(&id);
@@ -498,6 +665,7 @@ impl Repairs {
                     let e = self.early.entry(id).or_insert_with(|| Early {
                         symbols: BTreeMap::new(),
                         parity: None,
+                        descriptor: None,
                         at: now,
                     });
                     if let Some((old_offset, old)) = e.symbols.get(&i) {
@@ -516,9 +684,18 @@ impl Repairs {
                 if !native {
                     return Err(Error::Protocol);
                 }
-                let b = f.data(1)?;
+                let b = f.data(3)?;
                 if b.len() > self.max {
                     return Err(Error::TooLarge);
+                }
+                if self
+                    .pages
+                    .get(&id)
+                    .and_then(|page| page.parity.as_ref())
+                    .or_else(|| self.early.get(&id).and_then(|page| page.parity.as_ref()))
+                    .is_some_and(|old| old != &b)
+                {
+                    return Err(Error::Protocol);
                 }
                 let previous = self
                     .pages
@@ -533,14 +710,14 @@ impl Repairs {
                 if let Some(sealed) = self.pages.get_mut(&id) {
                     sealed.parity = Some(b);
                 } else {
-                    self.early
-                        .entry(id)
-                        .or_insert_with(|| Early {
-                            symbols: BTreeMap::new(),
-                            parity: None,
-                            at: now,
-                        })
-                        .parity = Some(b);
+                    let early = self.early.entry(id).or_insert_with(|| Early {
+                        symbols: BTreeMap::new(),
+                        parity: None,
+                        descriptor: None,
+                        at: now,
+                    });
+                    early.parity = Some(b);
+                    early.descriptor = descriptor;
                 }
             }
             "SEAL" => {
@@ -563,6 +740,13 @@ impl Repairs {
                     self.max
                 };
                 let mut page = Page::new(base, lengths, limit)?;
+                self.validate_descriptor(
+                    id,
+                    &Descriptor {
+                        base,
+                        lengths: page.lengths.clone(),
+                    },
+                )?;
                 let next_base = checked_add(
                     base,
                     if kind == Kind::Tcp {
@@ -675,6 +859,9 @@ impl Repairs {
                     .insert(i, b)?;
             }
             _ => return Err(Error::Protocol),
+        }
+        if kind == Kind::Udp {
+            self.repair_early_udp(id, &mut effects)?;
         }
         if let Some(sealed) = self.pages.get_mut(&id)
             && let Some(parity) = &sealed.parity

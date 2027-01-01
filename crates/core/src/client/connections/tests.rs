@@ -70,6 +70,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         capabilities: Arc::new(move |_| {
             let index = count.fetch_add(1, Ordering::Relaxed);
             let mut caps = Capabilities {
+                wire_version: passgo_protocol::WIRE_VERSION,
                 resources: None,
                 instance: "ff".repeat(16),
                 generation: 1,
@@ -85,6 +86,12 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
                 2 => caps.folio_repair = true,
                 3 => caps.protocols.push(Protocol::Anchor),
                 4 => caps.instance.clear(),
+                5 => caps.wire_version = 1,
+                6 => {
+                    let mut value = serde_json::to_value(&caps).unwrap();
+                    value.as_object_mut().unwrap().remove("wire_version");
+                    return serde_json::to_vec(&value).unwrap().into();
+                }
                 _ => {}
             }
             serde_json::to_vec(&caps).unwrap().into()
@@ -110,6 +117,17 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         assert!(client.pool.lock().await.is_empty());
         assert_eq!(gets.load(Ordering::Relaxed), attempt);
     }
+    assert!(matches!(
+        acquire().await,
+        Err(Error::Protocol(Reject::Version))
+    ));
+    assert!(client.pool.lock().await.is_empty());
+    assert!(matches!(
+        acquire().await,
+        Err(Error::Protocol(Reject::Capability))
+    ));
+    assert!(client.pool.lock().await.is_empty());
+    assert_eq!(gets.load(Ordering::Relaxed), 7);
     let (first, _) = acquire().await.unwrap();
     let spare = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = spare.local_addr().unwrap().port();
@@ -131,7 +149,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         "an ordered endpoint may reuse the live grouped fallback"
     );
     drop(fallback);
-    assert_eq!(gets.load(Ordering::Relaxed), 6);
+    assert_eq!(gets.load(Ordering::Relaxed), 8);
     let weak = Arc::downgrade(&first);
     tokio::time::pause();
     tokio::time::advance(Duration::from_millis(1500)).await;
@@ -150,7 +168,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
         "idle connection outlived its last lease"
     );
     tokio::time::resume();
-    assert_eq!(gets.load(Ordering::Relaxed), 6);
+    assert_eq!(gets.load(Ordering::Relaxed), 8);
     assert!(requests.try_recv().is_err());
     // Clear the pool while a real authenticated refresh is waiting on I/O.
     // Neither the weak index nor the short strong lease may be restored.
@@ -167,7 +185,7 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
     client.clear_connections().await;
     let (late, _) = refresh.await.unwrap();
     assert!(Arc::ptr_eq(&held, &late));
-    assert_eq!(gets.load(Ordering::Relaxed), 8);
+    assert_eq!(gets.load(Ordering::Relaxed), 10);
     assert!(client.pool.lock().await.is_empty());
     assert!(client.warm.lock().await.is_empty());
     assert!(requests.try_recv().is_err());
@@ -213,6 +231,7 @@ async fn random_pool_reuse_follows_the_selected_port() {
         second.local_addr().unwrap().port(),
     ];
     let capabilities = serde_json::to_vec(&Capabilities {
+        wire_version: passgo_protocol::WIRE_VERSION,
         resources: None,
         instance: "ff".repeat(16),
         generation: 1,
@@ -328,6 +347,7 @@ async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() 
     let token = "ab".repeat(32);
     let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
     let caps = Capabilities {
+        wire_version: passgo_protocol::WIRE_VERSION,
         resources: None,
         instance: "ff".repeat(16),
         generation: 1,

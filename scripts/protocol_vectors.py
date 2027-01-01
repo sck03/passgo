@@ -1,4 +1,4 @@
-"""Independent wire-v1 examples, using only Python's standard library.
+"""Independent wire-v2 examples, using only Python's standard library.
 
 RFC 8949 definite CBOR + the project's shortest RFC 9000 integer framing.
 This encoder does not import or execute Rust. --check compares the checked-in
@@ -9,7 +9,7 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-FIXTURE = ROOT / "crates/protocol/tests/vectors-v1.json"
+FIXTURE = ROOT / "crates/protocol/tests/vectors-v2.json"
 
 
 def cbor(value):
@@ -60,12 +60,12 @@ def fixture():
     attempt = bytes(range(16))
     contract = ["normal", "ordinary", 0, 0, 65536, 65536]
     cases = {
-        "A_OPEN": [1, target, "tcp", ["stream"], limits],
-        "A_OK": [1, lease, 1, "stream", limits, 15000],
-        "A_ATTACH": [1, lease, 1, attempt, 8, None, ["stream"]],
-        "A_ATTACHED": [1, 2, 8, 8, "stream"],
-        "A_STATUS": [1, lease],
-        "A_STATE": [1, 2, "detached"],
+        "A_OPEN": [2, target, "tcp", ["stream"], limits],
+        "A_OK": [2, lease, 1, "stream", limits, 15000],
+        "A_ATTACH": [2, lease, 1, attempt, 8, None, ["stream"]],
+        "A_ATTACHED": [2, 2, 8, 8, "stream"],
+        "A_STATUS": [2, lease],
+        "A_STATE": [2, 2, "detached"],
         "A_BYTES": [1, 0, b"abc"],
         "A_COMMIT": [1, 8, False],
         "A_PACKET": [1, 0, b""],
@@ -74,8 +74,8 @@ def fixture():
         "A_CLOSE": [1, "NORMAL"],
         "A_RESET": [1, "DENIED"],
         "A_ERROR": ["EXPIRED"],
-        "B_OFFER": [1, target, "tcp", ["stream"], contract, limits],
-        "B_ACCEPT": [1, "stream", contract, limits, 4096, 8192],
+        "B_OFFER": [2, target, "tcp", ["stream"], contract, limits],
+        "B_ACCEPT": [2, "stream", contract, limits, 4096, 8192],
         "B_REJECT": ["DENIED"],
         "B_GRANT": [64],
         "B_BYTES": [0, b"abc"],
@@ -84,11 +84,11 @@ def fixture():
         "B_FIN_ACK": [8],
         "B_CLOSE": ["NORMAL"],
         "B_RESET": ["OFFSET"],
-        "C_OPEN": [1, target, "tcp", ["stream"], ["page-repair", "plain"], limits],
-        "C_OK": [1, "stream", "page-repair", limits],
+        "C_OPEN": [2, target, "tcp", ["stream"], ["page-repair", "plain"], limits],
+        "C_OK": [2, "stream", "page-repair", limits],
         "C_SYMBOL": [0, 0, 0, 2, b"\x01\x02"],
         "C_SEAL": [0, 0, [2, 1], "tcp"],
-        "C_PARITY": [0, b"\x02\x02"],
+        "C_PARITY": [0, 0, [2, 1], b"\x02\x02"],
         "C_NEED": [0, 2],
         "C_FILL": [0, 1, b"\x03"],
         "C_DONE": [0],
@@ -102,10 +102,10 @@ def fixture():
         "A_CREDIT": [1, 8, 65544, False],
         "B_CREDIT": [8, 65544, False],
         "C_CREDIT": [8, 65544, False],
-        "D_OPEN": [1, target, "tcp", ["stream"], limits],
-        "D_OK": [1, lease, "stream", limits],
-        "D_BIND": [1, lease, attempt],
-        "D_BOUND": [1, attempt],
+        "D_OPEN": [2, target, "tcp", ["stream"], limits],
+        "D_OK": [2, lease, "stream", limits],
+        "D_BIND": [2, lease, attempt],
+        "D_BOUND": [2, attempt],
         "D_BYTES": [0, b"abc"],
         "D_PACKET": [0, b""],
         "D_COMMIT": [8],
@@ -114,8 +114,8 @@ def fixture():
         "D_FIN_ACK": [8],
         "D_CLOSE": ["NORMAL"],
         "D_RESET": ["DENIED"],
-        "E_OPEN": [1, target, "tcp", ["stream"], ["sliding-code", "plain"], contract, limits],
-        "E_OK": [1, "stream", "sliding-code", limits, contract],
+        "E_OPEN": [2, target, "tcp", ["stream"], ["sliding-code", "plain"], contract, limits],
+        "E_OK": [2, "stream", "sliding-code", limits, contract],
         "E_SOURCE": [0, 0, 0, 3, b"abc"],
         "E_CODE": [0, 0, [[0, 0, 3, 3]], b"abc"],
         "E_MAP": [3],
@@ -146,7 +146,7 @@ def fixture():
         valid.append({"tag": "A_OPEN", "fields": json_value(fields), "record": record(["A_OPEN"] + fields)})
     for cursor in (23, 24, 255, 256, 65535, 65536, (1 << 62) - 1):
         valid.append({"tag": "C_COMMIT", "fields": [cursor], "record": record(["C_COMMIT", cursor])})
-    return json.dumps({"version": 1, "valid": valid, "invalid": invalid}, indent=2) + "\n"
+    return json.dumps({"version": 2, "valid": valid, "invalid": invalid}, indent=2) + "\n"
 
 
 if __name__ == "__main__":
@@ -161,4 +161,4 @@ if __name__ == "__main__":
         if FIXTURE.read_text(encoding="utf-8") != expected:
             raise SystemExit("wire vectors differ; review the spec and fixture")
         values = json.loads(expected)
-        print(f"wire v1: {len(values['valid'])} valid and {len(values['invalid'])} invalid vectors verified")
+        print(f"wire v2: {len(values['valid'])} valid and {len(values['invalid'])} invalid vectors verified")

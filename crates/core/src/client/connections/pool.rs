@@ -309,6 +309,9 @@ impl Client {
 impl Capabilities {
     fn decode(body: &[u8]) -> Result<Self> {
         let caps: Self = serde_json::from_slice(body).map_err(|_| Reject::Capability)?;
+        if caps.wire_version != passgo_protocol::WIRE_VERSION {
+            return Err(Reject::Version.into());
+        }
         if caps.instance.len() != 32
             || !caps.instance.bytes().all(|b| b.is_ascii_hexdigit())
             || caps.generation == 0
@@ -332,6 +335,7 @@ impl Capabilities {
 #[test]
 fn capacity_reports_allow_dynamic_limits_and_validate_usage() {
     let report = Capabilities {
+        wire_version: passgo_protocol::WIRE_VERSION,
         instance: "a".repeat(32),
         generation: 1,
         protocols: vec![Protocol::Anchor],

@@ -147,7 +147,7 @@ pub fn native_payload(limit: usize) -> usize {
 }
 pub fn open_frame(p: Protocol, target: &Target, options: &Offer, packet_limit: usize) -> Frame {
     let mut fields = vec![
-        V::U(1),
+        V::U(WIRE_VERSION),
         wire::encode_target(target),
         V::from(options.kind.text()),
         V::A(options.modes.iter().map(|m| V::from(m.text())).collect()),
@@ -182,7 +182,7 @@ pub fn negotiate(frame: &Frame, native_limit: usize) -> Result<(Target, Session)
     if frame.op != p.open_op() {
         return Err(crate::Error::Protocol);
     }
-    if frame.uint(0)? != 1 {
+    if frame.uint(0)? != WIRE_VERSION {
         return Err(crate::Error::Version);
     }
     if frame.encode()?.len() > MAX_OPEN {
@@ -319,7 +319,7 @@ pub fn ok_frame(n: &Session) -> Result<Frame> {
             V::U(n.window as u64),
         ])
     };
-    let mut fields = vec![V::U(1)];
+    let mut fields = vec![V::U(WIRE_VERSION)];
     match n.p {
         Protocol::Mosaic => {
             fields.push(V::from(n.mode.text()));
@@ -364,7 +364,7 @@ pub fn read_ok(f: &Frame, p: Protocol, options: &Offer) -> Result<Session> {
     if f.op == p.error_op() {
         return Err(crate::Error::parse(f.text(0)?));
     }
-    if f.op != p.ok_op() || f.uint(0)? != 1 {
+    if f.op != p.ok_op() || f.uint(0)? != WIRE_VERSION {
         return Err(crate::Error::Protocol);
     }
     let (mi, li) = if p == Protocol::Weave {

@@ -26,7 +26,7 @@ fn accept(kind: Kind) -> Frame {
         Protocol::Quota,
         "ACCEPT",
         vec![
-            V::U(1),
+            V::U(passgo_protocol::WIRE_VERSION),
             V::from(if kind == Kind::Tcp {
                 "stream"
             } else {

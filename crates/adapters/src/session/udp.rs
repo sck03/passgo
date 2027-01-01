@@ -30,6 +30,9 @@ fn useful_done(sample: Option<PathSample>) -> bool {
 
 struct Pending {
     page: u64,
+    base: u64,
+    lengths: [u16; 8],
+    count: usize,
     due: Instant,
     bytes: Bytes,
     _storage: QueueLease,
@@ -41,7 +44,14 @@ impl Pending {
         if !eligible() {
             return false;
         }
-        let frame = link.frame("PARITY", vec![V::U(self.page), V::B(self.bytes)]);
+        let frame = passgo_protocol::folio::parity_frame(
+            self.page,
+            self.base,
+            self.lengths[..self.count]
+                .iter()
+                .map(|&length| u64::from(length)),
+            self.bytes,
+        );
         // Bound budget and transport together. A ready budget can win a poll
         // at its timeout; recheck before counting any transport submission.
         tokio::time::timeout_at(until.into(), async {
@@ -64,13 +74,32 @@ impl ParityQueue {
         while self.0.pop_front_if(|p| now >= p.due + MAX_LATE).is_some() {}
         before - self.0.len()
     }
-    fn schedule(&mut self, budget: &QueueBudget, page: u64, bytes: Bytes, now: Instant) -> bool {
-        let Ok(storage) = budget.try_reserve(bytes.len()) else {
+    fn schedule(
+        &mut self,
+        budget: &QueueBudget,
+        page: u64,
+        base: u64,
+        lengths: &[u16],
+        bytes: Bytes,
+        now: Instant,
+    ) -> bool {
+        if lengths.is_empty() || lengths.len() > 8 {
+            return false;
+        }
+        let metadata = std::mem::size_of::<u64>()
+            + std::mem::size_of::<[u16; 8]>()
+            + std::mem::size_of::<usize>();
+        let Ok(storage) = budget.try_reserve(bytes.len() + metadata) else {
             return false;
         };
 
+        let mut table = [0; 8];
+        table[..lengths.len()].copy_from_slice(lengths);
         self.0.push_back(Pending {
             page,
+            base,
+            lengths: table,
+            count: lengths.len(),
             _storage: storage,
             due: now + PARITY_GAP,
             bytes,
@@ -364,10 +393,14 @@ impl UdpRepair {
         if self.adaptive.parity_allowed() {
             let now = repair_now();
             self.expire(link, now);
-            if !self
-                .pending_parity
-                .schedule(&self.storage, self.page, xor, now)
-            {
+            if !self.pending_parity.schedule(
+                &self.storage,
+                self.page,
+                self.base,
+                &self.lengths[..count],
+                xor,
+                now,
+            ) {
                 link.budget.optional_unconfirmed();
             }
         }
@@ -511,6 +544,89 @@ mod tests {
     use super::*;
     use passgo_protocol::folio::parity;
 
+    #[tokio::test]
+    async fn folio_native_metadata_recovers_while_reliable_seal_is_delayed() {
+        let mut options = super::super::Options::udp(true);
+        options.repair = true;
+        options.require_repair = true;
+        let mut h = super::super::test_support::harness_on(
+            Protocol::Folio,
+            options,
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        h.link.budget.set_rate(0);
+        h.remote.activate_datagrams();
+        let mut state = UdpState::new(&h.link);
+        let data = Bytes::from(vec![7; 512]);
+        state.send(data.clone(), &h.link).await.expect("original");
+        let original = tokio::time::timeout(Duration::from_secs(2), h.remote.recv())
+            .await
+            .expect("original timeout")
+            .expect("original record");
+        assert!(original.native && original.frame.op == "SYMBOL");
+        tokio::time::sleep_until(state.deadline()).await;
+        state.tick(&h.link).await.expect("seal timer");
+        let seal = tokio::time::timeout(Duration::from_secs(2), h.remote.recv())
+            .await
+            .expect("seal timeout")
+            .expect("seal record");
+        assert!(!seal.native && seal.frame.op == "SEAL");
+        tokio::time::sleep_until(state.deadline()).await;
+        state.tick(&h.link).await.expect("parity timer");
+        let code = tokio::time::timeout(Duration::from_secs(2), h.remote.recv())
+            .await
+            .expect("parity timeout")
+            .expect("parity record");
+        assert!(code.native && code.frame.op == "PARITY");
+        let now = Instant::now();
+        let mut receiver = Repairs::new(Kind::Udp, h.link.n.max_packet);
+        assert_eq!(
+            receiver
+                .input(&code.frame, true, now)
+                .expect("repair before seal")
+                .data,
+            vec![(0, data)]
+        );
+        let late = now + Duration::from_millis(1100);
+        assert!(receiver.tick(late).expect("idle").data.is_empty());
+        assert!(
+            receiver
+                .input(&seal.frame, false, late)
+                .expect("late reliable metadata")
+                .data
+                .is_empty()
+        );
+        assert!(
+            receiver
+                .input(&original.frame, true, late)
+                .expect("late original")
+                .data
+                .is_empty()
+        );
+        assert_eq!(
+            state.repair.as_ref().expect("Folio state").storage.used(),
+            0
+        );
+        assert!(!state.pending());
+        let submitted = h
+            .link
+            .stream
+            .datagram_counters
+            .sent
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(submitted, 2);
+        state.tick(&h.link).await.expect("idle tick");
+        assert_eq!(
+            h.link
+                .stream
+                .datagram_counters
+                .sent
+                .load(std::sync::atomic::Ordering::Relaxed),
+            submitted
+        );
+    }
+
     #[test]
     fn repair_reuses_storage_and_filters_before_delivery_in_wire_order() {
         let budget = Budget::new(0);
@@ -605,11 +721,11 @@ mod tests {
         let now = Instant::now();
         let end = now + PARITY_GAP + MAX_LATE;
         for id in 0..64 {
-            assert!(q.schedule(&budget, id, Bytes::new(), now));
+            assert!(q.schedule(&budget, id, id, &[0], Bytes::new(), now));
         }
         let used = budget.used();
         assert!(used > 0);
-        assert!(q.schedule(&budget, 64, Bytes::new(), now + PARITY_GAP));
+        assert!(q.schedule(&budget, 64, 64, &[0], Bytes::new(), now + PARITY_GAP));
         assert_eq!(q.expire(end - Duration::from_nanos(1)), 0);
         assert_eq!(q.expire(end), 64);
         assert!(budget.used() < used);
@@ -630,13 +746,27 @@ mod tests {
         let mut queue = ParityQueue::default();
         let sources = [Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
         for id in 0..32 {
-            assert!(queue.schedule(&budget, id, parity(&sources).expect("parity"), now));
+            assert!(queue.schedule(
+                &budget,
+                id,
+                id * 2,
+                &[3, 2],
+                parity(&sources).expect("parity"),
+                now
+            ));
         }
         let pressure = pool
             .queue(false)
             .try_reserve_storage((4 << 20) - budget.used())
             .expect("fill remaining pool");
-        assert!(!queue.schedule(&budget, 100, parity(&sources).expect("parity"), now));
+        assert!(!queue.schedule(
+            &budget,
+            100,
+            200,
+            &[3, 2],
+            parity(&sources).expect("parity"),
+            now
+        ));
         drop(pressure);
         queue.done(1);
         queue.done(1);

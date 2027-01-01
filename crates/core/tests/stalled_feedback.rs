@@ -41,7 +41,7 @@ async fn silent_h3_application_feedback_releases_device_slots_and_target_sockets
                 Protocol::Quota,
                 "OFFER",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     V::A(vec![
                         V::U(4),
                         V::B(vec![127, 0, 0, 1].into()),

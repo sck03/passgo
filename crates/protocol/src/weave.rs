@@ -8,14 +8,17 @@ pub fn bind(session: [u8; 32], attempt: [u8; 16]) -> Frame {
         Protocol::Weave,
         "BIND",
         vec![
-            V::U(1),
+            V::U(crate::WIRE_VERSION),
             V::B(session.to_vec().into()),
             V::B(attempt.to_vec().into()),
         ],
     )
 }
 pub fn attempt(frame: &Frame) -> Result<[u8; 16]> {
-    if frame.protocol != Protocol::Weave || frame.op != "BIND" || frame.uint(0)? != 1 {
+    if frame.protocol != Protocol::Weave
+        || frame.op != "BIND"
+        || frame.uint(0)? != crate::WIRE_VERSION
+    {
         return Err(Error::Protocol);
     }
     frame
@@ -28,13 +31,13 @@ pub fn bound(attempt: [u8; 16]) -> Frame {
     Frame::new(
         Protocol::Weave,
         "BOUND",
-        vec![V::U(1), V::B(attempt.to_vec().into())],
+        vec![V::U(crate::WIRE_VERSION), V::B(attempt.to_vec().into())],
     )
 }
 pub fn validate_bound(frame: &Frame, attempt: [u8; 16]) -> Result<()> {
     if frame.protocol != Protocol::Weave
         || frame.op != "BOUND"
-        || frame.uint(0)? != 1
+        || frame.uint(0)? != crate::WIRE_VERSION
         || frame.data(1)?.as_ref() != attempt
     {
         return Err(Error::Protocol);

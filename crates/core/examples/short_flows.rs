@@ -52,7 +52,7 @@ async fn main() {
             }),
             capabilities: Arc::new(move |_| {
                 caps_calls.fetch_add(1, Ordering::Relaxed);
-                bytes::Bytes::from_static(br#"{"instance":"11111111111111111111111111111111","generation":1,"anchor_attach":true,"folio_repair":false,"protocols":["anchor"],"tcp":true,"udp":true}"#)
+                bytes::Bytes::from_static(br#"{"wire_version":2,"instance":"11111111111111111111111111111111","generation":1,"anchor_attach":true,"folio_repair":false,"protocols":["anchor"],"tcp":true,"udp":true}"#)
             }),
             incoming: tx,
             path: "/passgo".into(),

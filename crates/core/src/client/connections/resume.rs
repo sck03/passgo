@@ -66,7 +66,7 @@ impl Client {
             &Frame::new(
                 Protocol::Anchor,
                 "STATUS",
-                vec![V::U(1), V::B(lease.clone())],
+                vec![V::U(passgo_protocol::WIRE_VERSION), V::B(lease.clone())],
             ),
         )
         .await?;
@@ -81,7 +81,7 @@ impl Client {
             return Err(Reject::parse(response.text(0)?).into());
         }
         if response.op != "STATE"
-            || response.uint(0)? != 1
+            || response.uint(0)? != passgo_protocol::WIRE_VERSION
             || !matches!(response.text(2)?, "attached" | "detached")
         {
             return Err(Reject::Protocol.into());
@@ -107,7 +107,7 @@ impl Client {
                 Protocol::Anchor,
                 "ATTACH",
                 vec![
-                    V::U(1),
+                    V::U(passgo_protocol::WIRE_VERSION),
                     V::B(lease),
                     V::U(expected),
                     V::B(attempt),
@@ -130,7 +130,7 @@ impl Client {
         }
         if event.native
             || f.op != "ATTACHED"
-            || f.uint(0)? != 1
+            || f.uint(0)? != passgo_protocol::WIRE_VERSION
             || f.uint(1)? != passgo_protocol::checked_add(expected, 1)?
         {
             return Err(Reject::Protocol.into());

@@ -53,7 +53,7 @@ async fn interruption(
         .send(&frame(
             "OPEN",
             vec![
-                V::U(1),
+                V::U(passgo_protocol::WIRE_VERSION),
                 wire::encode_target(&Target::new(target.ip().to_string(), target.port()).unwrap()),
                 V::from("tcp"),
                 wire::list(&["stream"]),
@@ -114,7 +114,7 @@ async fn interruption(
         .send(&frame(
             "ATTACH",
             vec![
-                V::U(1),
+                V::U(passgo_protocol::WIRE_VERSION),
                 V::B(lease),
                 V::U(epoch),
                 V::B(rand::random::<[u8; 16]>().to_vec().into()),

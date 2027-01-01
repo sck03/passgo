@@ -327,8 +327,15 @@ impl TcpState {
                     && let Some(b) = page.parity.take()
                     && self.adaptive.parity_allowed()
                 {
-                    link.parity(&link.frame("PARITY", vec![V::U(*id), V::B(b)]))
-                        .await;
+                    let size: usize = page.symbols.iter().map(Bytes::len).sum();
+                    let base = page.end.checked_sub(size as u64).ok_or(Error::Protocol)?;
+                    link.parity(&passgo_protocol::folio::parity_frame(
+                        *id,
+                        base,
+                        page.symbols.iter().map(|symbol| symbol.len() as u64),
+                        b,
+                    ))
+                    .await;
                 }
             }
             Input::Tick => {

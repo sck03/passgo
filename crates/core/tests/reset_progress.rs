@@ -40,7 +40,7 @@ async fn open(
             Protocol::Anchor,
             "OPEN",
             vec![
-                V::U(1),
+                V::U(passgo_protocol::WIRE_VERSION),
                 wire::encode_target(&dest),
                 V::from("tcp"),
                 wire::list(&["stream"]),

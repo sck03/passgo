@@ -33,6 +33,7 @@ jobs:
       - run: python scripts/protocol_vectors.py --check
       - run: python scripts/check_publish.py
       - run: python -B scripts/test_build_version.py
+      - run: python -B -m unittest discover -s scripts -p test_ssh_capture.py
       - run: node scripts/test_luci.js
       - run: python scripts/check_control_surfaces.py
       - run: cargo check --locked -p passgo-control --no-default-features
