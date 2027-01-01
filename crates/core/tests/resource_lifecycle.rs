@@ -407,6 +407,70 @@ async fn a_full_connection_expands_the_pool_and_active_requests_keep_their_owner
 }
 
 #[tokio::test]
+async fn native_udp_pool_expands_for_new_requests_and_preserves_existing_targets() {
+    let f = support::Fixture::new(false).await;
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    for protocol in Protocol::ALL {
+        let mut config = f.config(protocol, Carrier::H3);
+        config.resources.streams = 2;
+        let token = f.token.clone();
+        let client =
+            Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            let mut flows = Vec::new();
+            let mut sources = std::collections::HashSet::new();
+            let mut buf = [0u8; 64];
+            for id in 0..5u8 {
+                let mut flow = client
+                    .open_udp(target.clone(), FlowOptions::udp(true))
+                    .await
+                    .unwrap();
+                flow.send(vec![id].into()).await.unwrap();
+                let (len, addr) = peer.recv_from(&mut buf).await.unwrap();
+                assert_eq!(&buf[..len], &[id]);
+                assert!(sources.insert(addr));
+                peer.send_to(&[id], addr).await.unwrap();
+                assert_eq!(flow.recv().await.unwrap().as_ref(), &[id]);
+                flows.push((flow, addr));
+                assert_eq!(
+                    client.snapshot().resources.connections_used,
+                    usize::from(id / 2 + 1)
+                );
+            }
+            // Make room in a previously full carrier. A new association must
+            // use available credit instead of creating another connection.
+            flows.remove(0).0.close().await;
+            let fresh = client
+                .open_udp(target.clone(), FlowOptions::udp(true))
+                .await
+                .unwrap();
+            assert_eq!(client.snapshot().resources.connections_used, 3);
+            for (id, (flow, addr)) in flows.iter_mut().enumerate() {
+                let data = vec![id as u8 + 11; 32];
+                flow.send(data.clone().into()).await.unwrap();
+                let (len, src) = peer.recv_from(&mut buf).await.unwrap();
+                assert_eq!(
+                    src, *addr,
+                    "{protocol:?} changed the target-side association"
+                );
+                assert_eq!(&buf[..len], data);
+                peer.send_to(&data, src).await.unwrap();
+                assert_eq!(flow.recv().await.unwrap(), data);
+            }
+            fresh.close().await;
+            for (flow, _) in flows {
+                flow.close().await;
+            }
+            assert_eq!(client.snapshot().resources.flows_used, 0);
+        })
+        .await
+        .expect("native UDP pool progress");
+    }
+    f.server.shutdown().await;
+}
+
+#[tokio::test]
 async fn full_carriers_expand_past_eight_physical_connections() {
     let f = support::Fixture::new(false).await;
     let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();

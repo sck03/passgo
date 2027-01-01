@@ -98,7 +98,7 @@ macro_rules! bridge {
                     .deadline
                     .is_some_and(|d| tokio::time::Instant::now() >= d)
                 {
-                    let _ = message.done.send(Ok(()));
+                    let _ = message.done.send(Ok(false));
                     continue;
                 }
                 let Some(b) = message.bytes else {
@@ -106,7 +106,7 @@ macro_rules! bridge {
                     if result.is_ok() {
                         send.disarm();
                     }
-                    let _ = message.done.send(result);
+                    let _ = message.done.send(result.map(|_| true));
                     return;
                 };
                 if send.stream.send_data(b).await.is_err() {
@@ -115,7 +115,7 @@ macro_rules! bridge {
                     let _ = errors.send(Err(Error::Closed)).await;
                     return;
                 }
-                let _ = message.done.send(Ok(()));
+                let _ = message.done.send(Ok(true));
             }
         })
         .abort_handle();
@@ -148,6 +148,7 @@ macro_rules! bridge {
             tx,
             rx,
             native_rx: Some(native_rx),
+            native_next: false,
             native_active,
             datagram_counters,
             datagram: if $native { Some(($conn, id)) } else { None },
@@ -167,6 +168,7 @@ pub(crate) async fn open(
     path: &str,
     token: &str,
     p: Protocol,
+    was_idle: bool,
 ) -> Result<Stream> {
     let ClientInner::H3 {
         sender,
@@ -187,11 +189,20 @@ pub(crate) async fn open(
     // that wait local to this request, not under the connection's sender lock.
     let mut sender = sender.clone();
     let native = sender.settings().enable_datagram();
-    let mut stream = sender
-        .try_send_request(req)
-        .await
-        .map_err(|_| Error::Closed)?
-        .ok_or(Error::Busy)?;
+    // After a capabilities GET or a recently closed request, MAX_STREAMS
+    // can lag the response. Replacing an idle connection then repeats that
+    // race on every new connection. Only its first reservation waits, within
+    // the existing CONNECT timeout. Other requests can use a different carrier
+    // only when no stream or headers have been submitted.
+    let mut stream = if was_idle {
+        sender.send_request(req).await.map_err(|_| Error::Closed)?
+    } else {
+        sender
+            .try_send_request(req)
+            .await
+            .map_err(|_| Error::Closed)?
+            .ok_or(Error::Busy)?
+    };
     let response = stream.recv_response().await.map_err(|_| Error::Closed)?;
     status(response.status())?;
     let mut stream = bridge!(stream, conn.clone(), routes.clone(), native, c.peer);

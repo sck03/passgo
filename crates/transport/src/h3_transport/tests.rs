@@ -82,6 +82,15 @@ async fn stalled_open_does_not_lock_settings_or_poison_the_next_request() {
         b"fresh"[..]
     );
     assert!(requests.try_recv().is_err());
+    // The response body can finish before the server observes its FIN ack
+    // and returns the single bidirectional credit in MAX_STREAMS.
+    let next = client
+        .open("localhost", "/passgo", &token, Protocol::Anchor)
+        .await
+        .expect("an idle carrier must wait for the completed GET's credit");
+    let incoming = requests.recv().await.unwrap();
+    assert!(requests.try_recv().is_err());
+    drop((next, incoming));
     stop.cancel();
     serving.await.unwrap().unwrap();
 }

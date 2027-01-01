@@ -24,6 +24,7 @@ impl RequestPlan<'_> {
     )> {
         let config = &self.state.config;
         let mut blocked = Vec::new();
+        let mut retry_by = None;
         loop {
             if instance.is_some_and(|owner| caps.instance != owner) {
                 return Err(Reject::Expired.into());
@@ -47,24 +48,32 @@ impl RequestPlan<'_> {
                 Err(passgo_transport::Error::Busy) => {}
                 Err(error) => return Err(error.into()),
             }
-            if blocked.len() == 31 {
+            // Races for the last peer stream can involve any number of live
+            // carriers. Share one setup deadline and never pin busy carriers
+            // in memory solely for the retry list.
+            let deadline = *retry_by
+                .get_or_insert_with(|| tokio::time::Instant::now() + crate::dial::OPEN_TIMEOUT);
+            if tokio::time::Instant::now() >= deadline {
                 return Err(passgo_transport::Error::Timeout.into());
             }
             let carrier = conn.carrier;
             let key =
                 pool_key(self.state, self.node, carrier, self.protocol).at_port(conn.peer.port());
-            blocked.push(conn);
-            (conn, caps) = client
-                .connection_logged(
-                    &key,
-                    self.node,
-                    self.token,
-                    carrier,
-                    config.family,
-                    ConnectionMode::Avoid(&blocked),
-                    self.log,
-                )
-                .await?;
+            blocked.retain(|old: &Weak<ClientConnection>| old.strong_count() != 0);
+            blocked.push(Arc::downgrade(&conn));
+            drop(conn);
+            let acquire = client.connection_logged(
+                &key,
+                self.node,
+                self.token,
+                carrier,
+                config.family,
+                ConnectionMode::Avoid(&blocked),
+                self.log,
+            );
+            (conn, caps) = tokio::time::timeout_at(deadline, acquire)
+                .await
+                .map_err(|_| passgo_transport::Error::Timeout)??;
             client
                 .observe_capabilities(self.state, self.node, &key, &conn, &caps)
                 .await;

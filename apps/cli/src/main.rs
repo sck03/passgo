@@ -226,6 +226,10 @@ enum Command {
         parallel: usize,
         #[arg(long)]
         udp: bool,
+        /// Send distinct 512-byte UDP echoes at this interval (0 for a burst).
+        /// Observe gaps for five seconds per packet and report incomplete runs as failures.
+        #[arg(long, requires = "udp")]
+        udp_interval_ms: Option<u64>,
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -495,6 +499,7 @@ async fn run(command: Command, lifecycle: Option<&log_store::Lifecycle>) -> Resu
             bytes,
             parallel,
             udp,
+            udp_interval_ms,
             output,
         } => {
             tools::bench(tools::Bench {
@@ -505,6 +510,7 @@ async fn run(command: Command, lifecycle: Option<&log_store::Lifecycle>) -> Resu
                 bytes,
                 parallel,
                 udp,
+                udp_interval_ms,
                 output,
             })
             .await

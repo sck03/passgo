@@ -173,6 +173,78 @@ async fn native_observations_explain_unknown_routes_and_preserve_valid_delivery(
     serving.await.unwrap().unwrap();
 }
 
+#[tokio::test]
+async fn h3_ready_control_and_native_records_take_turns_without_delaying_handshakes() {
+    let Loopback {
+        connection,
+        mut requests,
+        stop,
+        serving,
+    } = loopback(crate::Carrier::H3).await;
+    let protocol = passgo_protocol::Protocol::Anchor;
+    let mut stream = connection
+        .open("localhost", "/passgo", &"a".repeat(64), protocol)
+        .await
+        .unwrap();
+    let peer = requests.recv().await.unwrap().stream;
+    stream.activate_datagrams();
+    let packet = |id| {
+        Frame::new(
+            protocol,
+            "PACKET",
+            vec![V::U(1), V::U(id), V::B(Bytes::new())],
+        )
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        for i in 0..16 {
+            peer.send_native(&packet(i)).await.unwrap();
+            peer.send(&packet(i)).await.unwrap();
+            // Ensure both receives are immediately ready. Network arrival
+            // order alone must not determine the result of this test.
+            while stream.rx.is_empty() || stream.native_rx.as_ref().unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let reliable = if i == 0 {
+                stream.recv_control().await.unwrap()
+            } else {
+                stream.recv().await.unwrap()
+            };
+            assert!(!reliable.native);
+            assert_eq!(reliable.frame.uint(1).unwrap(), i);
+            if i == 0 {
+                // Control-only reads leave the quarantined native record alone.
+                assert!(stream.recv().await.unwrap().native);
+                continue;
+            }
+            peer.send(&packet(i + 100)).await.unwrap();
+            while stream.rx.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            let native = stream.recv().await.unwrap();
+            assert!(native.native);
+            assert_eq!(native.frame.uint(1).unwrap(), i);
+            let next = stream.recv().await.unwrap();
+            assert!(!next.native);
+            assert_eq!(next.frame.uint(1).unwrap(), i + 100);
+            // With no control ready, a native record proceeds immediately.
+            peer.send_native(&packet(i + 100)).await.unwrap();
+            assert!(stream.recv().await.unwrap().native);
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        stream
+            .datagram_counters
+            .queued_bytes
+            .load(Ordering::Relaxed),
+        0
+    );
+    drop((stream, peer));
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+}
+
 async fn expiring_packet_stall(
     carrier: crate::Carrier,
     protocol: passgo_protocol::Protocol,
@@ -211,13 +283,15 @@ async fn expiring_packet_stall(
     };
     let packet = Frame::new(protocol, "PACKET", fields).record().unwrap();
     // An expired complete packet is skipped without poisoning the request.
-    stream
-        .send_expiring(
-            packet.clone(),
-            Some(tokio::time::Instant::now() - std::time::Duration::from_secs(1)),
-        )
-        .await
-        .unwrap();
+    assert!(
+        !stream
+            .send_expiring(
+                packet.clone(),
+                Some(tokio::time::Instant::now() - std::time::Duration::from_secs(1)),
+            )
+            .await
+            .unwrap()
+    );
     let mut complete = 0usize;
     let mut stalled = None;
     for _ in 0..256 {
@@ -225,7 +299,7 @@ async fn expiring_packet_stall(
             aged.then(|| tokio::time::Instant::now() + std::time::Duration::from_secs(10));
         let mut sending = Box::pin(stream.send_expiring(packet.clone(), deadline));
         tokio::select! {
-            result = &mut sending => { result.unwrap(); complete += 1; },
+            result = &mut sending => { assert!(result.unwrap()); complete += 1; },
             _ = tokio::time::sleep(std::time::Duration::from_secs(1)) => { stalled = Some(sending); break; },
         }
     }
@@ -283,11 +357,7 @@ async fn expiring_packet_stall(
 
 #[tokio::test]
 async fn expiring_udp_records_have_bounded_stalls_on_h2_for_all_protocols() {
-    for protocol in [
-        passgo_protocol::Protocol::Anchor,
-        passgo_protocol::Protocol::Quota,
-        passgo_protocol::Protocol::Folio,
-    ] {
+    for protocol in passgo_protocol::Protocol::ALL {
         for aged in [false, true] {
             expiring_packet_stall(crate::Carrier::H2, protocol, aged).await;
         }
@@ -296,11 +366,7 @@ async fn expiring_udp_records_have_bounded_stalls_on_h2_for_all_protocols() {
 
 #[tokio::test]
 async fn expiring_udp_records_have_bounded_stalls_on_h3_for_all_protocols() {
-    for protocol in [
-        passgo_protocol::Protocol::Anchor,
-        passgo_protocol::Protocol::Quota,
-        passgo_protocol::Protocol::Folio,
-    ] {
+    for protocol in passgo_protocol::Protocol::ALL {
         for aged in [false, true] {
             expiring_packet_stall(crate::Carrier::H3, protocol, aged).await;
         }

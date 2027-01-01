@@ -67,7 +67,7 @@ return view.extend({
                 ['编码数据 / 控制',pg.bytes(current?.budget?.encoded_data_bytes)+' / '+pg.bytes(current?.budget?.control_bytes)],
                 ['可靠补洞 / 校验',pg.bytes(current?.budget?.repair_bytes)+' / '+pg.bytes(current?.budget?.redundancy_bytes)],
                 ['恢复控制',pg.bytes(current?.budget?.recovery_control_bytes)],
-                ['预算前过期 UDP / 可选发送未确认',(current?.budget?.udp_expired_before_send ?? '未知')+' / '+(current?.budget?.optional_send_unconfirmed ?? '未知')],
+                ['发送前过期 UDP / 可选发送未确认',(current?.budget?.udp_expired_before_send ?? '未知')+' / '+(current?.budget?.optional_send_unconfirmed ?? '未知')],
                 ['等待预算任务',current?.budget?.pending_jobs ?? '未知'],
                 ['背压采样时间',current?.backpressure?.sampled_at ?? '尚未读取'],
                 ['进程驻留内存（背压采样时）',pg.bytes(current?.backpressure?.resident_bytes)],

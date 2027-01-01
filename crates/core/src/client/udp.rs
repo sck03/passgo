@@ -5,7 +5,7 @@ use crate::{
     Error, Result,
     session::{
         Link,
-        udp::{Packets, UdpState},
+        udp::{Packets, UdpIo, UdpState},
     },
 };
 use bytes::Bytes;
@@ -169,18 +169,17 @@ async fn forward_udp(
         let operation = async {
             tokio::select! { biased;
             _ = tokio::time::sleep_until(state.deadline()), if state.pending() => state.tick(link).await,
-            event = link.stream.recv() => {
-                match event { Ok(event) => state.receive(event, link).await, Err(e) => Err(e.into()) }
-            }
-            packet = queue.recv() => {
-                let Some(packet) = packet else { return Ok(None) };
-                let Some(data) = packet.data else {
-                    return Ok(None);
-                };
-                time_query.sent(&data);
-                state.send_at(data, link, packet.at).await?;
-                idle.touch();
-                Ok(Packets::EMPTY)
+            next = state.next_io(&mut link.stream, queue.recv()) => match next {
+                UdpIo::Wire(Ok(event)) => state.receive(event, link).await,
+                UdpIo::Wire(Err(error)) => Err(error.into()),
+                UdpIo::Local(Some(packet)) => {
+                    let Some(data) = packet.data else { return Ok(None) };
+                    time_query.sent(&data);
+                    state.send_at(data, link, packet.at).await?;
+                    idle.touch();
+                    Ok(Packets::EMPTY)
+                }
+                UdpIo::Local(None) => return Ok(None),
             }
         }.map(Some)
         };

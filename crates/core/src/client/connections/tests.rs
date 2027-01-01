@@ -307,6 +307,129 @@ async fn random_pool_reuse_follows_the_selected_port() {
 }
 
 #[tokio::test]
+async fn native_request_skips_more_than_32_full_quic_peers_before_any_submission() {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let tls = passgo_transport::tls::server(
+        cert.cert.pem().as_bytes(),
+        cert.signing_key.serialize_pem().as_bytes(),
+        b"h3",
+    )
+    .unwrap();
+    // Local stream policy is unrestricted. Only the peer's live QUIC credit
+    // can produce Busy, after the local capacity check and before HEADERS.
+    let params = passgo_transport::Parameters::default().with_budget(passgo_protocol::WINDOW);
+    assert_eq!(params.request_credit(), 1);
+    let (_tcp, endpoint, addr) = passgo_transport::server_listeners_with_parameters(
+        "127.0.0.1:0".parse().unwrap(),
+        tls,
+        params,
+    )
+    .unwrap();
+    let caps = Capabilities {
+        wire_version: passgo_protocol::WIRE_VERSION,
+        resources: None,
+        instance: "ff".repeat(16),
+        generation: 1,
+        protocols: vec![Protocol::Anchor],
+        tcp: true,
+        udp: true,
+        anchor_attach: true,
+        folio_repair: false,
+    };
+    let body = bytes::Bytes::from(serde_json::to_vec(&caps).unwrap());
+    let gets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let count = gets.clone();
+    let (incoming, mut requests) = mpsc::channel(1);
+    let gateway = Gateway {
+        pending: Arc::new(tokio::sync::Semaphore::new(64)),
+        reserve_connection: Arc::new(|_| Some(Box::new(()))),
+        download: None,
+        path: "/passgo".into(),
+        incoming,
+        authenticate: Arc::new(|t| {
+            (t == "ab".repeat(32)).then(|| Identity {
+                id: "test".into(),
+                cancel: CancellationToken::new(),
+            })
+        }),
+        capabilities: Arc::new(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+            body.clone()
+        }),
+    };
+    let stop = CancellationToken::new();
+    let serving = tokio::spawn(passgo_transport::serve_h3(endpoint, gateway, stop.clone()));
+    let mut config: ClientConfig = toml::from_str("listen=['127.0.0.1:0']\n[[nodes]]\nname='test'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TEST_TOKEN'").unwrap();
+    config.nodes[0].port = addr.port();
+    config.nodes[0].ca_pem = Some(cert.cert.pem());
+    let client = Client::with_credentials(config, Arc::new(|_| Some("ab".repeat(32)))).unwrap();
+    let state = client.state();
+    let node = &state.config.nodes[0];
+    let token = "ab".repeat(32);
+    let key = pool_key(&state, node, Carrier::H3, Protocol::Anchor).at_port(addr.port());
+    let mut busy = Vec::new();
+    for _ in 0..33 {
+        let conn = ClientConnection::connect(
+            addr,
+            "localhost",
+            Some(cert.cert.pem().as_bytes()),
+            Carrier::H3,
+        )
+        .await
+        .unwrap();
+        let stream = conn
+            .open("localhost", "/passgo", &token, Protocol::Anchor)
+            .await
+            .unwrap();
+        let peer = requests.recv().await.unwrap();
+        assert!(conn.has_capacity(state.config.resources.streams).await);
+        busy.push((conn, stream, peer));
+    }
+    let now = Instant::now();
+    client.pool.lock().await.insert(
+        key,
+        busy.iter()
+            .map(|(conn, ..)| (Arc::downgrade(conn), caps.clone(), now, now))
+            .collect(),
+    );
+    let options = FlowOptions::udp(true);
+    let plan = RequestPlan {
+        state: &state,
+        node,
+        token: &token,
+        protocol: Protocol::Anchor,
+        options: &options,
+        log: None,
+    };
+    let opened = plan
+        .open(
+            &client,
+            busy[0].0.clone(),
+            caps.clone(),
+            Some(&caps.instance),
+        )
+        .await;
+    assert_eq!(
+        gets.load(Ordering::Relaxed),
+        1,
+        "exactly one new capability query"
+    );
+    let (fresh, observed, stream) = opened.unwrap();
+    assert_eq!(observed.instance, caps.instance);
+    assert!(
+        busy.iter()
+            .all(|(conn, ..)| !Arc::ptr_eq(conn, &fresh) && conn.active_streams() == 1)
+    );
+    let peer = requests.recv().await.unwrap();
+    assert!(requests.try_recv().is_err());
+    drop((peer, stream));
+    assert_eq!(fresh.active_streams(), 0);
+    drop(busy);
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn h2_pool_deadlines_cover_contention_without_resetting_capability_time() {
     use futures_util::poll;
     use tokio::time::{advance, pause, timeout};

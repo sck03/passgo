@@ -41,7 +41,8 @@ impl Drop for InFlight<'_> {
 pub(crate) struct Outgoing {
     pub deadline: Option<tokio::time::Instant>,
     pub bytes: Option<Bytes>,
-    pub done: oneshot::Sender<Result<()>>,
+    // False only for a whole record skipped before its first write.
+    pub done: oneshot::Sender<Result<bool>>,
 }
 pub struct Event {
     pub frame: Frame,
@@ -71,6 +72,9 @@ pub struct NativeDatagramObservation {
     pub malformed_records: u64,
 }
 impl RouteTable {
+    pub(crate) fn datagram_headroom(&self, conn: &quinn::Connection) -> bool {
+        conn.datagram_send_buffer_space() >= self.send_capacity / 2
+    }
     pub(crate) fn observation(&self, conn: &quinn::Connection) -> NativeDatagramObservation {
         let stats = conn.stats();
         NativeDatagramObservation {
@@ -162,7 +166,12 @@ impl<T, F: FnMut(&mut T)> Drop for ResetOnDrop<T, F> {
 }
 pub(crate) struct Request(Arc<crate::ClientConnection>);
 impl Request {
-    pub(crate) fn acquire(connection: Arc<crate::ClientConnection>, limit: usize) -> Result<Self> {
+    /// The transition from idle must be sampled in the reservation CAS.
+    /// Checking a second time can make two racing callers both see a busy peer.
+    pub(crate) fn acquire(
+        connection: Arc<crate::ClientConnection>,
+        limit: usize,
+    ) -> Result<(Self, bool)> {
         let mut used = connection.streams.load(Ordering::Relaxed);
         loop {
             if used >= limit {
@@ -178,7 +187,7 @@ impl Request {
                 Err(current) => used = current,
             }
         }
-        Ok(Self(connection))
+        Ok((Self(connection), used == 0))
     }
 }
 impl Drop for Request {
@@ -197,6 +206,7 @@ pub struct Stream {
     pub(crate) tx: mpsc::Sender<Outgoing>,
     pub(crate) rx: mpsc::Receiver<Result<Event>>,
     pub(crate) native_rx: Option<mpsc::UnboundedReceiver<crate::datagram::Datagram>>,
+    pub(crate) native_next: bool,
     pub(crate) native_active: Arc<AtomicBool>,
     pub(crate) datagram: Option<(quinn::Connection, h3::quic::StreamId)>,
     pub(crate) _route: Option<Route>,
@@ -294,9 +304,7 @@ impl Stream {
         self.datagram
             .as_ref()
             .zip(self._route.as_ref())
-            .is_some_and(|((conn, _), route)| {
-                conn.datagram_send_buffer_space() >= route.routes.send_capacity / 2
-            })
+            .is_some_and(|((conn, _), route)| route.routes.datagram_headroom(conn))
     }
     pub async fn send(&self, frame: &Frame) -> Result<()> {
         self.send_encoded(frame.record()?).await
@@ -359,13 +367,13 @@ impl Stream {
             }
         }
     }
-    /// Drop an expired whole UDP record before the writer begins it. Never
-    /// cancel/replay a reliable record after transmission has started.
+    /// Return false if the entire record expired before its first write.
+    /// Never cancel/replay a reliable record after transmission has started.
     pub async fn send_expiring(
         &self,
         bytes: Bytes,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let tx = if self.pair_outbound {
             &self.paired.as_ref().expect("paired sender").tx
         } else {
@@ -380,7 +388,7 @@ impl Stream {
             };
             if let Some(deadline) = deadline {
                 match tokio::time::timeout_at(deadline, tx.send(message)).await {
-                    Err(_) => return Ok(()),
+                    Err(_) => return Ok(false),
                     Ok(result) => result.map_err(|_| Error::Closed)?,
                 }
             } else {
@@ -409,10 +417,10 @@ impl Stream {
         };
         self.bounded_send(Self::submit_record(tx, bytes)).await
     }
-    async fn bounded_send(
+    async fn bounded_send<T>(
         &self,
-        sending: impl std::future::Future<Output = Result<()>>,
-    ) -> Result<()> {
+        sending: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
         self.check_live()?;
         match tokio::time::timeout(SEND_TIMEOUT, sending).await {
             Ok(result) => result,
@@ -431,7 +439,7 @@ impl Stream {
         })
         .await
         .map_err(|_| Error::Closed)?;
-        wait.await.map_err(|_| Error::Closed)?
+        wait.await.map_err(|_| Error::Closed)?.map(|_| ())
     }
     pub async fn send_native(&self, frame: &Frame) -> Result<()> {
         self.send_datagram(frame.prepare()?).await
@@ -473,11 +481,22 @@ impl Stream {
             return self.recv_paired(true).await;
         }
         if let Some(native) = &mut self.native_rx {
-            tokio::select! {
-                biased;
-                event = self.rx.recv() => event.ok_or(Error::Closed)?,
-                event = native.recv() => event.ok_or(Error::Closed)?.decode(),
-            }
+            // Bound waiting in both directions when both queues stay ready.
+            // A cancelled poll must not spend a turn. Control-only reads
+            // during OPEN/ATTACH do not dequeue or reprioritize datagrams.
+            let event = if self.native_next {
+                tokio::select! { biased;
+                    event = native.recv() => event.ok_or(Error::Closed)?.decode(),
+                    event = self.rx.recv() => event.ok_or(Error::Closed)?,
+                }
+            } else {
+                tokio::select! { biased;
+                    event = self.rx.recv() => event.ok_or(Error::Closed)?,
+                    event = native.recv() => event.ok_or(Error::Closed)?.decode(),
+                }
+            }?;
+            self.native_next = !event.native;
+            Ok(event)
         } else {
             self.rx.recv().await.ok_or(Error::Closed)?
         }

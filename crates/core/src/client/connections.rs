@@ -24,7 +24,7 @@ pub(super) enum ConnectionMode<'a> {
     FreshCapabilities,
     CarrierTrial,
     /// Skip a carrier that could not allocate a request before sending headers.
-    Avoid(&'a [Arc<ClientConnection>]),
+    Avoid(&'a [Weak<ClientConnection>]),
 }
 struct Prepared {
     scope: selection::Key,

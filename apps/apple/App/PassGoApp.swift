@@ -545,7 +545,7 @@ private extension ToolsView {
                     let labels=["encoded_data_bytes":"编码数据","control_bytes":"控制","repair_bytes":"可靠补洞","redundancy_bytes":"校验","recovery_control_bytes":"恢复控制"]
                     LabeledContent(labels[key] ?? key,value:trafficText(budget,key))
                 }
-                Text("预算前过期 UDP \(budget["udp_expired_before_send"] ?? "未知")；可选发送未确认 \(budget["optional_send_unconfirmed"] ?? "未知")；等待任务 \(budget["pending_jobs"] ?? "未知")")
+                Text("发送前过期 UDP \(budget["udp_expired_before_send"] ?? "未知")；可选发送未确认 \(budget["optional_send_unconfirmed"] ?? "未知")；等待任务 \(budget["pending_jobs"] ?? "未知")")
                 Text("提交与预算计费不代表 WAN 字节或对端交付。").font(.caption)
             }
         }

@@ -225,6 +225,14 @@ impl ClientConnection {
     pub fn active_streams(&self) -> usize {
         self.streams.load(std::sync::atomic::Ordering::Relaxed)
     }
+    /// A local scheduling hint for choosing among existing connections. It
+    /// neither reserves a stream nor overrides negotiated peer credit.
+    pub fn submission_backlogged(&self) -> bool {
+        match &self.inner {
+            ClientInner::H2(sender) => sender.try_lock().is_err(),
+            ClientInner::H3 { conn, routes, .. } => !routes.datagram_headroom(conn),
+        }
+    }
     async fn stream_limit(&self, configured: usize) -> usize {
         let peer = match &self.inner {
             ClientInner::H2(sender) => sender.lock().await.current_max_send_streams(),
@@ -340,11 +348,13 @@ impl ClientConnection {
         configured: usize,
     ) -> Result<Stream> {
         let limit = self.stream_limit(configured).await;
-        let request = channel::Request::acquire(self.clone(), limit)?;
+        let (request, was_idle) = channel::Request::acquire(self.clone(), limit)?;
         let mut stream = tokio::time::timeout(Duration::from_secs(8), async {
             match self.inner {
                 ClientInner::H2(_) => h2_transport::open(self, authority, path, token, p).await,
-                ClientInner::H3 { .. } => h3_transport::open(self, authority, path, token, p).await,
+                ClientInner::H3 { .. } => {
+                    h3_transport::open(self, authority, path, token, p, was_idle).await
+                }
             }
         })
         .await

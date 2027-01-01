@@ -1,4 +1,4 @@
-use crate::Result;
+use crate::{Result, tools::failure_code};
 mod persistent;
 use passgo_control::Command;
 use passgo_core::{
@@ -35,37 +35,6 @@ fn resource() -> serde_json::Value {
         }
     }
     json!(data)
-}
-fn failure_code(error: &(dyn std::error::Error + 'static)) -> String {
-    if let Some(error) = error.downcast_ref::<passgo_core::Error>() {
-        return match error {
-            passgo_core::Error::Protocol(reason) => format!("PROTOCOL_{reason}"),
-            passgo_core::Error::Transport(passgo_transport::Error::Io(io))
-            | passgo_core::Error::Io(io)
-            | passgo_core::Error::Dial(io) => format!("IO_{:?}", io.kind()),
-            passgo_core::Error::Transport(reason) => format!("TRANSPORT_{reason}"),
-            passgo_core::Error::Config(_) | passgo_core::Error::ConfigField { .. } => {
-                "CONFIGURATION".into()
-            }
-            passgo_core::Error::Rules(_) => "RULES".into(),
-            passgo_core::Error::Cancelled => "CANCELLED".into(),
-        };
-    }
-    if let Some(io) = error.downcast_ref::<std::io::Error>() {
-        return format!("IO_{:?}", io.kind());
-    }
-    let text = error.to_string();
-    for (prefix, code) in [
-        ("UDP echo timed out after ", "UDP_ECHO_TIMEOUT"),
-        ("UDP echo payload mismatch", "UDP_ECHO_MISMATCH"),
-        ("TCP echo payload mismatch", "TCP_ECHO_MISMATCH"),
-        ("TCP echo truncated", "TCP_ECHO_TRUNCATED"),
-    ] {
-        if text.starts_with(prefix) {
-            return code.into();
-        }
-    }
-    "ECHO_FAILED".into()
 }
 pub async fn run(
     config: PathBuf,

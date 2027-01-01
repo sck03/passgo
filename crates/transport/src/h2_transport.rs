@@ -125,13 +125,13 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
                     .deadline
                     .is_some_and(|d| tokio::time::Instant::now() >= d)
                 {
-                    let _ = message.done.send(Ok(()));
+                    let _ = message.done.send(Ok(false));
                     continue;
                 }
                 let Some(mut b) = message.bytes else {
                     send.send_data(Bytes::new(), true)
                         .map_err(|_| Error::Closed)?;
-                    let _ = message.done.send(Ok(()));
+                    let _ = message.done.send(Ok(true));
                     return Ok(());
                 };
                 let mut started = false;
@@ -177,7 +177,7 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
                         .map_err(|_| Error::Closed)?;
                     started = true;
                 }
-                let _ = message.done.send(Ok(()));
+                let _ = message.done.send(Ok(started));
             }
             Ok(())
         }
@@ -223,6 +223,7 @@ fn bridge(mut send: h2::SendStream<Bytes>, mut recv: h2::RecvStream, peer: Socke
         tx,
         rx,
         native_rx: None,
+        native_next: false,
         datagram_counters: Arc::default(),
         native_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         datagram: None,

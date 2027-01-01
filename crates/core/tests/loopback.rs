@@ -394,6 +394,7 @@ async fn quota_udp_expiry_includes_shared_budget_wait_on_both_carriers() {
             .unwrap();
         // Consume the bounded idle burst, leaving a real shared-budget wait.
         client.budget.acquire(17 * 1024).await;
+        let before = client.budget.metrics();
         flow.send(vec![0x5a; 900].into()).await.unwrap();
         let mut bytes = [0; 1024];
         assert!(
@@ -402,6 +403,12 @@ async fn quota_udp_expiry_includes_shared_budget_wait_on_both_carriers() {
                 .is_err(),
             "{carrier:?}"
         );
+        let after = client.budget.metrics();
+        assert_eq!(
+            after.udp_expired_before_send,
+            before.udp_expired_before_send + 1
+        );
+        assert_eq!(after.encoded_data_bytes, before.encoded_data_bytes);
         drop(flow);
         fixture.server.shutdown().await;
     }

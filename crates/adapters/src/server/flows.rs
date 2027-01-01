@@ -5,7 +5,7 @@ use crate::{
     session::{
         self, Link, Negotiated,
         tcp::TcpState,
-        udp::{Packets, UdpState},
+        udp::{Packets, UdpIo, UdpState},
     },
 };
 use bytes::Bytes;
@@ -407,8 +407,7 @@ async fn udp(
         if let Some(active) = &mut link {
             enum Next {
                 Command(Option<LeaseCommand>),
-                Wire(passgo_transport::Result<passgo_transport::Event>),
-                Packet(std::io::Result<usize>),
+                Io(UdpIo<std::io::Result<usize>>),
                 Tick,
                 Policy,
             }
@@ -417,8 +416,12 @@ async fn udp(
                 _ = changes.changed() => Next::Policy,
                 command = commands.recv(), if matches!(n.p, Protocol::Anchor | Protocol::Weave) => Next::Command(command),
                 _ = tokio::time::sleep_until(state.deadline()), if state.pending() => Next::Tick,
-                event = active.stream.recv() => Next::Wire(event),
-                n = socket.recv(&mut buffer), if !can_bind => Next::Packet(n),
+                io = state.next_io(&mut active.stream, async {
+                    if can_bind {
+                        return std::future::pending().await;
+                    }
+                    socket.recv(&mut buffer).await
+                }) => Next::Io(io),
             };
             let result: Result<Packets> = match next {
                 Next::Command(Some(LeaseCommand::Bind { stream, frame })) => {
@@ -461,7 +464,7 @@ async fn udp(
                     continue;
                 }
                 Next::Command(None) => return Err(Error::Cancelled),
-                Next::Wire(event) => {
+                Next::Io(UdpIo::Wire(event)) => {
                     // Once the primary path carries a request, its reply
                     // cannot be redirected by a later BIND.
                     can_bind = false;
@@ -471,9 +474,13 @@ async fn udp(
                         Err(e) => Err(e.into()),
                     }
                 }
-                Next::Packet(Err(error)) if crate::datagram::message_too_large(&error) => continue,
-                Next::Packet(Err(error)) => Err(error.into()),
-                Next::Packet(Ok(size)) => {
+                Next::Io(UdpIo::Local(Err(error)))
+                    if crate::datagram::message_too_large(&error) =>
+                {
+                    continue;
+                }
+                Next::Io(UdpIo::Local(Err(error))) => Err(error.into()),
+                Next::Io(UdpIo::Local(Ok(size))) => {
                     activity = Instant::now();
                     if size > active.n.max_packet {
                         continue;

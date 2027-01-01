@@ -12,6 +12,10 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+mod series;
+const UDP_ECHO_TIMEOUT: Duration = Duration::from_secs(5);
+const BENCH_TIMEOUT: Duration = Duration::from_secs(120);
+
 pub struct Bench {
     pub config: PathBuf,
     pub target: String,
@@ -20,6 +24,7 @@ pub struct Bench {
     pub bytes: usize,
     pub parallel: usize,
     pub udp: bool,
+    pub udp_interval_ms: Option<u64>,
     pub output: Option<PathBuf>,
 }
 pub(crate) fn require_proxy(config: &ClientConfig, target: &Target, kind: Kind) -> Result<()> {
@@ -59,16 +64,25 @@ pub async fn bench(b: Bench) -> Result<()> {
     config.protocol_strategy = Strategy::Manual;
     let client = Client::new(config)?;
     let mut tasks = tokio::task::JoinSet::new();
+    let series = b
+        .udp_interval_ms
+        .map(|ms| series::Plan::new(b.bytes, ms))
+        .transpose()?;
     let started = Instant::now();
     for _ in 0..b.parallel {
         let c = client.clone();
         let t = target.clone();
         tasks.spawn(async move {
-            tokio::time::timeout(
-                Duration::from_secs(120),
-                echo(c, t, b.bytes, b.udp, protocol, carrier),
-            )
-            .await?
+            if let Some(plan) = series {
+                // Preserve independent sibling observations on setup failure.
+                Ok(plan.measure(c, t, protocol, carrier).await.unwrap_or_else(|error| {
+                    serde_json::json!({"exchange_completed":false, "path_confirmed_at_end":false,
+                        "failure":crate::tools::failure_code(error.as_ref()), "echoes":null})
+                }))
+            } else {
+                tokio::time::timeout(BENCH_TIMEOUT, echo(c, t, b.bytes, b.udp, protocol, carrier))
+                    .await?
+            }
         });
     }
     let mut samples = Vec::new();
@@ -76,12 +90,16 @@ pub async fn bench(b: Bench) -> Result<()> {
         samples.push(done??);
     }
     let seconds = started.elapsed().as_secs_f64();
-    let report = serde_json::json!({"schema":1,"kind":if b.udp{"udp-echo"}else{"tcp-echo"},"protocol":b.protocol,"carrier":b.carrier,
+    let report = if let Some(plan) = series {
+        plan.report(&b, samples, seconds, &client)
+    } else {
+        serde_json::json!({"schema":1,"kind":if b.udp{"udp-echo"}else{"tcp-echo"},"protocol":b.protocol,"carrier":b.carrier,
         "parallel":b.parallel,"application_bytes_each_direction":b.bytes*b.parallel,"elapsed_seconds":seconds,
         "application_mbps_each_direction":(b.bytes*b.parallel) as f64*8.0/seconds/1e6,
         "encoded_upload_bytes":client.budget.charged.load(std::sync::atomic::Ordering::Relaxed),
         "wan_bytes_measured":false,"samples":samples,"local_backpressure":client.budget.backpressure(),
-        "backpressure_scope":"client-local cumulative overlapping waits; transport wait is H2/H3 submission, not isolated flow-control time; peer target writes and TUN queues not measured"});
+        "backpressure_scope":"client-local cumulative overlapping waits; transport wait is H2/H3 submission, not isolated flow-control time; peer target writes and TUN queues not measured"})
+    };
     let text = serde_json::to_string_pretty(&report)?;
     if let Some(path) = b.output {
         if let Some(parent) = path.parent() {
@@ -90,6 +108,11 @@ pub async fn bench(b: Bench) -> Result<()> {
         create(&path, text.as_bytes())?;
     }
     println!("{text}");
+    if series.is_some() && report["passed"] != true {
+        return Err(
+            "UDP series incomplete or invalid; unknown deliveries were not replayed".into(),
+        );
+    }
     Ok(())
 }
 pub(crate) fn verified_path(
@@ -159,7 +182,7 @@ pub(crate) async fn echo(
                 .collect();
             let at = Instant::now();
             flow.send(data.clone()).await?;
-            let reply = tokio::time::timeout(Duration::from_secs(5), flow.recv())
+            let reply = tokio::time::timeout(UDP_ECHO_TIMEOUT, flow.recv())
                 .await
                 .map_err(|_| {
                     let stats = counters();

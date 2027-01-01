@@ -81,7 +81,7 @@ impl Client {
             }
         };
         let _creating = setup.wait("pool-wait", creation.lock()).await?;
-        let cached = {
+        let mut cached = {
             let mut pool = self.pool.lock().await;
             // A new flow chooses its endpoint before reuse. Looking across all
             // ports here would pin random selection to the first live carrier.
@@ -101,31 +101,29 @@ impl Client {
                     }
                 }
             }
-            let mut candidates: Vec<_> = lookup
+            lookup
                 .iter()
-                .flat_map(|port| pool.get(&key.at_port(*port)))
-                .flatten()
-                .filter_map(|(connection, caps, at, created)| {
-                    connection
-                        .upgrade()
-                        .map(|connection| (connection, caps.clone(), *at, *created))
+                .enumerate()
+                .filter_map(|(rank, port)| Some((rank, pool.get(&key.at_port(*port))?)))
+                .flat_map(|(rank, entries)| {
+                    entries.iter().filter_map(move |(weak, caps, at, created)| {
+                        if matches!(mode, ConnectionMode::Avoid(blocked) if blocked.iter().any(|old| old.ptr_eq(weak))) {
+                            return None;
+                        }
+                        Some((rank, weak.upgrade()?, caps.clone(), *at, *created))
+                    })
                 })
-                .collect();
-            candidates.sort_by_key(|(connection, ..)| {
-                let port = lookup
-                    .iter()
-                    .position(|port| *port == connection.peer.port())
-                    .unwrap_or(usize::MAX);
-                match node.port_strategy {
-                    crate::config::PortStrategy::Ordered => (port, connection.active_streams()),
-                    crate::config::PortStrategy::Random => (connection.active_streams(), port),
-                }
-            });
-            candidates
+                .collect::<Vec<_>>()
         };
-        for (conn, caps, at, created) in cached {
-            if matches!(mode, ConnectionMode::Avoid(blocked) if blocked.iter().any(|old| Arc::ptr_eq(old, &conn)))
-                || !super::reuse::eligible(created.elapsed(), node.bootstrap_resolver.is_some())
+        // Sample each carrier once, outside the pool lock. Ordered ports keep
+        // their precedence, and random endpoints were chosen before lookup.
+        if cached.len() > 1 {
+            cached.sort_by_cached_key(|(rank, conn, ..)| {
+                (*rank, conn.submission_backlogged(), conn.active_streams())
+            });
+        }
+        for (_, conn, caps, at, created) in cached {
+            if !super::reuse::eligible(created.elapsed(), node.bootstrap_resolver.is_some())
             // H2 readiness may be contending for the request handle. It must
             // not extend the per-key creation lease past the dial deadline.
                 || setup.wait("reuse", conn.is_closed()).await?

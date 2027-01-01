@@ -11,13 +11,40 @@ use std::time::{Duration, Instant};
 
 pub(super) const REPAIR_DELAY: Duration = Duration::from_millis(5);
 const PARITY_GAP: Duration = Duration::from_millis(2);
-const MAX_LATE: Duration = Duration::from_millis(30);
+pub(super) const MAX_LATE: Duration = Duration::from_millis(30);
 const PARITY_WAIT: Duration = Duration::from_millis(2);
 
 // Use the same monotonic clock as the timers driving the session. Only
 // plain instants cross the boundary into the protocol state machine.
 pub(super) fn repair_now() -> Instant {
     tokio::time::Instant::now().into_std()
+}
+
+// Separate optional records on longer paths without extending the original
+// send window. A queueing spike must not increase the separation.
+pub(super) fn repair_gap(sample: Option<PathSample>, minimum: Duration) -> Duration {
+    sample
+        .filter(|s| s.sent_packets != 0 && s.min_rtt <= s.rtt)
+        .map_or(minimum, |s| s.min_rtt / 8)
+        .clamp(minimum, MAX_LATE / 2)
+}
+
+pub(super) async fn send_repair(frame: &wire::Frame, expires: Instant, link: &Link) -> bool {
+    let until = expires.min(repair_now() + PARITY_WAIT);
+    let eligible = || repair_now() < until && link.stream.parity_ready();
+    if !eligible() {
+        return false;
+    }
+    // A ready budget may win a poll at its timeout. Check again before
+    // submission and never reschedule an ambiguous delivery.
+    tokio::time::timeout_at(until.into(), async {
+        let Ok(body) = link.charge_native(frame).await else {
+            return false;
+        };
+        eligible() && link.submit_native(frame, body).await.is_ok()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 fn useful_done(sample: Option<PathSample>) -> bool {
@@ -34,16 +61,12 @@ struct Pending {
     lengths: [u16; 8],
     count: usize,
     due: Instant,
+    expires: Instant,
     bytes: Bytes,
     _storage: QueueLease,
 }
 impl Pending {
     async fn send(self, link: &Link) -> bool {
-        let until = (self.due + MAX_LATE).min(repair_now() + PARITY_WAIT);
-        let eligible = || repair_now() < until && link.stream.parity_ready();
-        if !eligible() {
-            return false;
-        }
         let frame = passgo_protocol::folio::parity_frame(
             self.page,
             self.base,
@@ -52,27 +75,30 @@ impl Pending {
                 .map(|&length| u64::from(length)),
             self.bytes,
         );
-        // Bound budget and transport together. A ready budget can win a poll
-        // at its timeout; recheck before counting any transport submission.
-        tokio::time::timeout_at(until.into(), async {
-            let Ok(body) = link.charge_native(&frame).await else {
-                return false;
-            };
-            eligible() && link.submit_native(&frame, body).await.is_ok()
-        })
-        .await
-        .unwrap_or(false)
+        send_repair(&frame, self.expires, link).await
     }
 }
 
 /// Delayed redundancy borrows from the shared pool. No work on idle flows.
 #[derive(Default)]
-struct ParityQueue(VecDeque<Pending>);
+struct ParityQueue {
+    entries: VecDeque<Pending>,
+    gap: Duration,
+}
 impl ParityQueue {
+    fn observe(&mut self, sample: Option<PathSample>) {
+        self.gap = repair_gap(sample, PARITY_GAP);
+    }
+    fn reclaim(&mut self) {
+        if self.entries.len() < self.entries.capacity() / 4 {
+            self.entries.shrink_to_fit();
+        }
+    }
     fn expire(&mut self, now: Instant) -> usize {
-        let before = self.0.len();
-        while self.0.pop_front_if(|p| now >= p.due + MAX_LATE).is_some() {}
-        before - self.0.len()
+        let before = self.entries.len();
+        while self.entries.pop_front_if(|p| now >= p.expires).is_some() {}
+        self.reclaim();
+        before - self.entries.len()
     }
     fn schedule(
         &mut self,
@@ -86,35 +112,39 @@ impl ParityQueue {
         if lengths.is_empty() || lengths.len() > 8 {
             return false;
         }
-        let metadata = std::mem::size_of::<u64>()
-            + std::mem::size_of::<[u16; 8]>()
-            + std::mem::size_of::<usize>();
+        let metadata = std::mem::size_of::<Pending>() * 4;
         let Ok(storage) = budget.try_reserve(bytes.len() + metadata) else {
             return false;
         };
 
         let mut table = [0; 8];
         table[..lengths.len()].copy_from_slice(lengths);
-        self.0.push_back(Pending {
+        let due = now + self.gap.max(PARITY_GAP);
+        self.entries.push_back(Pending {
             page,
             base,
             lengths: table,
             count: lengths.len(),
             _storage: storage,
-            due: now + PARITY_GAP,
+            // Preserve FIFO when a new RTT minimum shortens the gap.
+            due: self.entries.back().map_or(due, |p| due.max(p.due)),
+            expires: now + PARITY_GAP + MAX_LATE,
             bytes,
         });
         true
     }
     fn deadline(&self) -> Option<Instant> {
-        self.0.front().map(|p| p.due)
+        self.entries.front().map(|p| p.due)
     }
     fn ready(&mut self, now: Instant) -> Option<Pending> {
-        self.0.pop_front_if(|p| p.due <= now)
+        let ready = self.entries.pop_front_if(|p| p.due <= now);
+        self.reclaim();
+        ready
     }
     fn done(&mut self, id: u64) {
-        if let Some(index) = self.0.iter().position(|p| p.page == id) {
-            self.0.remove(index);
+        if let Some(index) = self.entries.iter().position(|p| p.page == id) {
+            self.entries.remove(index);
+            self.reclaim();
         }
     }
 }
@@ -165,7 +195,13 @@ pub struct UdpState {
     seq: u64,
     seen: History,
     repair: Option<Box<UdpRepair>>,
+    local_next: bool,
     pub closed: bool,
+}
+
+pub enum UdpIo<T> {
+    Wire(passgo_transport::Result<Event>),
+    Local(T),
 }
 
 /// Keep the common single datagram inline. Folio already owns a bounded
@@ -226,6 +262,8 @@ impl UdpRepair {
         repairs.set_udp_done(useful_done(sample));
         let mut adaptive = AdaptiveRepair::udp();
         let storage = link.budget.queue_budget();
+        let mut pending_parity = ParityQueue::default();
+        pending_parity.observe(sample);
         if let Some(sample) = sample {
             adaptive.observe(sample, now);
         }
@@ -238,7 +276,7 @@ impl UdpRepair {
             opened: None,
             table: storage.storage(),
             storage,
-            pending_parity: ParityQueue::default(),
+            pending_parity,
             repairs,
             adaptive,
             sampled_done: now,
@@ -272,8 +310,31 @@ impl UdpState {
             seen: History::default(),
             repair: (link.n.p == Protocol::Folio && link.n.repair)
                 .then(|| Box::new(UdpRepair::new(link))),
+            local_next: false,
             closed: false,
         }
+    }
+    /// Both drivers must drain replies while uploads remain ready, and vice
+    /// versa. Prefer the opposite side after each successful poll. No batching
+    /// limit, extra buffer or background task is needed.
+    pub async fn next_io<T>(
+        &mut self,
+        stream: &mut passgo_transport::Stream,
+        local: impl Future<Output = T>,
+    ) -> UdpIo<T> {
+        let event = if self.local_next {
+            tokio::select! { biased;
+                packet = local => UdpIo::Local(packet),
+                event = stream.recv() => UdpIo::Wire(event),
+            }
+        } else {
+            tokio::select! { biased;
+                event = stream.recv() => UdpIo::Wire(event),
+                packet = local => UdpIo::Local(packet),
+            }
+        };
+        self.local_next = matches!(event, UdpIo::Wire(_));
+        event
     }
     #[cfg(any(feature = "client", test))]
     pub fn settled_count(&self) -> Option<u32> {
@@ -281,6 +342,7 @@ impl UdpState {
     }
     pub fn reset_epoch(&mut self) {
         self.seq = 0;
+        self.local_next = false;
         self.seen = History::default();
     }
     pub fn pending(&self) -> bool {
@@ -340,6 +402,7 @@ impl UdpRepair {
                 && let Some(sample) = link.stream.path_sample()
             {
                 self.adaptive.observe(sample, now);
+                self.pending_parity.observe(Some(sample));
                 self.repairs.set_udp_done(useful_done(Some(sample)));
                 self.sampled_done = now;
             }
@@ -429,7 +492,7 @@ impl UdpRepair {
 impl UdpState {
     pub async fn tick(&mut self, link: &Link) -> Result<Packets> {
         if let Some(state) = &mut self.mosaic {
-            state.flush_udp_codes(link).await?;
+            state.flush_udp_codes(link).await;
             let (effects, _) = state.tick(link)?;
             return Ok(Packets::repaired(
                 effects.packets,
@@ -543,6 +606,68 @@ impl UdpState {
 mod tests {
     use super::*;
     use passgo_protocol::folio::parity;
+
+    #[tokio::test]
+    async fn busy_wire_and_local_udp_sources_both_progress_on_the_same_request() {
+        for protocol in Protocol::ALL {
+            let mut h = super::super::test_support::harness_on(
+                protocol,
+                super::super::Options::udp(true),
+                passgo_transport::Carrier::H3,
+            )
+            .await;
+            let mut state = UdpState::new(&h.link);
+            h.link.stream.activate_datagrams();
+            for i in 0..32 {
+                let frame = h.link.bound("PACKET", vec![V::U(i), V::B(Bytes::new())]);
+                h.remote
+                    .send_native(&frame)
+                    .await
+                    .expect("queue wire packet");
+            }
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while h
+                    .link
+                    .stream
+                    .datagram_counters
+                    .enqueued
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    < 32
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("both sources ready");
+            for i in 0..32 {
+                let next = state
+                    .next_io(&mut h.link.stream, std::future::ready(i))
+                    .await;
+                assert!(matches!(next, UdpIo::Wire(Ok(_))), "{protocol:?} wire {i}");
+                let next = state
+                    .next_io(&mut h.link.stream, std::future::ready(i))
+                    .await;
+                assert!(
+                    matches!(next, UdpIo::Local(n) if n == i),
+                    "{protocol:?} local {i}"
+                );
+            }
+            assert_eq!(
+                h.link
+                    .stream
+                    .datagram_counters
+                    .queued_bytes
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                0
+            );
+            // The other direction being idle must not stall an available side.
+            for i in 0..4 {
+                assert!(
+                    matches!(state.next_io(&mut h.link.stream, std::future::ready(i)).await, UdpIo::Local(n) if n == i)
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn folio_native_metadata_recovers_while_reliable_seal_is_delayed() {
@@ -711,6 +836,31 @@ mod tests {
         assert!(useful_done(Some(sample(31, 100))));
         assert!(!useful_done(Some(sample(32, 32))));
         assert!(!useful_done(Some(sample(100, 150))));
+    }
+
+    #[test]
+    fn long_paths_space_parity_without_extending_expiry_or_reordering_pages() {
+        let pool = passgo_runtime::resources::Pool::client(&Default::default());
+        let budget = pool.queue(false);
+        let mut q = ParityQueue::default();
+        let now = Instant::now();
+        q.observe(Some(PathSample {
+            sent_packets: 50,
+            lost_packets: 1,
+            min_rtt: Duration::from_millis(160),
+            rtt: Duration::from_millis(200),
+            datagram_mtu: 1200,
+        }));
+        assert!(q.schedule(&budget, 1, 0, &[0], Bytes::new(), now));
+        let first = now + Duration::from_millis(15);
+        assert_eq!(q.deadline(), Some(first));
+        q.observe(None);
+        assert!(q.schedule(&budget, 2, 1, &[0], Bytes::new(), now + PARITY_GAP));
+        assert!(q.ready(now + Duration::from_millis(10)).is_none());
+        assert_eq!(q.ready(first).expect("earlier page").page, 1);
+        assert_eq!(q.deadline(), Some(first));
+        assert_eq!(q.expire(now + PARITY_GAP * 2 + MAX_LATE), 1);
+        assert_eq!(budget.used(), 0);
     }
 
     #[test]

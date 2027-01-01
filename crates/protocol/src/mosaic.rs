@@ -184,10 +184,13 @@ impl Encoder {
             };
         }
     }
+    pub fn parity_allowed(&self) -> bool {
+        !self.paused
+    }
     /// Advance the coding schedule even if transport pressure precludes sending
     /// this row pair. Never defer a skipped pair to a different source window.
     pub fn codes_if(&mut self, eligible: impl FnOnce() -> bool) -> Vec<Frame> {
-        if self.paused
+        if !self.parity_allowed()
             || self.recent.len() < if self.udp { 1 } else { 2 }
             || self.since_code < self.interval
         {

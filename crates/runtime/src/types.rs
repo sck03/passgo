@@ -202,9 +202,13 @@ impl Link {
         }
         if !native {
             let record = body.record()?;
-            self.budget.submitted(&f.op, size);
-            self.stream.send_expiring(record, deadline).await?;
-            return Ok(true);
+            let sent = self.stream.send_expiring(record, deadline).await?;
+            if sent {
+                self.budget.submitted(&f.op, size);
+            } else {
+                self.budget.expired_udp();
+            }
+            return Ok(sent);
         }
         let send = self.submit_native(f, body);
         if let Some(deadline) = deadline {
