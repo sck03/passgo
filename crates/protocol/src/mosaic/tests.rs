@@ -1,6 +1,121 @@
 use super::*;
 
 #[test]
+fn sparse_udp_tail_after_a_dense_interval_avoids_expired_dependencies() {
+    let now = Instant::now();
+    let mut encoder = Encoder::udp();
+    let mut receiver = Receiver::new(Kind::Udp, 256 * 1024, now);
+    receiver.set_rtt(Duration::from_millis(160));
+    for index in 0..8 {
+        let source = encoder
+            .source(index, 0, 512, Bytes::from(vec![index as u8; 512]))
+            .expect("dense source");
+        assert_eq!(
+            receiver
+                .input(&source, now)
+                .expect("original")
+                .packets
+                .len(),
+            1
+        );
+    }
+    let dense = encoder.codes_if(|| true);
+    assert_eq!(dense.len(), 2);
+    assert!(
+        receiver
+            .input(&dense[0], now)
+            .expect("dense row")
+            .packets
+            .is_empty()
+    );
+    assert!(!encoder.pending_udp());
+    let at = now + Duration::from_secs(1);
+    let data = Bytes::from_static(b"tail");
+    let original = encoder
+        .source(8, 0, data.len(), data.clone())
+        .expect("tail");
+    let codes = encoder.flush_udp_codes_if(|| true);
+    assert_eq!(
+        receiver.input(&codes[0], at).expect("one tail row").packets,
+        vec![(8, data)]
+    );
+    assert!(
+        receiver
+            .input(&original, at)
+            .expect("late original")
+            .packets
+            .is_empty()
+    );
+}
+
+#[test]
+fn sparse_udp_repair_survives_expired_history_with_one_row_and_no_replay() {
+    let now = Instant::now();
+    let mut encoder = Encoder::udp();
+    let mut receiver = Receiver::new(Kind::Udp, 256 * 1024, now);
+    receiver.set_rtt(Duration::from_millis(160));
+    let mut delivered = Vec::new();
+    let mut expected = Vec::new();
+    for index in 0..40 {
+        let at = now + Duration::from_millis(index * 180);
+        let size = [0, 1, 512, 900][index as usize % 4];
+        let data = Bytes::from(vec![index as u8; size]);
+        let original = encoder
+            .source(index, 0, size, data.clone())
+            .expect("original");
+        expected.push((index, data));
+        if index % 7 != 4 {
+            delivered.extend(receiver.input(&original, at).expect("original").packets);
+        }
+        let repair_at = at + Duration::from_millis(5);
+        let codes = encoder.flush_udp_codes_if(|| true);
+        let code = codes.first().expect("one available repair row");
+        delivered.extend(receiver.input(code, repair_at).expect("repair").packets);
+        assert_eq!(delivered, expected, "sparse message {index}");
+        assert!(
+            receiver
+                .input(code, repair_at + Duration::from_millis(1))
+                .expect("duplicate repair")
+                .packets
+                .is_empty()
+        );
+        assert!(
+            receiver
+                .input(&original, repair_at + Duration::from_millis(2))
+                .expect("late original")
+                .packets
+                .is_empty()
+        );
+        assert!(encoder.flush_udp_codes_if(|| true).is_empty());
+    }
+}
+
+#[test]
+fn suppressed_sparse_udp_repair_does_not_poison_the_next_interval() {
+    let now = Instant::now();
+    let mut encoder = Encoder::udp();
+    encoder
+        .source(0, 0, 1, Bytes::from_static(b"a"))
+        .expect("unreceived source");
+    assert!(encoder.flush_udp_codes_if(|| false).is_empty());
+    let data = Bytes::from_static(b"b");
+    let original = encoder.source(1, 0, 1, data.clone()).expect("new source");
+    let codes = encoder.flush_udp_codes_if(|| true);
+    let mut receiver = Receiver::new(Kind::Udp, 4096, now);
+    assert_eq!(
+        receiver.input(&codes[0], now).expect("one row").packets,
+        vec![(1, data)]
+    );
+    assert!(
+        receiver
+            .input(&original, now)
+            .expect("late original")
+            .packets
+            .is_empty()
+    );
+}
+
+#[test]
 fn sparse_udp_codes_recover_one_empty_tiny_or_regular_source_once() {
     for data in [
         Bytes::new(),

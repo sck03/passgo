@@ -129,9 +129,17 @@ impl Encoder {
         if !self.pending_udp() {
             return Vec::new();
         }
+        // A previous dense interval may already have expired at the receiver.
+        // A sparse seal covers only the sources not yet coded in this interval.
+        while self.recent.len() > self.since_code {
+            self.recent.pop_front();
+        }
         self.since_code = self.since_code.max(self.interval);
         let frames = self.codes_if(eligible);
         self.since_code = 0;
+        // Release completed history even when optional rows were suppressed.
+        // The next interval starts with fresh sources, keeping monotonic IDs.
+        self.recent.clear();
         frames
     }
     pub fn source(

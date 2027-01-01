@@ -271,6 +271,120 @@ impl TcpState {
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn sparse_udp_reused_request_recovers_after_old_history_expires() {
+        let mut options = crate::session::Options::udp(true);
+        options.repair = true;
+        options.require_repair = true;
+        let mut h = crate::session::test_support::harness_on(
+            passgo_protocol::Protocol::Mosaic,
+            options,
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        h.link.budget.set_rate(0);
+        h.remote.activate_datagrams();
+        let mut state = crate::session::udp::UdpState::new(&h.link);
+        let mut receiver = Receiver::new(Kind::Udp, 256 * 1024, Instant::now());
+        receiver.set_rtt(std::time::Duration::from_millis(160));
+        for index in 0..8 {
+            let data = Bytes::from(vec![index as u8; [1, 512, 0][index as usize % 3]]);
+            state
+                .send(data.clone(), &h.link)
+                .await
+                .expect("source send");
+            let original = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let event = h.remote.recv().await.expect("native record");
+                    assert!(event.native);
+                    if event.frame.op == "SOURCE" {
+                        break event;
+                    }
+                    assert_eq!(event.frame.op, "CODE");
+                    assert!(
+                        receiver
+                            .input(&event.frame, Instant::now())
+                            .expect("late optional row")
+                            .packets
+                            .is_empty()
+                    );
+                }
+            })
+            .await
+            .expect("source timeout");
+            assert_eq!(original.frame.uint(0).expect("source ID"), index);
+            let lost = matches!(index, 4 | 6);
+            let mut delivered = if lost {
+                Vec::new()
+            } else {
+                receiver
+                    .input(&original.frame, Instant::now())
+                    .expect("original")
+                    .packets
+            };
+            state
+                .mosaic_for_test()
+                .encoder
+                .observe(passgo_protocol::folio::PathSample {
+                    sent_packets: 0,
+                    lost_packets: 0,
+                    rtt: std::time::Duration::from_millis(160),
+                    min_rtt: std::time::Duration::from_millis(160),
+                    datagram_mtu: 1200,
+                });
+            tokio::time::sleep_until(state.deadline()).await;
+            state.tick(&h.link).await.expect("sparse timer");
+            let code = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    let event = h.remote.recv().await.expect("repair record");
+                    assert!(event.native && event.frame.op == "CODE");
+                    let start = event.frame.uint(0).expect("coding start");
+                    let count = event
+                        .frame
+                        .get(2)
+                        .expect("metadata")
+                        .a()
+                        .expect("array")
+                        .len();
+                    if start <= index && index - start < count as u64 {
+                        break event;
+                    }
+                    assert!(
+                        receiver
+                            .input(&event.frame, Instant::now())
+                            .expect("late optional row")
+                            .packets
+                            .is_empty()
+                    );
+                }
+            })
+            .await
+            .expect("one available row timeout");
+            delivered.extend(
+                receiver
+                    .input(&code.frame, Instant::now())
+                    .expect("repair")
+                    .packets,
+            );
+            assert_eq!(delivered, vec![(index, data)], "sparse message {index}");
+            assert!(
+                receiver
+                    .input(&original.frame, Instant::now())
+                    .expect("late original")
+                    .packets
+                    .is_empty()
+            );
+            assert!(!state.pending());
+            let submitted = h.link.stream.datagram_counters.sent.load(Ordering::Relaxed);
+            state.tick(&h.link).await.expect("idle tick");
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+            assert_eq!(
+                h.link.stream.datagram_counters.sent.load(Ordering::Relaxed),
+                submitted
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn sparse_udp_timer_repairs_one_source_without_replaying_it_or_generating_idle_codes() {
         for data in [
             Bytes::new(),
