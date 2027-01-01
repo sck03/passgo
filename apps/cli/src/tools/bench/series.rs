@@ -1,8 +1,8 @@
 //! Opt-in measurement on one association. Every sequence is sent once, even
 //! when earlier replies fail to arrive. The normal echo gate remains strict.
 use super::{
-    BENCH_TIMEOUT, Bench, Carrier, Client, FlowOptions, Protocol, Result, Target, UDP_ECHO_TIMEOUT,
-    verified_path,
+    BENCH_TIMEOUT, Bench, Carrier, Client, Mode, Protocol, Result, Target, UDP_ECHO_TIMEOUT,
+    udp_options, verified_path,
 };
 use bytes::Bytes;
 use passgo_core::client::UdpTunnel;
@@ -41,17 +41,13 @@ impl Plan {
         target: Target,
         protocol: Protocol,
         carrier: Carrier,
+        mode: Mode,
     ) -> Result<Value> {
         let started = Instant::now();
-        let mut flow = client
-            .open_udp(
-                target,
-                FlowOptions::udp(carrier == Carrier::H3).require_proxy(),
-            )
-            .await?;
+        let mut flow = client.open_udp(target, udp_options(mode)).await?;
         let setup = started.elapsed().as_secs_f64();
         let id = flow.flow_id();
-        let path = verified_path(&client, id, protocol, carrier, true)?;
+        let path = verified_path(&client, id, protocol, carrier, mode)?;
         let mut echoes = Echoes::default();
         let failure = match tokio::time::timeout_at(
             started + BENCH_TIMEOUT,
@@ -63,7 +59,7 @@ impl Plan {
             Ok(Err(error)) => Some(crate::tools::failure_code(error.as_ref())),
             Err(_) => Some("BENCH_TIMEOUT".to_owned()),
         };
-        let confirmed = verified_path(&client, id, protocol, carrier, true).is_ok();
+        let confirmed = verified_path(&client, id, protocol, carrier, mode).is_ok();
         let stats = client.flow_view(id);
         // The public echo tag and zero-based index also let an independent
         // echo peer correlate gaps without logging any endpoint or payload.

@@ -419,8 +419,10 @@ impl FlowGuard {
             record.view.profile = link.n.session.profile().into();
             record.view.negotiated_payload =
                 (link.n.kind == Kind::Udp).then_some(link.n.max_packet);
-            record.datagrams =
-                (link.stream.carrier == Carrier::H3).then(|| link.stream.datagram_counters.clone());
+            // A QUIC connection can carry reliable UDP beside native requests.
+            // Only the negotiated native path or TCP repair uses these records.
+            record.datagrams = (link.stream.carrier == Carrier::H3 && (native || link.n.repair))
+                .then(|| link.stream.datagram_counters.clone());
             record.download = link
                 .stream
                 .download_connection(link.n.mode == passgo_protocol::Mode::NativeDgram);

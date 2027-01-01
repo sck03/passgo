@@ -4,7 +4,9 @@ use std::{io::Write, path::Path};
 #[cfg(feature = "client")]
 mod bench;
 #[cfg(feature = "client")]
-pub(crate) use bench::{Bench, bench, echo, require_proxy, verified_path};
+pub(crate) use bench::{
+    Bench, UdpMode, bench, default_udp_mode, echo, require_proxy, verified_path,
+};
 
 /// Stable measurement errors, with no raw transport, target or configuration details.
 #[cfg(feature = "client")]

@@ -16,6 +16,7 @@ from pathlib import Path
 
 import paramiko
 import tomllib
+from ssh_capture import execute
 
 ROOT = Path(__file__).resolve().parents[1]
 PRIVATE = ROOT / ".local/private"
@@ -40,23 +41,6 @@ def connect(name):
         raise RuntimeError("Pinned " + name + " host key mismatch")
     transport.auth_password(settings["username"], settings["password"])
     return transport, settings
-
-def execute(transport, command, timeout=40, limit=262144):
-    channel = transport.open_session(timeout=10)
-    channel.exec_command(command)
-    out, error = bytearray(), bytearray()
-    deadline = time.monotonic() + timeout
-    try:
-        while True:
-            if channel.recv_ready(): out.extend(channel.recv(32768))
-            if channel.recv_stderr_ready(): error.extend(channel.recv_stderr(32768))
-            if len(out) + len(error) > limit: raise RuntimeError("Bounded remote output exceeded")
-            if channel.exit_status_ready() and not channel.recv_ready() and not channel.recv_stderr_ready(): break
-            if time.monotonic() >= deadline: raise TimeoutError("Bounded remote command timed out")
-            time.sleep(.01)
-        return channel.recv_exit_status(), bytes(out), bytes(error)
-    finally:
-        channel.close()
 
 def checked(transport, command, timeout=15, limit=262144):
     code, out, error = execute(transport, command, timeout, limit)

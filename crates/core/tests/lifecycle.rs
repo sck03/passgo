@@ -16,6 +16,66 @@ use tokio::{
 };
 
 #[tokio::test]
+async fn mandatory_udp_repair_narrows_the_offer_before_carrier_setup() {
+    use passgo_protocol::Mode;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let fixture = support::Fixture::new(false).await;
+    let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = Target::new("127.0.0.1", peer.local_addr().unwrap().port()).unwrap();
+    for protocol in [Protocol::Mosaic, Protocol::Folio] {
+        let mut config = fixture.config(protocol, Carrier::H3);
+        config.rules.push(
+            toml::from_str("name = 'repair'\naction = 'proxy'\n[requirements]\nrepair = true\n")
+                .unwrap(),
+        );
+        let token = fixture.token.clone();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let count = lookups.clone();
+        let client = Client::with_credentials(
+            config,
+            Arc::new(move |_| {
+                count.fetch_add(1, Ordering::Relaxed);
+                Some(token.clone())
+            }),
+        )
+        .unwrap();
+        let before = lookups.load(Ordering::Relaxed);
+        let mut stream_only = FlowOptions::udp(false);
+        stream_only.modes = vec![Mode::StreamDgram];
+        assert!(matches!(
+            client.open_udp(target.clone(), stream_only).await,
+            Err(Error::Protocol(Reject::ModeUnavailable))
+        ));
+        assert_eq!(lookups.load(Ordering::Relaxed), before);
+        assert_eq!(client.snapshot().resources.flows_used, 0);
+
+        let mut flexible = FlowOptions::udp(false);
+        flexible.modes.reverse();
+        let mut flow = client.open_udp(target.clone(), flexible).await.unwrap();
+        let view = client.flow_view(flow.flow_id()).unwrap();
+        assert_eq!(view.mode, "native-dgram");
+        assert!(view.datagrams.is_some());
+        flow.send(Bytes::from_static(b"one")).await.unwrap();
+        let mut buf = [0; 32];
+        let (n, from) = tokio::time::timeout(Duration::from_secs(3), peer.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..n], b"one");
+        peer.send_to(&buf[..n], from).await.unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), flow.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+            b"one"[..]
+        );
+        flow.close().await;
+    }
+    fixture.server.shutdown().await;
+}
+
+#[tokio::test]
 async fn quic_sized_udp_requires_a_delivery_that_meets_the_actual_path_capacity() {
     let fixture = support::Fixture::new(false).await;
     for protocol in Protocol::ALL {

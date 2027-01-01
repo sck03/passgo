@@ -1,6 +1,85 @@
 use super::*;
 
 #[test]
+fn completed_udp_windows_drop_history_at_idle_without_losing_dense_overlap() {
+    let now = Instant::now();
+    for eligible in [false, true] {
+        for only in [0, 1] {
+            let mut tx = Encoder::udp();
+            tx.observe(crate::folio::PathSample {
+                sent_packets: 80,
+                lost_packets: 2,
+                rtt: Duration::from_millis(160),
+                min_rtt: Duration::from_millis(160),
+                datagram_mtu: 1200,
+            });
+            let mut rx = Receiver::new(Kind::Udp, 256 * 1024, now);
+            rx.set_rtt(Duration::from_millis(160));
+            let next = |encoder: &mut Encoder, index: u64| {
+                let size = [0, 1, 512, 900][index as usize % 4];
+                encoder
+                    .source(index, 0, size, Bytes::from(vec![index as u8; size]))
+                    .expect("source")
+            };
+            for index in 0..8 {
+                let source = next(&mut tx, index);
+                assert_eq!(
+                    rx.input(&source, now).expect("dense source").packets.len(),
+                    1
+                );
+                let rows = tx.codes_if(|| eligible);
+                if eligible && index == 7 {
+                    assert_eq!(rows[0].uint(0).expect("overlapping start"), 0);
+                    assert_eq!(
+                        rows[0].get(2).expect("metadata").a().expect("array").len(),
+                        8
+                    );
+                }
+            }
+            assert!(!tx.pending_udp(), "exact coding boundary");
+            assert!(
+                tx.flush_udp_codes_if(|| panic!("idle must not emit a row"))
+                    .is_empty()
+            );
+            let at = now + Duration::from_secs(1);
+            rx.expire(at);
+            let missing = if only == 0 { 8 } else { 10 };
+            let mut held = None;
+            let mut rows = Vec::new();
+            for index in 8..12 {
+                let source = next(&mut tx, index);
+                assert_eq!(source.uint(0).expect("monotonic ID"), index);
+                if index == missing {
+                    held = Some(source);
+                } else {
+                    assert_eq!(
+                        rx.input(&source, at).expect("new original").packets.len(),
+                        1
+                    );
+                }
+                rows = tx.codes_if(|| true);
+            }
+            let expected = if missing == 8 {
+                Bytes::new()
+            } else {
+                Bytes::from(vec![10; 512])
+            };
+            assert_eq!(
+                rx.input(&rows[only], at)
+                    .expect("one independent row")
+                    .packets,
+                vec![(missing, expected)],
+                "old eligible={eligible}, row={only}"
+            );
+            assert_eq!(rows[only].uint(0).expect("independent window"), 8);
+            for late in [held.expect("held"), rows[only].clone()] {
+                assert!(rx.input(&late, at).expect("late").packets.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
 fn sparse_udp_tail_after_a_dense_interval_avoids_expired_dependencies() {
     let now = Instant::now();
     let mut encoder = Encoder::udp();

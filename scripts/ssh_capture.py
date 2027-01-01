@@ -30,9 +30,30 @@ def capture(channel, deadline, max_bytes=2 << 20, clock=time.monotonic, pause=ti
                 sink.append(block)
                 if total > max_bytes:
                     failed("SSH output exceeded the capture safety bound")
-        drained = not channel.recv_ready() and not channel.recv_stderr_ready()
-        if channel.exit_status_ready() and channel.eof_received and drained:
-            return channel.recv_exit_status(), b"".join(output), b"".join(errors)
-        if channel.closed and not channel.eof_received and drained:
+        # Paramiko can enqueue the last chunks and EOF between two polls.
+        # Check both buffers *after* observing EOF, never reuse a prior sample.
+        if channel.exit_status_ready() and channel.eof_received:
+            if channel.recv_ready() or channel.recv_stderr_ready():
+                continue
+            code = channel.recv_exit_status()
+            if code < 0:
+                failed("SSH channel closed without exit status; do not replay")
+            return code, b"".join(output), b"".join(errors)
+        if channel.closed and not channel.eof_received:
+            if channel.recv_ready() or channel.recv_stderr_ready():
+                continue
             failed("SSH channel closed without output EOF; do not replay")
         pause(min(0.02, max(0, deadline - clock())))
+
+
+def execute(transport, command, timeout=40, limit=262144):
+    """Run one non-interactive command and preserve both streams through EOF."""
+    deadline = time.monotonic() + timeout
+    channel = transport.open_session(timeout=min(10, timeout))
+    try:
+        channel.settimeout(max(0, deadline - time.monotonic()))
+        channel.exec_command(command)
+        channel.shutdown_write()
+        return capture(channel, deadline, max_bytes=limit)
+    finally:
+        channel.close()

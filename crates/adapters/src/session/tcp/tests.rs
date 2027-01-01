@@ -2,6 +2,55 @@
 use super::*;
 use crate::session::{self, test_support::harness};
 use passgo_protocol::wire::Frame;
+
+#[tokio::test]
+async fn reliable_accounting_requires_local_writer_completion() {
+    use passgo_transport::Carrier;
+    for carrier in [Carrier::H2, Carrier::H3] {
+        let mut h =
+            session::test_support::harness_on(Protocol::Quota, session::Options::tcp(), carrier)
+                .await;
+        let (_app, io) = tokio::io::duplex(32);
+        let mut state = TcpState::new(Box::new(io), &h.link).unwrap();
+        let payload = h
+            .link
+            .bound("BYTES", vec![V::U(0), V::B(Bytes::from_static(b"abc"))]);
+        let fin = h.link.bound("FIN", vec![V::U(3)]);
+        let owner = h.link.n.budget_owner.clone();
+        let size = payload.record().unwrap().len() as u64;
+        let overhead = fin.record().unwrap().len() as u64;
+        let before = h.link.budget.metrics();
+        state
+            .send_reliable(payload.clone(), &mut h.link)
+            .await
+            .unwrap();
+        session::send_control(&h.link.stream, &h.link.budget, owner.clone(), &fin)
+            .await
+            .unwrap();
+        assert_eq!(h.remote.recv().await.unwrap().frame.op, "BYTES");
+        assert_eq!(h.remote.recv().await.unwrap().frame.op, "FIN");
+        let complete = h.link.budget.metrics();
+        assert_eq!(
+            complete.encoded_data_bytes - before.encoded_data_bytes,
+            size
+        );
+        assert_eq!(complete.control_bytes - before.control_bytes, overhead);
+
+        h.link.stream.finish().await.unwrap();
+        assert!(h.link.send(&fin).await.is_err());
+        assert!(
+            session::send_control(&h.link.stream, &h.link.budget, owner, &fin)
+                .await
+                .is_err()
+        );
+        assert!(state.send_reliable(payload, &mut h.link).await.is_err());
+        let failed = h.link.budget.metrics();
+        assert_eq!(failed.encoded_data_bytes, complete.encoded_data_bytes);
+        assert_eq!(failed.control_bytes, complete.control_bytes);
+        assert_eq!(failed.pending_jobs, 0);
+    }
+}
+
 fn bytes(link: &Link, offset: u64, data: Bytes) -> Input {
     Input::Wire(Event {
         frame: link.bound("BYTES", vec![V::U(offset), V::B(data)]),

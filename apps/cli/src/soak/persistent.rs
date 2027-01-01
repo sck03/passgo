@@ -30,7 +30,13 @@ impl Persistent {
             let tunnel = client
                 .open_tcp(target.clone(), FlowOptions::tcp().require_proxy())
                 .await?;
-            crate::tools::verified_path(client, tunnel.flow_id(), protocol, Carrier::H2, false)?;
+            crate::tools::verified_path(
+                client,
+                tunnel.flow_id(),
+                protocol,
+                Carrier::H2,
+                Mode::Stream,
+            )?;
             let (app, core) = tokio::io::duplex(8192);
             let stop = this.stop.clone();
             let cycles = this.cycles.clone();
@@ -115,7 +121,13 @@ pub(super) async fn cancel_flow(
     let tunnel = client
         .open_tcp(target.clone(), FlowOptions::tcp().require_proxy())
         .await?;
-    crate::tools::verified_path(client, tunnel.flow_id(), protocol, Carrier::H2, false)?;
+    crate::tools::verified_path(
+        client,
+        tunnel.flow_id(),
+        protocol,
+        Carrier::H2,
+        Mode::Stream,
+    )?;
     let (mut app, core) = tokio::io::duplex(1024);
     let mut tasks = JoinSet::new();
     tasks.spawn(tunnel.forward_io(Box::new(core)));

@@ -33,6 +33,16 @@ pub struct Options {
 }
 #[cfg(any(feature = "client", test))]
 impl Options {
+    fn constrain_repair_modes(&mut self) -> Result<()> {
+        if self.kind == Kind::Udp && self.require_repair {
+            self.modes.retain(|mode| *mode == Mode::NativeDgram);
+        }
+        if self.modes.is_empty() {
+            return Err(passgo_protocol::Error::ModeUnavailable.into());
+        }
+        Ok(())
+    }
+
     pub(crate) fn bind_protocol(&mut self, p: Protocol, native_limit: usize) -> Result<usize> {
         if !p.descriptor().fragmented_udp() {
             return self.bind_path(native_limit);
@@ -44,9 +54,7 @@ impl Options {
             self.repair = false;
             self.modes.retain(|mode| *mode != Mode::NativeDgram);
         }
-        if self.modes.is_empty() {
-            return Err(passgo_protocol::Error::ModeUnavailable.into());
-        }
+        self.constrain_repair_modes()?;
         Ok(if self.kind == Kind::Tcp {
             0
         } else {
@@ -75,12 +83,7 @@ impl Options {
             self.repair = false;
             self.modes.retain(|mode| *mode != Mode::NativeDgram);
         }
-        if self.kind == Kind::Udp && self.require_repair {
-            self.modes.retain(|mode| *mode == Mode::NativeDgram);
-        }
-        if self.modes.is_empty() {
-            return Err(passgo_protocol::Error::ModeUnavailable.into());
-        }
+        self.constrain_repair_modes()?;
         Ok(if self.kind == Kind::Tcp {
             0
         } else if self.modes.contains(&Mode::NativeDgram) {
@@ -91,6 +94,12 @@ impl Options {
     }
     pub(crate) fn validate(&self) -> Result<()> {
         self.metadata.validate()?;
+        // The caller and the route can impose independent requirements.
+        // Conflicts are knowable before credentials, allocation and CONNECT.
+        if self.kind == Kind::Udp && self.require_repair && !self.modes.contains(&Mode::NativeDgram)
+        {
+            return Err(passgo_protocol::Error::ModeUnavailable.into());
+        }
         if self.modes.is_empty()
             || self.modes.len() > 2
             || self.modes.iter().enumerate().any(|(i, mode)| {

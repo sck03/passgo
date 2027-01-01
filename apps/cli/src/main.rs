@@ -226,6 +226,10 @@ enum Command {
         parallel: usize,
         #[arg(long)]
         udp: bool,
+        /// Pin UDP delivery for this measurement. H2 defaults to stream-dgram,
+        /// H3 to native-dgram. The selected mode must satisfy the proxy rule.
+        #[arg(long, requires = "udp", value_enum)]
+        udp_mode: Option<tools::UdpMode>,
         /// Send distinct 512-byte UDP echoes at this interval (0 for a burst).
         /// Observe gaps for five seconds per packet and report incomplete runs as failures.
         #[arg(long, requires = "udp")]
@@ -499,6 +503,7 @@ async fn run(command: Command, lifecycle: Option<&log_store::Lifecycle>) -> Resu
             bytes,
             parallel,
             udp,
+            udp_mode,
             udp_interval_ms,
             output,
         } => {
@@ -510,6 +515,7 @@ async fn run(command: Command, lifecycle: Option<&log_store::Lifecycle>) -> Resu
                 bytes,
                 parallel,
                 udp,
+                udp_mode,
                 udp_interval_ms,
                 output,
             })

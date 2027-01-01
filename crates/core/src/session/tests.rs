@@ -4,6 +4,21 @@ use passgo_protocol::quota::Contract;
 use passgo_protocol::wire::Value as V;
 
 #[test]
+fn required_udp_repair_excludes_streams_even_for_fragmented_datagrams() {
+    for protocol in [Protocol::Mosaic, Protocol::Folio] {
+        let mut flexible = Options::udp(false);
+        flexible.require_repair = true;
+        flexible.modes.reverse();
+        let mut stream_only = flexible.clone();
+        stream_only.modes = vec![Mode::StreamDgram];
+        flexible.bind_protocol(protocol, 1200).unwrap();
+        assert_eq!(flexible.modes, [Mode::NativeDgram]);
+        assert!(stream_only.validate().is_err());
+        assert!(stream_only.bind_protocol(protocol, 1200).is_err());
+    }
+}
+
+#[test]
 fn packet_requirement_is_enforced_before_open_and_on_accept() {
     let mut compatible = Options::udp(false).packet_size(1200);
     assert_eq!(compatible.bind_path(1200).unwrap(), 16_000);

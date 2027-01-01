@@ -16,6 +16,25 @@ mod series;
 const UDP_ECHO_TIMEOUT: Duration = Duration::from_secs(5);
 const BENCH_TIMEOUT: Duration = Duration::from_secs(120);
 
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+pub(crate) enum UdpMode {
+    StreamDgram,
+    NativeDgram,
+}
+
+pub(crate) fn default_udp_mode(carrier: Carrier) -> Mode {
+    match carrier {
+        Carrier::H2 => Mode::StreamDgram,
+        Carrier::H3 => Mode::NativeDgram,
+    }
+}
+
+fn udp_options(mode: Mode) -> FlowOptions {
+    let mut options = FlowOptions::udp(false).require_proxy();
+    options.modes.retain(|candidate| *candidate == mode);
+    options
+}
+
 pub struct Bench {
     pub config: PathBuf,
     pub target: String,
@@ -24,6 +43,7 @@ pub struct Bench {
     pub bytes: usize,
     pub parallel: usize,
     pub udp: bool,
+    pub udp_mode: Option<UdpMode>,
     pub udp_interval_ms: Option<u64>,
     pub output: Option<PathBuf>,
 }
@@ -48,6 +68,16 @@ pub async fn bench(b: Bench) -> Result<()> {
         "h2" => Carrier::H2,
         "h3" => Carrier::H3,
         _ => return Err("unknown carrier".into()),
+    };
+    let mode = match (b.udp, b.udp_mode) {
+        (false, None) => Mode::Stream,
+        (false, Some(_)) => return Err("--udp-mode requires --udp".into()),
+        (true, None) => default_udp_mode(carrier),
+        (true, Some(UdpMode::StreamDgram)) => Mode::StreamDgram,
+        (true, Some(UdpMode::NativeDgram)) if carrier == Carrier::H3 => Mode::NativeDgram,
+        (true, Some(UdpMode::NativeDgram)) => {
+            return Err("native-dgram requires --carrier h3".into());
+        }
     };
     let (host, port) = b
         .target
@@ -75,12 +105,12 @@ pub async fn bench(b: Bench) -> Result<()> {
         tasks.spawn(async move {
             if let Some(plan) = series {
                 // Preserve independent sibling observations on setup failure.
-                Ok(plan.measure(c, t, protocol, carrier).await.unwrap_or_else(|error| {
+                Ok(plan.measure(c, t, protocol, carrier, mode).await.unwrap_or_else(|error| {
                     serde_json::json!({"exchange_completed":false, "path_confirmed_at_end":false,
                         "failure":crate::tools::failure_code(error.as_ref()), "echoes":null})
                 }))
             } else {
-                tokio::time::timeout(BENCH_TIMEOUT, echo(c, t, b.bytes, b.udp, protocol, carrier))
+                tokio::time::timeout(BENCH_TIMEOUT, echo(c, t, b.bytes, mode, protocol, carrier))
                     .await?
             }
         });
@@ -90,16 +120,19 @@ pub async fn bench(b: Bench) -> Result<()> {
         samples.push(done??);
     }
     let seconds = started.elapsed().as_secs_f64();
-    let report = if let Some(plan) = series {
+    let mut report = if let Some(plan) = series {
         plan.report(&b, samples, seconds, &client)
     } else {
         serde_json::json!({"schema":1,"kind":if b.udp{"udp-echo"}else{"tcp-echo"},"protocol":b.protocol,"carrier":b.carrier,
         "parallel":b.parallel,"application_bytes_each_direction":b.bytes*b.parallel,"elapsed_seconds":seconds,
         "application_mbps_each_direction":(b.bytes*b.parallel) as f64*8.0/seconds/1e6,
-        "encoded_upload_bytes":client.budget.charged.load(std::sync::atomic::Ordering::Relaxed),
+        "encoded_upload_bytes":client.budget.submitted_bytes(),
         "wan_bytes_measured":false,"samples":samples,"local_backpressure":client.budget.backpressure(),
         "backpressure_scope":"client-local cumulative overlapping waits; transport wait is H2/H3 submission, not isolated flow-control time; peer target writes and TUN queues not measured"})
     };
+    if b.udp {
+        report["requested_udp_mode"] = mode.text().into();
+    }
     let text = serde_json::to_string_pretty(&report)?;
     if let Some(path) = b.output {
         if let Some(parent) = path.parent() {
@@ -120,16 +153,11 @@ pub(crate) fn verified_path(
     id: u64,
     protocol: Protocol,
     carrier: Carrier,
-    udp: bool,
+    mode: Mode,
 ) -> Result<serde_json::Value> {
     let actual = client
         .flow_view(id)
         .ok_or("measurement flow closed before confirmation")?;
-    let mode = match (udp, carrier) {
-        (false, _) => Mode::Stream,
-        (true, Carrier::H2) => Mode::StreamDgram,
-        (true, Carrier::H3) => Mode::NativeDgram,
-    };
     if actual.protocol != format!("{protocol:?}")
         || actual.carrier != format!("{carrier:?}")
         || actual.mode != mode.text()
@@ -144,20 +172,15 @@ pub(crate) async fn echo(
     client: std::sync::Arc<Client>,
     target: Target,
     bytes: usize,
-    udp: bool,
+    mode: Mode,
     protocol: Protocol,
     carrier: Carrier,
 ) -> Result<serde_json::Value> {
     let started = Instant::now();
-    if udp {
-        let mut flow = client
-            .open_udp(
-                target,
-                FlowOptions::udp(carrier == Carrier::H3).require_proxy(),
-            )
-            .await?;
+    if mode != Mode::Stream {
+        let mut flow = client.open_udp(target, udp_options(mode)).await?;
         let setup = started.elapsed().as_secs_f64();
-        let path = verified_path(&client, flow.flow_id(), protocol, carrier, true)?;
+        let path = verified_path(&client, flow.flow_id(), protocol, carrier, mode)?;
         let id = flow.flow_id();
         let counters = || {
             client
@@ -199,7 +222,7 @@ pub(crate) async fn echo(
         }
         let datagrams = counters();
         let udp = observation();
-        verified_path(&client, flow.flow_id(), protocol, carrier, true)?;
+        verified_path(&client, flow.flow_id(), protocol, carrier, mode)?;
         flow.close().await;
         latencies.sort_by(f64::total_cmp);
         Ok(
@@ -210,7 +233,7 @@ pub(crate) async fn echo(
             .open_tcp(target, FlowOptions::tcp().require_proxy())
             .await?;
         let setup = started.elapsed().as_secs_f64();
-        let path = verified_path(&client, tunnel.flow_id(), protocol, carrier, false)?;
+        let path = verified_path(&client, tunnel.flow_id(), protocol, carrier, mode)?;
         let (a, b) = tokio::io::duplex(65536);
         let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
         tasks.spawn(async move {

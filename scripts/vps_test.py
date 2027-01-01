@@ -8,6 +8,7 @@ import argparse, hashlib, json, os, shlex, socket, subprocess, sys, time, uuid
 from pathlib import Path
 import paramiko
 from protocol_catalog import PROTOCOLS
+from ssh_capture import CaptureError, execute
 
 ROOT=Path(__file__).resolve().parents[1]
 
@@ -28,9 +29,12 @@ def main():
     transport.auth_password(os.environ['PASSGO_TEST_USER'],os.environ['PASSGO_TEST_PASSWORD'])
     sftp=paramiko.SFTPClient.from_transport(transport)
     def command(args,timeout=30):
-        channel=transport.open_session(timeout=timeout);channel.settimeout(timeout)
-        channel.exec_command(args)
-        output=channel.makefile('rb').read();error=channel.makefile_stderr('rb').read();code=channel.recv_exit_status();channel.close()
+        try:
+            code, output, error = execute(transport, args, timeout, limit=2 << 20)
+        except CaptureError as exc:
+            (local / ("incomplete-" + uuid.uuid4().hex + ".private.log")).write_bytes(
+                exc.stdout + b"\n--stderr--\n" + exc.stderr)
+            raise
         if code:raise RuntimeError(f'remote command failed ({code}): '+error.decode(errors='replace')[:400])
         return output
     sftp.mkdir(remote,mode=0o700)

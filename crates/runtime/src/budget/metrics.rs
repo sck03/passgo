@@ -1,4 +1,5 @@
-//! Submission accounting; encoded bytes handed to transport are not WAN bytes.
+//! Complete local record submissions. A budget payment can precede a failed
+//! write. Neither a payment nor a completed submission proves WAN delivery.
 use super::*;
 #[derive(Default)]
 pub struct Metrics {
@@ -70,6 +71,13 @@ impl Budget {
         };
         counter.fetch_add(bytes as u64, Ordering::Relaxed);
     }
+    pub fn submitted_bytes(&self) -> u64 {
+        let m = &self.metrics;
+        [&m.data, &m.control, &m.repair, &m.redundancy, &m.recovery]
+            .into_iter()
+            .map(|counter| counter.load(Ordering::Relaxed))
+            .fold(0, u64::saturating_add)
+    }
     /// Explicit diagnostic read, kept out of periodic control snapshots.
     pub fn backpressure(&self) -> passgo_control::BackpressureView {
         let m = &self.metrics;
@@ -84,7 +92,7 @@ impl Budget {
             tcp_pending_peak_bytes: m.pending_peak.load(Ordering::Relaxed),
         }
     }
-    #[cfg(any(feature = "client", test))]
+    /// Both runtime roles account for the same classes of submitted records.
     pub fn metrics(&self) -> passgo_control::BudgetView {
         let m = &self.metrics;
         passgo_control::BudgetView {

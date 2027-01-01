@@ -124,9 +124,14 @@ impl Encoder {
     pub fn pending_udp(&self) -> bool {
         self.udp && self.since_code != 0
     }
-    /// Close a sparse UDP coding interval without replaying any source record.
+    /// End a UDP interval. A full window still holds overlap for a dense
+    /// successor, but after a gap that history is no longer safe to reference.
     pub fn flush_udp_codes_if(&mut self, eligible: impl FnOnce() -> bool) -> Vec<Frame> {
-        if !self.pending_udp() {
+        if !self.udp {
+            return Vec::new();
+        }
+        if self.since_code == 0 {
+            self.recent.clear();
             return Vec::new();
         }
         // A previous dense interval may already have expired at the receiver.

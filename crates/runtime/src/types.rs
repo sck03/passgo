@@ -79,8 +79,11 @@ pub async fn send_control(
     budget
         .acquire_for(record.len(), owner, Traffic::Control)
         .await;
-    budget.submitted(&frame.op, record.len());
-    Ok(stream.send_encoded(record).await?)
+    let size = record.len();
+    let _wait = budget.wait_for_transport();
+    stream.send_encoded(record).await?;
+    budget.submitted(&frame.op, size);
+    Ok(())
 }
 impl Link {
     pub fn local_budget_wait(&self) -> u64 {
@@ -116,27 +119,28 @@ impl Link {
             .acquire_for(record.len(), self.n.budget_owner.clone(), self.traffic(f))
             .await;
         self.waited(budget_started);
-        self.budget.submitted(&f.op, record.len());
         Ok(record)
     }
     pub async fn send(&self, f: &Frame) -> Result<()> {
         let record = self.charge_record(f).await?;
+        let size = record.len();
         let started = std::time::Instant::now();
-        let result = {
+        {
             let _wait = self.budget.wait_for_transport();
-            self.stream.send_encoded(record).await
-        };
-        if result.is_ok() && !matches!(self.traffic(f), Traffic::Control) {
+            self.stream.send_encoded(record).await?;
+        }
+        self.budget.submitted(&f.op, size);
+        if !matches!(self.traffic(f), Traffic::Control) {
             self.budget
                 .observe_path(self.network_generation, started.elapsed(), || {
                     self.stream.path_sample()
                 });
         }
-        Ok(result?)
+        Ok(())
     }
     pub async fn native(&self, f: &Frame) -> Result<()> {
         let body = self.charge_native(f).await?;
-        self.submit_native(f, body).await
+        self.submit_native(f, body, None).await.map(|_| ())
     }
     pub async fn charge_native<'a>(&self, f: &'a Frame) -> Result<PreparedFrame<'a>> {
         let body = f.prepare()?;
@@ -151,17 +155,29 @@ impl Link {
         self.waited(budget_started);
         Ok(body)
     }
-    pub async fn submit_native(&self, f: &Frame, body: PreparedFrame<'_>) -> Result<()> {
-        self.budget.submitted(&f.op, body.body_len() + 8);
-        Ok(self.stream.send_datagram(body).await?)
+    pub async fn submit_native(
+        &self,
+        f: &Frame,
+        body: PreparedFrame<'_>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool> {
+        let size = body.body_len() + 8;
+        let _wait = self.budget.wait_for_transport();
+        let sent = self.stream.send_datagram(body, deadline).await?;
+        if sent {
+            self.budget.submitted(&f.op, size);
+        }
+        Ok(sent)
     }
     pub async fn parity(&self, f: &Frame) {
         // Redundancy is optional. Under contention, keep budget and transport
         // capacity for original data and reliable TCP repairs.
-        if !matches!(
-            tokio::time::timeout(std::time::Duration::from_millis(2), self.native(f)).await,
-            Ok(Ok(()))
-        ) {
+        let end = tokio::time::Instant::now() + std::time::Duration::from_millis(2);
+        let sent = async {
+            let body = self.charge_native(f).await?;
+            self.submit_native(f, body, Some(end)).await
+        };
+        if !matches!(tokio::time::timeout_at(end, sent).await, Ok(Ok(true))) {
             self.budget.optional_unconfirmed();
         }
     }
@@ -200,28 +216,21 @@ impl Link {
         } else {
             charge.await;
         }
-        if !native {
+        let sent = if native {
+            self.submit_native(f, body, deadline).await?
+        } else {
             let record = body.record()?;
+            let _wait = self.budget.wait_for_transport();
             let sent = self.stream.send_expiring(record, deadline).await?;
             if sent {
                 self.budget.submitted(&f.op, size);
-            } else {
-                self.budget.expired_udp();
             }
-            return Ok(sent);
+            sent
+        };
+        if !sent {
+            self.budget.expired_udp();
         }
-        let send = self.submit_native(f, body);
-        if let Some(deadline) = deadline {
-            match tokio::time::timeout_at(deadline, send).await {
-                Ok(result) => result.map(|_| true),
-                Err(_) => {
-                    self.budget.optional_unconfirmed();
-                    Ok(false)
-                }
-            }
-        } else {
-            send.await.map(|_| true)
-        }
+        Ok(sent)
     }
     pub fn frame(&self, op: &str, fields: Vec<V>) -> Frame {
         Frame::new(self.n.p, op, fields)

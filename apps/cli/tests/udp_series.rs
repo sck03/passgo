@@ -3,24 +3,50 @@
 #[path = "../../../crates/core/tests/support/mod.rs"]
 mod support;
 
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, path::Path, time::Duration};
 use tokio::{net::UdpSocket, process::Command};
 
-async fn measure(carrier: &str, drop_middle: bool) {
+fn benchmark(
+    fixture: &support::Fixture,
+    config: &Path,
+    target: &str,
+    protocol: &str,
+    requirements: serde_json::Value,
+) -> Command {
+    let settings = serde_json::json!({
+        "listen": ["127.0.0.1:0"], "routing": { "mode": "global", "profile": "proxy-all" },
+        "nodes": [{ "name": "fixture", "host": "127.0.0.1", "server_name": "localhost",
+                    "port": fixture.server.addresses[0].port(), "ca_file": fixture.ca,
+                    "token_env": "PASSGO_SERIES_TEST_TOKEN" }],
+        "rules": [{ "name": "test echo", "action": "proxy", "node": "fixture",
+                    "protocol": protocol, "requirements": requirements }]
+    });
+    std::fs::write(config, settings.to_string()).unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_passgo"));
+    command
+        .kill_on_drop(true)
+        .env_remove("PASSGO_EGRESS")
+        .env("PASSGO_SERIES_TEST_TOKEN", &fixture.token)
+        .args(["bench", "--config"])
+        .arg(config)
+        .args([
+            "--target",
+            target,
+            "--protocol",
+            protocol,
+            "--bytes",
+            "4096",
+        ]);
+    command
+}
+
+async fn measure(carrier: &str, mode: Option<&str>, drop_middle: bool) {
     let fixture = support::Fixture::new(false).await;
     let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let target = socket.local_addr().unwrap();
     let root = fixture.ca.parent().unwrap();
     let config = root.join("bench.yaml");
     let output = root.join("series.json");
-    let settings = serde_json::json!({
-        "listen": ["127.0.0.1:0"], "routing": { "mode": "global", "profile": "proxy-all" },
-        "nodes": [{ "name": "fixture", "host": "127.0.0.1", "server_name": "localhost",
-                    "port": fixture.server.addresses[0].port(), "ca_file": fixture.ca,
-                    "token_env": "PASSGO_SERIES_TEST_TOKEN" }],
-        "rules": [{ "name": "test echo", "action": "proxy", "node": "fixture", "protocol": "anchor" }]
-    });
-    std::fs::write(&config, settings.to_string()).unwrap();
     let echo = tokio::spawn(async move {
         let mut seen = HashSet::new();
         let mut owner = None;
@@ -44,25 +70,23 @@ async fn measure(carrier: &str, drop_middle: bool) {
                 .is_err()
         );
     });
-    let cmd = Command::new(env!("CARGO_BIN_EXE_passgo"))
-        .kill_on_drop(true)
-        .env_remove("PASSGO_EGRESS")
-        .env("PASSGO_SERIES_TEST_TOKEN", &fixture.token)
-        .arg("bench")
-        .arg("--config")
-        .arg(&config)
+    let mut command = benchmark(
+        &fixture,
+        &config,
+        &target.to_string(),
+        "anchor",
+        serde_json::json!({}),
+    );
+    if let Some(mode) = mode {
+        command.args(["--udp-mode", mode]);
+    }
+    let cmd = command
         .args([
-            "--target",
-            &target.to_string(),
             "--carrier",
             carrier,
-            "--protocol",
-            "anchor",
             "--udp",
             "--udp-interval-ms",
             "15",
-            "--bytes",
-            "4096",
             "--output",
         ])
         .arg(&output)
@@ -93,7 +117,19 @@ async fn measure(carrier: &str, drop_middle: bool) {
     );
     assert_eq!(counts["duplicates"], 0);
     assert_eq!(sample["business_packets"]["sent"], 8);
-    assert_eq!(sample["native_records"].is_object(), carrier == "h3");
+    let requested = mode.unwrap_or(if carrier == "h3" {
+        "native-dgram"
+    } else {
+        "stream-dgram"
+    });
+    assert_eq!(report["requested_udp_mode"], requested);
+    assert_eq!(sample["path"]["mode"], requested);
+    assert_eq!(sample["path_confirmed_at_end"], true);
+    assert_eq!(
+        sample["native_records"].is_object(),
+        requested == "native-dgram"
+    );
+    assert_eq!(sample["h3_connection_records"].is_object(), carrier == "h3");
     echo.await.unwrap();
     fixture.server.shutdown().await;
 }
@@ -101,8 +137,114 @@ async fn measure(carrier: &str, drop_middle: bool) {
 #[tokio::test]
 async fn real_series_preserves_gaps_without_replaying_or_failing_complete_flows() {
     tokio::time::timeout(Duration::from_secs(20), async {
-        tokio::join!(measure("h3", true), measure("h2", false));
+        tokio::join!(
+            measure("h3", None, true),
+            measure("h2", None, false),
+            measure("h3", Some("stream-dgram"), false)
+        );
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn strict_h3_udp_obeys_the_requested_mode_and_never_relaxes_the_rule() {
+    let fixture = support::Fixture::new(false).await;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let target = socket.local_addr().unwrap().to_string();
+    let config = fixture.ca.parent().unwrap().join("bench.yaml");
+    for (protocol, requirements, extra) in [
+        (
+            "anchor",
+            serde_json::json!({}),
+            &["--carrier", "h2", "--udp", "--udp-mode", "native-dgram"][..],
+        ),
+        (
+            "anchor",
+            serde_json::json!({}),
+            &["--carrier", "h3", "--udp-mode", "stream-dgram"],
+        ),
+        (
+            "anchor",
+            serde_json::json!({"native_udp":true}),
+            &["--carrier", "h3", "--udp", "--udp-mode", "stream-dgram"],
+        ),
+        (
+            "anchor",
+            serde_json::json!({"udp_mode":"stream-dgram"}),
+            &["--carrier", "h3", "--udp", "--udp-mode", "native-dgram"],
+        ),
+        (
+            "folio",
+            serde_json::json!({"repair":true}),
+            &["--carrier", "h3", "--udp", "--udp-mode", "stream-dgram"],
+        ),
+        (
+            "mosaic",
+            serde_json::json!({"repair":true}),
+            &["--carrier", "h3", "--udp", "--udp-mode", "stream-dgram"],
+        ),
+    ] {
+        let cmd = benchmark(&fixture, &config, &target, protocol, requirements)
+            .args(extra)
+            .output()
+            .await
+            .unwrap();
+        assert!(!cmd.status.success(), "{protocol} {extra:?}");
+    }
+    let mut packet = [0; 1024];
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), socket.recv_from(&mut packet))
+            .await
+            .is_err()
+    );
+    for (protocol, mode) in passgo_protocol::Protocol::ALL
+        .into_iter()
+        .map(|protocol| (protocol, "stream-dgram"))
+        .chain([(passgo_protocol::Protocol::Anchor, "native-dgram")])
+    {
+        let name = format!("{protocol:?}");
+        let mut command = benchmark(
+            &fixture,
+            &config,
+            &target,
+            &name.to_ascii_lowercase(),
+            serde_json::json!({}),
+        );
+        command.args(["--udp", "--carrier", "h3", "--udp-mode", mode]);
+        let echo = async {
+            let mut owner = None;
+            for _ in 0..8 {
+                let (n, peer) = socket.recv_from(&mut packet).await.unwrap();
+                assert_eq!(n, 512);
+                assert_eq!(peer, *owner.get_or_insert(peer));
+                socket.send_to(&packet[..n], peer).await.unwrap();
+            }
+        };
+        let (cmd, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(command.output(), echo)
+        })
+        .await
+        .unwrap();
+        let cmd = cmd.unwrap();
+        assert!(
+            cmd.status.success(),
+            "{}",
+            String::from_utf8_lossy(&cmd.stderr)
+        );
+        let report: serde_json::Value = serde_json::from_slice(&cmd.stdout).unwrap();
+        let sample = &report["samples"][0];
+        assert_eq!(report["kind"], "udp-echo");
+        assert_eq!(report["requested_udp_mode"], mode);
+        assert_eq!(sample["path"]["protocol"], name);
+        assert_eq!(sample["path"]["carrier"], "H3");
+        assert_eq!(sample["path"]["mode"], mode);
+        assert_eq!(sample["local_udp"]["business_packets"]["received"], 8);
+        assert_eq!(
+            sample["local_datagrams"].as_array().unwrap().len(),
+            usize::from(mode == "native-dgram")
+        );
+    }
+    std::fs::remove_file(config).unwrap();
+    fixture.server.shutdown().await;
 }

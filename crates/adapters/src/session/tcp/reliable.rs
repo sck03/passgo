@@ -13,6 +13,7 @@ impl TcpState {
             return link.send(&frame).await;
         }
         let record = link.charge_record(&frame).await?;
+        let size = record.len();
         let started = std::time::Instant::now();
         {
             let _wait = link.budget.wait_for_transport();
@@ -23,6 +24,7 @@ impl TcpState {
                 })
                 .await?;
         }
+        link.budget.submitted(&frame.op, size);
         if frame.op == "BYTES" {
             link.budget
                 .observe_path(link.network_generation, started.elapsed(), || {

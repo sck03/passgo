@@ -5,7 +5,7 @@ use passgo_core::{
     client::Client,
     config::{ClientConfig, Strategy},
 };
-use passgo_protocol::{Protocol, Target};
+use passgo_protocol::{Mode, Protocol, Target};
 use passgo_transport::Carrier;
 use serde_json::json;
 use std::{
@@ -106,7 +106,7 @@ pub async fn run(
                                 client.clone(),
                                 tcp.clone(),
                                 bytes,
-                                false,
+                                Mode::Stream,
                                 protocol,
                                 carrier,
                             )
@@ -118,7 +118,7 @@ pub async fn run(
                                 client.clone(),
                                 udp.clone(),
                                 2048,
-                                true,
+                                crate::tools::default_udp_mode(carrier),
                                 protocol,
                                 carrier,
                             )
@@ -156,7 +156,7 @@ pub async fn run(
                     writeln!(
                         log,
                         "{}",
-                        json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"network":network,"samples":samples,"encoded_upload_bytes":client.budget.charged.load(Ordering::Relaxed),"resource":resource(),"local_flow_slots":client.snapshot().resources.flows_used})
+                        json!({"kind":"sample","iteration":iterations,"elapsed_seconds":start.elapsed().as_secs_f64(),"protocol":format!("{protocol:?}"),"carrier":format!("{carrier:?}"),"passed":passed,"error":error,"network":network,"samples":samples,"encoded_upload_bytes":client.budget.submitted_bytes(),"resource":resource(),"local_flow_slots":client.snapshot().resources.flows_used})
                     )?;
                     log.flush()?;
                 }
@@ -174,9 +174,11 @@ pub async fn run(
     // Allow close records to drain, then verify the shared encoded budget remains idle.
     tokio::time::sleep(Duration::from_secs(3)).await;
     let before = client.budget.charged.load(Ordering::Relaxed);
+    let submitted = client.budget.submitted_bytes();
     tokio::time::sleep(Duration::from_secs(3)).await;
     let final_state = client.snapshot();
     let idle = client.budget.charged.load(Ordering::Relaxed) == before
+        && client.budget.submitted_bytes() == submitted
         && final_state.flows.is_empty()
         && final_state.resources.flows_used == 0
         && final_state.budget.pending_jobs == 0;

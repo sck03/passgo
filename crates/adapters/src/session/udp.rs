@@ -41,7 +41,11 @@ pub(super) async fn send_repair(frame: &wire::Frame, expires: Instant, link: &Li
         let Ok(body) = link.charge_native(frame).await else {
             return false;
         };
-        eligible() && link.submit_native(frame, body).await.is_ok()
+        eligible()
+            && link
+                .submit_native(frame, body, Some(until.into()))
+                .await
+                .unwrap_or(false)
     })
     .await
     .unwrap_or(false)
@@ -606,6 +610,141 @@ impl UdpState {
 mod tests {
     use super::*;
     use passgo_protocol::folio::parity;
+
+    async fn congested_h3() -> (super::super::test_support::Harness, wire::Frame) {
+        let mut h = super::super::test_support::harness_on(
+            Protocol::Quota,
+            super::super::Options::udp(true),
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        h.link.budget.set_rate(0);
+        h.link.n.queue_ms = 10;
+        let frame = h
+            .link
+            .bound("PACKET", vec![V::U(0), V::B(Bytes::from(vec![1; 900]))]);
+        // Do not yield to the driver until the real QUIC sender reports
+        // backpressure. The number of datagrams depends on the connection.
+        tokio::time::pause();
+        let start = Instant::now();
+        loop {
+            let mut next = std::pin::pin!(h.link.stream.send_native(&frame));
+            match next
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+            {
+                std::task::Poll::Ready(result) => result.expect("fill native sender"),
+                std::task::Poll::Pending => break,
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "no sender backpressure"
+            );
+        }
+        (h, frame)
+    }
+
+    #[tokio::test]
+    async fn native_credit_wait_cancelled_before_submission_is_not_sent() {
+        let (h, frame) = congested_h3().await;
+        let before = h.link.budget.metrics();
+        {
+            let mut sending = std::pin::pin!(h.link.packet_status(&frame, repair_now()));
+            assert!(
+                sending
+                    .as_mut()
+                    .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                    .is_pending()
+            );
+        }
+        let after = h.link.budget.metrics();
+        assert_eq!(after.encoded_data_bytes, before.encoded_data_bytes);
+        assert_eq!(after.pending_jobs, 0);
+        assert_eq!(
+            after.udp_expired_before_send,
+            before.udp_expired_before_send
+        );
+        assert_eq!(
+            after.optional_send_unconfirmed,
+            before.optional_send_unconfirmed
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_native_frame_does_not_consume_submission_bytes() {
+        let h = super::super::test_support::harness_on(
+            Protocol::Quota,
+            super::super::Options::udp(true),
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        let size = h.link.stream.native_limit() + 1;
+        let frame = h
+            .link
+            .bound("PACKET", vec![V::U(0), V::B(Bytes::from(vec![7; size]))]);
+        let before = h.link.budget.metrics();
+        assert!(h.link.native(&frame).await.is_err());
+        let after = h.link.budget.metrics();
+        assert_eq!(after.encoded_data_bytes, before.encoded_data_bytes);
+        assert_eq!(
+            after.udp_expired_before_send,
+            before.udp_expired_before_send
+        );
+        let counters = &h.link.stream.datagram_counters;
+        assert_eq!(counters.sent.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(
+            counters
+                .too_large
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn native_credit_wait_expiry_wins_over_late_sender_readiness() {
+        let (h, frame) = congested_h3().await;
+        let before = h.link.budget.metrics();
+        let sent = || {
+            h.link
+                .stream
+                .datagram_counters
+                .sent
+                .load(std::sync::atomic::Ordering::Relaxed)
+        };
+        let submitted = sent();
+        let mut sending = std::pin::pin!(h.link.packet_status(&frame, repair_now()));
+        assert!(
+            sending
+                .as_mut()
+                .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+                .is_pending()
+        );
+        tokio::time::advance(Duration::from_millis(11)).await;
+        // A later wake can see credit and the expired timer in the same poll.
+        tokio::task::yield_now().await;
+        assert!(!sending.await.expect("expiry is local"));
+        assert_eq!(sent(), submitted);
+        let after = h.link.budget.metrics();
+        assert_eq!(after.encoded_data_bytes, before.encoded_data_bytes);
+        assert_eq!(
+            after.udp_expired_before_send,
+            before.udp_expired_before_send + 1
+        );
+        assert_eq!(
+            after.optional_send_unconfirmed,
+            before.optional_send_unconfirmed
+        );
+        assert_eq!(after.pending_jobs, 0);
+        // The same request remains usable for a different fresh sequence.
+        tokio::time::resume();
+        let next = h.link.bound("PACKET", vec![V::U(1), V::B(Bytes::new())]);
+        h.link.native(&next).await.expect("later send");
+        assert_eq!(sent(), submitted + 1);
+        assert_eq!(
+            h.link.budget.metrics().encoded_data_bytes - before.encoded_data_bytes,
+            next.prepare().expect("native size").body_len() as u64 + 8
+        );
+    }
 
     #[tokio::test]
     async fn busy_wire_and_local_udp_sources_both_progress_on_the_same_request() {

@@ -59,11 +59,16 @@ fn may_send(link: &Link, original: Instant) -> bool {
                 < Duration::from_millis(link.n.queue_ms))
 }
 
+struct UdpInterval {
+    due: Instant,
+    original: Instant,
+}
+
 pub struct MosaicState {
     pub receiver: Receiver,
     encoder: Encoder,
     storage: QueueLease,
-    pending_udp: Option<(Instant, Instant)>,
+    udp_interval: Option<UdpInterval>,
     code_budget: QueueBudget,
     delayed_codes: VecDeque<DelayedCode>,
     code_gap: Duration,
@@ -80,22 +85,19 @@ impl MosaicState {
             },
             storage: code_budget.storage(),
             code_budget,
-            pending_udp: None,
+            udp_interval: None,
             delayed_codes: VecDeque::new(),
             code_gap: udp::REPAIR_DELAY,
         }
     }
     pub(super) fn pending_udp(&self) -> bool {
-        self.pending_udp.is_some() || !self.delayed_codes.is_empty()
+        self.udp_interval.is_some() || !self.delayed_codes.is_empty()
     }
     pub(super) fn deadline(&self) -> Option<Instant> {
         self.receiver
             .deadline()
             .into_iter()
-            .chain(
-                self.pending_udp
-                    .map(|(opened, _)| opened + udp::REPAIR_DELAY),
-            )
+            .chain(self.udp_interval.as_ref().map(|interval| interval.due))
             .chain(self.delayed_codes.front().map(|code| code.due))
             .min()
     }
@@ -158,12 +160,19 @@ impl MosaicState {
         if self.delayed_codes.len() < self.delayed_codes.capacity() / 4 {
             self.delayed_codes.shrink_to_fit();
         }
-        if let Some((opened, original)) = self.pending_udp
-            && repair_now() >= opened + udp::REPAIR_DELAY
+        self.finish_udp_interval(link).await;
+    }
+    async fn finish_udp_interval(&mut self, link: &Link) {
+        if let Some(interval) = self
+            .udp_interval
+            .take_if(|interval| repair_now() >= interval.due)
         {
-            self.pending_udp = None;
-            let codes = self.encoder.flush_udp_codes_if(|| may_send(link, original));
-            self.send_codes(codes, link, original).await;
+            let codes = self
+                .encoder
+                .flush_udp_codes_if(|| may_send(link, interval.original));
+            if !codes.is_empty() {
+                self.send_codes(codes, link, interval.original).await;
+            }
         }
     }
     fn reserve(&mut self, wanted: usize) -> bool {
@@ -248,15 +257,32 @@ impl MosaicState {
         link: &Link,
         at: Instant,
     ) -> Result<()> {
-        if link.n.kind == Kind::Udp && link.n.queue_ms != 0 {
-            self.encoder.clear();
-            self.pending_udp = None;
+        self.send_on_path(message, bytes, link, at, link.stream.path_sample())
+            .await
+    }
+    async fn send_on_path(
+        &mut self,
+        message: u64,
+        bytes: Bytes,
+        link: &Link,
+        at: Instant,
+        path: Option<passgo_protocol::folio::PathSample>,
+    ) -> Result<()> {
+        if link.n.kind == Kind::Udp {
+            if link.n.queue_ms != 0 {
+                self.encoder.clear();
+                self.udp_interval = None;
+            } else {
+                // A new source and the interval timer can wake together.
+                self.finish_udp_interval(link).await;
+            }
         }
+        let continuing_tail = self.encoder.pending_udp();
         let payload = passgo_protocol::mosaic::payload_limit(link.stream.native_limit());
         if payload < 512 {
             return Err(Error::ModeUnavailable.into());
         }
-        if let Some(sample) = link.stream.path_sample() {
+        if let Some(sample) = path {
             self.encoder.observe(sample);
             self.code_gap = udp::repair_gap(Some(sample), udp::REPAIR_DELAY);
         }
@@ -284,18 +310,19 @@ impl MosaicState {
             };
             if !submitted {
                 self.encoder.clear();
-                self.pending_udp = None;
+                self.udp_interval = None;
                 return Ok(());
             }
             let codes = self.encoder.codes_if(|| may_send(link, at));
             self.send_codes(codes, link, at).await;
         }
-        if link.n.kind == Kind::Udp {
-            if self.encoder.pending_udp() {
-                self.pending_udp.get_or_insert((repair_now(), at));
-            } else {
-                self.pending_udp = None;
-            }
+        if link.n.kind == Kind::Udp && (!continuing_tail || !self.encoder.pending_udp()) {
+            // Keep a sparse tail's original deadline. An exact boundary only
+            // schedules retirement of overlap, never another coding row.
+            self.udp_interval = Some(UdpInterval {
+                due: repair_now() + udp::REPAIR_DELAY,
+                original: at,
+            });
         }
         Ok(())
     }
@@ -389,13 +416,110 @@ mod tests {
         h
     }
 
-    async fn finish_interval(state: &mut UdpState, link: &Link) {
+    async fn finish_healthy_interval(state: &mut UdpState, link: &Link) {
+        // Drive both send opportunities before waiting for any datagram.
+        // Waiting for row 0 first would leave row 1 unscheduled if row 0
+        // were lost. Keep healthy-path policy independent of host load.
+        tokio::time::pause();
+        tokio::time::advance(udp::REPAIR_DELAY).await;
+        state.tick(link).await.expect("sparse timer");
         if state.pending() {
-            tokio::time::sleep_until(state.deadline()).await;
+            let gap = state
+                .deadline()
+                .saturating_duration_since(tokio::time::Instant::now());
+            tokio::time::advance(gap).await;
             state.tick(link).await.expect("delayed code timer");
         }
+        tokio::time::resume();
         assert!(!state.pending());
         assert_eq!(state.mosaic_for_test().code_budget.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn complete_udp_bursts_release_history_and_repair_with_one_fresh_row() {
+        let mut h = native().await;
+        let mut state = UdpState::new(&h.link);
+        let mut receiver = Receiver::new(Kind::Udp, 256 * 1024, Instant::now());
+        receiver.set_rtt(Duration::from_millis(160));
+        let path = PathSample {
+            lost_packets: 2,
+            ..sample(160)
+        };
+        let sent = || h.link.stream.datagram_counters.sent.load(Ordering::Relaxed);
+        tokio::time::pause();
+        // Three bursts, the middle one begins on a timer boundary before the
+        // old timer can be polled. The last follows an explicit idle tick.
+        for base in [0, 4, 8] {
+            for seq in base..base + 4 {
+                let data = Bytes::from(vec![seq as u8; if seq == 4 { 0 } else { 512 }]);
+                state
+                    .mosaic_for_test()
+                    .send_on_path(seq, data, &h.link, repair_now(), Some(path))
+                    .await
+                    .expect("source");
+            }
+            assert!(!state.mosaic_for_test().encoder.pending_udp());
+            if base == 4 {
+                tokio::time::advance(udp::REPAIR_DELAY).await;
+                state.tick(&h.link).await.expect("retire full interval");
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        state.tick(&h.link).await.expect("retire final interval");
+        assert!(!state.pending());
+        assert_eq!(state.mosaic_for_test().code_budget.used(), 0);
+        let final_count = sent();
+        state.tick(&h.link).await.expect("idle");
+        assert_eq!(sent(), final_count);
+        tokio::time::resume();
+        // Collect by ID. Native delivery can reorder sources and optional rows.
+        let mut sources = std::collections::BTreeMap::new();
+        let mut codes = std::collections::BTreeMap::new();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while sources.len() < 12 || codes.len() < 3 {
+                let event = h.remote.recv().await.expect("native record");
+                assert!(event.native);
+                let frame = event.frame;
+                let start = frame.uint(0).expect("source or code start");
+                if frame.op == "SOURCE" {
+                    assert!(sources.insert(start, frame).is_none());
+                } else {
+                    assert_eq!(frame.op, "CODE");
+                    let count = frame.get(2).expect("metadata").a().expect("array").len() as u64;
+                    codes.entry(start + count).or_insert(frame);
+                }
+            }
+        })
+        .await
+        .expect("at least one healthy row per burst");
+        let now = Instant::now();
+        for base in [0, 4, 8] {
+            let at = now + Duration::from_secs(base / 4);
+            receiver.expire(at);
+            for seq in base + 1..base + 4 {
+                assert_eq!(
+                    receiver
+                        .input(&sources[&seq], at)
+                        .expect("source")
+                        .packets
+                        .len(),
+                    1
+                );
+            }
+            let first = &sources[&base];
+            let recovered = receiver
+                .input(&codes[&(base + 4)], at)
+                .expect("repair")
+                .packets;
+            assert_eq!(
+                recovered,
+                vec![(
+                    base,
+                    first.get(4).expect("payload").b().expect("bytes").clone()
+                )]
+            );
+            assert!(receiver.input(first, at).expect("late").packets.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -509,17 +633,7 @@ mod tests {
     }
     #[tokio::test]
     async fn sparse_udp_reused_request_recovers_after_old_history_expires() {
-        let mut options = crate::session::Options::udp(true);
-        options.repair = true;
-        options.require_repair = true;
-        let mut h = crate::session::test_support::harness_on(
-            passgo_protocol::Protocol::Mosaic,
-            options,
-            passgo_transport::Carrier::H3,
-        )
-        .await;
-        h.link.budget.set_rate(0);
-        h.remote.activate_datagrams();
+        let mut h = native().await;
         let mut state = crate::session::udp::UdpState::new(&h.link);
         let mut receiver = Receiver::new(Kind::Udp, 256 * 1024, Instant::now());
         receiver.set_rtt(std::time::Duration::from_millis(160));
@@ -558,18 +672,8 @@ mod tests {
                     .expect("original")
                     .packets
             };
-            state
-                .mosaic_for_test()
-                .encoder
-                .observe(passgo_protocol::folio::PathSample {
-                    sent_packets: 0,
-                    lost_packets: 0,
-                    rtt: std::time::Duration::from_millis(160),
-                    min_rtt: std::time::Duration::from_millis(160),
-                    datagram_mtu: 1200,
-                });
-            tokio::time::sleep_until(state.deadline()).await;
-            state.tick(&h.link).await.expect("sparse timer");
+            state.mosaic_for_test().encoder.observe(sample(160));
+            finish_healthy_interval(&mut state, &h.link).await;
             let code = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 loop {
                     let event = h.remote.recv().await.expect("repair record");
@@ -610,7 +714,6 @@ mod tests {
                     .packets
                     .is_empty()
             );
-            finish_interval(&mut state, &h.link).await;
             let submitted = h.link.stream.datagram_counters.sent.load(Ordering::Relaxed);
             state.tick(&h.link).await.expect("idle tick");
             tokio::time::sleep(std::time::Duration::from_millis(180)).await;
@@ -628,19 +731,7 @@ mod tests {
             Bytes::from_static(b"x"),
             Bytes::from(vec![7; 512]),
         ] {
-            let mut options = crate::session::Options::udp(true);
-            options.repair = true;
-            options.require_repair = true;
-            let mut h = crate::session::test_support::harness_on(
-                passgo_protocol::Protocol::Mosaic,
-                options,
-                passgo_transport::Carrier::H3,
-            )
-            .await;
-            // This checks default unlimited pacing. An explicit rate limiter
-            // may intentionally suppress optional repair work under contention.
-            h.link.budget.set_rate(0);
-            h.remote.activate_datagrams();
+            let mut h = native().await;
             let mut state = crate::session::udp::UdpState::new(&h.link);
             let initial_path = h.link.stream.path_sample();
             state
@@ -664,8 +755,7 @@ mod tests {
             let sent = || h.link.stream.datagram_counters.sent.load(Ordering::Relaxed);
             assert_eq!(sent(), 1, "send the original once");
             assert!(state.pending());
-            tokio::time::sleep_until(state.deadline()).await;
-            state.tick(&h.link).await.expect("coding timer");
+            finish_healthy_interval(&mut state, &h.link).await;
             let submitted = sent();
             assert!(
                 submitted > 1,
@@ -706,7 +796,6 @@ mod tests {
                     .packets
                     .is_empty()
             );
-            finish_interval(&mut state, &h.link).await;
             let submitted = sent();
             state.tick(&h.link).await.expect("idle tick");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;

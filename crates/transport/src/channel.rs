@@ -442,9 +442,15 @@ impl Stream {
         wait.await.map_err(|_| Error::Closed)?.map(|_| ())
     }
     pub async fn send_native(&self, frame: &Frame) -> Result<()> {
-        self.send_datagram(frame.prepare()?).await
+        self.send_datagram(frame.prepare()?, None).await.map(|_| ())
     }
-    pub async fn send_datagram(&self, payload: PreparedFrame<'_>) -> Result<()> {
+    /// True means QUIC accepted the whole datagram, not that it was delivered.
+    /// False is only possible before local submission at a packet deadline.
+    pub async fn send_datagram(
+        &self,
+        payload: PreparedFrame<'_>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool> {
         self.check_live()?;
         let (conn, id) = self.datagram.as_ref().ok_or(Error::Capability)?;
         if payload.body_len() > self.native_limit() {
@@ -457,18 +463,34 @@ impl Stream {
         let started = std::time::Instant::now();
         let result = self
             .bounded_send(async {
-                conn.send_datagram_wait(bytes)
-                    .await
-                    .map_err(|_| Error::Closed)
+                let sending = conn.send_datagram_wait(bytes);
+                let Some(end) = deadline else {
+                    return sending.await.map(|()| true).map_err(|_| Error::Closed);
+                };
+                // A blocked Quinn send retains the complete datagram until a
+                // successful poll. timeout_at alone polls the sender first, so
+                // a credit notification after expiry could submit stale data.
+                let mut sending = std::pin::pin!(sending);
+                let mut timer = std::pin::pin!(tokio::time::sleep_until(end));
+                std::future::poll_fn(|cx| {
+                    if tokio::time::Instant::now() >= end || timer.as_mut().poll(cx).is_ready() {
+                        return std::task::Poll::Ready(Ok(false));
+                    }
+                    sending
+                        .as_mut()
+                        .poll(cx)
+                        .map(|result| result.map(|()| true).map_err(|_| Error::Closed))
+                })
+                .await
             })
             .await;
         self.datagram_counters.send_wait_micros.fetch_add(
             started.elapsed().as_micros().min(u64::MAX as u128) as u64,
             Ordering::Relaxed,
         );
-        if result.is_ok() {
+        if matches!(result, Ok(true)) {
             self.datagram_counters.sent.fetch_add(1, Ordering::Relaxed);
-        } else {
+        } else if result.is_err() {
             self.datagram_counters
                 .send_failed
                 .fetch_add(1, Ordering::Relaxed);
