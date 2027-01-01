@@ -10,6 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
+    time::Duration,
 };
 use tokio::{
     sync::{mpsc, oneshot},
@@ -50,6 +51,7 @@ pub struct Event {
 }
 pub(crate) struct RouteTable {
     send_capacity: usize,
+    repair_pressure: RepairPressure,
     inbox_budget: Arc<crate::datagram::ConnectionBudget>,
     entries: Mutex<HashMap<u64, crate::datagram::Inbox>>,
     counters: NativeRoutingCounters,
@@ -64,6 +66,15 @@ struct NativeRoutingCounters {
 /// Connection-wide HTTP/3 records, independent of business UDP delivery.
 #[derive(Clone, Copy, serde::Serialize)]
 pub struct NativeDatagramObservation {
+    pub quic_congestion_window_bytes: u64,
+    pub quic_congestion_events: u64,
+    pub quic_path_mtu: u16,
+    /// Quinn charges queued DATAGRAM payloads and their per-item metadata.
+    pub datagram_send_capacity_bytes: usize,
+    pub datagram_send_queued_bytes: usize,
+    /// Counts failed eligibility checks, not repair rows or business packets.
+    pub udp_repair_congestion_denials: u64,
+    pub max_denied_repair_queue_bytes: u64,
     pub quic_udp_received: u64,
     pub quic_datagram_frames: u64,
     pub received_records: u64,
@@ -71,13 +82,87 @@ pub struct NativeDatagramObservation {
     pub unmatched_records: u64,
     pub malformed_records: u64,
 }
+// The QUIC event counter is cumulative. Forget earlier loss once a new
+// datagram could clear the queue within the remaining repair lifetime.
+#[derive(Default)]
+struct RepairPressure {
+    drained_events: AtomicU64,
+    denials: AtomicU64,
+    max_denied_queue: AtomicU64,
+}
+impl RepairPressure {
+    fn permits(&self, queued: usize, path: &quinn::PathStats, left: Duration) -> bool {
+        if left.is_zero() {
+            return false;
+        }
+        let drained = self.drained_events.load(Ordering::Relaxed);
+        if path.congestion_events <= drained {
+            return true;
+        }
+        let window = u128::from(path.cwnd);
+        let pending = queued as u128;
+        let fits =
+            pending.saturating_mul(path.rtt.as_nanos()) < window.saturating_mul(left.as_nanos());
+        if queued <= usize::from(path.current_mtu) || (pending < window && fits) {
+            // Allow one sparse original still waiting for the driver.
+            // A delayed sample from another stream cannot roll this back.
+            self.drained_events
+                .fetch_max(path.congestion_events, Ordering::Relaxed);
+            return true;
+        }
+        // A single congestion signal can be isolated loss. Suppress only
+        // on repeated signals while a full window is pending and estimated
+        // queueing time reaches the original repair deadline.
+        if path.congestion_events - drained == 1 || window == 0 || pending < window || fits {
+            return true;
+        }
+        self.max_denied_queue
+            .fetch_max(queued as u64, Ordering::Relaxed);
+        self.denials.fetch_add(1, Ordering::Release);
+        false
+    }
+
+    fn denied(&self) -> (u64, u64) {
+        let count = self.denials.load(Ordering::Acquire);
+        if count == 0 {
+            (0, 0)
+        } else {
+            (count, self.max_denied_queue.load(Ordering::Relaxed))
+        }
+    }
+}
+
 impl RouteTable {
-    pub(crate) fn datagram_headroom(&self, conn: &quinn::Connection) -> bool {
-        conn.datagram_send_buffer_space() >= self.send_capacity / 2
+    // Only a scheduling hint. The measured memory includes per-item costs
+    // and excludes packets already in flight. It never gates original data.
+    fn queued_with_headroom(&self, conn: &quinn::Connection) -> Option<usize> {
+        let free = conn.datagram_send_buffer_space();
+        (free >= self.send_capacity / 2).then(|| self.send_capacity.saturating_sub(free))
+    }
+
+    pub(crate) fn submission_backlogged(&self, conn: &quinn::Connection) -> bool {
+        self.queued_with_headroom(conn).is_none_or(|bytes| {
+            if bytes == 0 {
+                return false;
+            }
+            let window = conn.stats().path.cwnd;
+            window != 0 && bytes as u64 >= window
+        })
     }
     pub(crate) fn observation(&self, conn: &quinn::Connection) -> NativeDatagramObservation {
         let stats = conn.stats();
+        let (udp_repair_congestion_denials, max_denied_repair_queue_bytes) =
+            self.repair_pressure.denied();
         NativeDatagramObservation {
+            quic_congestion_window_bytes: stats.path.cwnd,
+            quic_congestion_events: stats.path.congestion_events,
+            quic_path_mtu: stats.path.current_mtu,
+            datagram_send_capacity_bytes: self.send_capacity,
+            datagram_send_queued_bytes: self
+                .send_capacity
+                .saturating_sub(conn.datagram_send_buffer_space()),
+            udp_repair_congestion_denials,
+            max_denied_repair_queue_bytes,
             quic_udp_received: stats.udp_rx.datagrams,
             quic_datagram_frames: stats.frame_rx.datagram,
             received_records: self.counters.received.load(Ordering::Relaxed),
@@ -109,6 +194,10 @@ pub(crate) fn routes(conn: &quinn::Connection) -> Routes {
     let send_capacity = conn.datagram_send_buffer_space();
     Arc::new(RouteTable {
         send_capacity,
+        repair_pressure: RepairPressure {
+            drained_events: AtomicU64::new(conn.stats().path.congestion_events),
+            ..RepairPressure::default()
+        },
         inbox_budget: Arc::new(crate::datagram::ConnectionBudget::new(send_capacity)),
         entries: Mutex::new(HashMap::new()),
         counters: NativeRoutingCounters::default(),
@@ -299,12 +388,22 @@ impl Stream {
             .as_ref()
             .map_or(0, |(conn, _)| native_limit(conn))
     }
-    /// Shed optional redundancy before originals on a congested connection.
-    pub fn parity_ready(&self) -> bool {
+    /// A UDP repair shares a FIFO with originals and has a short useful life.
+    /// TCP retains its separate reliable recovery and memory pressure policy.
+    pub fn parity_ready(&self, udp_remaining: Option<Duration>) -> bool {
         self.datagram
             .as_ref()
             .zip(self._route.as_ref())
-            .is_some_and(|((conn, _), route)| route.routes.datagram_headroom(conn))
+            .is_some_and(|((conn, _), route)| {
+                let routes = &route.routes;
+                routes.queued_with_headroom(conn).is_some_and(|queued| {
+                    udp_remaining.is_none_or(|left| {
+                        routes
+                            .repair_pressure
+                            .permits(queued, &conn.stats().path, left)
+                    })
+                })
+            })
     }
     pub async fn send(&self, frame: &Frame) -> Result<()> {
         self.send_encoded(frame.record()?).await

@@ -12,8 +12,9 @@ fn benchmark(
     target: &str,
     protocol: &str,
     requirements: serde_json::Value,
+    congestion: Option<&str>,
 ) -> Command {
-    let settings = serde_json::json!({
+    let mut settings = serde_json::json!({
         "listen": ["127.0.0.1:0"], "routing": { "mode": "global", "profile": "proxy-all" },
         "nodes": [{ "name": "fixture", "host": "127.0.0.1", "server_name": "localhost",
                     "port": fixture.server.addresses[0].port(), "ca_file": fixture.ca,
@@ -21,6 +22,9 @@ fn benchmark(
         "rules": [{ "name": "test echo", "action": "proxy", "node": "fixture",
                     "protocol": protocol, "requirements": requirements }]
     });
+    if let Some(congestion) = congestion {
+        settings["resources"] = serde_json::json!({ "congestion": congestion });
+    }
     std::fs::write(config, settings.to_string()).unwrap();
     let mut command = Command::new(env!("CARGO_BIN_EXE_passgo"));
     command
@@ -76,6 +80,7 @@ async fn measure(carrier: &str, mode: Option<&str>, drop_middle: bool) {
         &target.to_string(),
         "anchor",
         serde_json::json!({}),
+        mode.map(|_| "bbr"),
     );
     if let Some(mode) = mode {
         command.args(["--udp-mode", mode]);
@@ -130,6 +135,24 @@ async fn measure(carrier: &str, mode: Option<&str>, drop_middle: bool) {
         requested == "native-dgram"
     );
     assert_eq!(sample["h3_connection_records"].is_object(), carrier == "h3");
+    if carrier == "h3" {
+        assert_eq!(
+            report["configured_client_h3_congestion"],
+            if mode.is_some() { "bbr" } else { "cubic" }
+        );
+        let h3 = &sample["h3_connection_records"];
+        assert!(h3["quic_congestion_window_bytes"].as_u64().unwrap() > 0);
+        assert!(h3["quic_path_mtu"].as_u64().unwrap() > 0);
+        assert!(h3["quic_congestion_events"].is_u64());
+        assert!(
+            h3["datagram_send_queued_bytes"].as_u64().unwrap()
+                <= h3["datagram_send_capacity_bytes"].as_u64().unwrap()
+        );
+        assert_eq!(h3["udp_repair_congestion_denials"], 0);
+        assert_eq!(h3["max_denied_repair_queue_bytes"], 0);
+    } else {
+        assert!(report.get("configured_client_h3_congestion").is_none());
+    }
     echo.await.unwrap();
     fixture.server.shutdown().await;
 }
@@ -185,7 +208,7 @@ async fn strict_h3_udp_obeys_the_requested_mode_and_never_relaxes_the_rule() {
             &["--carrier", "h3", "--udp", "--udp-mode", "stream-dgram"],
         ),
     ] {
-        let cmd = benchmark(&fixture, &config, &target, protocol, requirements)
+        let cmd = benchmark(&fixture, &config, &target, protocol, requirements, None)
             .args(extra)
             .output()
             .await
@@ -210,6 +233,7 @@ async fn strict_h3_udp_obeys_the_requested_mode_and_never_relaxes_the_rule() {
             &target,
             &name.to_ascii_lowercase(),
             serde_json::json!({}),
+            Some("new-reno"),
         );
         command.args(["--udp", "--carrier", "h3", "--udp-mode", mode]);
         let echo = async {
@@ -235,6 +259,7 @@ async fn strict_h3_udp_obeys_the_requested_mode_and_never_relaxes_the_rule() {
         let report: serde_json::Value = serde_json::from_slice(&cmd.stdout).unwrap();
         let sample = &report["samples"][0];
         assert_eq!(report["kind"], "udp-echo");
+        assert_eq!(report["configured_client_h3_congestion"], "new-reno");
         assert_eq!(report["requested_udp_mode"], mode);
         assert_eq!(sample["path"]["protocol"], name);
         assert_eq!(sample["path"]["carrier"], "H3");

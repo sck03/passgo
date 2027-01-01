@@ -92,6 +92,9 @@ pub async fn bench(b: Bench) -> Result<()> {
     config.protocols = vec![protocol];
     config.carriers = vec![carrier];
     config.protocol_strategy = Strategy::Manual;
+    // A fresh client uses this setting for its own H3 sends. Peer congestion
+    // control is independent and cannot be inferred from a negotiated path.
+    let client_congestion = config.resources.congestion;
     let client = Client::new(config)?;
     let mut tasks = tokio::task::JoinSet::new();
     let series = b
@@ -132,6 +135,9 @@ pub async fn bench(b: Bench) -> Result<()> {
     };
     if b.udp {
         report["requested_udp_mode"] = mode.text().into();
+    }
+    if carrier == Carrier::H3 {
+        report["configured_client_h3_congestion"] = serde_json::to_value(client_congestion)?;
     }
     let text = serde_json::to_string_pretty(&report)?;
     if let Some(path) = b.output {

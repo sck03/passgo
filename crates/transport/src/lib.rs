@@ -230,7 +230,7 @@ impl ClientConnection {
     pub fn submission_backlogged(&self) -> bool {
         match &self.inner {
             ClientInner::H2(sender) => sender.try_lock().is_err(),
-            ClientInner::H3 { conn, routes, .. } => !routes.datagram_headroom(conn),
+            ClientInner::H3 { conn, routes, .. } => routes.submission_backlogged(conn),
         }
     }
     async fn stream_limit(&self, configured: usize) -> usize {

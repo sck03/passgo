@@ -52,11 +52,16 @@ impl DelayedCode {
 }
 
 fn may_send(link: &Link, original: Instant) -> bool {
-    link.stream.parity_ready()
-        && (link.n.kind != Kind::Udp
-            || link.n.queue_ms == 0
-            || repair_now().saturating_duration_since(original)
-                < Duration::from_millis(link.n.queue_ms))
+    let remaining = (link.n.kind == Kind::Udp).then(|| {
+        if link.n.queue_ms == 0 {
+            udp::MAX_LATE
+        } else {
+            Duration::from_millis(link.n.queue_ms)
+                .saturating_sub(repair_now().saturating_duration_since(original))
+                .min(udp::MAX_LATE)
+        }
+    });
+    link.stream.parity_ready(remaining)
 }
 
 struct UdpInterval {
@@ -763,7 +768,7 @@ mod tests {
                 initial_path.map(|sample| (sample.rtt.as_micros(), sample.min_rtt.as_micros())),
                 data.len(),
                 state.pending(),
-                h.link.stream.parity_ready(),
+                may_send(&h.link, repair_now()),
                 h.link
                     .stream
                     .datagram_counters

@@ -1,13 +1,15 @@
 use super::Link;
 use crate::Result;
 use bytes::Bytes;
-use passgo_protocol::folio::{AdaptiveRepair, PathSample, Repairs, fold_parity};
+use passgo_protocol::folio::{AdaptiveRepair, PathSample, Repairs};
 use passgo_protocol::{anchor::ReplayWindow, wire::Value as V, *};
 use passgo_runtime::budget::Budget;
 use passgo_runtime::resources::{QueueBudget, QueueLease};
 use passgo_transport::Event;
-use std::collections::VecDeque;
 use std::time::{Duration, Instant};
+
+mod parity;
+use parity::ParityQueue;
 
 pub(super) const REPAIR_DELAY: Duration = Duration::from_millis(5);
 const PARITY_GAP: Duration = Duration::from_millis(2);
@@ -31,7 +33,13 @@ pub(super) fn repair_gap(sample: Option<PathSample>, minimum: Duration) -> Durat
 
 pub(super) async fn send_repair(frame: &wire::Frame, expires: Instant, link: &Link) -> bool {
     let until = expires.min(repair_now() + PARITY_WAIT);
-    let eligible = || repair_now() < until && link.stream.parity_ready();
+    let eligible = || {
+        let now = repair_now();
+        now < until
+            && link
+                .stream
+                .parity_ready(Some(expires.saturating_duration_since(now)))
+    };
     if !eligible() {
         return false;
     }
@@ -57,100 +65,6 @@ fn useful_done(sample: Option<PathSample>) -> bool {
     sample.is_none_or(|s| {
         s.sent_packets == 0 || s.min_rtt < PARITY_GAP + MAX_LATE || s.rtt < s.min_rtt
     })
-}
-
-struct Pending {
-    page: u64,
-    base: u64,
-    lengths: [u16; 8],
-    count: usize,
-    due: Instant,
-    expires: Instant,
-    bytes: Bytes,
-    _storage: QueueLease,
-}
-impl Pending {
-    async fn send(self, link: &Link) -> bool {
-        let frame = passgo_protocol::folio::parity_frame(
-            self.page,
-            self.base,
-            self.lengths[..self.count]
-                .iter()
-                .map(|&length| u64::from(length)),
-            self.bytes,
-        );
-        send_repair(&frame, self.expires, link).await
-    }
-}
-
-/// Delayed redundancy borrows from the shared pool. No work on idle flows.
-#[derive(Default)]
-struct ParityQueue {
-    entries: VecDeque<Pending>,
-    gap: Duration,
-}
-impl ParityQueue {
-    fn observe(&mut self, sample: Option<PathSample>) {
-        self.gap = repair_gap(sample, PARITY_GAP);
-    }
-    fn reclaim(&mut self) {
-        if self.entries.len() < self.entries.capacity() / 4 {
-            self.entries.shrink_to_fit();
-        }
-    }
-    fn expire(&mut self, now: Instant) -> usize {
-        let before = self.entries.len();
-        while self.entries.pop_front_if(|p| now >= p.expires).is_some() {}
-        self.reclaim();
-        before - self.entries.len()
-    }
-    fn schedule(
-        &mut self,
-        budget: &QueueBudget,
-        page: u64,
-        base: u64,
-        lengths: &[u16],
-        bytes: Bytes,
-        now: Instant,
-    ) -> bool {
-        if lengths.is_empty() || lengths.len() > 8 {
-            return false;
-        }
-        let metadata = std::mem::size_of::<Pending>() * 4;
-        let Ok(storage) = budget.try_reserve(bytes.len() + metadata) else {
-            return false;
-        };
-
-        let mut table = [0; 8];
-        table[..lengths.len()].copy_from_slice(lengths);
-        let due = now + self.gap.max(PARITY_GAP);
-        self.entries.push_back(Pending {
-            page,
-            base,
-            lengths: table,
-            count: lengths.len(),
-            _storage: storage,
-            // Preserve FIFO when a new RTT minimum shortens the gap.
-            due: self.entries.back().map_or(due, |p| due.max(p.due)),
-            expires: now + PARITY_GAP + MAX_LATE,
-            bytes,
-        });
-        true
-    }
-    fn deadline(&self) -> Option<Instant> {
-        self.entries.front().map(|p| p.due)
-    }
-    fn ready(&mut self, now: Instant) -> Option<Pending> {
-        let ready = self.entries.pop_front_if(|p| p.due <= now);
-        self.reclaim();
-        ready
-    }
-    fn done(&mut self, id: u64) {
-        if let Some(index) = self.entries.iter().position(|p| p.page == id) {
-            self.entries.remove(index);
-            self.reclaim();
-        }
-    }
 }
 
 // An ordered association needs only a cursor. Allocate a map and a
@@ -249,7 +163,6 @@ struct UdpRepair {
     base: u64,
     lengths: [u16; 8],
     count: usize,
-    xor: Bytes,
     opened: Option<Instant>,
     storage: QueueBudget,
     table: QueueLease,
@@ -276,7 +189,6 @@ impl UdpRepair {
             base: 0,
             lengths: [0; 8],
             count: 0,
-            xor: Bytes::new(),
             opened: None,
             table: storage.storage(),
             storage,
@@ -430,7 +342,9 @@ impl UdpRepair {
         let small = data.len() <= super::NATIVE_PACKET / 2;
         self.count += 1;
         if self.adaptive.parity_allowed() {
-            self.xor = fold_parity(std::mem::take(&mut self.xor), data)?;
+            self.pending_parity.symbol(&self.storage, i, data, || {
+                link.stream.parity_ready(Some(PARITY_GAP + MAX_LATE))
+            })?;
         }
         if self.count == self.adaptive.sources() {
             self.seal(link).await?;
@@ -456,18 +370,13 @@ impl UdpRepair {
             ],
         ))
         .await?;
-        let xor = std::mem::take(&mut self.xor);
         if self.adaptive.parity_allowed() {
             let now = repair_now();
             self.expire(link, now);
-            if !self.pending_parity.schedule(
-                &self.storage,
-                self.page,
-                self.base,
-                &self.lengths[..count],
-                xor,
-                now,
-            ) {
+            if !self
+                .pending_parity
+                .schedule(self.page, self.base, &self.lengths[..count], now)
+            {
                 link.budget.optional_unconfirmed();
             }
         }
@@ -609,7 +518,6 @@ impl UdpState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use passgo_protocol::folio::parity;
 
     async fn congested_h3() -> (super::super::test_support::Harness, wire::Frame) {
         let mut h = super::super::test_support::harness_on(
@@ -809,6 +717,129 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn folio_budget_loss_mid_page_preserves_originals_seal_and_the_next_empty_page() {
+        let mut options = super::super::Options::udp(true);
+        options.repair = true;
+        options.require_repair = true;
+        let mut h = super::super::test_support::harness_on(
+            Protocol::Folio,
+            options,
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        let pool =
+            passgo_runtime::resources::Pool::client(&passgo_runtime::config::ClientResources {
+                buffer_bytes: 4 << 20,
+                ..Default::default()
+            });
+        h.link.budget.set_rate(0);
+        h.link.budget.bind_resources(pool.clone());
+        h.remote.activate_datagrams();
+        let mut state = UdpState::new(&h.link);
+        let storage = state
+            .repair
+            .as_ref()
+            .expect("negotiated repair")
+            .storage
+            .clone();
+        let symbols = [
+            Bytes::new(),
+            Bytes::from_static(b"grow"),
+            Bytes::from_static(b"abc"),
+            Bytes::new(),
+        ];
+        state
+            .send(symbols[0].clone(), &h.link)
+            .await
+            .expect("first");
+        assert!(storage.used() > 0);
+        let load = pool
+            .queue(false)
+            .try_reserve_storage((4 << 20) - storage.used())
+            .expect("occupy spare capacity");
+        state
+            .send(symbols[1].clone(), &h.link)
+            .await
+            .expect("grow under pressure");
+        assert_eq!(storage.used(), 0);
+        drop(load);
+        for data in &symbols[2..] {
+            state
+                .send(data.clone(), &h.link)
+                .await
+                .expect("rest of page");
+        }
+        assert_eq!(h.link.budget.metrics().optional_send_unconfirmed, 1);
+        assert!(!state.pending());
+        assert_eq!(storage.used(), 0);
+
+        // The reliable SEAL can arrive before or after any native record.
+        let mut seen = [false; 4];
+        let mut sealed = false;
+        for _ in 0..5 {
+            let event = tokio::time::timeout(Duration::from_secs(2), h.remote.recv())
+                .await
+                .expect("first page timeout")
+                .expect("first page record");
+            let f = event.frame;
+            assert_eq!(f.uint(0).expect("page"), 0);
+            if event.native {
+                assert_eq!(f.op, "SYMBOL");
+                let i = f.uint(1).expect("index") as usize;
+                assert!(!std::mem::replace(&mut seen[i], true));
+                assert_eq!(f.uint(2).expect("sequence"), i as u64);
+                assert_eq!(f.data(4).expect("original"), symbols[i]);
+            } else {
+                assert_eq!(f.op, "SEAL");
+                assert!(!std::mem::replace(&mut sealed, true));
+                assert_eq!(f.uint(1).expect("base"), 0);
+                assert!(f.fields[2] == V::A(vec![V::U(0), V::U(4), V::U(3), V::U(0)]));
+            }
+        }
+        assert!(sealed && seen.into_iter().all(|yes| yes));
+
+        state
+            .send(Bytes::new(), &h.link)
+            .await
+            .expect("next original");
+        tokio::time::pause();
+        tokio::time::sleep_until(state.deadline()).await;
+        state.tick(&h.link).await.expect("seal empty page");
+        tokio::time::sleep_until(state.deadline()).await;
+        state
+            .tick(&h.link)
+            .await
+            .expect("submit single-source repair");
+        tokio::time::resume();
+        assert!(!state.pending());
+        assert_eq!(storage.used(), 0);
+        let mut records = Vec::new();
+        for _ in 0..3 {
+            let event = tokio::time::timeout(Duration::from_secs(2), h.remote.recv())
+                .await
+                .expect("empty page timeout")
+                .expect("empty page record");
+            let f = event.frame;
+            assert_eq!(f.uint(0).expect("new page"), 1);
+            assert_eq!(event.native, f.op != "SEAL");
+            if f.op == "SYMBOL" {
+                assert_eq!(f.uint(2).expect("sequence"), 4);
+                assert!(f.data(4).expect("empty original").is_empty());
+            } else {
+                assert_eq!(f.uint(1).expect("new base"), 4);
+                assert!(f.fields[2] == V::A(vec![V::U(0)]));
+                if f.op == "PARITY" {
+                    assert!(f.data(3).expect("empty parity").is_empty());
+                }
+            }
+            records.push(f.op.to_string());
+        }
+        records.sort_unstable();
+        assert_eq!(records, ["PARITY", "SEAL", "SYMBOL"]);
+        assert_eq!(h.link.budget.metrics().optional_send_unconfirmed, 1);
+    }
+
+    #[tokio::test]
     async fn folio_native_metadata_recovers_while_reliable_seal_is_delayed() {
         let mut options = super::super::Options::udp(true);
         options.repair = true;
@@ -975,99 +1006,5 @@ mod tests {
         assert!(useful_done(Some(sample(31, 100))));
         assert!(!useful_done(Some(sample(32, 32))));
         assert!(!useful_done(Some(sample(100, 150))));
-    }
-
-    #[test]
-    fn long_paths_space_parity_without_extending_expiry_or_reordering_pages() {
-        let pool = passgo_runtime::resources::Pool::client(&Default::default());
-        let budget = pool.queue(false);
-        let mut q = ParityQueue::default();
-        let now = Instant::now();
-        q.observe(Some(PathSample {
-            sent_packets: 50,
-            lost_packets: 1,
-            min_rtt: Duration::from_millis(160),
-            rtt: Duration::from_millis(200),
-            datagram_mtu: 1200,
-        }));
-        assert!(q.schedule(&budget, 1, 0, &[0], Bytes::new(), now));
-        let first = now + Duration::from_millis(15);
-        assert_eq!(q.deadline(), Some(first));
-        q.observe(None);
-        assert!(q.schedule(&budget, 2, 1, &[0], Bytes::new(), now + PARITY_GAP));
-        assert!(q.ready(now + Duration::from_millis(10)).is_none());
-        assert_eq!(q.ready(first).expect("earlier page").page, 1);
-        assert_eq!(q.deadline(), Some(first));
-        assert_eq!(q.expire(now + PARITY_GAP * 2 + MAX_LATE), 1);
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn stale_parity_releases_shared_storage_even_for_empty_records() {
-        let pool = passgo_runtime::resources::Pool::client(&Default::default());
-        let budget = pool.queue(false);
-        let mut q = ParityQueue::default();
-        let now = Instant::now();
-        let end = now + PARITY_GAP + MAX_LATE;
-        for id in 0..64 {
-            assert!(q.schedule(&budget, id, id, &[0], Bytes::new(), now));
-        }
-        let used = budget.used();
-        assert!(used > 0);
-        assert!(q.schedule(&budget, 64, 64, &[0], Bytes::new(), now + PARITY_GAP));
-        assert_eq!(q.expire(end - Duration::from_nanos(1)), 0);
-        assert_eq!(q.expire(end), 64);
-        assert!(budget.used() < used);
-        assert_eq!(q.ready(end).expect("fresh parity").page, 64);
-        assert!(q.ready(end).is_none());
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
-    fn delayed_parity_yields_to_pressure_and_done_cancels_only_its_own_page() {
-        let pool =
-            passgo_runtime::resources::Pool::client(&passgo_runtime::config::ClientResources {
-                buffer_bytes: 4 << 20,
-                ..Default::default()
-            });
-        let budget = pool.queue(false);
-        let now = Instant::now();
-        let mut queue = ParityQueue::default();
-        let sources = [Bytes::from_static(b"abc"), Bytes::from_static(b"de")];
-        for id in 0..32 {
-            assert!(queue.schedule(
-                &budget,
-                id,
-                id * 2,
-                &[3, 2],
-                parity(&sources).expect("parity"),
-                now
-            ));
-        }
-        let pressure = pool
-            .queue(false)
-            .try_reserve_storage((4 << 20) - budget.used())
-            .expect("fill remaining pool");
-        assert!(!queue.schedule(
-            &budget,
-            100,
-            200,
-            &[3, 2],
-            parity(&sources).expect("parity"),
-            now
-        ));
-        drop(pressure);
-        queue.done(1);
-        queue.done(1);
-        queue.done(100);
-        assert!(queue.ready(now).is_none());
-        assert_eq!(queue.deadline(), Some(now + PARITY_GAP));
-        for id in (0..32).filter(|id| *id != 1) {
-            let pending = queue.ready(now + PARITY_GAP).expect("due");
-            assert_eq!(pending.page, id);
-            assert_eq!(pending.bytes, parity(&sources).expect("parity"));
-        }
-        assert!(queue.deadline().is_none());
-        assert_eq!(budget.used(), 0);
     }
 }

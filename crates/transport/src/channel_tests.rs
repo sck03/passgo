@@ -102,6 +102,170 @@ async fn loopback(carrier: crate::Carrier) -> Loopback {
 }
 
 #[tokio::test]
+async fn a_congestion_window_of_pending_datagrams_outweighs_free_memory_until_drain() {
+    let Loopback {
+        connection,
+        mut requests,
+        stop,
+        serving,
+    } = loopback(crate::Carrier::H3).await;
+    let stream = connection
+        .open(
+            "localhost",
+            "/passgo",
+            &"a".repeat(64),
+            passgo_protocol::Protocol::Anchor,
+        )
+        .await
+        .unwrap();
+    let mut peer = requests.recv().await.unwrap().stream;
+    stream.activate_datagrams();
+    peer.activate_datagrams();
+    let frame = Frame::new(
+        passgo_protocol::Protocol::Anchor,
+        "PACKET",
+        vec![V::U(1), V::U(0), V::B(Bytes::from(vec![9; 900]))],
+    );
+    let (conn, _) = stream.datagram.as_ref().unwrap();
+    let capacity = conn.datagram_send_buffer_space();
+    let cwnd = conn.stats().path.cwnd as usize;
+    assert!(cwnd > 0 && capacity / 2 > cwnd);
+    let lifetime = Some(Duration::from_millis(30));
+    assert!(stream.parity_ready(lifetime));
+    assert!(!stream.parity_ready(Some(Duration::ZERO)));
+    assert!(!connection.submission_backlogged());
+    // Stay on this task so the real Quinn driver cannot drain its send queue.
+    let mut count = 0;
+    while capacity - conn.datagram_send_buffer_space() < cwnd {
+        let mut send = std::pin::pin!(stream.send_native(&frame));
+        match std::future::Future::poll(
+            send.as_mut(),
+            &mut std::task::Context::from_waker(std::task::Waker::noop()),
+        ) {
+            std::task::Poll::Ready(result) => result.unwrap(),
+            std::task::Poll::Pending => panic!("blocked before the path window was queued"),
+        }
+        count += 1;
+    }
+    assert!(conn.datagram_send_buffer_space() > capacity / 2);
+    let observation = connection.native_datagram_observation().unwrap();
+    assert_eq!(observation.datagram_send_capacity_bytes, capacity);
+    assert_eq!(
+        observation.datagram_send_queued_bytes,
+        capacity - conn.datagram_send_buffer_space()
+    );
+    assert_eq!(observation.quic_congestion_window_bytes as usize, cwnd);
+    assert_eq!(observation.quic_path_mtu, conn.stats().path.current_mtu);
+    assert!(stream.parity_ready(None), "TCP policy is unchanged");
+    if conn.stats().path.congestion_events == 0 {
+        assert!(
+            stream.parity_ready(lifetime),
+            "a healthy burst keeps repair"
+        );
+    }
+    assert!(
+        connection.submission_backlogged(),
+        "capacity={capacity}, queued={}, cwnd={cwnd}, count={count}",
+        capacity - conn.datagram_send_buffer_space()
+    );
+    // Pressure only affects preferences. Another original is still admissible.
+    stream.send_native(&frame).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        for _ in 0..=count {
+            let packet = peer.recv().await.unwrap();
+            assert!(packet.native && packet.frame.fields == frame.fields);
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!connection.submission_backlogged());
+    assert!(stream.parity_ready(lifetime));
+    assert_eq!(
+        connection
+            .native_datagram_observation()
+            .unwrap()
+            .datagram_send_queued_bytes,
+        0
+    );
+    drop((stream, peer, connection));
+    stop.cancel();
+    serving.await.unwrap().unwrap();
+}
+
+#[test]
+fn udp_repair_needs_recent_congestion_and_backlog_and_recovers_after_drain() {
+    let pressure = RepairPressure::default();
+    let mut path = quinn::PathStats::default();
+    path.cwnd = 12000;
+    path.current_mtu = 1200;
+    path.rtt = Duration::from_millis(160);
+    let left = Duration::from_millis(30);
+    assert!(pressure.permits(18000, &path, left));
+    assert!(!pressure.permits(0, &path, Duration::ZERO));
+    path.congestion_events = 1;
+    assert!(pressure.permits(18000, &path, left));
+    path.congestion_events = 2;
+    assert_eq!(pressure.denials.load(Ordering::Relaxed), 0);
+    assert!(!pressure.permits(12000, &path, left));
+    assert_eq!(pressure.denials.load(Ordering::Relaxed), 1);
+    assert_eq!(pressure.max_denied_queue.load(Ordering::Relaxed), 12000);
+    assert!(pressure.permits(12000, &path, path.rtt * 2));
+    assert!(pressure.permits(23999, &path, path.rtt * 2));
+    assert!(!pressure.permits(24000, &path, path.rtt * 2));
+    path.rtt = Duration::ZERO;
+    assert!(pressure.permits(24000, &path, left));
+    path.rtt = Duration::from_millis(160);
+    path.cwnd *= 2;
+    // Less than one window, but still too slow to clear in 30 ms.
+    assert!(pressure.permits(18000, &path, left));
+    assert!(!pressure.permits(24000, &path, left));
+    // 4,499 bytes at this rate drain in just under the remaining lifetime.
+    assert!(pressure.permits(4499, &path, left));
+    assert!(pressure.permits(24000, &path, left));
+    path.congestion_events = 3;
+    assert!(pressure.permits(24000, &path, left));
+    path.congestion_events = 4;
+    assert!(!pressure.permits(24000, &path, left));
+    assert!(pressure.permits(23999, &path, left));
+    assert!(!pressure.permits(24000, &path, left));
+    assert!(pressure.permits(4499, &path, left));
+    assert!(pressure.permits(24000, &path, left));
+    path.cwnd = 1200;
+    path.congestion_events = 6;
+    assert!(!pressure.permits(1201, &path, left));
+    assert!(pressure.permits(1200, &path, left));
+    assert!(pressure.permits(1201, &path, left));
+    assert!(pressure.permits(0, &path, left));
+    assert!(pressure.permits(24000, &path, left));
+    assert_eq!(pressure.denied(), (6, 24000));
+}
+
+#[test]
+fn delayed_path_samples_cannot_revive_old_pressure_or_suppress_isolated_loss() {
+    let pressure = RepairPressure::default();
+    let mut path = quinn::PathStats::default();
+    path.cwnd = 16000;
+    path.current_mtu = 1200;
+    path.rtt = Duration::from_millis(100);
+    let left = Duration::from_millis(25);
+    path.congestion_events = 5;
+    let delayed = path;
+    path.congestion_events = 8;
+    assert!(pressure.permits(3999, &path, left));
+    assert!(pressure.permits(0, &delayed, left));
+    assert!(pressure.permits(64000, &delayed, left));
+    path.congestion_events = 9;
+    assert!(pressure.permits(64000, &path, left));
+    assert_eq!(pressure.denied(), (0, 0));
+    path.congestion_events = 10;
+    assert!(pressure.permits(4000, &path, left));
+    assert!(!pressure.permits(16000, &path, left));
+    path.cwnd = 0;
+    assert!(pressure.permits(64000, &path, left));
+    assert_eq!(pressure.denied(), (1, 16000));
+}
+
+#[tokio::test]
 async fn native_observations_explain_unknown_routes_and_preserve_valid_delivery() {
     let Loopback {
         connection,
