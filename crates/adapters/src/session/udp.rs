@@ -716,25 +716,47 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn folio_budget_loss_mid_page_preserves_originals_seal_and_the_next_empty_page() {
+    async fn native_folio() -> super::super::test_support::Harness {
         let mut options = super::super::Options::udp(true);
         options.repair = true;
         options.require_repair = true;
-        let mut h = super::super::test_support::harness_on(
+        let h = super::super::test_support::harness_on(
             Protocol::Folio,
             options,
             passgo_transport::Carrier::H3,
         )
         .await;
+        h.link.budget.set_rate(0);
+        h.remote.activate_datagrams();
+        h
+    }
+
+    async fn finish_sparse_page(state: &mut UdpState, link: &Link, late: Duration) {
+        // Drive the two deadlines independently of host scheduling and SEAL
+        // delivery. Native and ordered records can reach the peer in either order.
+        tokio::time::pause();
+        tokio::time::advance(REPAIR_DELAY).await;
+        state.tick(link).await.expect("seal timer");
+        assert!(state.pending(), "missing delayed parity");
+        let gap = state
+            .deadline()
+            .saturating_duration_since(tokio::time::Instant::now());
+        tokio::time::advance(gap + late).await;
+        state.tick(link).await.expect("parity timer");
+        tokio::time::resume();
+        assert!(!state.pending());
+        assert_eq!(state.repair.as_ref().expect("Folio").storage.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn folio_budget_loss_mid_page_preserves_originals_seal_and_the_next_empty_page() {
+        let mut h = native_folio().await;
         let pool =
             passgo_runtime::resources::Pool::client(&passgo_runtime::config::ClientResources {
                 buffer_bytes: 4 << 20,
                 ..Default::default()
             });
-        h.link.budget.set_rate(0);
         h.link.budget.bind_resources(pool.clone());
-        h.remote.activate_datagrams();
         let mut state = UdpState::new(&h.link);
         let storage = state
             .repair
@@ -802,16 +824,7 @@ mod tests {
             .send(Bytes::new(), &h.link)
             .await
             .expect("next original");
-        tokio::time::pause();
-        tokio::time::sleep_until(state.deadline()).await;
-        state.tick(&h.link).await.expect("seal empty page");
-        tokio::time::sleep_until(state.deadline()).await;
-        state
-            .tick(&h.link)
-            .await
-            .expect("submit single-source repair");
-        tokio::time::resume();
-        assert!(!state.pending());
+        finish_sparse_page(&mut state, &h.link, Duration::ZERO).await;
         assert_eq!(storage.used(), 0);
         let mut records = Vec::new();
         for _ in 0..3 {
@@ -840,18 +853,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expired_sparse_parity_releases_storage_without_replay_or_idle_work() {
+        let mut h = native_folio().await;
+        let mut state = UdpState::new(&h.link);
+        state.send(Bytes::new(), &h.link).await.expect("original");
+        finish_sparse_page(&mut state, &h.link, MAX_LATE).await;
+        state.tick(&h.link).await.expect("idle tick");
+        assert_eq!(h.link.budget.metrics().optional_send_unconfirmed, 1);
+        assert_eq!(
+            h.link
+                .stream
+                .datagram_counters
+                .sent
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let mut records = Vec::new();
+        for _ in 0..2 {
+            let event = tokio::time::timeout(Duration::from_secs(2), h.remote.recv())
+                .await
+                .expect("record timeout")
+                .expect("record");
+            assert_eq!(event.native, event.frame.op == "SYMBOL");
+            records.push(event.frame.op.to_string());
+        }
+        records.sort_unstable();
+        assert_eq!(records, ["SEAL", "SYMBOL"]);
+    }
+
+    #[tokio::test]
     async fn folio_native_metadata_recovers_while_reliable_seal_is_delayed() {
-        let mut options = super::super::Options::udp(true);
-        options.repair = true;
-        options.require_repair = true;
-        let mut h = super::super::test_support::harness_on(
-            Protocol::Folio,
-            options,
-            passgo_transport::Carrier::H3,
-        )
-        .await;
-        h.link.budget.set_rate(0);
-        h.remote.activate_datagrams();
+        let mut h = native_folio().await;
         let mut state = UdpState::new(&h.link);
         let data = Bytes::from(vec![7; 512]);
         state.send(data.clone(), &h.link).await.expect("original");
@@ -860,19 +892,21 @@ mod tests {
             .expect("original timeout")
             .expect("original record");
         assert!(original.native && original.frame.op == "SYMBOL");
-        tokio::time::sleep_until(state.deadline()).await;
-        state.tick(&h.link).await.expect("seal timer");
-        let seal = tokio::time::timeout(Duration::from_secs(2), h.remote.recv())
-            .await
-            .expect("seal timeout")
-            .expect("seal record");
+        finish_sparse_page(&mut state, &h.link, Duration::ZERO).await;
+        assert_eq!(h.link.budget.metrics().optional_send_unconfirmed, 0);
+        let (first, second) = tokio::time::timeout(Duration::from_secs(2), async {
+            let first = h.remote.recv().await.expect("first record");
+            let second = h.remote.recv().await.expect("second record");
+            (first, second)
+        })
+        .await
+        .expect("seal and parity timeout");
+        let (code, seal) = if first.native {
+            (first, second)
+        } else {
+            (second, first)
+        };
         assert!(!seal.native && seal.frame.op == "SEAL");
-        tokio::time::sleep_until(state.deadline()).await;
-        state.tick(&h.link).await.expect("parity timer");
-        let code = tokio::time::timeout(Duration::from_secs(2), h.remote.recv())
-            .await
-            .expect("parity timeout")
-            .expect("parity record");
         assert!(code.native && code.frame.op == "PARITY");
         let now = Instant::now();
         let mut receiver = Repairs::new(Kind::Udp, h.link.n.max_packet);
@@ -899,11 +933,6 @@ mod tests {
                 .data
                 .is_empty()
         );
-        assert_eq!(
-            state.repair.as_ref().expect("Folio state").storage.used(),
-            0
-        );
-        assert!(!state.pending());
         let submitted = h
             .link
             .stream
