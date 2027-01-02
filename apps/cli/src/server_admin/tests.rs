@@ -88,6 +88,8 @@ fn stop_and_boot_policy_are_distinct_and_read_back() {
 
 #[test]
 fn post_commit_failure_does_not_report_a_retained_draft_or_unsaved_revision() {
+    use passgo_core::route::{catalogs, release::Publication};
+
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
     let manager = &fixture.manager;
@@ -98,6 +100,22 @@ fn post_commit_failure_does_not_report_a_retained_draft_or_unsaved_revision() {
         toml::from_str(&files::text(&path, 1024 * 1024).unwrap()).unwrap();
     config.egress.rule_cache = Some(manager.data.join("rules"));
     settings::write_candidate(&path, &config).unwrap();
+    // Missing data would fail the preflight before reaching the post-commit fault.
+    assert!(Manager::check(&draft).is_err());
+    catalogs::prepare(
+        &manager.data.join("rules"),
+        include_bytes!("../../../../assets/rules/sites.pgr"),
+        include_bytes!("../../../../assets/rules/ip.pgr"),
+    )
+    .unwrap()
+    .with_publication(Publication {
+        tag: "post-commit-test".into(),
+        published_at: acme::now().unwrap(),
+    })
+    .unwrap()
+    .commit()
+    .unwrap();
+    Manager::check(&draft).unwrap();
     fixture
         .systemd
         .lock()

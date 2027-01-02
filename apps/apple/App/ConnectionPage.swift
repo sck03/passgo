@@ -48,23 +48,23 @@ struct ConnectionPage {
         guard let health = page["health"] as? [String: Any],
               let scope = Scope(health), scope == Scope(base),
               let sequence = health["sequence"] as? NSNumber,
-              let previous = base["sequence"] as? NSNumber, sequence.uint64Value >= previous.uint64Value,
+              let baseSequence = base["sequence"] as? NSNumber, sequence.uint64Value >= baseSequence.uint64Value,
               try Self.cursor(page["after"]) == requested,
               let rows = page["flows"] as? [[String: Any]],
               let total = health["active_flows"] as? NSNumber,
               rows.count <= Self.pageSize, rows.count <= total.intValue,
               health["application_upload_bytes"] is NSNumber, health["application_download_bytes"] is NSNumber
         else { throw ProfileStore.failure("连接状态已变化，请只读核对") }
-        var previous = requested?.uint64Value ?? 0
+        var lastID = requested?.uint64Value ?? 0
         for row in rows {
-            guard let id = try Self.cursor(row["id"]), id.uint64Value > previous,
+            guard let id = try Self.cursor(row["id"]), id.uint64Value > lastID,
                   row["endpoints"] is [String: Any] else {
                 throw ProfileStore.failure("连接分页内容无效，请只读核对")
             }
-            previous = id.uint64Value
+            lastID = id.uint64Value
         }
         let next = try Self.cursor(page["next"])
-        if let next, rows.isEmpty || next.uint64Value != previous {
+        if let next, rows.isEmpty || next.uint64Value != lastID {
             throw ProfileStore.failure("连接分页游标无效，请只读核对")
         }
         self.scope = scope
