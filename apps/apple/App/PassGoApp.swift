@@ -43,14 +43,12 @@ private struct ContentView: View {
                     }.navigationTitle("PassGo")
                 } detail: {
                     page(selection).frame(maxWidth: .infinity, alignment: .topLeading).navigationTitle(titles[selection])
-                        .accessibilityIdentifier("page-\(selection)")
                 }
             } else {
                 TabView(selection: $selection) {
                     ForEach(titles.indices, id: \.self) { index in
                         NavigationStack {
                             page(index).navigationTitle(index == 0 ? "PassGo" : titles[index])
-                                .accessibilityIdentifier("page-\(index)")
                         }.tabItem { Label(titles[index], systemImage: symbols[index]) }.tag(index)
                     }
                 }
@@ -83,6 +81,7 @@ private struct ContentView: View {
             Section("订阅") {
                 LabeledContent("更新状态", value: model.snapshot["subscription_update_status"] as? String ?? "未连接")
                 Button("刷新订阅节点") { Task { await model.command("update_subscription") } }
+                    .accessibilityIdentifier("subscription-update")
                     .disabled(!model.confirmed || model.busy || model.snapshot["subscription_configured"] as? Bool != true || model.snapshot["subscription_update_running"] as? Bool == true)
             }
             Section("配置文件与备份") { ProfileImport(active: model.active) }
@@ -207,6 +206,7 @@ private struct ProxiesView: View {
                     Section("默认节点") {
                         strategyMenu("node", title: "节点策略", member: nodes.first)
                         LabeledContent("当前首选", value: nodes.first ?? "未配置")
+                            .accessibilityIdentifier("proxy-current-node")
                         if !split {
                             Menu("查看节点 · " + (selected ?? "未知")) {
                                 ForEach(nodes, id: \.self) { name in
@@ -290,7 +290,7 @@ private struct ToolsView: View {
             Text("测量").tag(1)
             Text("诊断").tag(2)
             Text("日志").tag(3)
-        }
+        }.accessibilityIdentifier("tools-category")
     }
     private var nodes: [String] { model.snapshot["nodes"] as? [String] ?? [] }
     private var protocols: [String] { (model.snapshot["protocol_order"] as? [String] ?? []).map { $0.lowercased() } }

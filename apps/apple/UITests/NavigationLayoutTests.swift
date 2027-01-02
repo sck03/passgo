@@ -4,24 +4,30 @@ final class NavigationLayoutTests: XCTestCase {
     func testNativeNavigationAndBuildIdentity() {
         let app = XCUIApplication()
         app.launch()
+        defer { app.terminate() }
         let version = app.descendants(matching: .any)["build-version"].firstMatch
         XCTAssertTrue(version.waitForExistence(timeout: 10))
         if !version.isHittable { app.swipeUp() }
         XCTAssertTrue(version.isHittable)
         XCTAssertTrue(app.frame.contains(version.frame))
-        for (index, title) in ["仪表盘", "代理", "配置", "工具"].enumerated() {
-            let navigation = app.tabBars.buttons[title]
-            XCTAssertTrue(navigation.waitForExistence(timeout: 5))
-            navigation.tap()
-            // SwiftUI's tab selection trait can lag behind the tap. Verify the
-            // displayed destination instead of that trait.
-            let page = app.descendants(matching: .any)["page-\(index)"].firstMatch
-            let visible = XCTNSPredicateExpectation(
-                predicate: NSPredicate(format: "exists == true AND hittable == true"),
-                object: page
-            )
-            XCTAssertEqual(XCTWaiter.wait(for: [visible], timeout: 5), .completed)
+
+        // Only the tab is tapped. Disconnected clients legitimately disable
+        // some actions, so verify the visible content of each destination.
+        let destinations = [
+            ("代理", "proxy-current-node"),
+            ("配置", "subscription-update"),
+            ("工具", "tools-category"),
+            ("仪表盘", "build-version"),
+        ]
+        for (title, identifier) in destinations {
+            let tab = app.tabBars.buttons[title]
+            XCTAssertTrue(tab.waitForExistence(timeout: 5))
+            XCTAssertTrue(tab.isHittable)
+            tab.tap()
+            let content = app.descendants(matching: .any)[identifier].firstMatch
+            XCTAssertTrue(content.waitForExistence(timeout: 5), title)
+            XCTAssertFalse(content.frame.isEmpty, title)
+            XCTAssertTrue(app.frame.intersects(content.frame), title)
         }
-        app.terminate()
     }
 }
