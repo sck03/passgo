@@ -246,10 +246,10 @@ pub async fn serve_with_parameters(
     tls: Arc<rustls::ServerConfig>,
     gateway: Gateway,
     cancel: CancellationToken,
-    parameters: Parameters,
+    settings: impl Into<crate::ListenerSettings>,
 ) -> Result<()> {
     let acceptor = tokio_rustls::TlsAcceptor::from(tls);
-    let pending = gateway.pending.clone();
+    let settings = settings.into();
     let mut tasks = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
@@ -258,7 +258,8 @@ pub async fn serve_with_parameters(
             accepted = listener.accept() => {
                 let (tcp, peer) = accepted?;
                 if tcp.set_nodelay(true).is_err() { continue; }
-                let Ok(permit) = pending.clone().try_acquire_owned() else { continue; };
+                let Some(permit) = (gateway.reserve_connection)(crate::ConnectionPhase::Handshake) else { continue; };
+                let parameters = settings.current();
                 let (acceptor, gateway, cancel) = (acceptor.clone(), gateway.clone(), cancel.clone());
                 tasks.spawn(async move {
                     tokio::select! {
@@ -278,7 +279,7 @@ async fn handle(
     peer: SocketAddr,
     acceptor: tokio_rustls::TlsAcceptor,
     gateway: Gateway,
-    pending: tokio::sync::OwnedSemaphorePermit,
+    pending: crate::ConnectionReservation,
     parameters: Parameters,
 ) -> Result<()> {
     let local_port = tcp.local_addr()?.port();
@@ -289,7 +290,7 @@ async fn handle(
     if tls.get_ref().1.alpn_protocol() != Some(b"h2") {
         return Err(Error::Capability);
     }
-    let mut admission = crate::admission::Admission::new(pending);
+    let mut admission = crate::admission::Admission::new(pending, parameters);
     let life = Arc::new(crate::lifecycle::Lifetime::default());
     let mut builder = h2::server::Builder::new();
     builder
@@ -382,7 +383,7 @@ async fn handle(
             );
             continue;
         };
-        let Ok(slot) = gateway.incoming.try_reserve() else {
+        let Some(slot) = gateway.incoming.try_reserve() else {
             let _ = response.send_response(
                 http::Response::builder()
                     .status(429)
@@ -409,7 +410,7 @@ async fn handle(
             let mut stream = bridge(send, request.into_body(), peer);
             stream.activity = Some(life.request());
             stream.trace = trace;
-            slot.send(Incoming {
+            slot(Incoming {
                 local_port,
                 identity,
                 protocol,

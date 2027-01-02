@@ -63,8 +63,23 @@ pub fn render(view: &Desktop) -> Div {
             r.udp_ingress.flow_limit,
             r.udp_ingress.dns_limit
         ),
+        format!(
+            "入口丢弃合计 {} 次 · {} B · 空闲缓存保留 {}",
+            r.udp_ingress.packets,
+            r.udp_ingress.bytes,
+            match r.memory.retention_suppressed {
+                None => "未采样",
+                Some(true) => "已暂停",
+                Some(false) => "允许",
+            }
+        ),
         r.limits.clone(),
     ];
+    for (reason, count) in &r.udp_ingress.packet_rejections {
+        lines.push(format!(
+            "入口解析拒绝 · {reason} {count} 次（传输层可能未知）"
+        ));
+    }
     if let Some(remote) = &r.remote {
         lines.push(format!(
             "上次远端采样 {} / {} · 读取时已过去 {} ms · 预留 {} / {} B · 其中承载 {} B",
@@ -74,6 +89,30 @@ pub fn render(view: &Desktop) -> Div {
             remote.capacity.buffer_used,
             remote.capacity.buffer_limit,
             remote.capacity.connection_buffer_used
+        ));
+        let c = &remote.capacity;
+        lines.push(format!(
+            "远端本设备 {} / {} · 建立中 {} · TCP {} · UDP {} · 分离 {}",
+            c.device_used,
+            c.device_limit.map_or("共享".into(), |v| v.to_string()),
+            c.opening,
+            c.tcp,
+            c.udp,
+            c.detached
+        ));
+        let pending = |count| {
+            if count == 0 {
+                "不排队".into()
+            } else {
+                format!("{count}")
+            }
+        };
+        lines.push(format!(
+            "远端待处理 · 全局 {} / {} · 本设备 {} / {}",
+            c.pending_used,
+            pending(c.pending_limit),
+            c.device_pending_used,
+            pending(c.device_pending_limit)
         ));
     }
     if let Some(f) = &s.fake_ip {

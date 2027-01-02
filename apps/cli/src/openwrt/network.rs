@@ -15,15 +15,21 @@ pub(super) struct Network {
     reader: Option<Reader>,
     helper: PathBuf,
 }
-fn links(text: &str) -> Result<BTreeMap<String, u32>> {
+// One TUN plus one device per validated UCI entry. Each row consists of an
+// IFNAMSIZ-1 name, a space, a decimal u32 ifindex and the line terminator.
+const LINK_LIMIT: usize = crate::router::LIST_LIMIT + 1;
+pub(super) const LINK_RECORD_BYTES: u64 = (LINK_LIMIT * (15 + 1 + 10 + 1)) as u64;
+pub(super) fn links(text: &str) -> Result<BTreeMap<String, u32>> {
     let mut result = BTreeMap::new();
+    let mut indices = std::collections::BTreeSet::new();
     for line in text.lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
-        if fields.len() != 2 || !crate::router::device(fields[0]) || result.len() >= 9 {
+        if fields.len() != 2 || !crate::router::device(fields[0]) || result.len() >= LINK_LIMIT {
             return Err("INTERFACE_CHANGED".into());
         }
         let value = fields[1].parse::<u32>()?;
-        if value == 0 || result.insert(fields[0].into(), value).is_some() {
+        if value == 0 || !indices.insert(value) || result.insert(fields[0].into(), value).is_some()
+        {
             return Err("INTERFACE_CHANGED".into());
         }
     }
@@ -151,7 +157,7 @@ impl Network {
         {
             return Err("CAPTURE_OWNERSHIP_CHANGED".into());
         }
-        let links = links(&super::read(&state.join("links"), 1024)?)?;
+        let links = links(&super::read(&state.join("links"), LINK_RECORD_BYTES)?)?;
         if !crate::router::device(&tun) || !links.contains_key(&tun) {
             return Err("INTERFACE_CHANGED".into());
         }
@@ -178,7 +184,7 @@ impl Network {
         {
             return Err("CAPTURE_OWNERSHIP_CHANGED".into());
         }
-        if links(&super::read(&self.state.join("links"), 1024)?)? != self.links {
+        if links(&super::read(&self.state.join("links"), LINK_RECORD_BYTES)?)? != self.links {
             return Err("INTERFACE_CHANGED".into());
         }
         Ok(())

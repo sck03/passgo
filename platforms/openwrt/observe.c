@@ -303,6 +303,9 @@ int main(int argc, char **argv) {
     int activating = presence(PG_PROFILE_DIR "/activation.pending");
     int restoring = presence(PG_PROFILE_DIR "/restore.pending");
     int preparing = presence(PG_STATE "/preparing");
+    bool fail_closed = !strcmp(phase, "blocked");
+    char preparation[17] = {0};
+    if (preparing == 1 && file_text(PG_STATE "/preparing", preparation, 16) >= 0) trim(preparation);
     if (restoring == 1) {
         strcpy(phase, "recovering");
     } else if (restoring < 0 || preparing < 0 || activating < 0) {
@@ -330,6 +333,8 @@ int main(int argc, char **argv) {
     if (same_activation) printf("\"%s\"", before); else printf("null");
     printf(",\"confirmation\":\"%s\",\"pending\":", confirmed);
     if (pending_known) printf("%" PRIu64, pending); else printf("null");
+    printf(",\"interface_waiting\":%s,\"failure_blocked\":%s",
+           boolean(!strcmp(phase, "preparing") && !strcmp(preparation, "ingress")), boolean(fail_closed));
     printf(",\"configured\":%s,\"credentials\":%s},\"process\":", boolean(presence(PG_CONFIG)), boolean(presence(PG_CREDENTIALS)));
     if (core >= 0) process(pid, birth); else printf("null");
     puts("}"); return 0;

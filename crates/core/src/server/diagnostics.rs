@@ -57,9 +57,9 @@ impl Server {
         let mut reason = format!(
             "{} side=server trace={} kind={} protocol={:?} carrier={:?} stage={} target_port={} device_tag={} elapsed_ms={} global_used={} global_limit={} buffer_used={} buffer_limit={} device_used={} device_limit={} pending_used={} pending_limit={} opening={} tcp={} udp={} detached={} {}",
             if stage == "forward" {
-                session::reason(error).to_string()
+                crate::diagnostics::code(error, true)
             } else {
-                format!("OPEN_{}", session::reason(error))
+                format!("OPEN_{}", crate::diagnostics::code(error, false))
             },
             context.trace.text(),
             if context.kind == Kind::Tcp {
@@ -89,6 +89,15 @@ impl Server {
             capacity.detached,
             crate::diagnostics::facts(error)
         );
+        reason.push_str(&format!(
+            " wire_reason={} outcome={}",
+            session::reason(error),
+            if stage == "forward" {
+                "forward-failed"
+            } else {
+                "open-failed"
+            }
+        ));
         if let Some(reset) = &context.reset {
             let outcome = match &reset.result {
                 Ok(()) => "peer-eof",

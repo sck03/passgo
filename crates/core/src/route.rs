@@ -40,7 +40,7 @@ pub struct Rule {
     #[serde(default)]
     pub requirements: Requirements,
 }
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Requirements {
     pub class: Option<passgo_protocol::quota::Class>,

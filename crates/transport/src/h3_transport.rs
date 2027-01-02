@@ -60,9 +60,7 @@ pub(crate) fn endpoint_configured(
     tls: Arc<rustls::ServerConfig>,
     parameters: Parameters,
 ) -> Result<quinn::Endpoint> {
-    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from((*tls).clone())
-        .map_err(|_| Error::Tls)?;
-    let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+    let mut config = server_config(tls)?;
     config.transport_config(configured_transport(parameters));
     Ok(quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -70,6 +68,12 @@ pub(crate) fn endpoint_configured(
         socket,
         Arc::new(quinn::TokioRuntime),
     )?)
+}
+
+pub(crate) fn server_config(tls: Arc<rustls::ServerConfig>) -> Result<quinn::ServerConfig> {
+    let crypto = quinn::crypto::rustls::QuicServerConfig::try_from((*tls).clone())
+        .map_err(|_| Error::Tls)?;
+    Ok(quinn::ServerConfig::with_crypto(Arc::new(crypto)))
 }
 
 // Client/server H3 request halves expose the same operations with distinct types.
@@ -267,16 +271,43 @@ pub async fn serve_with_parameters(
     endpoint: quinn::Endpoint,
     gateway: Gateway,
     cancel: CancellationToken,
-    parameters: Parameters,
+    settings: impl Into<crate::ListenerSettings>,
 ) -> Result<()> {
     let local_port = endpoint.local_addr()?.port();
-    let pending = gateway.pending.clone();
+    let settings = settings.into();
+    let mut cached = None;
     let mut tasks = tokio::task::JoinSet::new();
     loop {
-        tokio::select! {_ = cancel.cancelled()=>break,Some(_)=tasks.join_next(),if !tasks.is_empty()=>{},incoming=endpoint.accept()=>{
-         let Some(incoming)=incoming else{break};let Ok(permit)=pending.clone().try_acquire_owned()else{incoming.refuse();continue};let gateway=gateway.clone();let cancel=cancel.clone();
-         tasks.spawn(async move{tokio::select!{_ = cancel.cancelled()=>{},_ = handle(incoming,gateway,permit,local_port,parameters)=>{}}});
-        }}
+        tokio::select! {
+            _ = cancel.cancelled() => break,
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
+            incoming = endpoint.accept() => {
+                let Some(incoming) = incoming else { break };
+                let Some(permit) = (gateway.reserve_connection)(crate::ConnectionPhase::Handshake) else {
+                    incoming.refuse();
+                    continue;
+                };
+                let parameters = settings.current();
+                let connecting = if let Some(template) = &settings.quic {
+                    if !matches!(cached, Some((p, _)) if p == parameters) {
+                        let mut config = template.clone();
+                        config.transport_config(configured_transport(parameters));
+                        cached = Some((parameters, Arc::new(config)));
+                    }
+                    incoming.accept_with(cached.as_ref().expect("installed configuration").1.clone())
+                } else {
+                    incoming.accept()
+                };
+                let Ok(connecting) = connecting else { continue };
+                let (gateway, cancel) = (gateway.clone(), cancel.clone());
+                tasks.spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {},
+                        _ = handle(connecting, gateway, permit, local_port, parameters) => {},
+                    }
+                });
+            }
+        }
     }
     endpoint.close(0u32.into(), b"shutdown");
     tasks.abort_all();
@@ -285,9 +316,9 @@ pub async fn serve_with_parameters(
 }
 mod requests;
 async fn handle(
-    incoming: quinn::Incoming,
+    incoming: quinn::Connecting,
     gateway: Gateway,
-    pending: tokio::sync::OwnedSemaphorePermit,
+    pending: crate::ConnectionReservation,
     local_port: u16,
     parameters: Parameters,
 ) -> Result<()> {
@@ -296,7 +327,7 @@ async fn handle(
         .map_err(|_| Error::Timeout)?
         .map_err(|_| Error::Connect)?;
     let peer = conn.remote_address();
-    let mut admission = crate::admission::Admission::new(pending);
+    let mut admission = crate::admission::Admission::new(pending, parameters);
     let life = Arc::new(crate::lifecycle::Lifetime::default());
     let mut driver = admission
         .wait(

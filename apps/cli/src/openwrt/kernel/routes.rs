@@ -1,4 +1,5 @@
 use super::{Result, attrs, invalid};
+use crate::openwrt::interfaces::{IFF_LOOPBACK, IFF_UP};
 use std::collections::BTreeMap;
 pub(in crate::openwrt) fn check_links(
     payloads: &[Vec<u8>],
@@ -10,10 +11,13 @@ pub(in crate::openwrt) fn check_links(
             return invalid();
         }
         let index = i32::from_ne_bytes(data[4..8].try_into()?);
+        let flags = u32::from_ne_bytes(data[8..12].try_into()?);
         let attributes = attrs::parse(&data[16..])?;
         let name = attrs::name(attrs::required(&attributes, 3)?)?;
         if expected.contains_key(&name)
-            && (index <= 0 || found.insert(name, index as u32).is_some())
+            && (index <= 0
+                || flags & (IFF_LOOPBACK | IFF_UP) != IFF_UP
+                || found.insert(name, index as u32).is_some())
         {
             return invalid();
         }

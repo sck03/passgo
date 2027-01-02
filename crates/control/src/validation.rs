@@ -51,7 +51,10 @@ impl Response {
                 || page.flows.len() > crate::FLOW_ENDPOINT_PAGE_SIZE
                 || page.flows.len() > page.health.active_flows
                 || page.flows.windows(2).any(|pair| pair[0].id >= pair[1].id)
-                || page.flows.iter().any(|flow| flow.id <= after.unwrap_or(0))
+                || page
+                    .flows
+                    .iter()
+                    .any(|flow| flow.id <= after.unwrap_or(0) || flow.endpoints.is_none())
                 || page
                     .next
                     .is_some_and(|next| page.flows.last().is_none_or(|flow| next != flow.id))
@@ -102,11 +105,14 @@ mod tests {
                 active_flows: 3,
                 application_upload_bytes: 17,
                 application_download_bytes: 23,
+                application_upload_rate: Some(5),
+                application_download_rate: Some(7),
                 saved_file_matches: None,
             },
             flows: vec![crate::FlowView {
                 id: 8,
                 node: "A".into(),
+                endpoints: Some(Default::default()),
                 ..Default::default()
             }],
             after: Some(7),
@@ -161,6 +167,21 @@ mod tests {
         assert_eq!(snapshot.sequence, 5);
         assert_eq!(snapshot.flows_after, Some(7));
         assert_eq!(snapshot.application_download_bytes, 23);
+        assert_eq!(snapshot.application_download_rate, Some(7));
+        let mut health = page().health;
+        assert_eq!(health.refresh(&mut snapshot), Some(false));
+        health.application_download_rate = Some(0);
+        assert_eq!(health.refresh(&mut snapshot), Some(true));
+        assert_eq!(snapshot.application_download_rate, Some(0));
+        health.application_upload_rate = None;
+        health.application_download_rate = None;
+        health.sequence += 1;
+        assert_eq!(health.refresh(&mut snapshot), None);
+        assert_eq!(snapshot.application_upload_rate, Some(5));
+        health.sequence -= 1;
+        assert_eq!(health.refresh(&mut snapshot), Some(true));
+        assert_eq!(snapshot.application_upload_rate, None);
+        assert_eq!(snapshot.flows_after, Some(7));
     }
     #[test]
     fn native_classification_matches_typed_reads_and_reply_checks_reject_stale_state() {

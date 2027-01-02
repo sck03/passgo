@@ -1,0 +1,26 @@
+{
+  "base": {"instance":"fixture","generation":2,"network_generation":1,"running":true,"sequence":5,
+    "active_flows":9,"application_upload_bytes":17,"application_download_bytes":23,
+    "application_upload_rate":5,"application_download_rate":7},
+  "requested": 7,
+  "cases": [
+    {"name":"current","valid":true,"ids":[8,9],"after":7,"next":null,"health":{},"redacted":false},
+    {"name":"empty","valid":true,"ids":[],"after":7,"next":null,"health":{},"redacted":false},
+    {"name":"newer","valid":true,"ids":[9],"after":7,"next":null,"health":{"sequence":6},"redacted":false},
+    {"name":"earlier","valid":false,"ids":[9],"after":7,"next":null,"health":{"sequence":4},"redacted":false},
+    {"name":"instance","valid":false,"ids":[9],"after":7,"next":null,"health":{"instance":"another"},"redacted":false},
+    {"name":"configuration","valid":false,"ids":[8],"after":7,"next":null,"health":{"generation":3},"redacted":false},
+    {"name":"network","valid":false,"ids":[8],"after":7,"next":null,"health":{"network_generation":2},"redacted":false},
+    {"name":"stopped","valid":false,"ids":[9],"after":7,"next":null,"health":{"running":false},"redacted":false},
+    {"name":"wrong-cursor","valid":false,"ids":[9],"after":8,"next":null,"health":{},"redacted":false},
+    {"name":"cursor-repeated","valid":false,"ids":[7,8],"after":7,"next":null,"health":{},"redacted":false},
+    {"name":"repeated-id","valid":false,"ids":[8,8],"after":7,"next":null,"health":{},"redacted":false},
+    {"name":"reverse-order","valid":false,"ids":[9,8],"after":7,"next":null,"health":{},"redacted":false},
+    {"name":"past-total","valid":false,"ids":[8,9],"after":7,"next":null,"health":{"active_flows":1},"redacted":false},
+    {"name":"oversize","valid":false,"ids":[8,9,10,11,12,13,14,15],"after":7,"next":null,"health":{"active_flows":15},"redacted":false},
+    {"name":"next","valid":true,"ids":[8,9,10,11,12,13,14],"after":7,"next":14,"health":{"active_flows":15},"redacted":false},
+    {"name":"wrong-next","valid":false,"ids":[8,9],"after":7,"next":8,"health":{},"redacted":false},
+    {"name":"empty-next","valid":false,"ids":[],"after":7,"next":7,"health":{},"redacted":false},
+    {"name":"redacted","valid":false,"ids":[9],"after":7,"next":null,"health":{},"redacted":true}
+  ]
+}

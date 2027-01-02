@@ -38,7 +38,7 @@ return view.extend({
                 links=[['profiles','#tun','入站与 TUN']];
             else if(code==='GATEWAY_DNS_REQUIRED')
                 links=[['profiles','#dns','DNS 设置'],['profiles','#tun','入站与 TUN']];
-            else if(code==='FAKE_IP_STORE_INVALID')links=[['profiles','#dns','DNS 设置']];
+            else if(['FAKE_IP_STORE_INVALID','FAKE_IP_STORE_BUSY'].includes(code))links=[['profiles','#dns','DNS 设置']];
             else if(['MISSING_DEPENDENCY','UNSUPPORTED_OPENWRT'].includes(code))
                 links=[['maintenance/status','','更新与依赖']];
             else if(code==='FW4_NOT_READY')links=[['gateway','','网关设置']];
@@ -78,7 +78,7 @@ return view.extend({
                 [observed.node,observed.protocol,observed.carrier].filter(Boolean).join(' / ') || '未知'):
                 modeSnapshot?'本页暂无连接':'未读取');
             var fault=modeSnapshot?.events?.slice().reverse().find(event=>
-                /^(?:OPEN_[A-Z_]+|ANCHOR_RECOVERY_[A-Z_]+|DNS_UNAVAILABLE|DIAL|DENIED|TIMEOUT|EXPIRED|TRANSPORT_CLOSED|UDP_[A-Z_]*DROP|[A-Z_]+_FAILED)(?: |$)/.test(event.reason));
+                /^(?:OPEN_[A-Z_]+|ANCHOR_RECOVERY_[A-Z_]+|DNS_UNAVAILABLE|DIAL|DENIED|TIMEOUT|EXPIRED|TRANSPORT_CLOSED|TRANSPORT_IO|FORWARD_IO|UDP_[A-Z_]*DROP|[A-Z_]+_FAILED)(?: |$)/.test(event.reason));
             var summary='最近异常 · ';
             if(!fault)summary+=modeSnapshot?'本次快照未见异常':'等待核心快照';
             else{
@@ -113,37 +113,39 @@ return view.extend({
             if(fresh)approval.update(g);
             last=value;version.textContent=g.version || '版本未知';
             put('核心状态',g.phase==='uninitialized'?'尚未初始化':flag(c.running,'运行中','已停止'));
-            var fault=g.phase==='blocked' || g.phase==='active' && c.running===false;
+            var waiting=g.phase==='preparing' && g.interface_waiting===true;
+            var fault=g.failure_blocked===true || g.phase==='blocked' || g.phase==='active' && c.running===false;
             service.setAttribute('data-state',fault?'fault':c.running===true?'running':c.running===false?'stopped':'unknown');
-            put('网络接管',({uninitialized:'尚未接管',active:'已接管',stopped:'已恢复原网络',blocked:'故障阻断中',preparing:'准备接管',starting:'正在启动',recovering:'正在恢复'})[g.phase]);
+            put('网络接管',waiting?(g.failure_blocked?'阻断中，等待入口':'等待入口就绪'):({uninitialized:'尚未接管',active:'已接管',stopped:'已恢复原网络',blocked:'故障阻断中',preparing:'准备接管',starting:'正在启动',recovering:'正在恢复'})[g.phase]);
             put('变更确认',({confirmed:'已确认',none:'无待确认变更',pending:'等待确认',expired:'已到期，等待恢复',pending_unknown:'等待核对'})[g.confirmation]);
             cells['变更确认'].setAttribute('data-state',g.confirmation || 'unknown');
             cells['网络接管'].setAttribute('data-state',g.phase || 'unknown');
             pending.hidden=!['pending','pending_unknown','expired'].includes(g.confirmation);
             var uncertain=!g.phase || g.phase==='unknown' || g.phase==='active' && c.running!==true;
             progress.setAttribute('data-tone',fault?'error':uncertain?'warning':'normal');
-            progress.textContent=g.phase==='blocked'?'接管已进入故障阻断。请查看日志；停止服务可请求恢复原网络。':
+            progress.textContent=waiting?(g.failure_blocked?'原故障阻断仍在。':'')+'正在等待网关入口全部就绪。可在网关设置刷新接口，或停止并恢复网络后修改设置。':
+                g.phase==='blocked'?'接管已进入故障阻断。请查看日志；停止服务可请求恢复原网络。':
                 g.phase==='active' && c.running!==true?'接管记录仍在，核心状态尚未确认。请刷新状态并查看日志，必要时停止并恢复网络。':
                 uncertain?'暂时无法核对网络接管状态。请刷新状态或查看日志。':
-                pg.transition(g)?'正在应用或恢复，请等待状态核对；启动错误可在运行日志查看。':
                 ['pending','pending_unknown','expired'].includes(g.confirmation)?'请先核对终端网络，再确认本次变更；超时将恢复上次配置。':
-                g.phase==='active' && c.running===true?'核心与接管状态已读取；保存配置后仍需应用，并完成变更确认。':
+                pg.transition(g)?'正在应用或恢复，请等待状态核对；启动错误可在运行日志查看。':
+                g.phase==='active' && c.running===true?'核心运行中，网络接管已确认。修改配置后需要重新应用。':
                 g.configured===true?'配置已保存。启动后依次核对核心、网络接管和变更确认。':'请先保存配置，再启动并核对接管状态。';
             put('活动连接',c.active_flows ?? c.flows_total ?? c.flows?.length);
             put('累计上传',pg.bytes(c.application_upload_bytes));put('累计下载',pg.bytes(c.application_download_bytes));
             if(fresh){
                 var duration=previous?(now-previous.time)/1000:0;
                 ['upload','download'].forEach(function(direction,index){
-                    var count=c['application_'+direction+'_bytes'],before=previous?.core['application_'+direction+'_bytes'];
-                    var valid=identity && duration>0 && duration<=15 && Number.isSafeInteger(count) && Number.isSafeInteger(before) && count>=before;
-                    put(['上传速度','下载速度'][index],valid?pg.bytes((count-before)/duration)+'/s':'状态未知');
+                    var rate=c['application_'+direction+'_rate'];
+                    var valid=identity && c.running===true && duration>0 && duration<=10 && Number.isSafeInteger(rate) && rate>=0;
+                    put(['上传速度','下载速度'][index],valid?pg.bytes(rate)+'/s':identity && c.running===true?'待采样':'状态未知');
                 });
                 var p=value.process,old=previous?.process,cpu=null;
                 put('核心内存',pg.bytes(p?.rss_bytes));
                 if(p && old && p.identity===old.identity && p.system_ticks>old.system_ticks && p.cpu_ticks>=old.cpu_ticks && duration<=15)
                     cpu=(p.cpu_ticks-old.cpu_ticks)*p.cpu_count*100/(p.system_ticks-old.system_ticks);
                 put('核心 CPU',Number.isFinite(cpu)?cpu.toFixed(1)+'%':'状态未知');
-                previous=identity?{time:now,core:c,process:p}:null;
+                previous=identity?{time:now,process:p}:null;
             }
             put('设备配置文件',flag(g.configured,'已保存','未找到'));put('节点凭据文件',flag(g.credentials,'已保存','未找到'));
             put('待确认时间',confirmation(g));
@@ -171,9 +173,14 @@ return view.extend({
                 ['冷却与待确认',c.cooldowns?.map(x=>x.layer+' / '+x.reason+' · 冷却 '+x.cooling_scopes+' · 待确认 '+x.awaiting_confirmation_scopes+' · 最长 '+x.max_retry_after_ms+' ms').join('\n') || '暂无记录'],
                 ['业务 / 测量 / 控制名额',r?[quota(r.flows_used,r.flows_limit),r.measurements_used+' / '+r.measurements_limit,r.commands_used+' / '+r.commands_limit].join('；'):'未知'],
                 ['本机缓冲预留',r?pg.bytes(r.flow_buffer_used)+' / '+pg.bytes(r.flow_buffer_limit)+'，其中承载 '+pg.bytes(r.connection_buffer_used):'未知'],
+                ['入口丢弃合计',udp?(udp.packets ?? '未知')+' 次 / '+pg.bytes(udp.bytes):'未知'],
+                ['入口解析拒绝（传输层可能未知）',udp?.packet_rejections?Object.entries(udp.packet_rejections).map(([key,value])=>key+' '+value+' 次').join('，') || '暂无记录':'未采集'],
+                ['缓存保留',flag(r?.memory?.retention_suppressed,'暂缓保留','允许保留')],
                 ['UDP 入口丢弃',udp?'关联缓冲不足 '+udp.flow_limit+' 包，队列满 '+udp.queue_full+' 包，队列关闭 '+udp.queue_closed+' 包，DNS 忙 '+udp.dns_limit+' 包':'未知'],
                 ['等待连接 / 底层承载',c.resources?[c.resources.pending_used+' / '+c.resources.pending_limit,c.resources.connections_used+' 条（含建立中）；单条复用 '+(c.resources.streams_per_connection ?? '协商额度')].join('；'):'未知'],
                 ['远端容量采样',cap?remote.node+' / '+remote.carrier+'，业务 '+quota(cap.global_used,cap.global_limit)+'，当前身份 '+quota(cap.device_used,cap.device_limit ?? 0)+'，缓冲预留 '+pg.bytes(cap.buffer_used)+' / '+pg.bytes(cap.buffer_limit)+'，其中承载 '+pg.bytes(cap.connection_buffer_used)+'（读取时样本年龄 '+remote.age_ms+' ms，非实时）':'尚未采样'],
+                ['远端设备业务',cap?'建立中 '+cap.opening+' · TCP '+cap.tcp+' · UDP '+cap.udp+' · 分离 '+cap.detached:'未采样'],
+                ['远端待处理',cap?'全局 '+cap.pending_used+' / '+(cap.pending_limit===0?'不排队':cap.pending_limit)+'，设备 '+cap.device_pending_used+' / '+(cap.device_pending_limit===0?'不排队':cap.device_pending_limit):'未采样'],
                 ['实现范围',c.resources?.capabilities?Object.values(c.resources.capabilities).join('\n'):'未知']
             ]));
         }
@@ -203,7 +210,8 @@ return view.extend({
         }
         async function refresh(){
             if(connectivity.element.isConnected===false){connectivity.tick();return;}
-            if(document.hidden || busy || reading)return;
+            if(document.hidden){previous=null;return;}
+            if(busy || reading)return;
             reading=true;
             try{await readState(false);}
             finally{reading=false;}
@@ -212,7 +220,6 @@ return view.extend({
         draw(data);poll.add(refresh,3);
         service.appendChild(E('div',{'class':'pg-service-main'},[E('div',{'class':'pg-service-symbol','aria-hidden':'true'}),E('div',{},[E('h3',{},'PassGo 服务'),state])]));
         service.appendChild(capture);
-        service.appendChild(progress);
         function serviceButton(label,action,style,enabled=()=>!busy){
             var button=pg.button(label,async function(){
                 if(busy || !enabled())return;
@@ -240,12 +247,14 @@ return view.extend({
             serviceButton('刷新状态',()=>{},'pg-action pg-refresh'),
             E('a',{'class':'cbi-button',href:L.url('admin','services','passgo','maintenance','logs')},'运行日志')
         ]);
+        service.appendChild(shortcuts);
+        service.appendChild(progress);
         syncModes();
         return pg.page('运行概览',null,[pg.section('运行状态',null,[startup,pending,
             E('div',{'class':'pg-overview-grid'},[service,E('div',{'class':'pg-route-card'},[
-                E('h3',{},'新连接策略'),modes,E('p',{'class':'pg-help'},'切换后由核心确认，只影响后续新连接。出口和异常取自最近一次完整快照，点击刷新状态可重新读取。'),strategy,
+                E('h3',{},'新连接策略'),modes,strategy,E('p',{'class':'pg-help'},'切换仅影响后续新连接。出口与异常来自上次完整读取。'),
                 E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','proxies')},'调整代理策略')])]),
-            recent,shortcuts,
+            recent,
             E('div',{'class':'pg-traffic-head'},[E('h3',{},'应用流量'),E('span',{'class':'pg-help'},'来自当前核心；首个采样显示未知')]),cards,
             E('div',{'class':'pg-overview-footer'},[processStats,E('div',{'class':'pg-shortcuts'},[
                 E('a',{'class':'pg-text-link',href:L.url('admin','services','passgo','profiles')},'配置与订阅'),

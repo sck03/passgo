@@ -1,6 +1,6 @@
 //! Instance-scoped, allocation-free ingress loss counters. They never replay packets.
 use super::*;
-use crate::resources::{IngressReservation, Pool, QueueBudget, QueueLease};
+use crate::resources::Pool;
 use tokio::sync::mpsc;
 
 const TASK_BYTES: usize = 16 * 1024;
@@ -34,26 +34,6 @@ impl Client {
     pub fn ingress_budget(&self) -> QueueBudget {
         self.slots.queue(true)
     }
-    /// Reserve an adapter's aggregate storage before it allocates queues.
-    /// The adapter supplies the combined charge for one slot across its queues
-    /// and its bounded fixed storage, keeping packet layout outside the core.
-    pub fn reserve_packet_queues(
-        &self,
-        bytes_per_slot: usize,
-        fixed_bytes: usize,
-    ) -> Option<(usize, Box<dyn Send + Sync>)> {
-        if bytes_per_slot == 0 {
-            return None;
-        }
-        let slots = (self.slots.direction_share(true) / bytes_per_slot)
-            .clamp(1, tokio::sync::Semaphore::MAX_PERMITS);
-        let bytes = bytes_per_slot
-            .checked_mul(slots)?
-            .checked_add(fixed_bytes)?;
-        let guard = self.slots.try_ingress(bytes)?;
-        Some((slots, Box::new(guard)))
-    }
-
     /// Called once per distinct virtual TCP socket, including half-open sockets.
     pub fn reserve_tun_tcp(&self, mtu: usize) -> Option<(usize, usize, Box<dyn Send + Sync>)> {
         let limit = self
@@ -84,7 +64,8 @@ impl Client {
     pub fn udp_associations<K>(&self, packet_limit: usize) -> UdpAssociations<K> {
         UdpAssociations::new(self.slots.clone(), packet_limit)
     }
-    pub(crate) fn reserve_ingress(&self, bytes: usize) -> Result<IngressReservation> {
+    /// Reserve non-queue ingress storage without adding a competing queue owner.
+    pub fn reserve_ingress(&self, bytes: usize) -> Result<IngressReservation> {
         self.slots
             .try_ingress(bytes)
             .ok_or_else(|| Reject::GlobalLimit.into())

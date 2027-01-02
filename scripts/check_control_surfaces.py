@@ -17,7 +17,9 @@ FIELDS = ('sampled_at', 'resident_bytes', 'download_carrier', 'download_family',
           'selection_policy', 'outbound_mode', 'strategy_catalog', 'query_type', 'trace_truncated',
           'network_generation', 'bytes_per_second', 'mtu', 'protocol_catalog', 'selectable',
           'PROTOCOL_PORTS_REQUIRED', 'process_identity', 'fair_share_dropped', 'stale_dropped',
-          'byte_dropped', 'fair_dropped', 'closed_dropped', 'repair_dropped', 'need_bytes')
+          'byte_dropped', 'fair_dropped', 'closed_dropped', 'repair_dropped', 'need_bytes',
+          'application_upload_rate', 'application_download_rate', 'udp_ingress',
+          'packet_rejections', 'device_pending_used', 'device_pending_limit', 'retention_suppressed')
 
 # Keep these at the rendering boundary: a codec or an unused helper mentioning
 # a field elsewhere must not satisfy the endpoint adaptation check.
@@ -60,7 +62,14 @@ for relative, declaration in (
         ('scripts/test_daemon_restart.py', r'(?m)^CONTROL_VERSION = (\d+)$')):
     embedded = re.search(declaration, (ROOT / relative).read_text(encoding='utf-8'))
     require(embedded is not None and embedded[1] == version[1], relative, 'current control version')
-require('FLOW_ENDPOINT_PAGE_SIZE: usize = 7;' in contract, 'control', 'bounded endpoint pages')
+page_size = re.search(r'pub const FLOW_ENDPOINT_PAGE_SIZE: usize = (\d+);', contract)
+require(page_size is not None, 'control', 'bounded endpoint pages')
+for relative, declaration in (
+        ('apps/android/app/src/main/java/org/passgo/app/ConnectionPage.kt', r'const val PAGE_SIZE = (\d+)'),
+        ('apps/apple/App/ConnectionPage.swift', r'static let pageSize = (\d+)'),
+        (ENDPOINT_VIEWS['LuCI'], r'page\.flows\.length\s*>\s*(\d+)')):
+    bound = re.search(declaration, (ROOT / relative).read_text(encoding='utf-8'))
+    require(bound is not None and bound[1] == page_size[1], relative, 'endpoint page bound')
 for name, relative in ENDPOINT_VIEWS.items():
     view = (ROOT / relative).read_text(encoding='utf-8')
     for field in ('endpoints', 'target', 'source', 'connected_peer'):

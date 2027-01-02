@@ -9,9 +9,20 @@ async function readPage(data, after) {
     var observed=data.core;
     var page=await pg.call('flow_page',[after==null?'':String(after),observed.instance,String(observed.generation)],['after','instance','generation']);
     var health=page.health;
-    if(!health || ['instance','generation','network_generation','running'].some(key=>health[key]!==observed[key]) || health.sequence<observed.sequence || !Array.isArray(page.flows))throw new Error('连接状态已改变，请重新读取。');
+    if(!pg.sameScope(observed,health)){
+        var error=new Error('连接上下文已改变，请重新读取。');
+        error.scopeChanged=true;throw error;
+    }
+    if(!Number.isSafeInteger(health.sequence) || health.sequence<observed.sequence ||
+        !Number.isSafeInteger(health.active_flows) ||
+        (page.after ?? null)!==(after ?? null) || !Array.isArray(page.flows) ||
+        page.flows.length>7 || page.flows.length>health.active_flows ||
+        page.flows.some((flow,i)=>!flow.endpoints || !Number.isSafeInteger(flow.id) ||
+            flow.id<=(i?page.flows[i-1].id:after ?? 0)) ||
+        page.next!=null && page.next!==page.flows.at(-1)?.id)throw new Error('连接分页回执不完整，请重新读取。');
     var core=Object.assign({},observed,{sequence:health.sequence,application_upload_bytes:health.application_upload_bytes,
         application_download_bytes:health.application_download_bytes,flows_total:health.active_flows,
+        application_upload_rate:health.application_upload_rate,application_download_rate:health.application_download_rate,
         flows:page.flows,flows_after:page.after,flows_next:page.next});
     return Object.assign({},data,{core:core});
 }
@@ -63,65 +74,89 @@ function details(flow, core) {
     return facts.length?pg.table(facts):E('p',{'class':'pg-count'},'暂无额外技术参数');
 }
 return view.extend({
-    load:async function(){var data=await pg.status();try{return await readPage(data,null);}catch(_){return Object.assign({},data,{core:null});}},
+    readPage:readPage,
+    load:async function(){var data=await pg.status();try{return await this.readPage(data,null);}catch(_){return Object.assign({},data,{core:null});}},
     render:function(data){
-        var current=data.core, instance='', rows=new Map(), events=E('div'), priorEvents;
+        var current=data.core, rows=new Map(), events=E('div'), priorEvents;
         var status=E('span',{'class':'pg-count',role:'status'}), count=E('span',{'class':'pg-count'});
         var sequence=0, writing=false, paging=false, reading=false;
         var path=pg.select([['','全部路径'],['direct','核心直连'],['proxy','代理']],'');
         var family=pg.select([['','全部地址族'],['IPv4','IPv4'],['IPv6','IPv6'],['未验证','目标未验证']],'');
         var sort=pg.select([['id','编号'],['application_download_bytes','下载量'],['application_upload_bytes','上传量']],'id');
         var empty=E('p',{'class':'pg-empty'});
-        sort.onchange=path.onchange=family.onchange=function(){draw({core:current});};
-        function sameIdentity(a,b){return a && b && a.instance===b.instance && a.generation===b.generation;}
+        var stale=false;
+        sort.onchange=path.onchange=family.onchange=function(){draw({core:current},stale);};
+        function usable(){return !!current && !stale && !writing && !paging;}
+        function sync(){
+            first.pgSync();next.pgSync();retry.pgSync();
+            rows.forEach(row=>row.children[6].firstChild.pgSync());
+        }
+        function failed(message,clear){
+            if(clear)draw({core:null});
+            stale=true;
+            status.textContent=message;
+            sync();
+        }
         async function refresh(){
-            if(document.hidden || writing || paging || reading)return;
+            if(document.hidden || writing || paging || reading || table.parentElement?.closest('[hidden]') || table.isConnected===false)return;
             reading=true;
-            var ticket=++sequence, observed=current;
+            var ticket=++sequence, observed=current, changed=false;
             try {
                 var data=await pg.status();
-                if(ticket!==sequence)return;
-                var value=await readPage(data,sameIdentity(observed,data.core)?observed.flows_after:null);
-                if(ticket===sequence)draw(value);
-            } catch(_) {if(ticket===sequence)draw({});}
-            finally {reading=false;}
+                if(ticket!==sequence || document.hidden)return;
+                var same=pg.sameScope(observed,data.core);
+                if(same && data.core.sequence<observed.sequence)return;
+                changed=!same;
+                var value=await readPage(data,same?observed.flows_after:null);
+                if(ticket===sequence && !document.hidden)draw(value);
+            } catch(error) {
+                if(ticket===sequence)failed('连接详情未确认，请重新读取。',changed || error.scopeChanged);
+            } finally {reading=false;sync();}
         }
         async function page(after){
-            if(!current || writing || paging || reading)return;
+            if(!usable() || reading)return;
             var observed=current, ticket=++sequence;
-            paging=true;
-            try {var next=await readPage({core:observed},after);if(ticket===sequence)draw(next);}
-            finally {paging=false;}
+            paging=true;sync();
+            try {
+                var value=await readPage({core:observed},after);
+                if(ticket===sequence)draw(value);
+            } catch(error) {
+                if(ticket===sequence)failed('翻页未确认，请重新读取。',error.scopeChanged);
+            } finally {paging=false;sync();}
         }
-        var first=pg.button('首页',()=>page(null),'pg-action',()=>!!current);
-        var next=pg.button('下一页',()=>page(current.flows_next),'pg-action',()=>!!current && current.flows_next!=null);
+        var first=pg.button('首页',()=>page(null),'pg-action',()=>usable() && !reading);
+        var next=pg.button('下一页',()=>page(current.flows_next),'pg-action',()=>usable() && !reading && current.flows_next!=null);
+        var retry=pg.button('重新读取',refresh,'pg-action pg-refresh',()=>!writing && !paging && !reading);
         async function closeFlow(id){
-            if(writing || !current)return;
-            writing=true;
-            var observed=current, ticket=++sequence;
+            if(!usable())return;
+            writing=true;sync();
+            var observed=current, ticket=++sequence, accepted=false, changed=false;
             try {
                 var confirmed=await pg.mutate('close_flow',[String(id)],['id'],observed);
-                draw({core:confirmed});
-                try {
-                    var value=await readPage({core:confirmed},sameIdentity(observed,confirmed)?observed.flows_after:null);
-                    if(ticket===sequence)draw(value);
-                } catch(_) {if(ticket===sequence)status.textContent='关闭操作已确认；连接详情读取失败，请稍后刷新。';}
-            } finally {writing=false;}
+                accepted=true;
+                changed=!pg.sameScope(observed,confirmed);
+                if(!changed && confirmed.sequence<observed.sequence)throw new Error('操作回执已过期');
+                var value=await readPage({core:confirmed},changed?null:observed.flows_after);
+                if(ticket===sequence)draw(value);
+            } catch(error) {
+                if(ticket===sequence)failed(accepted?'关闭请求已接收，连接详情读取失败，请重新读取。':
+                    '未确认关闭结果，请先只读核对。',changed || error.scopeChanged);
+            } finally {writing=false;sync();}
         }
 
         var columns=['编号','目标','来源','路径','上传 / 下载','详情','操作'];
         var table=E('table',{'class':'pg-data pg-grid pg-flows','aria-label':'活动连接'},[E('tr',{},columns.map(s=>E('th',{scope:'col'},s)))]);
-        function draw(value){
+        function draw(value,keepStale=false){
+            if(!pg.sameScope(current,value.core)){rows.forEach(row=>row.remove());rows.clear();}
             current=value.core;
-            first.disabled=!current;next.disabled=!current || current.flows_next==null;
+            stale=keepStale;
             var c=current || {}, alive=new Set();
-            status.textContent=current?'已读取活动连接':'核心状态未知；连接操作已停用。';
-            if(instance!==c.instance){rows.forEach(function(r){r.remove();});rows.clear();instance=c.instance;}
+            if(!stale)status.textContent=current?'已读取活动连接':'核心状态未知，连接操作已停用。';
             var visible=(c.flows || []).filter(function(f){
                 return (!path.value || path.value===(directFlow(f)?'direct':'proxy')) &&
                     (!family.value || family.value===familyLabel(f.target_family));
             }).sort((a,b)=>sort.value==='id'?a.id-b.id:b[sort.value]-a[sort.value] || a.id-b.id);
-            empty.textContent=!current?'核心状态未知':!c.flows?.length?'暂无活动连接':!visible.length?'无匹配连接':'';
+            empty.textContent=!current?'核心状态未知':!c.flows?.length?c.flows_after!=null?'本页已空，可返回首页':'暂无活动连接':!visible.length?'无匹配连接':'';
             count.textContent=current?'本页显示 '+visible.length+' 条，共 '+(c.flows_total ?? c.flows?.length ?? 0)+' 条；筛选作用于本页':'';
             empty.hidden=!!visible.length;table.hidden=!visible.length;
             visible.forEach(function(f){
@@ -132,7 +167,7 @@ return view.extend({
                     var body=E('div'),fold=E('details',{},[E('summary',{},'技术详情'),body]);
                     fold.ontoggle=function(){if(fold.open)body.replaceChildren(details(row.pgFlow,row.pgCore));};
                     row.children[5].appendChild(fold);
-                    row.children[6].appendChild(pg.button('关闭连接 '+f.id,function(){if(rows.get(f.id)===row)return closeFlow(f.id);},'pg-action pg-danger pg-x'));
+                    row.children[6].appendChild(pg.button('关闭连接 '+f.id,function(){if(rows.get(f.id)===row)return closeFlow(f.id);},'pg-action pg-danger pg-x',()=>usable() && rows.get(f.id)===row));
                     rows.set(f.id,row);table.appendChild(row);
                 }
                 row.pgFlow=f;row.pgCore=c;
@@ -161,11 +196,15 @@ return view.extend({
                     E('p',{'class':'pg-empty'},current?'暂无事件':'核心状态未知'));
                 priorEvents=key;
             }
+            sync();
         }
         draw(data);poll.add(refresh,3);
         return pg.page('活动连接','查看核心已建立连接的目标、来源、实际路径与累计流量。',[
-            pg.section('活动连接',null,[E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort)]),
-                E('div',{'class':'pg-flow-list'},table),empty,E('div',{'class':'pg-actions'},[first,next,count,E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。代理域名的最终解析 IP 未获远端证据时不显示。')])]),
+            pg.section('活动连接',null,[
+                E('div',{'class':'pg-actions'},[first,next,retry,count]),
+                E('div',{'class':'pg-editor-tools'},[pg.field('路径',path),pg.field('目标地址族',family),pg.field('排序',sort)]),
+                E('div',{'class':'pg-flow-list'},table),empty,
+                E('small',{'class':'pg-help'},'仅统计核心连接，不含内核直连例外和 WAN 字节。目标 IP 仅在远端确认后显示。')]),
             pg.section('最近原因码',null,events)],E('div',{'class':'pg-approval'},[status]));
     },handleSaveApply:null,handleSave:null,handleReset:null
 });

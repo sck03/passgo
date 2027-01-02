@@ -165,6 +165,26 @@ fn tun_mtu() -> u16 {
     1500
 }
 impl TunConfig {
+    fn check_fake_ip(&self, v4: ipnet::Ipv4Net) -> Result<()> {
+        let v6 = crate::dns::FakeIp::IPV6_POOL;
+        if self.ipv4.contains(&v4.network()) || v4.contains(&self.ipv4.network()) {
+            return Err(Error::ConfigField {
+                key: "tun.ipv4".into(),
+                reason: "TUN IPv4 网段与 DNS 的 FakeIP 网段重叠，请为 TUN 选择独立网段",
+            });
+        }
+        if self
+            .ipv6
+            .is_some_and(|net| net.contains(&v6.network()) || v6.contains(&net.network()))
+        {
+            return Err(Error::ConfigField {
+                key: "tun.ipv6".into(),
+                reason: "TUN IPv6 网段与 FakeIP 地址池重叠，请为 TUN 选择独立网段",
+            });
+        }
+        Ok(())
+    }
+
     /// Choose DNS peers inside the tunnel without using its own or subnet-router address.
     pub fn dns_peers(&self) -> Result<(std::net::Ipv4Addr, std::net::Ipv6Addr)> {
         let ipv6 = self
@@ -274,8 +294,17 @@ impl ServerConfig {
         validation::devices(&self.devices)?;
         Ok(())
     }
+    /// Decode the editable document without resolving paths or activating a draft.
+    /// Final validation is performed by `load` before use.
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_CONFIG {
+            return Err(Error::Config("configuration too large"));
+        }
+        serde_json::from_value(document::raw(bytes)?)
+            .map_err(|_| Error::Config("invalid server configuration"))
+    }
     pub fn load(path: &Path) -> Result<Self> {
-        let mut c: Self = read(path)?;
+        let mut c = Self::decode(&read_bytes(path)?)?;
         c.validate()?;
         let root = path.parent().unwrap_or(Path::new("."));
         resolve(root, &mut c.certificate);
@@ -479,6 +508,9 @@ impl ClientConfig {
         }
         if let Some(tun) = &self.tun {
             tun.validate()?;
+            if let Some(dns) = self.dns.as_ref().filter(|dns| dns.uses_fake_ip()) {
+                tun.check_fake_ip(dns.fake_ip_range)?;
+            }
             if tun.dns_hijack && self.dns.is_none() {
                 return Err(Error::Config(
                     "TUN DNS interception requires DNS configuration",
@@ -519,9 +551,6 @@ impl ClientConfig {
         Ok(())
     }
 }
-fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    parse(&read_bytes(path)?)
-}
 /// Hash the bounded source that the caller is asking the daemon to load.
 pub fn file_revision(path: &Path) -> Result<String> {
     Ok(passgo_control::profile::digest(&read_bytes(path)?))
@@ -538,13 +567,6 @@ pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>> {
         return Err(Error::Config("configuration too large"));
     }
     Ok(bytes)
-}
-fn parse<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
-    if bytes.len() > MAX_CONFIG {
-        return Err(Error::Config("configuration too large"));
-    }
-    serde_json::from_value(document::raw(bytes)?)
-        .map_err(|_| Error::Config("invalid configuration"))
 }
 fn resolve(root: &Path, path: &mut PathBuf) {
     if path.is_relative() {

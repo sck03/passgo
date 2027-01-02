@@ -19,6 +19,11 @@ import Foundation
         ]
         let packets = LiveDiagnostics.packets(flow).joined()
         precondition(packets.contains("回包入队 30") && packets.contains("流内封装") && !packets.contains("99"))
+        let capacity = LiveDiagnostics.capacity(["device_limit": NSNull(), "device_pending_used": 0,
+                                                "device_pending_limit": 0, "tcp": 4294967298])
+        precondition(capacity.contains("配额 共享") && capacity.contains("本设备 0 / 不排队") && capacity.contains("TCP 4294967298"))
+        precondition(LiveDiagnostics.rejections(["EXTENSION_UNSUPPORTED": 4]).contains("4 次"))
+        precondition(LiveDiagnostics.rejections(nil) == "未采集")
         let events: [LiveDiagnostics.Record] = [
             ["flow_id": 1, "reason": "ANCHOR_RECOVERY_FAILED"],
             ["flow_id": 2, "reason": "EXPIRED stage=probe"],

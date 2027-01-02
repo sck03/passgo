@@ -4,13 +4,13 @@ use passgo_core::{config::ServerConfig, server::Server};
 use std::{path::PathBuf, time::Duration};
 
 pub(crate) const SERVER_STARTUP_HINTS: [&str; 7] = [
-    "核心启动失败：配置的 TCP/UDP 监听端口已被占用。选择 2 修改端口，或核对并处理占用该端口的服务，再选择 4 启动。客户端端口需与服务端一致。",
-    "核心启动失败：文件或监听权限不足。选择 7 查看日志，核对服务账户的配置、证书和规则库读取权限；低端口还需要绑定权限。",
-    "核心启动失败：配置的监听 IP 不属于本机或当前不可用。选择 2 修改监听设置，再选择 4 启动。",
-    "核心启动失败：所需文件不存在。选择 3 检查配置，核对配置、证书、私钥及规则库文件，再选择 4 启动。",
-    "核心启动失败：配置内容不符合要求。选择 3 检查具体字段，选择 2 或 17 修改并保存，再选择 4 启动。",
-    "核心启动失败：规则库加载失败。选择 7 查看日志，选择 9 更新规则库，再选择 4 启动。",
-    "核心启动失败：证书或私钥校验失败。选择 19 检查并更换证书，保存后选择 4 启动。",
+    "核心启动失败，TCP 或 UDP 监听端口已被占用。请到“配置 → 常用参数”修改端口并同步客户端，或处理占用后再启动。",
+    "核心启动失败，文件或监听权限不足。请到“服务与诊断 → 日志”核对服务账户权限和低端口绑定权限。",
+    "核心启动失败，监听地址不可用。请到“配置 → 常用参数”核对本机监听地址。",
+    "核心启动失败，所需文件不存在。请到“配置 → 检查配置”核对配置、证书、私钥和规则库。",
+    "核心启动失败，配置无效。请到“配置 → 检查配置”定位字段，修改后保存。",
+    "核心启动失败，规则库加载失败。请查看日志并到“程序与规则 → 更新规则库”处理。",
+    "核心启动失败，证书或私钥校验失败。请到“证书 → 申请或更换证书”检查并保存。",
 ];
 #[derive(Debug)]
 struct StartupFailure {
@@ -78,13 +78,14 @@ pub async fn server(path: PathBuf, reload: bool, log: &crate::log_store::Lifecyc
     let mut logger = tokio::spawn(super::event_log::run_events(
         events,
         move || owner.take_event_log_dropped(),
-        crate::log_store::Role::Server,
+        log.writer(),
         log_stop.clone(),
     ));
     for address in &server.addresses {
         println!("TLS H2/TCP + H3/UDP {address}");
     }
     let mut changed = std::fs::metadata(&path)?.modified()?;
+    log.maintenance(true).await;
     let mut poll = tokio::time::interval(Duration::from_secs(1));
     let result = loop {
         tokio::select! {
@@ -103,6 +104,7 @@ pub async fn server(path: PathBuf, reload: bool, log: &crate::log_store::Lifecyc
             }
         }
     };
+    log.maintenance(false).await;
     server.shutdown().await;
     log_stop.cancel();
     if tokio::time::timeout(Duration::from_secs(3), &mut logger)

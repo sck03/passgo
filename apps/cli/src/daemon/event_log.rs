@@ -21,11 +21,14 @@ impl Batch {
             self.dropped = self.dropped.saturating_add(1);
             return;
         }
+        // Setup and its subsequent outcome must remain attributable even when
+        // two requests fail at precisely the same stage in the same millisecond.
+        let correlate = event.reason.contains(" setup_failures=");
         let key = event
             .reason
             .split_whitespace()
             .filter(|part| {
-                !part.starts_with("trace=")
+                (correlate || !part.starts_with("trace="))
                     && !part.starts_with("elapsed_ms=")
                     && !part.contains("_used=")
             })
@@ -52,12 +55,9 @@ struct Sink {
     unavailable_reported: bool,
 }
 impl Sink {
-    async fn new(role: Role) -> Self {
+    fn new(writer: Option<Writer>) -> Self {
         Self {
-            writer: tokio::task::spawn_blocking(move || Writer::new(role))
-                .await
-                .ok()
-                .and_then(Result::ok),
+            writer,
             stderr: tokio::io::stderr(),
             unavailable_reported: false,
         }
@@ -110,19 +110,31 @@ async fn emit_batch(sink: &mut Sink, batch: &mut Batch, dropped: u64, stop: &Can
 pub(super) async fn run_events(
     mut events: tokio::sync::mpsc::Receiver<EventView>,
     dropped: impl Fn() -> u64,
-    role: Role,
+    writer: Option<Writer>,
     stop: CancellationToken,
 ) {
-    let mut sink = Sink::new(role).await;
+    let mut sink = Sink::new(writer);
     let mut batch = Batch::default();
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::select! { biased;
+        let first = tokio::select! { biased;
             _ = stop.cancelled() => break,
-            _ = tick.tick() => emit_batch(&mut sink, &mut batch, dropped(), &stop).await,
-            event = events.recv() => match event { Some(event) => batch.push(event), None => break },
+            event = events.recv() => event,
+        };
+        let Some(first) = first else { break };
+        batch.push(first);
+        let delay = tokio::time::sleep(Duration::from_secs(1));
+        tokio::pin!(delay);
+        loop {
+            tokio::select! { biased;
+                _ = stop.cancelled() => break,
+                _ = &mut delay => break,
+                event = events.recv() => match event {
+                    Some(event) => batch.push(event),
+                    None => break,
+                },
+            }
         }
+        emit_batch(&mut sink, &mut batch, dropped(), &stop).await;
     }
     for _ in 0..64 {
         if let Ok(event) = events.try_recv() {
@@ -138,12 +150,13 @@ pub(super) async fn run_events(
 pub(super) async fn run(
     client: Arc<passgo_core::client::Client>,
     events: tokio::sync::mpsc::Receiver<EventView>,
+    writer: Option<Writer>,
     stop: CancellationToken,
 ) {
     run_events(
         events,
         move || client.take_event_log_dropped(),
-        Role::Client,
+        writer,
         stop,
     )
     .await;
@@ -164,7 +177,7 @@ impl DownloadLog {
         let task = tokio::spawn(run_events(
             events,
             || 0,
-            Role::Client,
+            Writer::new(Role::Client).ok(),
             CancellationToken::new(),
         ));
         Self { observer, task }
@@ -220,6 +233,20 @@ mod tests {
         }
         assert_eq!(batch.entries.len(), 32);
         assert_eq!(batch.dropped, stages.len() as u64);
+    }
+    #[test]
+    fn failed_preparations_and_outcomes_remain_separate_across_requests() {
+        let mut batch = Batch::default();
+        for trace in ["a", "b"] {
+            for reason in ["SETUP_TIMEOUT", "FLOW_AFTER_SETUP"] {
+                batch.push(EventView {
+                    reason: format!("{reason} trace={trace} setup_failures=1 elapsed_ms=2001"),
+                    ..Default::default()
+                });
+            }
+        }
+        assert_eq!(batch.entries.len(), 4);
+        assert!(batch.entries.iter().all(|entry| entry.count == 1));
     }
     #[test]
     fn repeated_failures_preserve_the_last_trace_and_distinct_contexts_are_bounded() {

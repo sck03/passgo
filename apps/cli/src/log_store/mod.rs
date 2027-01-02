@@ -37,6 +37,38 @@ pub(crate) enum Action {
     Read,
     Prune,
 }
+#[derive(Default, Clone, Copy, clap::ValueEnum, PartialEq, Eq)]
+enum Level {
+    #[default]
+    All,
+    Issues,
+    Warning,
+    Error,
+    Info,
+}
+impl Level {
+    fn accepts(self, value: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Issues => value != "info",
+            Self::Warning => value == "warning",
+            Self::Error => value == "error",
+            Self::Info => value == "info",
+        }
+    }
+}
+#[derive(Default, clap::Args)]
+pub(crate) struct Filter {
+    /// Filter before applying the response size and row limits.
+    #[arg(long, value_enum, default_value = "all")]
+    level: Level,
+    /// Restrict to a live process on this boot. Check start_confirmed in the reply.
+    #[arg(long)]
+    pid: Option<u32>,
+    /// Opaque cursor from the previous log page.
+    #[arg(long)]
+    before: Option<String>,
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Record {
@@ -74,6 +106,32 @@ impl Record {
             && matches!(self.level.as_str(), "info" | "warning" | "error")
     }
 }
+#[derive(Clone, Serialize, Deserialize)]
+struct CleanupError {
+    utc: Option<u64>,
+    kind: CleanupKind,
+}
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum CleanupKind {
+    Permission,
+    InvalidStore,
+    Busy,
+    NoSpace,
+    Io,
+}
+impl From<std::io::ErrorKind> for CleanupKind {
+    fn from(kind: std::io::ErrorKind) -> Self {
+        use std::io::ErrorKind;
+        match kind {
+            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Self::Permission,
+            ErrorKind::InvalidData | ErrorKind::UnexpectedEof => Self::InvalidStore,
+            ErrorKind::WouldBlock | ErrorKind::ResourceBusy => Self::Busy,
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::NoSpace,
+            _ => Self::Io,
+        }
+    }
+}
 #[derive(Default, Serialize, Deserialize)]
 pub(super) struct Status {
     pub expired: u64,
@@ -82,6 +140,11 @@ pub(super) struct Status {
     pub dropped: u64,
     pub write_failed: u64,
     pub last_cleanup: Option<u64>,
+    #[serde(default)]
+    pub cleanup_failed: u64,
+    last_cleanup_error: Option<CleanupError>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ranges: String,
 }
 pub(crate) fn directory(role: Role, directory: Option<PathBuf>) -> PathBuf {
     let base = directory
@@ -126,12 +189,40 @@ pub(crate) fn directory(role: Role, directory: Option<PathBuf>) -> PathBuf {
             .join(role.name())
     }
 }
-pub(crate) fn run(role: Role, base: Option<PathBuf>, action: Action) -> crate::Result<()> {
+#[cfg(target_os = "linux")]
+pub(crate) fn server_read(
+    base: PathBuf,
+    issues: bool,
+    pid: Option<u32>,
+) -> std::io::Result<serde_json::Value> {
+    disk::Store::new(directory(Role::Server, Some(base)), Role::Server).query(
+        &Clock::new().now(),
+        &Filter {
+            level: if issues { Level::Issues } else { Level::All },
+            pid,
+            before: None,
+        },
+    )
+}
+#[cfg(target_os = "linux")]
+pub(crate) fn server_prune(base: PathBuf) -> std::io::Result<()> {
+    disk::Store::new(directory(Role::Server, Some(base)), Role::Server)
+        .prune(&Clock::new().now(), None)
+}
+pub(crate) fn run(
+    role: Role,
+    base: Option<PathBuf>,
+    action: Action,
+    filter: Filter,
+) -> crate::Result<()> {
     let mut store = disk::Store::new(directory(role, base), role);
     let now = Clock::new().now();
     match action {
-        Action::Read => println!("{}", store.read(&now)?),
+        Action::Read => println!("{}", store.query(&now, &filter)?),
         Action::Prune => {
+            if filter.level != Level::All || filter.pid.is_some() || filter.before.is_some() {
+                return Err("log filters only apply to read".into());
+            }
             store.prune(&now, None)?;
             println!("{{\"ok\":true}}");
         }

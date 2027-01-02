@@ -1,5 +1,36 @@
 //! Transport policy captured with the configuration, independent of application credit.
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+
+/// Sample once per new connection. Existing HTTP settings and QUIC credit
+/// remain valid even if the available memory changes before authentication.
+#[derive(Clone)]
+pub struct ListenerSettings {
+    pub(crate) sample: Arc<dyn Fn() -> Parameters + Send + Sync>,
+    pub(crate) quic: Option<quinn::ServerConfig>,
+}
+impl ListenerSettings {
+    pub fn live(
+        tls: Arc<rustls::ServerConfig>,
+        sample: impl Fn() -> Parameters + Send + Sync + 'static,
+    ) -> crate::Result<Self> {
+        Ok(Self {
+            sample: Arc::new(sample),
+            quic: Some(crate::h3_transport::server_config(tls)?),
+        })
+    }
+    pub fn current(&self) -> Parameters {
+        (self.sample)()
+    }
+}
+impl From<Parameters> for ListenerSettings {
+    fn from(parameters: Parameters) -> Self {
+        Self {
+            sample: Arc::new(move || parameters),
+            quic: None,
+        }
+    }
+}
 #[derive(
     Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]

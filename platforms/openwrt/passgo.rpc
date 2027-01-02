@@ -23,14 +23,8 @@ valid_protocol_key() {
     case "$1" in ''|[!a-z]*|*[!a-z0-9_-]*) return 1 ;; esac
     [ "${#1}" -le 64 ]
 }
-preflight_report() {
-    report=$("$CORE" openwrt preflight 2>/dev/null) || { reply 0 CONFIGURATION_CHECK_FAILED; return; }
-    json_load "$report"; json_get_var ready ready
-    if [ "$ready" != 1 ]; then printf '%s\n' "$report"; return; fi
-    check=$(mktemp /var/run/passgo-check.XXXXXX)
-    if /usr/libexec/passgo-supervisor validate >"$check" 2>&1; then
-        rm -f "$check"; printf '%s\n' "$report"; return
-    fi
+gateway_error() {
+    local check="$1" code message component dependency
     code=GATEWAY_CONFIGURATION_INVALID
     message='网关配置检查失败，请核对接管接口、DNS 与 TUN 设置。'
     component=''
@@ -45,16 +39,30 @@ preflight_report() {
     elif grep -q 'Cannot find device\|does not exist\|LAN interface unavailable' "$check"; then code=INTERFACE_NOT_FOUND; message='LAN 接口不可用，请在网络设置中核对自动识别或手动选择。'
     elif grep -q 'OpenWrt 25.12 or newer' "$check"; then code=UNSUPPORTED_OPENWRT; message='需要 OpenWrt 25.12 或更新版本。'
     elif grep -Fq 'selected-client mode requires at least one IP/CIDR or MAC' "$check"; then code=GATEWAY_CLIENTS_REQUIRED; message='尚未选择接管设备。请在“网关设置 → 设备控制”添加需要接管的设备 IP、网段或 MAC，保存后再启动。'
-    elif grep -Fq 'select 1..8 distinct LAN devices, excluding loopback/TUN' "$check"; then code=INTERFACE_NOT_FOUND; message='接管接口无效。请在“网关设置 → 网络选项”选择实际 LAN 接口，不能选择回环或 TUN 接口。'
+    elif grep -Fq 'invalid LAN selector' "$check"; then code=INTERFACE_NOT_FOUND; message='LAN 接口无效。请填写 @逻辑网络名 或具体设备名，不能选择回环或 PassGo 自身 TUN。'
+    elif grep -Fq 'LAN selection ambiguous' "$check"; then code=INTERFACE_NOT_FOUND; message='无法确认唯一的 LAN 接口，请在网关设置中手动选择入口并预览。'
     elif grep -Fq 'managed capture requires IPv6 configuration' "$check"; then code=TUN_IPV6_REQUIRED; message='TUN 缺少 IPv6 配置。请在“配置订阅 → 入站与 TUN”补全双栈设置，或下载并预览 OpenWrt 完整配置。'
     elif grep -Fq 'managed capture requires DNS interception and usable dual-stack peers' "$check"; then code=GATEWAY_DNS_REQUIRED; message='当前网关选择了 DNS 接管，但配置未启用 DNS 或 TUN DNS 接管。请核对“配置订阅 → DNS 设置 / 入站与 TUN”。'
+    elif grep -Fq 'FAKE_IP_STORE_BUSY' "$check"; then code=FAKE_IP_STORE_BUSY; message='Fake-IP 文件正在使用，未能核对持有它的核心和配置。请刷新状态并核对当前配置，保留原文件。'
     elif grep -Eq 'unsupported Fake-IP journal format|truncated FakeIP|invalid FakeIP|Fake-IP range changed|FakeIP journal is too large|FakeIP journal must be a regular file' "$check"; then code=FAKE_IP_STORE_INVALID; message='Fake-IP 持久化文件无法读取或与地址池不匹配。请在“配置订阅 → DNS 设置”核对地址池、持久化文件和程序版本，保留原文件以便恢复。'
     fi
-    rm -f "$check"
-    json_load "$report"; json_add_boolean ok 0; json_add_boolean ready 0
+    if [ -n "${2:-}" ]; then json_load "$2"; else json_init; fi
+    json_add_boolean ok 0; json_add_boolean ready 0
+    json_add_string outcome not_committed
     json_add_string code "$code"; json_add_string message "$message"
     [ -z "$component" ] || json_add_string component "$component"
     json_dump
+}
+preflight_report() {
+    report=$("$CORE" openwrt preflight 2>/dev/null) || { reply 0 CONFIGURATION_CHECK_FAILED; return; }
+    json_load "$report"; json_get_var ready ready
+    if [ "$ready" != 1 ]; then printf '%s\n' "$report"; return; fi
+    check=$(mktemp /var/run/passgo-check.XXXXXX)
+    if /usr/libexec/passgo-supervisor validate >"$check" 2>&1; then
+        rm -f "$check"; printf '%s\n' "$report"; return
+    fi
+    gateway_error "$check" "$report"
+    rm -f "$check"
 }
 startup_record() {
     [ ! -L /var/run/passgo-startup.json ] || return 1
@@ -75,13 +83,23 @@ load_input() {
     [ "${#input}" -le 65536 ] || exit 1
     json_load "$input"
 }
+log_identity() {
+    [ -f "$STATE/child" ] && [ ! -L "$STATE/child" ] || return 1
+    read -r pid birth < "$STATE/child" || return 1
+    case "$pid" in ''|0|*[!0-9]*) return 1 ;; esac
+    case "$birth" in ''|*[!0-9]*) return 1 ;; esac
+    [ "$(readlink "/proc/$pid/exe")" = "$CORE" ] &&
+        [ "$(awk '{print $22}' "/proc/$pid/stat" 2>/dev/null)" = "$birth" ] &&
+        printf '%s:%s' "$pid" "$birth"
+}
 case "${1:-}" in
-list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{},"prune_logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"fetch_profile_status":{"job":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"flow_page":{"after":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""},"clear_dns_cache":{"instance":"","generation":""}}' ;;
+list) echo '{"status":{},"summary":{},"configuration":{},"dashboard":{},"preflight":{},"logs":{"scope":"","before":"","current":""},"prune_logs":{},"diagnostics":{},"core_diagnostics":{"instance":"","generation":""},"gateway":{},"preview_gateway":{"text":"","revision":""},"save_gateway":{"text":"","apply":"","candidate":"","revision":""},"start":{},"stop":{},"apply":{},"validate":{},"confirm":{"activation":""},"fetch_profile":{"url":""},"fetch_profile_status":{"job":""},"profile_editor":{"text":""},"credentials":{"text":""},"set":{"kind":"","value":"","strategy":"","instance":"","generation":""},"flow_page":{"after":"","instance":"","generation":""},"close_flow":{"id":"","instance":"","generation":""},"test_node":{"node":"","protocol":"","instance":"","generation":""},"update_rules":{"instance":"","generation":""},"update_subscription":{"instance":"","generation":""},"release_memory":{"instance":"","generation":""},"clear_dns_cache":{"instance":"","generation":""},"interfaces":{}}' ;;
 call)
     case "${2:-}" in
     status) "$CORE" openwrt status ;;
     summary) /usr/libexec/passgo-observe ;;
     configuration) "$CORE" openwrt configuration ;;
+    interfaces) "$CORE" openwrt interfaces ;;
     dashboard) /usr/libexec/passgo-observe ;;
     fetch_profile_status)
         load_input; json_get_var job job
@@ -101,11 +119,32 @@ call)
     preflight) preflight_report ;;
     prune_logs) "$CORE" logs --role client prune 2>/dev/null || reply 0 LOG_PRUNE_FAILED ;;
     logs)
-        if report=$("$CORE" logs --role client read 2>/dev/null) && json_load "$report"; then
+        load_input; json_get_var scope scope || scope=''
+        json_get_var before before || before=''
+        json_get_var current current || current=''
+        case "$scope" in ''|read) level=all ;; error|warning|info) level=$scope ;; *) reply 0 INVALID_LOG_SCOPE; exit 0 ;; esac
+        set -- logs --role client read --level "$level"
+        if [ -n "$before" ]; then
+            [ "${#before}" = 72 ] && printf '%s' "$before" | grep -Eq '^[a-f0-9]{72}$' || { reply 0 INVALID_LOG_CURSOR; exit 0; }
+            set -- "$@" --before "$before"
+        fi
+        case "$current" in
+            1) identity=$(log_identity) || { reply 0 LOG_INSTANCE_UNAVAILABLE; exit 0; }
+                set -- "$@" --pid "${identity%:*}" ;;
+            ''|0) ;;
+            *) reply 0 INVALID_LOG_SCOPE; exit 0 ;;
+        esac
+        if report=$("$CORE" "$@" 2>/dev/null) && json_load "$report"; then
+            if [ "$current" = 1 ]; then
+                json_get_var confirmed start_confirmed || confirmed=0
+                [ "$confirmed" = 1 ] && [ "$(log_identity)" = "$identity" ] || { reply 0 LOG_INSTANCE_UNAVAILABLE; exit 0; }
+            fi
             json_add_boolean core_log_available 1
         else
+            [ -z "$before" ] && [ "$current" != 1 ] || { reply 0 LOG_PAGE_UNAVAILABLE; exit 0; }
             json_init; json_add_boolean ok 1; json_add_boolean core_log_available 0
         fi
+        if [ -n "$before" ] || [ "$current" = 1 ]; then json_dump; exit 0; fi
         journal=/var/run/passgo-management.log
         if [ -f "$journal" ] && [ ! -L "$journal" ]; then
             json_add_string management_text "$(tail -c 24576 "$journal")"
@@ -146,10 +185,8 @@ call)
     gateway)
         revision=$(file_revision /etc/config/passgo)
         value=$(ubus call uci get '{"config":"passgo"}')
-        lan_status=$(ubus -t 5 call network.interface.lan status 2>/dev/null || true)
-        lan_device=$(printf '%s' "$lan_status" | jsonfilter -e '@.l3_device' 2>/dev/null || true)
         [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
-        json_load "$value"; json_add_string revision "$revision"; json_add_string lan_device "$lan_device"; json_dump ;;
+        json_load "$value"; json_add_string revision "$revision"; json_dump ;;
     profile_editor)
         load_input; json_get_var value text
         json_load "$value"; json_select action; json_get_var output output || output=''
@@ -210,38 +247,52 @@ call)
             [ "${#revision}" = 64 ] && [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }
             tmp=$(mktemp -d /var/run/passgo-edit.XXXXXX)
             staged=''
-            trap '[ -z "$staged" ] || rm -f "$staged"; rm -f "$tmp/settings.json" "$tmp/passgo" "$tmp/.uci/passgo"; rmdir "$tmp/.uci" "$tmp" 2>/dev/null || true' EXIT
+            trap '[ -z "$staged" ] || rm -f "$staged"; rm -f "$tmp/check" "$tmp/settings.json" "$tmp/passgo" "$tmp/.uci/passgo"; rmdir "$tmp/.uci" "$tmp" 2>/dev/null || true' EXIT
             printf '%s' "$value" > "$tmp/settings.json"
-            if [ "$2" = preview_gateway ]; then
-                summary=$(/usr/libexec/passgo-supervisor preview "$tmp/settings.json" 2>/dev/null) && [ -n "$summary" ] || { reply 0 INVALID_GATEWAY_POLICY; exit 0; }
-                json_init; json_add_boolean ok 1; json_add_string preview "$summary"; json_add_string revision "$revision"; json_dump; exit 0
+            review=preview
+            if [ "$2" = save_gateway ]; then
+                json_get_var apply apply
+                json_get_var candidate candidate
+                case "$apply" in true) review=review ;; false) ;; *) exit 1 ;; esac
             fi
-            json_get_var apply apply
-            case "$apply" in true|false) ;; *) exit 1 ;; esac
-            # Validate the candidate's real interfaces and runtime dependencies
-            # before replacing the saved settings or stopping a working daemon.
-            /usr/libexec/passgo-supervisor validate "$tmp/settings.json" >/dev/null 2>&1 || { reply 0 INVALID_GATEWAY_POLICY; exit 0; }
+            # Keep the editor's exact list contract. A scalar or omitted list
+            # must never silently turn into automatic LAN or clear exclusions.
+            json_load "$value" && json_select values && json_select main || { reply 0 GATEWAY_CONFIGURATION_INVALID; exit 0; }
+            lists='interfaces include_ip include_mac exclude_ip exclude_mac bypass_destination'
+            for option in $lists; do
+                json_get_type kind "$option" && [ "$kind" = array ] || { reply 0 GATEWAY_CONFIGURATION_INVALID; exit 0; }
+            done
+            for option in scope dns ipv6 failure; do
+                json_get_type kind "$option" && [ "$kind" = string ] || { reply 0 GATEWAY_CONFIGURATION_INVALID; exit 0; }
+            done
+            summary=$(/usr/libexec/passgo-supervisor "$review" "$tmp/settings.json" 2>"$tmp/check") && [ -n "$summary" ] || { gateway_error "$tmp/check"; exit 0; }
+            # A netifd change between preview and commit can change the ingress
+            # without changing UCI. Bind the confirmed plan as well as the draft.
+            observed=$(printf '%s\n%s\n%s' "$revision" "$value" "$summary" | sha256sum) || exit 1
+            observed=${observed%% *}
+            if [ "$2" = preview_gateway ]; then
+                json_init; json_add_boolean ok 1; json_add_string preview "$summary"; json_add_string revision "$revision"; json_add_string candidate "$observed"; json_dump; exit 0
+            fi
+            [ "$candidate" = "$observed" ] || { reply 0 GATEWAY_PLAN_CHANGED; exit 0; }
             cp /etc/config/passgo "$tmp/passgo"
             mkdir "$tmp/.uci"
-            json_load "$value"; json_select values; json_select main
             for option in scope dns ipv6 failure; do
                 json_get_var value "$option"
                 uci -c "$tmp" -t "$tmp/.uci" set "passgo.main.$option=$value"
             done
-            for option in interfaces include_ip include_mac exclude_ip exclude_mac bypass_destination; do
+            for option in $lists; do
                 uci -c "$tmp" -t "$tmp/.uci" -q delete "passgo.main.$option" || true
-                if json_select "$option"; then
-                    json_get_keys keys
-                    for key in $keys; do json_get_var value "$key"; uci -c "$tmp" -t "$tmp/.uci" add_list "passgo.main.$option=$value"; done
-                    json_select ..
-                fi
+                json_select "$option"
+                json_get_keys keys
+                for key in $keys; do json_get_var value "$key"; uci -c "$tmp" -t "$tmp/.uci" add_list "passgo.main.$option=$value"; done
+                json_select ..
             done
             if [ "$apply" = true ]; then uci -c "$tmp" -t "$tmp/.uci" set passgo.main.enabled=1; fi
             uci -c "$tmp" -t "$tmp/.uci" commit passgo
             committed=$(file_revision "$tmp/passgo")
             # The supervisor can restore the saved UCI file independently of rpcd.
             # Serialize only publication, never validation or the restart itself.
-                    guard_write
+            guard_write
             staged=$(mktemp /etc/config/passgo.new.XXXXXX)
             cp "$tmp/passgo" "$staged"
             [ "$revision" = "$(file_revision /etc/config/passgo)" ] || { reply 0 GATEWAY_CONFLICT; exit 0; }

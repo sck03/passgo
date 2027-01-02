@@ -5,7 +5,7 @@
 'require passgo_editor as editor';
 
 return view.extend({
-    load:function(){return Promise.allSettled([editor.load(),pg.configuration(),pg.summary()]);},
+    load:function(){return Promise.allSettled([editor.load(),pg.configuration(),pg.status()]);},
     render:function(loaded){
         loaded=loaded || [];
         function received(index){return loaded[index]?.status==='fulfilled'?loaded[index].value:null;}
@@ -58,11 +58,27 @@ return view.extend({
             var result=await pg.profile({type:'clear_fake_ip_cache',revision:dnsEditor.pgRevision()});
             pg.notice(result.notice);
         }
+        var nodeBusy=false,nodeEpoch=0,updateNodes;
         function subscription(c){
-            subscriptionStatus.replaceChildren(pg.table([['订阅来源',field('subscription.url')?'已设置':'未设置'],
-                ['更新状态',c.subscription_update_running?'正在更新':c.subscription_update_status || '启动后可更新节点'],['更新范围','仅更新节点，保留本地规则、DNS 和认证信息']]));
+            runtime=c || {};
+            var configured=runtime.subscription_configured;
+            subscriptionStatus.replaceChildren(pg.table([
+                ['已保存的订阅来源',field('subscription.url')?'已设置':'未设置'],
+                ['运行配置',configured===true?'已设置':configured===false?'未设置':'尚未确认'],
+                ['更新状态',runtime.subscription_update_running?'正在更新':runtime.subscription_update_status || (runtime.running?'尚无更新结果':'启动后可更新节点')],
+                ['更新范围','仅更新节点，保留本地规则、DNS 和认证信息']]));
+            updateNodes?.pgSync();
         }
         subscription(runtime);
+        pg.follow(subscriptionStatus,()=>runtime.subscription_update_running && !nodeBusy,async function(){
+            var ticket=++nodeEpoch;
+            try {
+                var next=(await pg.status()).core;
+                if(ticket===nodeEpoch && (!pg.sameScope(runtime,next) || next.sequence>=runtime.sequence))subscription(next);
+            } catch(_) {
+                if(ticket===nodeEpoch)subscriptionStatus.textContent='更新结果暂不可读，稍后继续核对。';
+            }
+        });
         async function saveCredentials(){
             var values={},submitted=[];
             secretRows.forEach(function(row){
@@ -77,12 +93,17 @@ return view.extend({
             credentialStatus.textContent='认证信息已保存，下次启动生效。';
         }
         async function refreshNodes(){
-            var c=(await pg.status()).core;
-            if(!c?.running)throw new Error('请先启动核心，再更新节点订阅。');
-            if(c.subscription_configured!==true)throw new Error('当前配置未设置节点订阅地址。');
-            await pg.mutate('update_subscription',[],[],c);
-            subscriptionStatus.replaceChildren(E('p',{'class':'pg-status-note'},'节点更新已提交，正在读取结果。'));
-            subscription((await pg.status()).core || {});
+            if(nodeBusy || runtime.subscription_update_running)return;
+            nodeBusy=true;++nodeEpoch;
+            try {
+                var c=(await pg.status()).core;
+                if(!c?.running)throw new Error('请先启动核心，再更新节点订阅。');
+                if(c.subscription_configured!==true)throw new Error('当前配置未设置节点订阅地址。');
+                if(c.subscription_update_running){subscription(c);return;}
+                var receipt=await pg.mutate('update_subscription',[],[],c);
+                if(receipt)subscription(receipt);
+                subscription((await pg.status()).core);
+            } finally {nodeBusy=false;updateNodes?.pgSync();}
         }
         function syncOnline(){[downloadOnlineButton,saveOnlineButton,cancelOnlineButton].forEach(b=>b?.pgSync?.());}
         async function discardOnline(message){
@@ -175,7 +196,7 @@ return view.extend({
                     ]),
                     E('section',{'class':'pg-source-panel'},[
                         E('h3',{},'节点自动更新'),E('p',{'class':'pg-status-note'},'使用 VPS 的 nodes.yaml 链接。更新会保留规则、DNS、TUN 和认证信息。'),
-                        form(s=>s==='subscription',{actions:[gate.button('更新节点',refreshNodes,'cbi-button cbi-button-apply')]}),subscriptionStatus
+                        form(s=>s==='subscription',{actions:[updateNodes=gate.button('更新节点',refreshNodes,'cbi-button cbi-button-apply',()=>!nodeBusy && !runtime.subscription_update_running)]}),subscriptionStatus
                     ])
                 ])
             ],'subscriptions'),

@@ -145,6 +145,23 @@ async fn silent_verified_tls_times_out_during_http_setup_with_the_callers_contex
     let setup = logs.try_recv().unwrap();
     let failed = logs.try_recv().unwrap();
     assert!(setup.reason.contains("stage=http-setup"));
+    let millis = |field: &str| {
+        setup
+            .reason
+            .split_whitespace()
+            .find_map(|s| s.strip_prefix(field))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    };
+    // The inner HTTP SETTINGS timeout fires before the outer acquisition budget.
+    assert_eq!(millis("setup_budget_ms="), 6000);
+    assert!(millis("setup_elapsed_ms=") >= 3000);
+    assert!(setup.reason.contains("setup_source=transport"));
+    assert!(millis("elapsed_ms=") >= millis("setup_elapsed_ms="));
+    assert!(setup.reason.contains("outcome=unknown"));
+    assert!(failed.reason.contains("outcome=open-failed"));
+    assert!(failed.reason.contains("setup_failures=1"));
     assert!(setup.reason.contains("kind=TCP route=PROXY"));
     assert!(setup.reason.contains("protocol=Quota carrier=H2"));
     assert!(setup.reason.contains("target_port=42"));

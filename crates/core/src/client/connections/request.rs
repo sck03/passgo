@@ -7,7 +7,7 @@ pub(in crate::client) struct RequestPlan<'a> {
     pub token: &'a str,
     pub protocol: Protocol,
     pub options: &'a FlowOptions,
-    pub log: Option<super::super::telemetry::LogContext>,
+    pub log: Option<SetupLog<'a>>,
 }
 
 impl RequestPlan<'_> {

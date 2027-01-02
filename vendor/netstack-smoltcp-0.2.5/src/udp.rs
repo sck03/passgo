@@ -5,10 +5,9 @@ use std::{
 };
 
 use etherparse::PacketBuilder;
-use futures::{ready, Sink, SinkExt, Stream};
+use futures::{Sink, Stream};
 use smoltcp::wire::UdpPacket;
-use tokio::sync::mpsc::{Receiver, Sender};
-use tokio_util::sync::PollSender;
+use crate::packet_queue::{Receiver, Sender, Writer};
 use tracing::{error, trace};
 
 use crate::packet::{AnyIpPktFrame, IpPacket};
@@ -20,15 +19,15 @@ pub type UdpMsg = (
 );
 
 pub struct UdpSocket {
-    udp_rx: Receiver<AnyIpPktFrame>,
-    stack_tx: PollSender<AnyIpPktFrame>,
+    udp_rx: Receiver,
+    stack_tx: Writer,
 }
 
 impl UdpSocket {
-    pub(super) fn new(udp_rx: Receiver<AnyIpPktFrame>, stack_tx: Sender<AnyIpPktFrame>) -> Self {
+    pub(super) fn new(udp_rx: Receiver, stack_tx: Sender) -> Self {
         Self {
             udp_rx,
-            stack_tx: PollSender::new(stack_tx),
+            stack_tx: Writer::new(stack_tx),
         }
     }
 
@@ -39,17 +38,19 @@ impl UdpSocket {
             },
             WriteHalf {
                 stack_tx: self.stack_tx,
+                pending: None,
             },
         )
     }
 }
 
 pub struct ReadHalf {
-    udp_rx: Receiver<AnyIpPktFrame>,
+    udp_rx: Receiver,
 }
 
 pub struct WriteHalf {
-    stack_tx: PollSender<AnyIpPktFrame>,
+    stack_tx: Writer,
+    pending: Option<AnyIpPktFrame>,
 }
 
 impl Stream for ReadHalf {
@@ -94,11 +95,8 @@ impl Stream for ReadHalf {
 impl Sink<UdpMsg> for WriteHalf {
     type Error = std::io::Error;
 
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        match ready!(self.stack_tx.poll_ready_unpin(cx)) {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(err) => Poll::Ready(Err(std::io::Error::other(err))),
-        }
+    fn poll_ready(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.poll_flush(cx)
     }
 
     fn start_send(mut self: Pin<&mut Self>, item: UdpMsg) -> Result<(), Self::Error> {
@@ -124,32 +122,24 @@ impl Sink<UdpMsg> for WriteHalf {
             .write(&mut ip_packet_writer, &data)
             .map_err(|err| Error::other(format!("PacketBuilder::write: {err}")))?;
 
-        match self.stack_tx.start_send_unpin(ip_packet_writer) {
-            Ok(()) => Ok(()),
-            Err(err) => Err(Error::other(format!("send error: {err}"))),
-        }
+        self.pending = Some(ip_packet_writer);
+        Ok(())
     }
 
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        use std::io::Error;
-        match ready!(self.stack_tx.poll_flush_unpin(cx)) {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(err) => Poll::Ready(Err(Error::other(format!("flush error: {err}")))),
-        }
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        let this = self.get_mut();
+        this.stack_tx.poll_send(cx, &mut this.pending)
     }
 
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        use std::io::Error;
-        match ready!(self.stack_tx.poll_close_unpin(cx)) {
-            Ok(()) => Poll::Ready(Ok(())),
-            Err(err) => Poll::Ready(Err(Error::other(format!("close error: {err}")))),
-        }
+    fn poll_close(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.poll_flush(cx)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::SinkExt;
 
     #[tokio::test]
     async fn empty_datagrams_are_packets_for_both_address_families() {
@@ -159,11 +149,11 @@ mod tests {
         ] {
             let source = source.parse().expect("source");
             let destination = destination.parse().expect("destination");
-            let (_, input) = tokio::sync::mpsc::channel(1);
-            let (output, mut packets) = tokio::sync::mpsc::channel(1);
+            let (_, input) = crate::packet_queue::channel(1, None);
+            let (output, mut packets) = crate::packet_queue::channel(1, None);
             let (_, mut writer) = UdpSocket::new(input, output).split();
             // Repeated sends exceed the initial channel capacity without dropping
-            // empty payloads or retaining a consumed PollSender reservation.
+            // empty payloads or retaining a consumed reservation.
             for _ in 0..3 {
                 writer
                     .send((Vec::new(), source, destination))

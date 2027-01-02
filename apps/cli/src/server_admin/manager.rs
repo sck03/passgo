@@ -38,6 +38,7 @@ pub struct Manager {
     pub data: PathBuf,
     pub shortcut: PathBuf,
     pub unit: PathBuf,
+    pub(super) lock_path: PathBuf,
 }
 impl Manager {
     pub fn new(root: &Path) -> Self {
@@ -48,6 +49,7 @@ impl Manager {
             data: root.join(&DATA[1..]),
             shortcut: root.join("usr/local/bin/pg"),
             unit: root.join("etc/systemd/system").join(service::UNIT),
+            lock_path: root.join("run/lock/passgo-vps.lock"),
         }
     }
     pub fn installed(&self) -> Result<bool> {
@@ -74,6 +76,10 @@ impl Manager {
     pub fn active(&self) -> Result<Option<PathBuf>> {
         Ok(files::pointer(&self.config.join("current"))?
             .map(|id| self.config.join("profiles").join(id)))
+    }
+    pub fn document(profile: &Path) -> Result<ServerConfig> {
+        ServerConfig::decode(&files::read(&profile.join("server.toml"), 1024 * 1024)?)
+            .map_err(|_| "server.toml 无法解析，请核对字段和格式".into())
     }
     pub fn check(profile: &Path) -> Result<ServerConfig> {
         files::read(&profile.join("server.toml"), 1024 * 1024)?;
@@ -276,9 +282,9 @@ impl Manager {
             files::atomic(&self.unit, service::UNIT_BODY.as_bytes(), 0o644)?;
             files::atomic(&self.base.join("current"), revision.as_bytes(), 0o644)?;
             self.reload_service()?;
-            super::logs::install(self)?;
+            super::logs::remove(self)?;
             if active {
-                self.start(false)?;
+                self.restart()?;
             }
             Ok(())
         })();
@@ -332,7 +338,7 @@ impl Manager {
         {
             return Err("restored installation changed before recovery".into());
         }
-        self.start_verified(false)
+        self.launch("restart")
     }
     pub async fn update_rules(&self) -> Result<()> {
         // The existing command owns download limits, provenance and atomic rules.
@@ -369,6 +375,11 @@ impl Manager {
     }
     pub fn discard(&self) -> Result<()> {
         let draft = self.config.join("draft");
+        let _guard = draft.try_exists()?.then(|| self.draft_lock()).transpose()?;
+        self.remove_draft()
+    }
+    fn remove_draft(&self) -> Result<()> {
+        let draft = self.config.join("draft");
         if draft.try_exists()? {
             self.allowed_profile(&draft)?;
             for item in fs::read_dir(&draft)? {
@@ -395,15 +406,50 @@ impl Manager {
         }
         Ok(())
     }
+    pub fn changes(&self) -> Result<()> {
+        let draft = self.config.join("draft");
+        if !draft.try_exists()? {
+            println!("当前没有草稿。");
+            return Ok(());
+        }
+        self.allowed_profile(&draft)?;
+        let before = files::text(&self.config.join("draft-base"), 80)?;
+        if before != files::pointer(&self.config.join("current"))?.unwrap_or_default() {
+            println!("草稿基线和当前配置不同。请核对后重新编辑，直接保存会被拒绝。");
+        }
+        let current = self
+            .active()?
+            .as_deref()
+            .map(files::inventory)
+            .transpose()?
+            .unwrap_or_default();
+        let candidate = files::inventory(&draft)?;
+        let mut changed = false;
+        for &name in PROFILE_FILES {
+            let state = match (current.get(name), candidate.get(name)) {
+                (Some(a), Some(b)) if a != b => "修改",
+                (Some(_), None) => "移除",
+                (None, Some(_)) => "新增",
+                _ => continue,
+            };
+            changed = true;
+            println!("{state} · {name}");
+        }
+        if !changed {
+            println!("草稿与已保存文件内容一致。");
+        }
+        println!("仅列出文件变化。保存前会校验完整配置，加载仍需重启。");
+        Ok(())
+    }
     pub fn save(&self) -> Result<()> {
         let draft = self.config.join("draft");
         self.allowed_profile(&draft)?;
+        let _editing = self.draft_lock()?;
         let before = files::text(&self.config.join("draft-base"), 80)?;
         if before != files::pointer(&self.config.join("current"))?.unwrap_or_default() {
             return Err("配置冲突；未保存的配置副本保留".into());
         }
-        let mut config: ServerConfig =
-            toml::from_str(&files::text(&draft.join("server.toml"), 1024 * 1024)?)?;
+        let mut config = Self::document(&draft)?;
         super::subscription::refresh(&draft, &mut config)?;
         if config.certificate != Path::new("server.pem")
             || config.private_key != Path::new("server-key.pem")
@@ -427,11 +473,22 @@ impl Manager {
         if !before.is_empty() {
             files::atomic(&self.config.join("previous"), before.as_bytes(), 0o640)?;
         }
-        files::atomic(&self.config.join("current"), revision.as_bytes(), 0o640)?;
-        self.profile_permissions(&self.config)?;
-        self.discard()?;
-        self.prune(&self.config, "profiles")?;
-        println!("文件已保存；需要重启才会应用，重启会中断已有连接。");
+        if let Err(error) = files::atomic(&self.config.join("current"), revision.as_bytes(), 0o640)
+        {
+            let state = match files::pointer(&self.config.join("current")) {
+                Ok(Some(id)) if id == revision => "新配置指针已切换，持久化未确认",
+                Ok(id) if id.as_deref().unwrap_or_default() == before => "当前配置未切换",
+                _ => "当前配置指针未知",
+            };
+            return Err(format!("{state}，请只读核对，不要重复提交。{error}").into());
+        }
+        println!("配置已保存，重启后加载。当前连接未中断。");
+        self.profile_permissions(&self.config)
+            .map_err(|e| format!("配置已保存，权限整理失败。{e}"))?;
+        self.remove_draft()
+            .map_err(|e| format!("配置已保存，草稿清理未完成。{e}"))?;
+        self.prune(&self.config, "profiles")
+            .map_err(|e| format!("配置已保存，草稿已清理，旧配置整理失败。{e}"))?;
         Ok(())
     }
     pub fn ready(&self) -> Result<bool> {
@@ -470,32 +527,61 @@ impl Manager {
             && expected.is_subset(&service::listeners(pid)?)
             && service::identity(pid)? == before)
     }
-    pub fn start(&self, enable: bool) -> Result<()> {
-        service::ownership(&self.unit, self.installed()?, &self.platform.info()?)?;
-        self.start_verified(enable)
+    fn require_unit(&self) -> Result<()> {
+        if !service::ownership(&self.unit, self.installed()?, &self.platform.info()?)? {
+            return Err("没有可确认的受管服务，请先检查安装".into());
+        }
+        Ok(())
     }
-    fn start_verified(&self, enable: bool) -> Result<()> {
+    pub fn start(&self) -> Result<()> {
+        self.require_unit()?;
+        self.launch("start")
+    }
+    pub fn restart(&self) -> Result<()> {
+        self.require_unit()?;
+        self.launch("restart")
+    }
+    pub fn apply_saved(&self) -> Result<()> {
+        self.restart().map_err(|e| {
+            format!("配置已保存，重启或加载结果未确认。请查看服务状态及日志。{e}").into()
+        })
+    }
+    fn launch(&self, action: &str) -> Result<()> {
         let profile = self.active()?.ok_or("先完成配置")?;
         Self::check(&profile)?;
         self.check_as_service(&self.binary()?, &profile)?;
-        self.platform.action("restart")?;
+        self.platform.action(action)?;
         let end = Instant::now() + Duration::from_secs(10);
         while Instant::now() < end {
             if self.ready().unwrap_or(false) {
-                if enable {
-                    self.platform.action("enable")?;
-                }
-                println!("核心已加载所选配置，本机 TCP/UDP 监听已确认。");
+                println!("核心已加载所选配置，本机 TCP/UDP 监听已确认。开机自启设置保持不变。");
                 return Ok(());
             }
             std::thread::sleep(Duration::from_millis(250));
         }
-        Err("启动结果未知待核对；使用 pg status 和本地日志，不要重复盲目启动".into())
+        Err("未确认加载所选配置，请查看服务与诊断。如果服务仍在运行，启动不会替代重启。".into())
+    }
+    pub fn autostart(&self, enabled: bool) -> Result<()> {
+        self.require_unit()?;
+        let (action, expected) = if enabled {
+            ("enable", "enabled")
+        } else {
+            ("disable", "disabled")
+        };
+        self.platform.action(action)?;
+        let state = self.platform.info()?;
+        if state.get("UnitFileState").is_none_or(|v| v != expected) {
+            return Err("开机自启设置未获确认，请只读检查服务状态".into());
+        }
+        println!(
+            "开机自启已{}，本次运行状态保持不变。",
+            if enabled { "开启" } else { "关闭" }
+        );
+        Ok(())
     }
     pub fn stop(&self) -> Result<()> {
-        service::ownership(&self.unit, self.installed()?, &self.platform.info()?)?;
+        self.require_unit()?;
         self.platform.action("stop")?;
-        self.platform.action("disable")?;
         let state = self.platform.info()?;
         if state.get("MainPID").is_none_or(|p| p != "0")
             || state
@@ -504,6 +590,7 @@ impl Manager {
         {
             return Err("停止结果未知；请只读核对".into());
         }
+        println!("核心已停止，开机自启设置保持不变。");
         Ok(())
     }
     pub fn backup(&self, output: &Path) -> Result<()> {
@@ -614,6 +701,8 @@ impl Manager {
         super::remove_certificate_timer(self)?;
         super::logs::remove(self)?;
         self.stop()?;
+        self.autostart(false)
+            .map_err(|e| format!("核心已停止，关闭开机自启失败。{e}"))?;
         super::network_settings::uninstall(self)?;
         fs::remove_file(&self.shortcut)?;
         fs::remove_file(&self.unit)?;

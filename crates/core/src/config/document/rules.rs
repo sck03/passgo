@@ -103,8 +103,7 @@ fn candidate(rule: &Rule, index: usize) -> Option<String> {
         || !rule.cidrs.is_empty()
         || !rule.ports.is_empty()
         || rule.rule_set.is_some()
-        || serde_json::to_value(&rule.requirements).ok()?
-            != serde_json::to_value(crate::route::Requirements::default()).ok()?
+        || rule.requirements != crate::route::Requirements::default()
     {
         return None;
     }
@@ -131,6 +130,7 @@ fn candidate(rule: &Rule, index: usize) -> Option<String> {
         "domain_suffix" => "DOMAIN-SUFFIX",
         "domain_keyword" => "DOMAIN-KEYWORD",
         "domain_regex" => "DOMAIN-REGEX",
+        "ip_cidr" if values[0].as_str()?.contains(':') => "IP-CIDR6",
         "ip_cidr" => "IP-CIDR",
         "source_ip_cidr" => "SRC-IP-CIDR",
         "port" | "port_range" => "DST-PORT",

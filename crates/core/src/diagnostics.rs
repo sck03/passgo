@@ -1,5 +1,27 @@
 //! Safe error facts: never raw error strings, addresses, headers or credentials.
 use crate::Error;
+
+/// RESET has a deliberately small rejection vocabulary. A fallback wire DIAL
+/// does not imply that a target dial occurred during data transfer.
+pub(crate) fn code(error: &Error, forwarding: bool) -> String {
+    use passgo_transport::Error as Transport;
+    match error {
+        Error::Cancelled => "CANCELLED".into(),
+        Error::Transport(Transport::Tls) => "TLS".into(),
+        Error::Transport(Transport::Auth) => "AUTH".into(),
+        Error::Transport(Transport::Timeout) => "TIMEOUT".into(),
+        Error::Transport(Transport::Closed | Transport::Eof) => "TRANSPORT_CLOSED".into(),
+        Error::Transport(Transport::Io(_)) if forwarding => "TRANSPORT_IO".into(),
+        Error::Io(e) if forwarding && e.kind() != std::io::ErrorKind::PermissionDenied => {
+            "FORWARD_IO".into()
+        }
+        Error::Transport(
+            Transport::Http | Transport::Capability | Transport::Connect | Transport::Busy,
+        ) if forwarding => "TRANSPORT_FAILED".into(),
+        _ => crate::session::reason(error).to_string(),
+    }
+}
+
 pub(crate) fn facts(error: &Error) -> String {
     let io = match error {
         Error::Io(io) | Error::Dial(io) | Error::Transport(passgo_transport::Error::Io(io)) => {

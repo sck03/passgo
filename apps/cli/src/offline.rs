@@ -14,9 +14,26 @@ pub(super) fn run(command: Command) -> Result<Option<Command>> {
             match role {
                 #[cfg(feature = "client")]
                 Role::Client => {
-                    passgo_core::client::Client::new(passgo_core::config::ClientConfig::load(
-                        &config,
-                    )?)?;
+                    if let Some(owner) = passgo_core::client::Client::check_file(&config)? {
+                        // An occupied journal needs just one bounded, read-only IPC exchange.
+                        let runtime = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        let confirmed = runtime.block_on(async {
+                            tokio::time::timeout(
+                                std::time::Duration::from_secs(3),
+                                super::request(&owner.endpoint, super::ControlCommand::Snapshot),
+                            )
+                            .await
+                            .is_ok_and(|response| response.is_ok_and(|s| owner.confirmed_by(&s)))
+                        });
+                        if !confirmed {
+                            return Err(
+                                "FAKE_IP_STORE_BUSY: active journal owner or profile not confirmed"
+                                    .into(),
+                            );
+                        }
+                    }
                 }
                 Role::Server => {
                     let config = passgo_core::config::ServerConfig::load(&config)?;

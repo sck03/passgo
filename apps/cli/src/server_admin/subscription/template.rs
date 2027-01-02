@@ -1,6 +1,6 @@
 //! Client defaults and profile generation; no service or network side effects.
 use super::{Result, Template, base, connection, files, pin_suffix};
-use passgo_core::config::{ClientConfig, ClientResources, PortStrategy, ServerConfig};
+use passgo_core::config::{ClientConfig, ClientResources, PortStrategy, ServerConfig, document};
 use passgo_core::route::{Profile, Routing, Rule};
 use passgo_core::subscription::{PUBLISHED_NODE, TEMPLATES};
 use passgo_transport::{Carrier, ProbeUrl};
@@ -124,10 +124,10 @@ impl Options {
             settings.upload_limit = Some(value);
         }
         if let Some(value) = self.buffer_bytes {
-            settings.resources.buffer_bytes = value;
+            settings.resources.buffer_bytes = Some(value);
         }
         if let Some(value) = self.window_bytes {
-            settings.resources.window_bytes = value;
+            settings.resources.window_bytes = Some(value);
         }
         if let Some(value) = self.port_strategy {
             settings.port_strategy = match value.as_str() {
@@ -144,16 +144,40 @@ impl Options {
             };
         }
         if let Some(value) = self.congestion {
-            settings.resources.congestion = match value.as_str() {
+            settings.resources.congestion = Some(match value.as_str() {
                 "cubic" => passgo_transport::Congestion::Cubic,
                 "bbr" => passgo_transport::Congestion::Bbr,
                 "new-reno" => passgo_transport::Congestion::NewReno,
                 _ => return Err("H3 拥塞控制无效".into()),
-            };
+            });
         }
         settings.validate()?;
         *destination = candidate;
         Ok(())
+    }
+}
+
+// Only the defaults that the administrator actually changed override existing
+// per-platform policy. Explicit zero restores the core's automatic sizing.
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub(in crate::server_admin) struct ResourceOverrides {
+    buffer_bytes: Option<usize>,
+    window_bytes: Option<usize>,
+    congestion: Option<passgo_transport::Congestion>,
+}
+impl ResourceOverrides {
+    fn apply(&self, mut limits: ClientResources) -> ClientResources {
+        if let Some(value) = self.buffer_bytes {
+            limits.buffer_bytes = value;
+        }
+        if let Some(value) = self.window_bytes {
+            limits.window_bytes = value;
+        }
+        if let Some(value) = self.congestion {
+            limits.congestion = value;
+        }
+        limits
     }
 }
 
@@ -165,7 +189,7 @@ pub(in crate::server_admin) struct Settings {
     pub proxy_dns: SocketAddr,
     pub test_url: String,
     pub upload_limit: Option<u64>,
-    pub resources: ClientResources,
+    pub resources: ResourceOverrides,
     pub port_strategy: PortStrategy,
     pub carriers: Vec<Carrier>,
 }
@@ -177,7 +201,7 @@ impl Default for Settings {
             proxy_dns: SocketAddr::from(([1, 1, 1, 1], 53)),
             test_url: "https://www.gstatic.com/generate_204".into(),
             upload_limit: None,
-            resources: ClientResources::default(),
+            resources: ResourceOverrides::default(),
             port_strategy: PortStrategy::default(),
             carriers: vec![Carrier::H3, Carrier::H2],
         }
@@ -185,7 +209,9 @@ impl Default for Settings {
 }
 impl Settings {
     pub fn validate(&self) -> Result<()> {
-        self.resources.validate()?;
+        self.resources
+            .apply(ClientResources::default())
+            .validate()?;
         ProbeUrl::try_from(self.test_url.clone())?;
         if [self.bootstrap_dns, self.direct_dns, self.proxy_dns]
             .iter()
@@ -198,121 +224,184 @@ impl Settings {
         Ok(())
     }
 }
-pub(in crate::server_admin) fn node(
+/// Build the same node and transport settings for the short connection example,
+/// each platform profile and the node-only publication.
+pub(in crate::server_admin) fn basic(
     server: &ServerConfig,
     settings: &connection::Settings,
-) -> Result<serde_json::Value> {
+) -> Result<ClientConfig> {
+    let defaults = &settings.template;
+    defaults.validate()?;
     let primary = server.listen.first().ok_or("缺少监听")?.port();
-    let mut node = json!({"name":PUBLISHED_NODE,"host":settings.host,"port":primary,"port_strategy":settings.template.port_strategy,"server_name":settings.server_name,"token_env":"PASSGO_TOKEN"});
+    let mut config: ClientConfig = serde_json::from_value(json!({
+        "listen": ["127.0.0.1:1080"],
+        "nodes": [{"name": PUBLISHED_NODE, "host": settings.host, "port": primary,
+            "server_name": settings.server_name, "port_strategy": defaults.port_strategy,
+            "protocol_ports": server.protocol_ports}],
+        "path": server.path, "protocols": server.protocols, "carriers": defaults.carriers,
+        "protocol_strategy": "auto", "default_udp_mode": "stream-dgram",
+        "routing": {"profile":"proxy-all"}
+    }))?;
+    let node = &mut config.nodes[0];
     if server.protocol_ports.is_empty() {
-        let mut ports: Vec<_> = server
-            .listen
-            .iter()
-            .map(|address| address.port())
-            .filter(|port| *port != primary)
-            .collect();
-        ports.sort_unstable();
-        ports.dedup();
-        if !ports.is_empty() {
-            node["ports"] = json!(ports);
+        // Ordered means the administrator's configured preference, not numeric order.
+        for peer in &server.listen {
+            let port = peer.port();
+            if port != primary && !node.ports.contains(&port) {
+                node.ports.push(port);
+            }
         }
-    } else {
-        node["protocol_ports"] = serde_json::to_value(&server.protocol_ports)?;
     }
     if settings.host.parse::<std::net::IpAddr>().is_err() {
-        node["bootstrap_resolver"] = settings.template.bootstrap_dns.to_string().into();
+        node.bootstrap_resolver = Some(defaults.bootstrap_dns);
     }
     if settings.private_ca {
-        node["ca_pem"] = files::text(&server.certificate, 8192)?.into();
+        node.ca_pem = Some(files::text(&server.certificate, 8192)?);
     }
-    Ok(node)
+    config.resources = defaults.resources.apply(ClientResources::default());
+    config.upload_bytes_per_second = defaults.upload_limit.unwrap_or_default();
+    config.validate()?;
+    Ok(config)
 }
+
+fn platform_notes(platform: Template, linked: bool) -> String {
+    let purpose = match platform {
+        Template::Desktop => "Windows 桌面。通过本机命名管道控制服务，按需开启系统代理。",
+        Template::DesktopLinux => "Linux 桌面。通过本机 Unix 套接字控制服务，按需开启系统代理。",
+        Template::DesktopMacos => "macOS 桌面。通过本机 Unix 套接字控制服务，按需开启系统代理。",
+        Template::Mobile => "Android 和 Apple 移动端。导入后另行授权系统 VPN。",
+        Template::Openwrt => {
+            "OpenWrt。入口在 LuCI 网关设置中选择，可用 @lan 跟随逻辑网络。应用后请核验并确认接管。"
+        }
+        Template::Nodes => {
+            return "# 仅更新节点地址和端口等连接参数。请保留本机凭据、信任与策略。\n".into();
+        }
+    };
+    let update = if linked {
+        "# subscription 定期更新节点。profile-source 的完整配置需要先预览并确认。\n"
+    } else {
+        ""
+    };
+    format!(
+        "# {purpose}\n\
+        # 私有配置内含设备令牌，请妥善保管文件和订阅地址。\n\
+        # 新增节点后请在 proxy-groups 引用它。固定 VPS 的 selected 只影响新连接。\n\
+        # rules 从上到下匹配，默认局域网和中国大陆直连，其余流量通过代理。\n{update}"
+    )
+}
+
+fn inherit_limits(
+    config: &mut ClientConfig,
+    defaults: &Settings,
+    server: &ServerConfig,
+    name: &str,
+) -> Result<()> {
+    let Some(existing) = server
+        .subscription
+        .as_ref()
+        .filter(|p| !p.profiles.is_empty())
+    else {
+        return Ok(());
+    };
+    // Never replace unreadable user limits with a fresh, unlimited profile.
+    let previous = existing
+        .profiles
+        .get(name)
+        .ok_or("已发布的客户端配置不完整")?;
+    let previous = document::decode(previous.as_bytes())
+        .map_err(|_| "无法回读已发布的客户端配置，未修改原订阅")?;
+    config.upload_bytes_per_second = defaults
+        .upload_limit
+        .unwrap_or(previous.upload_bytes_per_second);
+    config.resources = defaults.resources.apply(previous.resources);
+    Ok(())
+}
+
 pub(in crate::server_admin) fn templates(
     server: &ServerConfig,
     settings: &connection::Settings,
     secret: Option<&str>,
     device_token: &str,
 ) -> Result<BTreeMap<String, String>> {
-    settings.template.validate()?;
-    if device_token.len() != 64 || !device_token.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("节点认证信息无效".into());
-    }
-    let node = node(server, settings)?;
-    let pin = pin_suffix(server, settings)?;
-    let rules = rules()?;
-    let routing = Routing::bundled(Profile::BypassCn, &rules)?;
+    super::authorized_device(server, device_token)?;
+    let mut common = basic(server, settings)?;
+    let defaults = &settings.template;
+    let mut feed = common.nodes[0].clone();
+    feed.ca_pem = None;
+    let nodes = document::encode_nodes(&[feed])?;
+    common.nodes[0].token = Some(device_token.into());
+    common.rules = rules()?;
+    common.routing = Routing::bundled(Profile::BypassCn, &common.rules)?;
+    common.node_strategy = passgo_core::config::Strategy::Fallback;
+    common.proxy_groups = serde_json::from_value(json!([
+        {"name":AUTO,"type":"auto","proxies":[PUBLISHED_NODE]},
+        {"name":FIXED,"type":"select","proxies":[PUBLISHED_NODE],"selected":PUBLISHED_NODE}
+    ]))?;
+    common.url_test = Some(serde_json::from_value(json!({
+        "url":defaults.test_url,"interval_secs":180,"tolerance_ms":50
+    }))?);
+    let source = if let Some(secret) = secret {
+        if secret.len() != 64
+            || !secret.bytes().all(|b| b.is_ascii_hexdigit())
+            || secret.eq_ignore_ascii_case(device_token)
+        {
+            return Err("订阅访问密钥无效，请使用独立的订阅密钥".into());
+        }
+        let root = format!("{}/subscription/{secret}", base(server, settings)?);
+        let pin = pin_suffix(server, settings)?;
+        common.subscription = Some(passgo_core::subscription::Settings {
+            url: format!("{root}/nodes.yaml{pin}"),
+            interval_hours: 24,
+        });
+        Some((root, pin))
+    } else {
+        None
+    };
+
     let mut profiles = BTreeMap::new();
     for name in TEMPLATES {
         let platform = Template::from_name(name)?;
-        let mut node = node.clone();
+        let mut text = platform_notes(platform, source.is_some());
         if platform == Template::Nodes {
-            node.as_object_mut().ok_or("节点对象无效")?.remove("ca_pem");
-            let config: ClientConfig =
-                serde_json::from_value(json!({"listen":["127.0.0.1:1080"],"nodes":[node]}))?;
-            profiles.insert(
-                name.into(),
-                passgo_core::config::document::encode_nodes(&config.nodes)?,
-            );
-            continue;
-        }
-        node["token"] = device_token.into();
-        let previous = server
-            .subscription
-            .as_ref()
-            .and_then(|published| published.profiles.get(name))
-            .and_then(|yaml| passgo_core::config::document::decode(yaml.as_bytes()).ok())
-            .map(|config| config.upload_bytes_per_second);
-        let mut raw = json!({
-            "listen":["127.0.0.1:1080"],"nodes":[node],"path":server.path,"protocols":server.protocols,
-            "carriers":settings.template.carriers,"resources":settings.template.resources,
-            "upload_bytes_per_second":settings.template.upload_limit.or(previous).unwrap_or(0),
-            "node_strategy":"fallback","protocol_strategy":"auto","default_udp_mode":"stream-dgram",
-            "proxy_groups":[{"name":AUTO,"type":"auto","proxies":[PUBLISHED_NODE]},
-                {"name":FIXED,"type":"select","proxies":[PUBLISHED_NODE],"selected":PUBLISHED_NODE}],
-            "url_test":{"url":settings.template.test_url,"interval_secs":180,"tolerance_ms":50},
-            "dns":{"listen":"127.0.0.1:1053","direct_resolver":settings.template.direct_dns,"proxy_resolver":settings.template.proxy_dns,"fake_ip":true,"cache_capacity":0,"fake_ip_store":if platform==Template::Openwrt {"/etc/passgo/fakeip.db"} else {"fakeip.db"},"real_ip_suffixes":["lan","local"]}
-        });
-        let managed = matches!(platform, Template::Mobile | Template::Openwrt);
-        if managed {
-            raw["tun"] = json!({"name":"passgo0","ipv4":"172.19.0.1/30","ipv6":"fdfe:dcba:9876::1/126","mtu":1500,"dns_hijack":true});
-        }
-        let control = match platform {
-            Template::Openwrt => Some("/var/run/passgo/control.sock"),
-            Template::Desktop => Some(passgo_control::DESKTOP_WINDOWS_PIPE),
-            Template::DesktopLinux | Template::DesktopMacos => {
-                Some(passgo_control::DESKTOP_UNIX_SOCKET)
+            text.push_str(&nodes);
+        } else {
+            let mut config = common.clone();
+            inherit_limits(&mut config, defaults, server, name)?;
+            let managed = matches!(platform, Template::Mobile | Template::Openwrt);
+            config.control = match platform {
+                Template::Openwrt => Some("/var/run/passgo/control.sock"),
+                Template::Desktop => Some(passgo_control::DESKTOP_WINDOWS_PIPE),
+                Template::DesktopLinux | Template::DesktopMacos => {
+                    Some(passgo_control::DESKTOP_UNIX_SOCKET)
+                }
+                Template::Mobile | Template::Nodes => None,
             }
-            Template::Mobile | Template::Nodes => None,
-        };
-        if let Some(control) = control {
-            raw["control"] = control.into();
+            .map(str::to_owned);
+            config.dns = Some(serde_json::from_value(json!({
+                "listen":"127.0.0.1:1053","direct_resolver":defaults.direct_dns,
+                "proxy_resolver":defaults.proxy_dns,"fake_ip":true,"cache_capacity":0,
+                "fake_ip_store":if platform==Template::Openwrt {"/etc/passgo/fakeip.db"} else {"fakeip.db"},
+                "real_ip_suffixes":["lan","local"]
+            }))?);
+            if managed {
+                config.tun = Some(serde_json::from_value(json!({
+                    "name":"passgo0","ipv4":"172.19.0.1/30","ipv6":"fdfe:dcba:9876::1/126",
+                    "mtu":1500,"dns_hijack":true
+                }))?);
+            }
+            if let Some((root, pin)) = &source {
+                config.profile_source = Some(passgo_core::config::ProfileSource {
+                    url: format!("{root}/{name}{pin}"),
+                });
+            }
+            config.validate()?;
+            config.validate_runtime(managed)?;
+            text.push_str(&document::encode(&config)?);
         }
-        if let Some(secret) = secret {
-            let root = format!("{}/subscription/{secret}", base(server, settings)?);
-            raw["subscription"] =
-                json!({"url":format!("{root}/nodes.yaml{pin}"),"interval_hours":24});
-            raw["profile_source"] = json!({"url":format!("{root}/{name}{pin}")});
+        if text.len() > passgo_core::subscription::MAX_PROFILE {
+            return Err(format!("生成的 {name} 超出订阅文件大小限制").into());
         }
-        let mut config: ClientConfig = serde_json::from_value(raw)?;
-        config.rules = rules.clone();
-        config.routing = routing.clone();
-        config.validate()?;
-        config.validate_runtime(managed)?;
-        let notes = "# 局域网及大陆默认直连，其他目标默认代理。仅使用服务端已启用的协议。
-# Facebook、Instagram 等社交、登录、支付、AI 和开发服务共用「固定 VPS」。
-# 多台 VPS 使用不同节点名，加入两个组后只改「固定 VPS」的 selected。原订阅节点保留 my-vps。
-# 同一台的协议专用入口写入 protocol-ports；port / ports 为默认入口，不混入专用组。
-# port-strategy: random 为每条新流在当前协议组内随机选择首选端口，仅复用该端口的承载。
-# 新建承载可在目标 OPEN 前回退到同组其他端口；活动流不跳端口，不保证防封。
-# 协议、承载和端口可切换，所选节点不可用时不换机。
-# 需保留目标域名（如 FakeIP）。双栈或多出口 VPS 的公网 IPv4 和 IPv6 可能不同。
-# 默认可靠 UDP，重传可能增加延迟。Folio page-repair 和 Mosaic sliding-code 需要 H3。
-# 缓冲与窗口 0 表示自动，上传 0 表示不限速。已包含认证信息，请私下保存配置和订阅链接。
-";
-        profiles.insert(
-            name.into(),
-            format!("{notes}{}", passgo_core::config::document::encode(&config)?),
-        );
+        profiles.insert(name.into(), text);
     }
     Ok(profiles)
 }

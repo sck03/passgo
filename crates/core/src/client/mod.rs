@@ -8,10 +8,12 @@ mod endpoints;
 mod flows;
 mod ingress;
 pub use ingress::{IngressDrop, UdpAssociations, UdpInbox};
-pub use passgo_runtime::resources::{QueueBudget, QueueLease};
+pub use passgo_runtime::resources::{IngressReservation, QueueBudget, QueueLease};
 mod bindings;
 mod periodic;
 pub(crate) mod pipe;
+mod preflight;
+pub use preflight::JournalOwner;
 mod quality;
 mod rules;
 mod selection;
@@ -178,11 +180,8 @@ impl Drop for FlowGuard {
                 }
             }
         }
-        self.client.event_context(
-            Some(self.id),
-            self.reason.as_deref().unwrap_or("CANCELLED"),
-            Some(log),
-        );
+        self.client
+            .flow_event(self.id, self.reason.as_deref().unwrap_or("CANCELLED"), log);
     }
 }
 impl Client {
@@ -228,29 +227,10 @@ impl Client {
         config.routing.load(std::path::Path::new("."))?;
         config.routing.prepare(&config.rules, config.dns.as_ref())?;
         config.validate()?;
-        config.validate_runtime(passgo_socket::managed())?;
-        let transports = credentials::validate(&config, &credentials, None, 1)?;
+        let transports = Self::validate_material(&config, &credentials)?;
         let fake_ip = match shared_fake_ip {
             Some(shared) => shared,
-            None => Arc::new(
-                match config.dns.as_ref().and_then(|d| d.fake_ip_store.as_deref()) {
-                    Some(path) => crate::dns::FakeIp::persistent_with_range(
-                        32768,
-                        path,
-                        config
-                            .dns
-                            .as_ref()
-                            .map_or(crate::dns::FakeIp::IPV4_POOL, |d| d.fake_ip_range),
-                    )?,
-                    None => crate::dns::FakeIp::with_range(
-                        32768,
-                        config
-                            .dns
-                            .as_ref()
-                            .map_or(crate::dns::FakeIp::IPV4_POOL, |d| d.fake_ip_range),
-                    )?,
-                },
-            ),
+            None => Arc::new(Self::open_fake_ip(config.dns.as_ref())?),
         };
         let (sequence, _) = watch::channel(1);
         let budget = Budget::new(config.upload_bytes_per_second);
@@ -627,7 +607,7 @@ impl Client {
                 cancel: cancel.clone(),
             },
         );
-        self.event(Some(id), "OPENED");
+        self.flow_event(id, "OPENED", log_context);
         FlowGuard {
             client: self.clone(),
             id,

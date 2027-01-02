@@ -1,6 +1,121 @@
 #![allow(clippy::unwrap_used)]
 use super::*;
 #[test]
+fn upgrade_rechecks_previous_install_and_pending_editor_before_switching() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let manager = &fixture.manager;
+    let previous = files::pointer(&manager.base.join("current"))
+        .unwrap()
+        .unwrap();
+    upgrade::check_previous(manager, &previous).unwrap();
+    assert!(upgrade::check_previous(manager, &"b".repeat(40)).is_err());
+    fixture.profile();
+    manager.draft(false).unwrap();
+    assert!(upgrade::check_previous(manager, &previous).is_err());
+    assert_eq!(
+        files::pointer(&manager.base.join("current")).unwrap(),
+        Some(previous)
+    );
+}
+#[test]
+fn transaction_releases_prompt_time_and_rejects_changed_draft_and_revision() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let manager = &fixture.manager;
+    fixture.profile();
+    let before = manager.revision().unwrap();
+    let lock = manager.begin(&before).unwrap();
+    assert!(manager.lock().is_err());
+    let draft = manager.draft(false).unwrap();
+    drop(lock);
+    assert!(manager.begin(&before).is_err());
+    let observed = manager.revision().unwrap();
+    let editor = manager.draft_lock().unwrap();
+    assert!(manager.lock().is_ok());
+    assert!(manager.discard().is_err());
+    assert!(manager.save().is_err());
+    drop(editor);
+    fs::write(draft.join("server.toml"), "changed externally").unwrap();
+    assert!(manager.begin(&observed).is_err());
+    let candidate = manager.revision().unwrap();
+    let lock = manager.begin(&candidate).unwrap();
+    manager.discard().unwrap();
+    drop(lock);
+    let active = manager.revision().unwrap();
+    files::atomic(
+        &manager.config.join("current"),
+        "c".repeat(32).as_bytes(),
+        0o640,
+    )
+    .unwrap();
+    assert!(manager.begin(&active).is_err());
+}
+
+#[test]
+fn stop_and_boot_policy_are_distinct_and_read_back() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    fixture.events.lock().unwrap().clear();
+    fixture.active.store(true, Ordering::SeqCst);
+    fixture.manager.stop().unwrap();
+    assert!(!fixture.active.load(Ordering::SeqCst));
+    assert!(
+        !fixture
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("disable"))
+    );
+    assert!(fixture.manager.autostart(true).is_err());
+    fixture
+        .systemd
+        .lock()
+        .unwrap()
+        .insert("UnitFileState".into(), "enabled".into());
+    fixture.manager.autostart(true).unwrap();
+    assert!(!fixture.active.load(Ordering::SeqCst));
+    assert!(
+        !fixture
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.starts_with("systemctl start"))
+    );
+}
+
+#[test]
+fn post_commit_failure_does_not_report_a_retained_draft_or_unsaved_revision() {
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let manager = &fixture.manager;
+    let original = fixture.profile();
+    let draft = manager.draft(false).unwrap();
+    let path = draft.join("server.toml");
+    let mut config: passgo_core::config::ServerConfig =
+        toml::from_str(&files::text(&path, 1024 * 1024).unwrap()).unwrap();
+    config.egress.rule_cache = Some(manager.data.join("rules"));
+    settings::write_candidate(&path, &config).unwrap();
+    fixture
+        .systemd
+        .lock()
+        .unwrap()
+        .insert("MainPID".into(), "unavailable".into());
+    let error = manager.save().unwrap_err().to_string();
+    assert!(
+        error.contains("配置已保存") && error.contains("草稿已清理"),
+        "{error}"
+    );
+    assert!(!draft.exists());
+    let current = manager.active().unwrap().unwrap();
+    assert_ne!(current, original);
+    files::verify(&current).unwrap();
+    files::verify(&original).unwrap();
+}
+
+#[test]
 fn startup_hint_uses_the_current_attempt_and_the_last_core_error() {
     let platform = service::Platform {
         runner: Box::new(|command, _| {
@@ -12,7 +127,7 @@ fn startup_hint_uses_the_current_attempt_and_the_last_core_error() {
             Ok(Output {
                 status: ExitStatus::from_raw(0),
                 stdout: format!(
-                    "passgo: {}\npassgo: {}\n",
+                    "passgo: {}\npassgo: {} reason=io kind=PermissionDenied os_code=13\n",
                     crate::daemon::SERVER_STARTUP_HINTS[0],
                     crate::daemon::SERVER_STARTUP_HINTS[1]
                 )
@@ -47,7 +162,7 @@ fn isolated_terminal_wizard_and_menu() {
         .expect("lowercase yes must save");
     assert!(!fixture.manager.config.join("draft").exists());
     Manager::check(&profile).unwrap();
-    let text = connection::profile(&fixture.manager).unwrap();
+    let text = connection::Saved::load(&profile).unwrap().basic().unwrap();
     let mut config = passgo_core::config::document::decode(text.as_bytes()).unwrap();
     config.validate().unwrap();
     // Independent loopback peer uses the same saved identity and certificate.
@@ -208,7 +323,7 @@ fn client_export_contains_public_inline_trust_and_preserves_device_secrets() {
     .unwrap();
     let token = files::text(&profile.join("device-token.hex"), 64).unwrap();
     let key = files::text(&profile.join("server-key.pem"), 16384).unwrap();
-    let text = connection::profile(&fixture.manager).unwrap();
+    let text = connection::Saved::load(&profile).unwrap().basic().unwrap();
     let config = passgo_core::config::document::decode(text.as_bytes()).unwrap();
     config.validate().unwrap();
     assert!(config.nodes[0].ca_file.is_none());
@@ -222,6 +337,14 @@ fn client_export_contains_public_inline_trust_and_preserves_device_secrets() {
     assert!(!text.contains(&token));
     assert!(!text.contains(&key));
     assert!(!text.contains("PRIVATE KEY"));
+    files::atomic(
+        &profile.join("device-token.hex"),
+        "42".repeat(32).as_bytes(),
+        0o600,
+    )
+    .unwrap();
+    assert!(connection::Saved::load(&profile).is_err());
+    assert!(subscription::verified_profiles(&profile, false).is_err());
 }
 
 #[test]
@@ -294,6 +417,9 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
             assert!(nodes[0].port_strategy == passgo_core::config::PortStrategy::Random);
             assert!(!yaml.contains(&token));
             assert!(!yaml.contains("ca-pem"));
+            assert!(!yaml.contains("token-env:"));
+            assert!(!yaml.contains("token:"));
+            assert!(!yaml.contains("ca-file:"));
             assert!(!yaml.contains("routing:"));
             assert!(!yaml.contains("proxy-groups:"));
             assert!(!yaml.contains("rules:"));
@@ -304,6 +430,10 @@ fn portable_subscription_templates_include_credentials_only_in_full_profiles() {
         files::atomic(&path, yaml.as_bytes(), 0o600).unwrap();
         let config = passgo_core::config::ClientConfig::load(&path).unwrap();
         assert_eq!(config.nodes[0].token.as_deref(), Some(token.as_str()));
+        assert_eq!(config.upload_bytes_per_second, 0);
+        assert!(config.resources == passgo_core::config::ClientResources::default());
+        assert!(!yaml.contains("pending:"));
+        assert!(!yaml.contains("upload-bytes-per-second:"));
         assert_eq!(config.nodes[0].protocol_ports, server.protocol_ports);
         assert!(config.nodes[0].ports.is_empty());
         assert!(config.nodes[0].port_strategy == passgo_core::config::PortStrategy::Random);
@@ -590,6 +720,9 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
     for name in passgo_core::subscription::TEMPLATES.into_iter().take(3) {
         let mut config = passgo_core::config::document::decode(previous[name].as_bytes()).unwrap();
         config.upload_bytes_per_second = 12345;
+        config.resources.pending = Some(0);
+        config.resources.flows = 41;
+        config.resources.window_bytes = 256 * 1024;
         previous.insert(
             name.into(),
             passgo_core::config::document::encode(&config).unwrap(),
@@ -601,6 +734,15 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
         profiles: previous,
     });
     let generated = subscription::templates(&server, &settings, None, &token).unwrap();
+    let inherited =
+        passgo_core::config::document::decode(generated["desktop.yaml"].as_bytes()).unwrap();
+    assert_eq!(inherited.resources.pending, Some(0));
+    assert_eq!(inherited.resources.flows, 41);
+    assert_eq!(inherited.resources.window_bytes, 256 * 1024);
+    let other =
+        passgo_core::config::document::decode(generated["desktop-linux.yaml"].as_bytes()).unwrap();
+    assert_eq!(other.resources.pending, None);
+    assert_eq!(other.upload_bytes_per_second, 0);
     assert_eq!(
         passgo_core::config::document::decode(generated["desktop.yaml"].as_bytes())
             .unwrap()
@@ -623,6 +765,9 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
         passgo_core::config::document::decode(generated["desktop.yaml"].as_bytes()).unwrap();
     assert_eq!(config.upload_bytes_per_second, 0);
     assert_eq!(config.resources.buffer_bytes, 8 * 1024 * 1024);
+    assert_eq!(config.resources.window_bytes, 128 * 1024);
+    assert_eq!(config.resources.pending, Some(0));
+    assert_eq!(config.resources.flows, 41);
     assert!(config.nodes[0].port_strategy == passgo_core::config::PortStrategy::Ordered);
     assert_eq!(config.carriers[0], passgo_transport::Carrier::H2);
     assert_eq!(config.protocols, server.protocols);
@@ -654,6 +799,101 @@ fn template_defaults_preserve_explicit_limits_and_reject_invalid_resource_candid
         .is_err()
     );
     assert!(settings.template.resources == original_resources);
+}
+#[test]
+fn publication_rebuild_checks_real_credentials_rotation_and_the_saved_profiles() {
+    use passgo_core::{
+        config::{ServerConfig, document},
+        subscription::Published,
+    };
+    let fixture = Fixture::new();
+    fixture.manager.install(&fixture.package('a')).unwrap();
+    let profile = fixture.profile();
+    let mut settings = connection::Settings {
+        template: Default::default(),
+        host: "localhost".into(),
+        server_name: "localhost".into(),
+        private_ca: true,
+        issued_at: 0,
+        acme: None,
+    };
+    settings.template.port_strategy = passgo_core::config::PortStrategy::Ordered;
+    connection::write(&profile, &settings).unwrap();
+    let path = profile.join("server.toml");
+    let mut server: ServerConfig =
+        toml::from_str(&files::text(&path, 1024 * 1024).unwrap()).unwrap();
+    let primary = server.devices[0].id.clone();
+    server.devices.insert(
+        0,
+        passgo_core::config::Device {
+            id: "other".into(),
+            token_sha256: "33".repeat(32),
+        },
+    );
+    server.listen.extend([
+        "127.0.0.1:34443".parse::<std::net::SocketAddr>().unwrap(),
+        "127.0.0.1:14443".parse().unwrap(),
+    ]);
+    server.subscription = Some(Published {
+        profiles: BTreeMap::new(),
+        device_id: primary,
+        token_sha256: String::new(),
+    });
+    let key = profile.join("subscription-token.hex");
+    let old = "1a".repeat(32);
+    files::atomic(&key, old.as_bytes(), 0o600).unwrap();
+    subscription::refresh(&profile, &mut server).unwrap();
+    let first = subscription::verified_profiles(&profile, true).unwrap();
+    assert_eq!(
+        subscription::links(&first).unwrap().len(),
+        passgo_core::subscription::TEMPLATES.len()
+    );
+    let new = "2b".repeat(32);
+    files::atomic(&key, new.as_bytes(), 0o600).unwrap();
+    assert!(subscription::verified_profiles(&profile, true).is_err());
+    subscription::refresh(&profile, &mut server).unwrap();
+    let second = subscription::verified_profiles(&profile, true).unwrap();
+    assert!(first["nodes.yaml"] == second["nodes.yaml"]);
+    for (name, body) in &second {
+        assert!(!body.contains(&old));
+        if name == "nodes.yaml" {
+            assert!(!body.contains(&new));
+            continue;
+        }
+        let client = document::decode(body.as_bytes()).unwrap();
+        assert_eq!(client.nodes[0].ports, vec![34443, 14443]);
+        assert!(
+            client
+                .profile_source
+                .unwrap()
+                .url
+                .contains(&format!("/{new}/{name}#pin-sha256="))
+        );
+        assert!(
+            client
+                .subscription
+                .unwrap()
+                .url
+                .contains(&format!("/{new}/nodes.yaml#pin-sha256="))
+        );
+    }
+    let saved = files::read(&path, 1024 * 1024).unwrap();
+    let mut broken = server.clone();
+    broken.subscription.as_mut().unwrap().device_id = "other".into();
+    assert!(subscription::refresh(&profile, &mut broken).is_err());
+    broken = server.clone();
+    broken
+        .subscription
+        .as_mut()
+        .unwrap()
+        .profiles
+        .insert("mobile.yaml".into(), "bad: [".into());
+    assert!(subscription::refresh(&profile, &mut broken).is_err());
+    assert!(saved == files::read(&path, 1024 * 1024).unwrap());
+    let device = files::text(&profile.join("device-token.hex"), 64).unwrap();
+    files::atomic(&key, device.as_bytes(), 0o600).unwrap();
+    assert!(subscription::refresh(&profile, &mut server).is_err());
+    assert!(saved == files::read(&path, 1024 * 1024).unwrap());
 }
 fn check_source_certificate_for_test(profile: &Path, settings: &connection::Settings) {
     let pem = files::read(&profile.join("server.pem"), 16384).unwrap();
@@ -711,6 +951,7 @@ impl Fixture {
         let root = crate::scratch::Scratch::new();
         let mut manager = Manager::new(root.path());
         fs::create_dir_all(manager.unit.parent().unwrap()).unwrap();
+        fs::create_dir_all(manager.lock_path.parent().unwrap()).unwrap();
         let events = Arc::new(Mutex::new(Vec::new()));
         let account = Arc::new(AtomicBool::new(false));
         let active = Arc::new(AtomicBool::new(false));
@@ -748,7 +989,7 @@ impl Fixture {
                 exists.store(true, Ordering::SeqCst);
             } else if program == "systemctl" && args[0] == "show" {
                 text = format!(
-                    "ActiveState={}\nSubState=dead\nMainPID=0\n",
+                    "ActiveState={}\nSubState=dead\nMainPID=0\nUnitFileState=disabled\n",
                     if live.load(Ordering::SeqCst) {
                         "active"
                     } else {
@@ -838,8 +1079,19 @@ impl Fixture {
 const LEGACY_LOG_SCRIPT: &[u8] = b"#!/bin/sh\nset -eu\nIFS= read -r version < /opt/passgo-vps/current || [ -n \"$version\" ]\ncase \"$version\" in ''|*[!a-f0-9]*) exit 1;; esac\n[ \"${#version}\" = 40 ] || exit 1\nexec \"/opt/passgo-vps/releases/$version/passgo\" logs --role server prune\n";
 const LEGACY_LOG_TIMER: &str = "# PassGo log maintenance v1\n[Unit]\nDescription=PassGo minute log maintenance\n[Timer]\nOnBootSec=60\nOnUnitActiveSec=60\nAccuracySec=1\n[Install]\nWantedBy=timers.target\n";
 
+const LOG_SERVICE: &str = "# PassGo log maintenance v1\n[Unit]\nDescription=PassGo expired log removal\n[Service]\nType=oneshot\nUser=passgo-server\nGroup=passgo-server\nExecStart=/opt/passgo-vps/log-prune\nUMask=0077\nTimeoutStartSec=30\nNoNewPrivileges=true\nProtectSystem=strict\nProtectHome=true\nPrivateTmp=true\nReadWritePaths=/var/lib/passgo-server\n";
+const PREVIOUS_TIMER: &str = "# PassGo log maintenance v1\n[Unit]\nDescription=PassGo minute log maintenance\nBindsTo=passgo-server.service\nAfter=passgo-server.service\nPartOf=passgo-server.service\nRefuseManualStart=yes\n[Timer]\nOnActiveSec=60\nOnUnitActiveSec=60\nAccuracySec=1\n[Install]\nWantedBy=passgo-server.service\n";
+
 fn legacy_log_assets(fixture: &Fixture) {
     fs::write(fixture.manager.base.join("log-prune"), LEGACY_LOG_SCRIPT).unwrap();
+    fs::write(
+        fixture
+            .manager
+            .unit
+            .with_file_name("passgo-log-prune.service"),
+        LOG_SERVICE,
+    )
+    .unwrap();
     fs::write(
         fixture
             .manager
@@ -851,49 +1103,37 @@ fn legacy_log_assets(fixture: &Fixture) {
 }
 
 #[test]
-fn log_scheduler_migrates_owned_assets_without_starting_the_stopped_main() {
-    let fixture = Fixture::new();
-    fixture.manager.install(&fixture.package('a')).unwrap();
-    legacy_log_assets(&fixture);
-    fixture.events.lock().unwrap().clear();
-    logs::install(&fixture.manager).unwrap();
-    assert_eq!(
-        *fixture.events.lock().unwrap(),
-        [
-            "systemctl disable --now passgo-log-prune.timer",
-            "systemctl daemon-reload",
-            "systemctl enable passgo-log-prune.timer",
-        ]
-    );
-    assert!(!fixture.active.load(Ordering::SeqCst));
-    let timer = files::text(
-        &fixture
+fn log_scheduler_retires_both_generations_without_starting_the_stopped_main() {
+    for body in [LEGACY_LOG_TIMER, PREVIOUS_TIMER] {
+        let fixture = Fixture::new();
+        fixture.manager.install(&fixture.package('a')).unwrap();
+        legacy_log_assets(&fixture);
+        let timer = fixture
             .manager
             .unit
-            .with_file_name("passgo-log-prune.timer"),
-        8192,
-    )
-    .unwrap();
-    for property in [
-        "BindsTo=passgo-server.service",
-        "After=passgo-server.service",
-        "PartOf=passgo-server.service",
-        "RefuseManualStart=yes",
-        "OnActiveSec=60",
-        "WantedBy=passgo-server.service",
-    ] {
-        assert!(timer.lines().any(|line| line == property));
+            .with_file_name("passgo-log-prune.timer");
+        fs::write(&timer, body).unwrap();
+        fixture.events.lock().unwrap().clear();
+        logs::remove(&fixture.manager).unwrap();
+        logs::remove(&fixture.manager).unwrap();
+        assert_eq!(
+            *fixture.events.lock().unwrap(),
+            [
+                "systemctl disable --now passgo-log-prune.timer",
+                "systemctl daemon-reload",
+            ]
+        );
+        assert!(!fixture.active.load(Ordering::SeqCst));
+        assert!(!timer.exists());
+        assert!(
+            !fixture
+                .manager
+                .unit
+                .with_file_name("passgo-log-prune.service")
+                .exists()
+        );
+        assert!(!fixture.manager.base.join("log-prune").exists());
     }
-    assert!(!timer.contains("timers.target"));
-    let service = files::text(
-        &fixture
-            .manager
-            .unit
-            .with_file_name("passgo-log-prune.service"),
-        8192,
-    )
-    .unwrap();
-    assert!(!service.contains("BindsTo=") && !service.contains("PartOf="));
 }
 
 #[test]
@@ -911,7 +1151,7 @@ fn log_scheduler_disable_failure_preserves_the_legacy_assets() {
             stderr: Vec::new(),
         })
     });
-    assert!(logs::install(&fixture.manager).is_err());
+    assert!(logs::remove(&fixture.manager).is_err());
     assert_eq!(
         files::read(&fixture.manager.base.join("log-prune"), 8192).unwrap(),
         LEGACY_LOG_SCRIPT
@@ -950,110 +1190,34 @@ fn log_scheduler_rejects_any_modified_asset_before_systemd_actions() {
         body.extend_from_slice(b"\n# deployment customization\n");
         fs::write(&paths[index], &body).unwrap();
         fixture.events.lock().unwrap().clear();
-        assert!(logs::install(&fixture.manager).is_err());
+        assert!(logs::remove(&fixture.manager).is_err());
         assert!(fixture.events.lock().unwrap().is_empty());
         assert_eq!(files::read(&paths[index], 8192).unwrap(), body);
     }
 }
 
 #[test]
-fn scheduled_log_prune_only_executes_for_an_active_main() {
-    let root = crate::scratch::Scratch::new();
-    let tools = root.path().join("bin");
-    let base = root.path().join("base");
-    let call = root.path().join("prune-call");
-    let status_call = root.path().join("status-call");
-    let revision = "a".repeat(40);
-    fs::create_dir(&tools).unwrap();
-    fs::create_dir_all(base.join("releases").join(&revision)).unwrap();
-    files::atomic(
-        &tools.join("systemctl"),
-        b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PASSGO_TEST_STATUS_CALL\"\nexit \"$PASSGO_TEST_STATE\"\n",
-        0o755,
-    )
-    .unwrap();
-    files::atomic(
-        &base.join("releases").join(&revision).join("passgo"),
-        b"#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$PASSGO_TEST_PRUNE_CALL\"\n",
-        0o755,
-    )
-    .unwrap();
-    fs::write(base.join("current"), revision).unwrap();
-    let script = root.path().join("prune.sh");
-    fs::write(
-        &script,
-        include_str!("../../../../scripts/vps/log-prune.sh")
-            .replace("/opt/passgo-vps", "${PASSGO_TEST_BASE}"),
-    )
-    .unwrap();
-    for state in [3, 4, 1, 0] {
-        let status = Command::new("/bin/sh")
-            .arg(&script)
-            .env("PATH", &tools)
-            .env("PASSGO_TEST_BASE", &base)
-            .env("PASSGO_TEST_STATE", state.to_string())
-            .env("PASSGO_TEST_STATUS_CALL", &status_call)
-            .env("PASSGO_TEST_PRUNE_CALL", &call)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        assert_eq!(call.try_exists().unwrap(), state == 0);
-        assert_eq!(
-            fs::read_to_string(&status_call).unwrap(),
-            "--quiet\nis-active\npassgo-server.service\n"
-        );
-    }
-    assert_eq!(
-        fs::read_to_string(call).unwrap(),
-        "logs\n--role\nserver\nprune\n"
-    );
-}
-
-#[test]
-fn log_scheduler_units_pass_systemd_dependency_validation() {
+fn log_scheduler_rejects_a_foreign_override_or_dangling_link() {
     let fixture = Fixture::new();
     fixture.manager.install(&fixture.package('a')).unwrap();
-    let directory = fixture.manager.unit.parent().unwrap();
-    let timer = directory.join("passgo-log-prune.timer");
-    let prune = directory.join("passgo-log-prune.service");
-    fs::write(
-        &fixture.manager.unit,
-        "[Unit]\nDescription=PassGo scheduler fixture\n[Service]\nType=simple\nExecStart=/bin/true\n",
-    )
-    .unwrap();
-    let wants = directory.join("passgo-server.service.wants");
-    fs::create_dir(&wants).unwrap();
-    symlink(&timer, wants.join("passgo-log-prune.timer")).unwrap();
-    fs::write(
-        &prune,
-        files::text(&prune, 8192)
-            .unwrap()
-            .replace("ExecStart=/opt/passgo-vps/log-prune", "ExecStart=/bin/true")
-            .replace("User=passgo-server\nGroup=passgo-server\n", ""),
-    )
-    .unwrap();
-    let mut unit_path = directory.as_os_str().to_os_string();
-    unit_path.push(":");
-    let output = Command::new("systemd-analyze")
-        .args(["verify", "--man=no"])
-        .arg(&fixture.manager.unit)
-        .arg(&timer)
-        .arg(&prune)
-        .env("SYSTEMD_UNIT_PATH", unit_path)
-        .output();
-    let output = match output {
-        Ok(output) => output,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            eprintln!("systemd-analyze unavailable; scheduler unit parser validation skipped");
-            return;
-        }
-        Err(error) => panic!("systemd-analyze could not run: {error}"),
-    };
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    legacy_log_assets(&fixture);
+    let overrides = fixture
+        .manager
+        .unit
+        .with_file_name("passgo-log-prune.timer.d");
+    fs::create_dir(&overrides).unwrap();
+    fixture.events.lock().unwrap().clear();
+    assert!(logs::remove(&fixture.manager).is_err());
+    fs::remove_dir(overrides).unwrap();
+    let timer = fixture
+        .manager
+        .unit
+        .with_file_name("passgo-log-prune.timer");
+    fs::remove_file(&timer).unwrap();
+    std::os::unix::fs::symlink("foreign", &timer).unwrap();
+    assert!(logs::remove(&fixture.manager).is_err());
+    assert!(timer.is_symlink());
+    assert!(fixture.events.lock().unwrap().is_empty());
 }
 
 #[test]
@@ -1281,7 +1445,7 @@ fn failed_upgrade_restores_pointer_before_recovery_restart() {
         Some("a".repeat(40))
     );
     let events = fixture.events.lock().unwrap();
-    // Publication reloads the server unit, then installs and reloads the log timer.
+    // Fresh installations publish the main unit without an external log timer.
     assert_eq!(
         events
             .iter()
@@ -1290,16 +1454,13 @@ fn failed_upgrade_restores_pointer_before_recovery_restart() {
             .collect::<Vec<_>>(),
         [
             "systemctl daemon-reload",
-            "systemctl disable --now passgo-log-prune.timer",
-            "systemctl daemon-reload",
-            "systemctl enable passgo-log-prune.timer",
             "systemctl restart passgo-server.service",
             "systemctl daemon-reload",
             "systemctl restart passgo-server.service",
         ]
     );
     drop(events);
-    assert!(fixture.manager.start(false).is_err());
+    assert!(fixture.manager.restart().is_err());
     fixture
         .manager
         .stop()
@@ -1412,7 +1573,7 @@ fn failed_upgrade_preserves_new_foreign_units_and_overrides_during_recovery() {
             Some("b".repeat(40))
         );
         let events = fixture.events.lock().unwrap();
-        // The two publication reloads precede the failed start; recovery must stop here.
+        // Publication precedes the failed start. Recovery must stop here.
         assert_eq!(
             events
                 .iter()
@@ -1423,9 +1584,6 @@ fn failed_upgrade_preserves_new_foreign_units_and_overrides_during_recovery() {
                 .collect::<Vec<_>>(),
             [
                 "systemctl daemon-reload",
-                "systemctl disable --now passgo-log-prune.timer",
-                "systemctl daemon-reload",
-                "systemctl enable passgo-log-prune.timer",
                 "systemctl restart passgo-server.service",
             ]
         );

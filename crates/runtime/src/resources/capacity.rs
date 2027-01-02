@@ -120,6 +120,42 @@ mod tests {
     use passgo_protocol::Kind;
     use std::collections::BTreeMap;
 
+    #[tokio::test]
+    async fn live_flows_and_ingress_survive_growth_and_a_second_contraction() {
+        let pool = Pool::monitored(
+            Pool::new(0, None, BTreeMap::new(), None, None, 2000, 4 << 20),
+            false,
+            true,
+        );
+        let old = pool
+            .acquire_reserved_with("existing".into(), Kind::Tcp, 2 << 20, || {})
+            .await
+            .expect("existing TCP");
+        let ingress = pool.try_ingress(1 << 20).expect("adapter");
+        let initial = pool.direction_share(true);
+        let queue = pool.queue(true);
+        let mut pending = Box::pin(queue.reserve(1 << 20));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        pool.refresh_capacity(64 << 20);
+        let packet = pending.await;
+        assert_eq!(pool.buffer_limit(), 19 << 20);
+        let new = pool
+            .acquire_reserved_with("new".into(), Kind::Udp, 5 << 20, || {})
+            .await
+            .expect("admission above startup capacity");
+        assert!(pool.direction_share(true) > initial);
+        let live = pool.view(None).buffer_used;
+        pool.refresh_capacity(4 << 20);
+        assert_eq!(pool.view(None).buffer_used, live);
+        assert!(queue.try_reserve(0).is_err());
+        assert!(pool.try_ingress(1).is_none());
+        drop((packet, new));
+        let recovered = queue.try_reserve(0).expect("drain restores progress");
+        assert_eq!(pool.view(None).buffer_used, (3 << 20) + recovered.bytes());
+        drop((recovered, ingress, old));
+        assert_eq!(pool.view(None).buffer_used, 0);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn waiting_admission_rechecks_automatic_capacity_without_a_refund() {
         let pool = Pool::monitored(

@@ -45,34 +45,7 @@ fn detail(flow: &FlowView, reason: &str) -> Div {
             "配置版本 {} · 网络版本 {}",
             flow.configuration_generation, flow.network_generation
         ),
-        format!(
-            "入口端口 {} · 到节点 {} · 到目标 {}",
-            flow.node_port.map_or("未知".into(), |n| n.to_string()),
-            flow.node_family,
-            flow.target_family
-        ),
-        format!("交付 {} · 配置 {}", flow.mode, flow.profile),
-        format!(
-            "窗口 {} B · 包长 {} B",
-            flow.negotiated_window
-                .map_or("未知".into(), |n| n.to_string()),
-            flow.negotiated_payload
-                .map_or("未知".into(), |n| n.to_string())
-        ),
-        format!(
-            "下行 {} / {} · 端口 {}",
-            if flow.download_carrier.is_empty() {
-                "未观测"
-            } else {
-                &flow.download_carrier
-            },
-            if flow.download_family.is_empty() {
-                "未观测"
-            } else {
-                &flow.download_family
-            },
-            flow.download_port.map_or("未知".into(), |n| n.to_string())
-        ),
+        format!("到目标 {} · 交付 {}", flow.target_family, flow.mode),
         format!(
             "上传 {} · 下载 {}",
             crate::dashboard::quantity(flow.application_upload_bytes as f64),
@@ -80,6 +53,26 @@ fn detail(flow: &FlowView, reason: &str) -> Div {
         ),
         format!("选路原因：{reason}"),
     ];
+    if let Some(port) = flow.node_port {
+        lines.push(format!("到节点 {} · 入口端口 {port}", flow.node_family));
+    }
+    if !flow.profile.is_empty() {
+        lines.push(format!("传输配置 {}", flow.profile));
+    }
+    if let Some(window) = flow.negotiated_window {
+        lines.push(format!("协商窗口 {window} B"));
+    }
+    if let Some(payload) = flow.negotiated_payload {
+        lines.push(format!("协商载荷 {payload} B"));
+    }
+    if !flow.download_carrier.is_empty() || flow.download_port.is_some() {
+        lines.push(format!(
+            "下行 {} / {} · 端口 {}",
+            flow.download_carrier,
+            flow.download_family,
+            flow.download_port.map_or("未知".into(), |n| n.to_string())
+        ));
+    }
     if let Some(value) = &flow.endpoints {
         lines.insert(
             2,
@@ -165,15 +158,20 @@ fn packet_details(flow: &FlowView, lines: &mut Vec<String>) {
 pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let filter = view.input_filter.read(cx).value().to_lowercase();
     let s = view.snapshot.as_ref();
-    let wide = view.content_width >= 760.;
+    // Keep room for the detail panel and a readable list at the current DPI.
+    let wide = view.content_width >= 840.;
+    let compact_rows =
+        view.content_width < 680. || (view.selected_flow.is_some() && view.content_width < 1020.);
+    let mut matched = 0;
     let rows = v_flex().children(
         s.into_iter()
             .flat_map(|s| s.flows.iter())
-            .filter(|flow| matches(flow, &filter))
+            .filter(|flow| (!view.flow_stale || flow.endpoints.is_some()) && matches(flow, &filter))
             .map(|flow| {
+                matched += 1;
                 let flow_id = flow.id;
                 h_flex()
-                    .when(!wide, |row| row.flex_col().items_start())
+                    .when(compact_rows, |row| row.flex_col().items_start())
                     .gap_2()
                     .p_2()
                     .border_b_1()
@@ -212,78 +210,116 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .selected_flow
         .and_then(|id| s?.flows.iter().find(|flow| flow.id == id));
     let details = selected.map(|flow| {
-        card(
-            view.dark,
-            format!("连接 #{}", flow.id),
-            v_flex()
-                .gap_3()
-                .child(detail(
-                    flow,
-                    s.and_then(|s| s.selection_reasons.get(&flow.selection_reason))
-                        .unwrap_or(&flow.selection_reason),
-                ))
-                .child(dashboard::action(
-                    view,
-                    "close-selected-flow",
-                    "关闭此连接",
-                    dashboard::expected(view, |s| Command::CloseFlow {
-                        expected_instance: s.instance.clone(),
-                        expected_generation: s.generation,
-                        flow_id: flow.id,
-                    }),
-                    cx,
-                )),
-        )
-        .when(wide, |panel| panel.w(px(300.)).flex_shrink_0())
+        let close = s.filter(|_| !view.flow_stale).map(|s| Command::CloseFlow {
+            expected_instance: s.instance.clone(),
+            expected_generation: s.generation,
+            flow_id: flow.id,
+        });
+        let content = v_flex()
+            .gap_3()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("leave-flow")
+                            .ghost()
+                            .label(if wide { "收起详情" } else { "返回列表" })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selected_flow = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(dashboard::action(
+                        view,
+                        "close-selected-flow",
+                        "关闭此连接",
+                        close,
+                        cx,
+                    )),
+            )
+            .child(detail(
+                flow,
+                s.and_then(|s| s.selection_reasons.get(&flow.selection_reason))
+                    .unwrap_or(&flow.selection_reason),
+            ));
+        card(view.dark, format!("连接 #{}", flow.id), content)
+            .when(wide, |panel| {
+                panel.w(px(308.)).flex_shrink_0().max_h(px(432.))
+            })
+            .id("flow-details")
+            .overflow_y_scroll()
     });
-    let next = s.and_then(|s| s.flows_next).and_then(|after| {
+    let page = |after| {
         dashboard::expected(view, |s| Command::FlowPage {
             expected_instance: s.instance.clone(),
             expected_generation: s.generation,
-            after: Some(after),
+            after,
         })
-    });
-    v_flex()
-        .gap_3()
-        .child(Input::new(&view.input_filter))
+    };
+    let next = s
+        .filter(|_| !view.flow_stale)
+        .and_then(|s| s.flows_next)
+        .and_then(|after| page(Some(after)));
+    let toolbar = h_flex()
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap_2()
+        .child(dashboard::action(
+            view,
+            "first-page",
+            "首页",
+            page(None),
+            cx,
+        ))
+        .child(dashboard::action(view, "next-page", "下一页", next, cx))
+        .child(dashboard::action(
+            view,
+            "check-page",
+            "重新核对",
+            Some(Command::Snapshot),
+            cx,
+        ))
         .child(
             div()
                 .text_sm()
-                .child(s.map_or("活动连接：未知".into(), |s| {
-                    format!(
-                        "活动总数 {} · 本页 {} · 筛选仅作用于本页",
-                        s.flows_total,
-                        s.flows.len()
-                    )
+                .child(s.map_or("活动连接待确认".into(), |s| {
+                    if view.flow_stale {
+                        "详情待核对 · 暂停行操作".into()
+                    } else if s.flows.is_empty() && s.flows_after.is_some() {
+                        "本页已空，可返回首页".into()
+                    } else {
+                        format!(
+                            "本页 {} 条 · 匹配 {matched} 条 · 共 {} 条",
+                            s.flows.len(),
+                            s.flows_total
+                        )
+                    }
                 })),
-        )
+        );
+    let show_list = wide || details.is_none();
+    v_flex()
+        .w_full()
+        .min_w_0()
+        .gap_3()
+        .child(toolbar)
+        .when(show_list, |body| body.child(Input::new(&view.input_filter)))
         .child(
             h_flex()
+                .w_full()
+                .min_w_0()
                 .when(!wide, |body| body.flex_col())
                 .items_start()
                 .gap_3()
-                .child(
-                    card(view.dark, "活动连接 · 点击查看详情", rows)
-                        .flex_1()
-                        .min_w_0(),
-                )
+                .when(show_list, |body| {
+                    body.child(
+                        card(view.dark, "活动连接 · 点击查看详情", rows)
+                            .when(wide, |list| list.flex_1())
+                            .min_w_0(),
+                    )
+                })
                 .children(details),
-        )
-        .child(
-            h_flex()
-                .gap_2()
-                .child(dashboard::action(
-                    view,
-                    "first-page",
-                    "首页",
-                    dashboard::expected(view, |s| Command::FlowPage {
-                        expected_instance: s.instance.clone(),
-                        expected_generation: s.generation,
-                        after: None,
-                    }),
-                    cx,
-                ))
-                .child(dashboard::action(view, "next-page", "下一页", next, cx)),
         )
         .into_any_element()
 }

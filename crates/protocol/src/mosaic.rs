@@ -22,9 +22,15 @@ type Window = (u64, usize);
 mod recovery;
 mod storage;
 pub fn payload_limit(native: usize) -> usize {
+    // The largest native frame is E_CODE. Budget its canonical CBOR envelope
+    // even when every overlapping message and the start need nine bytes.
+    // Offsets, totals, byte lengths and the payload header fit three bytes.
+    const _: () = assert!(MAX_PACKET <= u16::MAX as usize && SOURCES <= 23);
+    const ENVELOPE: usize = 1 + 7 + 9 + 1 + 1 + 3;
+    const META: usize = 1 + 9 + 3 + 3 + 3;
     native
-        .saturating_sub(512)
-        .min(crate::session::STREAM_PACKET)
+        .saturating_sub(ENVELOPE + SOURCES * META)
+        .min(MAX_PACKET)
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -166,10 +172,10 @@ impl Encoder {
         };
         self.next = checked_add(self.next, 1)?;
         let frame = source.frame();
-        self.recent.push_back(source);
-        if self.recent.len() > SOURCES {
+        if self.recent.len() == SOURCES {
             self.recent.pop_front();
         }
+        self.recent.push_back(source);
         self.since_code += 1;
         Ok(frame)
     }
@@ -214,20 +220,15 @@ impl Encoder {
         if length == 0 && !self.udp {
             return Vec::new();
         }
-        let mut rows = [vec![0u8; length], vec![0u8; length]];
+        let mut xor = vec![0u8; length];
+        let mut weighted = vec![0u8; length];
         for (index, source) in self.recent.iter().enumerate() {
-            for (at, &byte) in source.data.iter().enumerate() {
-                rows[0][at] ^= byte;
-                rows[1][at] ^= multiply(byte, (index + 1) as u8);
-            }
+            field::accumulate(&mut xor, &source.data, 0);
+            field::accumulate(&mut weighted, &source.data, index);
         }
         let start = self.recent.front().expect("nonempty coding window").id;
-        let metadata: Vec<V> = self
-            .recent
-            .iter()
-            .map(|source| source.meta.value())
-            .collect();
-        rows.into_iter()
+        [xor, weighted]
+            .into_iter()
             .enumerate()
             .map(|(row, bytes)| {
                 Frame::new(
@@ -236,7 +237,12 @@ impl Encoder {
                     vec![
                         V::U(start),
                         V::U(row as u64),
-                        V::A(metadata.clone()),
+                        V::A(
+                            self.recent
+                                .iter()
+                                .map(|source| source.meta.value())
+                                .collect(),
+                        ),
                         V::B(bytes.into()),
                     ],
                 )
@@ -323,9 +329,15 @@ impl Receiver {
     }
     /// Reliable progress is independent of optional coding storage. Recording
     /// it allocates nothing and keeps TCP holes visible under memory pressure.
-    pub fn announce(&mut self, end: u64) -> Result<()> {
+    pub fn announce(&mut self, end: u64, now: Instant) -> Result<()> {
         if self.kind != Kind::Tcp || end < self.announced || end > self.credit {
             return Err(Error::Offset);
+        }
+        // Reliable MAP may overtake its originals in transit. An old timer
+        // must not turn the next complete burst into immediate reliable FILLs.
+        // A later MAP cannot defer the first still-unresolved hole.
+        if end > self.announced && self.next.max(self.requested_end) >= self.announced {
+            self.need_after = now + self.need_interval;
         }
         self.announced = end;
         Ok(())
@@ -417,7 +429,7 @@ impl Receiver {
                 self.ready.insert(window);
             }
             "MAP" if self.kind == Kind::Tcp => {
-                self.announce(frame.uint(0)?)?;
+                self.announce(frame.uint(0)?, now)?;
             }
             _ => return Err(Error::Protocol),
         }
@@ -639,7 +651,13 @@ impl Receiver {
         self.need_after = now + self.need_interval;
         // Yield to socket writes and ACKs between batches. The transport may
         // not have room for a whole application window in both directions.
-        let limit = self.need_limit();
+        // Prefer holes proven by a later original to a newly announced tail.
+        // Once those holes drain, the next turn can recover a wholly lost tail.
+        let limit = self
+            .pending
+            .last_key_value()
+            .filter(|(at, _)| **at > cursor)
+            .map_or_else(|| self.need_limit(), |(&at, _)| at.min(self.need_limit()));
         let mut work = crate::DATA_CHUNK;
         while cursor < limit && work >= META_COST {
             if let Some((&at, bytes)) = self.pending.range(..=cursor).next_back() {

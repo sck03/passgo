@@ -47,10 +47,34 @@ impl Client {
     }
     pub(super) fn health(&self) -> passgo_control::HealthView {
         let state = self.state.read().expect("state lock");
+        let active = self.flows.read().unwrap_or_else(|e| e.into_inner()).len();
+        self.health_for(&state, active)
+    }
+
+    pub(in crate::client) fn health_for(
+        &self,
+        state: &ClientState,
+        active_flows: usize,
+    ) -> passgo_control::HealthView {
+        // Serialize the counter reads with their timestamp. Concurrent observers
+        // must not publish an older pair after a more recent sample.
+        let mut meter = self.rates.lock().expect("rate meter");
+        let upload = self.traffic.upload.load(Ordering::Relaxed);
+        let download = self.traffic.download.load(Ordering::Relaxed);
+        let rates = meter.sample(
+            Instant::now(),
+            [upload, download],
+            state
+                .running
+                .then_some((state.generation, state.network_generation)),
+        );
+        drop(meter);
         passgo_control::HealthView {
-            active_flows: self.flows.read().unwrap_or_else(|e| e.into_inner()).len(),
-            application_upload_bytes: self.traffic.upload.load(Ordering::Relaxed),
-            application_download_bytes: self.traffic.download.load(Ordering::Relaxed),
+            active_flows,
+            application_upload_bytes: upload,
+            application_download_bytes: download,
+            application_upload_rate: rates.map(|r| r[0]),
+            application_download_rate: rates.map(|r| r[1]),
             instance: self.instance.clone(),
             generation: state.generation,
             running: state.running,

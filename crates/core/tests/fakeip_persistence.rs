@@ -76,6 +76,123 @@ fn daemon_restart_preserves_both_address_families_and_never_reassigns_an_id() {
 }
 
 #[test]
+fn check_tun_subnets_against_active_fake_ip_ranges_before_opening_state() {
+    use passgo_core::{Error, config::ClientConfig};
+    let dir = Scratch::new();
+    let path = profile(dir.path(), "127.0.0.1:443".parse().unwrap());
+    let mut config = ClientConfig::load(&path).unwrap();
+    config.tun = Some(
+        toml::from_str(
+            "name='passgo0'\nipv4='198.19.255.1/30'\nipv6='fdfe:dcba:9876::1/126'\nmtu=1500",
+        )
+        .unwrap(),
+    );
+    let conflict = |cfg: &ClientConfig, field: &str| {
+        assert!(matches!(cfg.validate(), Err(Error::ConfigField { key, .. }) if key == field));
+    };
+    conflict(&config, "tun.ipv4");
+    config.dns.as_mut().unwrap().fake_ip_range = "198.18.0.0/16".parse().unwrap();
+    config.validate().unwrap();
+    config.tun.as_mut().unwrap().ipv4 = "198.19.255.1/14".parse().unwrap();
+    conflict(&config, "tun.ipv4");
+    config.tun.as_mut().unwrap().ipv4 = "172.19.0.1/30".parse().unwrap();
+    for v6 in ["fd00:7061:7373::1/126", "fd00:7061:7373::1/48"] {
+        config.tun.as_mut().unwrap().ipv6 = Some(v6.parse().unwrap());
+        conflict(&config, "tun.ipv6");
+    }
+    config.dns.as_mut().unwrap().fake_ip = false;
+    conflict(&config, "tun.ipv6");
+    config.dns.as_mut().unwrap().fake_ip_store = None;
+    config.validate().unwrap();
+    config
+        .dns
+        .as_mut()
+        .unwrap()
+        .rules
+        .push(toml::from_str("domains=['portal.example']\nanswer='fake-ip'").unwrap());
+    conflict(&config, "tun.ipv6");
+    assert!(!dir.path().join("fakeip.db").exists());
+}
+
+#[test]
+fn retained_journal_is_visible_to_preflight_when_default_answers_are_real() {
+    use passgo_core::client::Client;
+    let dir = Scratch::new();
+    let path = profile(dir.path(), "127.0.0.1:443".parse().unwrap());
+    let base = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("fake_ip=true", "fake_ip=false");
+    std::fs::write(&path, format!("control='local-control'\n{base}")).unwrap();
+    let client = Client::from_file(&path).unwrap();
+    let owner = Client::check_file(&path).unwrap().unwrap();
+    assert!(owner.confirmed_by(&client.snapshot()));
+}
+
+#[test]
+fn preflight_is_read_only_and_only_trusts_the_matching_journal_owner() {
+    use passgo_core::client::Client;
+    let dir = Scratch::new();
+    let path = profile(dir.path(), "127.0.0.1:443".parse().unwrap());
+    let store = dir.path().join("state/fakeip.db");
+    let base = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("fakeip.db", "state/fakeip.db");
+    let config = format!("control='local-control'\n{base}");
+    std::fs::write(&path, &config).unwrap();
+    assert!(Client::check_file(&path).unwrap().is_none());
+    assert!(!store.parent().unwrap().exists());
+    let client = Client::from_file(&path).unwrap();
+    let owner = Client::check_file(&path).unwrap().unwrap();
+    let mut snapshot = client.snapshot();
+    assert!(owner.confirmed_by(&snapshot));
+    snapshot.fake_ip.as_mut().unwrap().state = "write_failed".into();
+    assert!(!owner.confirmed_by(&snapshot));
+    let other = dir.path().join("other.toml");
+    std::fs::write(&other, &config).unwrap();
+    assert!(
+        !Client::check_file(&other)
+            .unwrap()
+            .unwrap()
+            .confirmed_by(&client.snapshot())
+    );
+    std::fs::write(
+        &path,
+        config.replace(
+            "fake_ip=true",
+            "fake_ip=true\nfake_ip_range='198.18.20.0/24'",
+        ),
+    )
+    .unwrap();
+    assert!(
+        !Client::check_file(&path)
+            .unwrap()
+            .unwrap()
+            .confirmed_by(&client.snapshot())
+    );
+    std::fs::write(&path, &base).unwrap();
+    assert!(Client::check_file(&path).is_err());
+    drop(client);
+    let original = std::fs::read(&store).unwrap();
+    assert!(Client::check_file(&path).unwrap().is_none());
+    assert_eq!(std::fs::read(&store).unwrap(), original);
+    for contents in [
+        "",
+        "PGFAKE1 198.18.0.0/15\n1 ok.test\n",
+        "PGFAKE1 198.18.0.0/15\n1 truncated",
+        "PGFAKE1 198.18.20.0/24\n",
+        "bad\n",
+    ] {
+        std::fs::write(&store, contents).unwrap();
+        let valid = contents.is_empty() || contents.ends_with("ok.test\n");
+        assert_eq!(Client::check_file(&path).is_ok(), valid);
+        assert_eq!(std::fs::read_to_string(&store).unwrap(), contents);
+    }
+    std::fs::remove_file(&store).unwrap();
+    std::fs::create_dir(&store).unwrap();
+    assert!(Client::check_file(&path).is_err());
+}
+
+#[test]
 fn cache_clear_observes_profile_revision_and_running_owner() {
     use sha2::{Digest, Sha256};
     let dir = Scratch::new();

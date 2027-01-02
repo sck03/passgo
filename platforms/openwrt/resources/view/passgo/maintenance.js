@@ -12,36 +12,59 @@ return view.extend({
             var observed=current;
             if(!observed?.running || pending)return;
             if(!window.confirm('按照当前配置的数据源与校验设置更新 PGR 数据集？失败保留旧数据集；成功只影响新业务。下载使用当前核心路由和共享预算。'))return;
-            pending=true;++epoch;
+            pending=true;++epoch;sync();
             try {
                 var next=await pg.mutate('update_rules',[],[],observed);
                 draw({core:next,gateway:lastGateway});
-                feedback.textContent='更新请求已接纳；请刷新状态核对下载、校验与激活结果。';
-            } finally {pending=false;update.disabled=!current?.running || current.rule_update_running;}
+                feedback.textContent=next.rule_update_running?'更新请求已接纳，正在核对结果。':next.rule_update_status || '已接收更新回执。';
+            } finally {pending=false;sync();}
         },'pg-action pg-refresh pg-primary',()=>!!current?.running && !current.rule_update_running && !pending);
         var lastGateway={};
-        var diagnostics=pg.button('读取预算与背压',async function(){
-            var observed=current;if(!observed?.instance || pending)return;
+        async function diagnose(){
+            var observed=current;
+            if(!observed?.instance || pending)return;
+            pending=true;sync();
             var ticket=++epoch;
-            var next=await pg.call('core_diagnostics',[observed.instance,String(observed.generation)],['instance','generation']);
-            if(ticket!==epoch || current?.instance!==observed.instance || current?.generation!==observed.generation || next.instance!==observed.instance || next.generation!==observed.generation || next.network_generation!==observed.network_generation)return;
-            draw({core:next,gateway:lastGateway});
-        },'pg-action pg-refresh',()=>!!current?.instance && !pending);
+            try {
+                var next=await pg.call('core_diagnostics',[observed.instance,String(observed.generation)],['instance','generation']);
+                if(ticket!==epoch)return;
+                if(!pg.sameScope(observed,next)){
+                    draw({core:null});
+                    throw new Error('核心上下文已变化，请先刷新状态。');
+                }
+                if(next.sequence<observed.sequence)throw new Error('诊断采样已过期。');
+                draw({core:next,gateway:lastGateway});
+                diagnosticFeedback.textContent='已读取最新诊断采样。';
+            } catch(error) {
+                diagnosticFeedback.textContent='诊断读取失败，旧采样仅供参考。';
+                throw error;
+            } finally {pending=false;sync();}
+        }
+        var available=()=>!!current?.instance && !pending;
+        var diagnostics=pg.button('读取预算与背压',diagnose,'pg-action pg-refresh',available);
+        var recheck=pg.button('刷新诊断状态',diagnose,'pg-action pg-refresh',available);
         var release=pg.button('释放空闲内存',async function(){
             var observed=current;if(!observed || pending)return;
-            pending=true;++epoch;
+            pending=true;++epoch;sync();
             try {var next=await pg.mutate('release_memory',[],[],observed);draw({core:next,gateway:lastGateway});diagnosticFeedback.textContent='可重建缓存已释放；正在使用的连接和稳定 Fake-IP 映射保留。';}
-            finally {pending=false;release.disabled=!current?.instance;}
-        },'pg-action pg-reset',()=>!!current?.instance && !pending);
+            finally {pending=false;sync();}
+        },'pg-action pg-reset',available);
+        function sync(){[update,diagnostics,recheck,release].forEach(b=>b.pgSync());}
         var diagnosticPanel=E('details',{'class':'pg-diagnostics'},[
             E('summary',{},'资源与背压诊断'),
             E('p',{'class':'pg-status-note'},'排障时按需读取。累计计数不代表 WAN 流量或对端交付，等待时间可能重叠。'),
             diagnosticInfo,E('div',{'class':'pg-actions'},[diagnostics,release,
-                pg.button('刷新诊断状态',refresh,'pg-action pg-refresh')]),diagnosticFeedback
+                recheck]),diagnosticFeedback
         ]);
         diagnosticPanel.ontoggle=function(){if(diagnosticPanel.open)drawDiagnostics();};
         function draw(value){
-            current=value.core || null;lastGateway=value.gateway || lastGateway;
+            var next=value.core || null,following=current?.rule_update_running;
+            if(pg.sameScope(current,next)){
+                if(next.sequence<current.sequence)return;
+                if(!next.backpressure && current.backpressure)next={...next,backpressure:current.backpressure};
+            }else diagnosticFeedback.textContent='';
+            current=next;lastGateway=value.gateway || lastGateway;
+            if(following && !current?.rule_update_running)feedback.textContent=current?.rule_update_status || '更新终态未确认，请刷新状态。';
             coreInfo.replaceChildren(pg.table([
                 ['已安装核心 / 插件版本',lastGateway.version || '未取得'],
                 ['当前核心状态',current?.running===true?'运行中':current?.running===false?'已停止':'未取得核心确认'],
@@ -55,10 +78,11 @@ return view.extend({
                 ['CN 类别',current?.cn_rules_ready===true?'可用':current?.cn_rules_ready===false?'未加载':'未知'],
                 ['更新状态',current?.rule_update_running?'下载 / 校验 / 激活中':current?.rule_update_status || '尚无确认结果']
             ]));
-            update.disabled=!current?.running || current.rule_update_running || pending;
-            release.disabled=!current?.instance || pending;
-            diagnostics.disabled=!current?.instance || pending;
+            sync();
         }
+        pg.follow(rulesInfo,()=>current?.rule_update_running && !pending,async function(){
+            try {await refresh();} catch(_) {feedback.textContent='暂未读到更新结果，稍后继续核对。';}
+        });
         function drawDiagnostics(){
             diagnosticInfo.replaceChildren(pg.table([
                 ['配置版本',Number.isSafeInteger(current?.generation)?current.generation:'未知'],

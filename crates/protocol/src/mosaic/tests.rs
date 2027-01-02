@@ -1,6 +1,118 @@
 use super::*;
 
 #[test]
+fn source_and_worst_case_overlapping_code_fit_the_native_budget() {
+    for mtu in [1024, 1190, 1240, 1440, 9216, MAX_PACKET + 512] {
+        let payload = payload_limit(mtu);
+        assert!((MIN_FRAGMENT..=MAX_PACKET).contains(&payload));
+        let mut tx = Encoder::udp();
+        tx.next = crate::MAX_COUNTER - SOURCES as u64;
+        tx.interval = SOURCES;
+        for i in 0..SOURCES {
+            let offset = MAX_PACKET - payload;
+            let frame = tx
+                .source(
+                    crate::MAX_COUNTER - i as u64,
+                    offset,
+                    MAX_PACKET,
+                    Bytes::from(vec![i as u8; payload]),
+                )
+                .expect("source");
+            assert!(frame.prepare().expect("source size").body_len() <= mtu);
+        }
+        let rows = tx.codes_if(|| true);
+        assert_eq!(rows.len(), 2);
+        for row in rows {
+            assert!(row.encode().expect("code").len() <= mtu);
+        }
+    }
+    assert_eq!(payload_limit(0), 0);
+}
+
+#[test]
+fn originals_can_precede_maps_across_batches_and_a_missing_tail_is_filled_once() {
+    let now = Instant::now();
+    let mut rx = Receiver::new(Kind::Tcp, 1 << 20, now);
+    let mut tx = Encoder::default();
+    let original = |tx: &mut Encoder, at, part| {
+        tx.source(at, 0, 2, Bytes::from_static(part))
+            .expect("original")
+    };
+    let a = original(&mut tx, 0, b"ab");
+    let b = original(&mut tx, 2, b"cd");
+    let c = original(&mut tx, 4, b"ef");
+    assert!(rx.input(&b, now).expect("reordering").data.is_empty());
+    let ready = rx.input(&a, now).expect("prefix");
+    assert_eq!(
+        ready.data,
+        vec![
+            (0, Bytes::from_static(b"ab")),
+            (2, Bytes::from_static(b"cd"))
+        ]
+    );
+    rx.announce(2, now).expect("earlier MAP");
+    rx.announce(4, now).expect("current MAP");
+    let later = now + Duration::from_millis(100);
+    assert!(rx.needs(later).is_empty());
+    rx.announce(6, later).expect("entire batch lost");
+    rx.finish(6).expect("FIN");
+    assert!(rx.needs(later).is_empty());
+    let due = later + Duration::from_millis(31);
+    let needs = rx.needs(due);
+    assert_eq!(needs.len(), 1);
+    assert_eq!(needs[0].uint(0).expect("offset"), 4);
+    assert_eq!(needs[0].uint(1).expect("length"), 2);
+    assert!(rx.needs(due + Duration::from_secs(1)).is_empty());
+    let tail = rx.reliable(4, Bytes::from_static(b"ef")).expect("fill");
+    assert_eq!(tail.data, vec![(4, Bytes::from_static(b"ef"))]);
+    assert!(rx.input(&c, due).expect("late source").data.is_empty());
+    assert!(!rx.pending());
+}
+
+#[test]
+fn a_new_map_waits_for_in_flight_sources_and_never_extends_a_known_gap() {
+    let start = Instant::now();
+    let now = start + Duration::from_secs(3);
+    let rtt = Duration::from_millis(8);
+    let mut rx = Receiver::new(Kind::Tcp, 1 << 20, start);
+    rx.set_rtt(rtt);
+    rx.announce(1024, now).expect("late first MAP");
+    assert!(rx.needs(now).is_empty());
+    assert_eq!(rx.deadline(), Some(now + rtt));
+    let mut tx = Encoder::default();
+    let source = tx
+        .source(512, 0, 512, Bytes::from(vec![1; 512]))
+        .expect("source");
+    rx.input(&source, now + rtt / 2).expect("out of order");
+    rx.announce(2048, now + rtt / 2).expect("new tail");
+    let needs = rx.needs(now + rtt);
+    assert_eq!(needs.len(), 1);
+    assert_eq!(needs[0].uint(0).expect("offset"), 0);
+    assert_eq!(needs[0].uint(1).expect("length"), 512);
+    let out = rx.reliable(0, Bytes::from(vec![0; 512])).expect("fill");
+    assert_eq!(out.data.len(), 2);
+    let needs = rx.needs(now + rtt * 2);
+    assert_eq!(needs.len(), 1);
+    assert_eq!(needs[0].uint(0).expect("offset"), 1024);
+    assert_eq!(needs[0].uint(1).expect("length"), 1024);
+    assert!(rx.needs(now + rtt * 3).is_empty());
+    let tail = tx
+        .source(1024, 0, 1024, Bytes::from(vec![2; 1024]))
+        .expect("tail");
+    assert_eq!(
+        rx.input(&tail, now + rtt * 3).expect("original").data.len(),
+        1
+    );
+    assert!(
+        rx.reliable(1024, Bytes::from(vec![2; 1024]))
+            .expect("late fill")
+            .data
+            .is_empty()
+    );
+    assert!(!rx.pending());
+}
+
+#[test]
 fn completed_udp_windows_drop_history_at_idle_without_losing_dense_overlap() {
     let now = Instant::now();
     for eligible in [false, true] {
@@ -543,7 +655,7 @@ fn queued_fills_do_not_arm_empty_ticks_or_multiply_pending_metadata() {
     let now = Instant::now();
     let mut rx = Receiver::new(Kind::Tcp, 1 << 20, now);
     rx.set_credit(1 << 20);
-    rx.announce(1 << 20).expect("announce");
+    rx.announce(1 << 20, now).expect("announce");
     assert!(!rx.needs(now + Duration::from_millis(30)).is_empty());
     assert!(rx.awaiting_fill());
     assert_eq!(rx.deadline(), None);
@@ -630,7 +742,7 @@ fn ordered_needs_pipeline_contiguous_and_fragmented_holes_without_repeats() {
     for (size, fragmented) in [(1 << 20, false), (1 << 20, true), (8 << 20, false)] {
         let mut receiver = Receiver::new(Kind::Tcp, 2 * size, start);
         receiver.set_credit(size as u64);
-        receiver.announce(size as u64).expect("map");
+        receiver.announce(size as u64, start).expect("map");
         receiver.set_rtt(Duration::from_millis(8));
         if fragmented {
             for offset in (1024..size).step_by(2048) {

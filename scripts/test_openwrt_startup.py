@@ -108,7 +108,7 @@ exit 0
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(evidence['order'].strip(), 'LOG_MAINTENANCE remove')
 
-    def test_automatic_maintenance_requires_a_ready_verified_core(self):
+    def test_gateway_never_installs_a_schedule_and_retires_owned_jobs_on_failure(self):
         source = (ROOT / 'platforms/openwrt/passgo-supervisor').read_text(encoding='utf-8')
         startup = source[source.index('startup_step core-ready\n'):source.index('# The independent Rust adapter')]
         startup = startup.replace('/usr/libexec/passgo-log-cron', 'log_maintenance')
@@ -137,7 +137,7 @@ core() {
 }
 log_maintenance() {
     echo "LOG_MAINTENANCE $1" >> "$TEST_ROOT/order"
-    [ "$1" != install ] || [ FAILURE != maintenance ]
+    [ "$1" = remove ] && [ FAILURE != maintenance ]
 }
 trap finish_run EXIT
 '''.replace('FAILURE', failure)
@@ -145,14 +145,55 @@ trap finish_run EXIT
                 order = evidence['order']
                 if failure == 'none':
                     self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertLess(order.index('CAPTURE_VERIFIED'), order.index('LOG_MAINTENANCE install'))
-                    self.assertLess(order.index('LOG_MAINTENANCE install'), order.index('GATEWAY_READY'))
+                    self.assertLess(order.index('CAPTURE_VERIFIED'), order.index('LOG_MAINTENANCE remove'))
+                    self.assertLess(order.index('LOG_MAINTENANCE remove'), order.index('GATEWAY_READY'))
                 else:
                     self.assertNotEqual(result.returncode, 0, result.stderr)
                     self.assertNotIn('GATEWAY_READY', order)
-                    if failure != 'maintenance':
-                        self.assertNotIn('LOG_MAINTENANCE install', order)
+                self.assertNotIn('LOG_MAINTENANCE install', order)
                 self.assertIn('LOG_MAINTENANCE remove', order)
+
+    def test_ingress_waits_for_all_devices_without_publishing_a_subset(self):
+        body = r'''
+CORE=core
+startup_digest=fixed
+clock=0 attempts=0
+digest() { echo fixed; }
+monotonic_seconds() { echo "$clock"; }
+sleep() { clock=$((clock+$1)); [ "$clock" -lt 100 ] || exit 96; }
+core() {
+    [ "$1 $2" = 'router-plan --resolve' ] || return 90
+    attempts=$((attempts+1))
+    if [ "$attempts" -lt "$ready" ]; then echo waiting; else echo ready; fi
+}
+jsonfilter() {
+    case "$(cat "$2"):$4" in
+        'ready:@.interfaces[0]') echo br-lan.20 ;;
+        'waiting:@.waiting[0]') echo @guest ;;
+    esac
+}
+ready=99
+resolve_ingress "$STATE" tag preview
+[ "$attempts" = 1 ] && [ "$clock" = 0 ] || exit 91
+if resolve_ingress "$STATE" tag review; then exit 92; fi
+if resolve_ingress "$STATE" tag validate; then exit 93; fi
+startup_pending=1
+if resolve_ingress "$STATE" tag run; then exit 94; fi
+[ "$(cat "$STATE/preparing")" = ingress ] || exit 98
+[ "$clock" -ge 30 ] && [ "$clock" -lt 40 ] || exit 95
+startup_pending=0
+ready=$((attempts+6))
+resolve_ingress "$STATE" tag run
+[ "$attempts" = "$ready" ]
+[ ! -s "$STATE/preparing" ] || exit 99
+touch "$STATE/stop"
+ready=999
+if resolve_ingress "$STATE" tag run; then exit 97; fi
+'''
+        result, evidence = self.run_functions(body)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('interface-wait', evidence['order'])
+        self.assertNotIn('GATEWAY_READY', evidence['order'])
 
     def test_init_removes_maintenance_when_disabled_and_fences_stop_first(self):
         source = (ROOT / 'platforms/openwrt/passgo.init').read_text(encoding='utf-8')

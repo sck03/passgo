@@ -22,7 +22,7 @@ use std::{
     time::Duration,
 };
 use subtle::ConstantTimeEq;
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -114,18 +114,19 @@ impl Server {
         let h2tls = passgo_transport::tls::server(&cert, &key, b"h2")?;
         let h3tls = passgo_transport::tls::server(&cert, &key, b"h3")?;
         let mut listeners = Vec::new();
-        let bytes = slots.buffer_limit();
-        let parameters = passgo_transport::Parameters::new(
-            config.resources.window_limit(bytes),
-            config.resources.congestion,
-        )
-        .with_budget(bytes);
+        let resources = config.resources.clone();
+        let capacity = slots.clone();
+        let settings = passgo_transport::ListenerSettings::live(h3tls.clone(), move || {
+            let bytes = capacity.buffer_limit();
+            passgo_transport::Parameters::new(resources.window_limit(bytes), resources.congestion)
+                .with_budget(bytes)
+        })?;
         let mut addresses = Vec::new();
         for addr in &config.listen {
             let (tcp, quic, actual) = passgo_transport::server_listeners_with_parameters(
                 *addr,
                 h3tls.clone(),
-                parameters,
+                settings.current(),
             )?;
             addresses.push(actual);
             listeners.push((tcp, quic, actual.port()));
@@ -145,9 +146,10 @@ impl Server {
             log_dropped: std::sync::atomic::AtomicU64::new(0),
         });
         server.budget.bind_resources(server.slots.clone());
-        let request_credit = parameters.request_credit() as usize;
-        let (incoming, mut rx) = mpsc::channel(request_credit);
-        let pending = Arc::new(Semaphore::new(request_credit));
+        let admission = server.slots.clone();
+        let (incoming, mut rx) = passgo_transport::RequestQueue::charged(move || {
+            admission.try_ingress(crate::resources::FLOW_METADATA)
+        });
         let cancel = CancellationToken::new();
         let mut tasks = tokio::task::JoinSet::new();
         let updater = server.clone();
@@ -162,13 +164,16 @@ impl Server {
             let downloads = server.clone();
             let connection_resources = server.slots.clone();
             let g = Gateway {
-                pending: pending.clone(),
-                reserve_connection: Arc::new(move |carrier| {
-                    connection_resources
-                        .try_connection(carrier, parameters)
-                        .map(|reservation| {
-                            Box::new(reservation) as passgo_transport::ConnectionReservation
-                        })
+                reserve_connection: Arc::new(move |phase| {
+                    use passgo_transport::ConnectionPhase;
+                    Some(match phase {
+                        ConnectionPhase::Handshake => Box::new(
+                            connection_resources.try_ingress(crate::resources::FLOW_METADATA)?,
+                        ),
+                        ConnectionPhase::Authenticated(carrier, parameters) => {
+                            Box::new(connection_resources.try_connection(carrier, parameters)?)
+                        }
+                    })
                 }),
                 authenticate: Arc::new(move |token| auth.authenticate(token)),
                 capabilities: Arc::new(move |identity| {
@@ -200,6 +205,7 @@ impl Server {
             };
             let h3_gateway = g.clone();
             let tls = h2tls.clone();
+            let parameters = settings.clone();
             let c = cancel.clone();
             tasks.spawn(async move {
                 passgo_transport::serve_h2_with_parameters(tcp, tls, g, c, parameters)
@@ -207,6 +213,7 @@ impl Server {
                     .map_err(Error::from)
             });
             let g = h3_gateway;
+            let parameters = settings.clone();
             let c = cancel.clone();
             tasks.spawn(async move {
                 passgo_transport::serve_h3_with_parameters(quic, g, c, parameters)
@@ -224,8 +231,7 @@ impl Server {
                     _ = c.cancelled() => break,
                     Some(_) = requests.join_next(), if !requests.is_empty() => {},
                     request = rx.recv() => {
-                        let Some(request) = request else { break };
-                        let Some(permit) = s.slots.try_ingress(crate::resources::FLOW_METADATA) else { continue };
+                        let Some((request, permit)) = request else { break };
                         let s = s.clone();
                         let c = c.clone();
                         requests.spawn(async move {

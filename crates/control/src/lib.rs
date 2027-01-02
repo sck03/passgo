@@ -178,6 +178,7 @@ impl EventView {
             | "RULES_UPDATED"
             | "DNS_CACHE_CLEARED"
             | "ANCHOR_REATTACHED"
+            | "FLOW_AFTER_SETUP"
             | "DOWNLOAD_STARTED"
             | "DOWNLOAD_PROGRESS"
             | "DOWNLOAD_COMPLETE" => Some("info"),
@@ -279,7 +280,10 @@ pub struct CooldownView {
 }
 #[derive(Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 pub struct IngressView {
+    /// Rejection events across all ingress paths, including packets whose
+    /// transport could not be determined. These are not received UDP totals.
     pub packets: u64,
+    /// Bytes attributed to those events, when the size was known.
     pub bytes: u64,
     pub queue_full: u64,
     pub queue_closed: u64,
@@ -802,18 +806,11 @@ impl FlowPage {
     /// Merge only confirmed flow data; a changed core requires a full snapshot.
     pub fn apply_to(self, snapshot: &mut Snapshot) -> bool {
         let health = self.health;
-        if snapshot.instance != health.instance
-            || snapshot.generation != health.generation
-            || snapshot.network_generation != health.network_generation
-            || snapshot.running != health.running
-            || snapshot.sequence > health.sequence
-        {
+        if !health.same_scope(snapshot) || snapshot.sequence > health.sequence {
             return false;
         }
         snapshot.sequence = health.sequence;
-        snapshot.application_upload_bytes = health.application_upload_bytes;
-        snapshot.application_download_bytes = health.application_download_bytes;
-        snapshot.flows_total = health.active_flows;
+        health.apply_counters(snapshot);
         snapshot.flows = self.flows;
         snapshot.flows_after = self.after;
         snapshot.flows_next = self.next;
@@ -825,6 +822,10 @@ pub struct HealthView {
     pub active_flows: usize,
     pub application_upload_bytes: u64,
     pub application_download_bytes: u64,
+    /// The same monotonic sample as Snapshot. Missing while establishing a
+    /// baseline, stopped, or after a change of scope or counter discontinuity.
+    pub application_upload_rate: Option<u64>,
+    pub application_download_rate: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved_file_matches: Option<bool>,
     pub instance: String,
@@ -832,6 +833,34 @@ pub struct HealthView {
     pub running: bool,
     pub sequence: u64,
     pub network_generation: u64,
+}
+impl HealthView {
+    fn same_scope(&self, snapshot: &Snapshot) -> bool {
+        snapshot.instance == self.instance
+            && snapshot.generation == self.generation
+            && snapshot.network_generation == self.network_generation
+            && snapshot.running == self.running
+    }
+    /// A lightweight observation can only update its exact full baseline.
+    pub fn refresh(&self, snapshot: &mut Snapshot) -> Option<bool> {
+        if !self.same_scope(snapshot) || snapshot.sequence != self.sequence {
+            return None;
+        }
+        Some(self.apply_counters(snapshot))
+    }
+    fn apply_counters(&self, snapshot: &mut Snapshot) -> bool {
+        let changed = snapshot.application_upload_bytes != self.application_upload_bytes
+            || snapshot.application_download_bytes != self.application_download_bytes
+            || snapshot.application_upload_rate != self.application_upload_rate
+            || snapshot.application_download_rate != self.application_download_rate
+            || snapshot.flows_total != self.active_flows;
+        snapshot.application_upload_bytes = self.application_upload_bytes;
+        snapshot.application_download_bytes = self.application_download_bytes;
+        snapshot.application_upload_rate = self.application_upload_rate;
+        snapshot.application_download_rate = self.application_download_rate;
+        snapshot.flows_total = self.active_flows;
+        changed
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub struct ProbeView {

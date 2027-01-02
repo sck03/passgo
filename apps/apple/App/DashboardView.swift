@@ -25,8 +25,9 @@ struct DashboardView: View {
     private func metric(_ title: String, key: String, symbol: String) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             Label(title, systemImage: symbol).font(.subheadline).foregroundStyle(.secondary)
-            Text(trafficText(model.snapshot, "application_" + key + "_rate", rate: true)).font(.title3.bold())
-            Text("累计 " + trafficText(model.snapshot, "application_" + key + "_bytes")).font(.caption)
+            Text(trafficText(model.confirmed ? model.snapshot : [:], "application_" + key + "_rate", rate: true))
+                .font(.title3.bold()).monospacedDigit()
+            Text("累计 " + trafficText(model.snapshot, "application_" + key + "_bytes")).font(.caption).monospacedDigit()
         }.monospacedDigit().frame(maxWidth: .infinity, alignment: .leading).accessibilityElement(children: .combine)
             .padding(12).background(RoundedRectangle(cornerRadius: 14).fill(Color.indigo.opacity(0.07)))
     }
@@ -38,7 +39,7 @@ struct DashboardView: View {
                     VStack(alignment: .leading, spacing: 4) {
                         Text("系统 VPN").font(.caption).foregroundStyle(.secondary)
                         Text(model.status).font(.title3.bold())
-                        Label(model.confirmed ? "核心状态已确认" : "核心状态待核对", systemImage: model.confirmed ? "checkmark.shield" : "questionmark.circle")
+                        Label(model.confirmed ? (model.snapshot["running"] as? Bool == true ? "核心运行中" : "核心已停止") : "核心状态待核对", systemImage: model.confirmed ? "checkmark.shield" : "questionmark.circle")
                             .font(.caption).foregroundStyle(model.confirmed ? Color.green : Color.secondary)
                     }
                     if !typeSize.isAccessibilitySize { Spacer() }
@@ -57,13 +58,16 @@ struct DashboardView: View {
                     }.pickerStyle(.segmented).disabled(!model.confirmed || model.busy)
                 } else { LabeledContent("出站模式", value: "未确认") }
             }
-            Section { statusPanels }
             Section {
+                if model.confirmed {
+                    LabeledContent("首选节点", value: (model.snapshot["nodes"] as? [String])?.first ?? "未配置")
+                }
                 traffic
                 Button(action: openConnections) {
                     LabeledContent("活动连接", value: (model.snapshot["flows_total"] as? NSNumber)?.stringValue ?? "未知")
                 }
             }
+            Section { statusPanels }
             if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
         }.formStyle(.grouped)
         .onAppear {
@@ -80,7 +84,6 @@ struct DashboardView: View {
         return layout {
             VStack(alignment: .leading, spacing: 10) {
                 Label("当前出站", systemImage: "network").font(.headline)
-                LabeledContent("首选节点", value: (model.snapshot["nodes"] as? [String])?.first ?? "未配置")
                 LabeledContent("节点策略", value: strategy("node_strategy"))
                 let first = (model.snapshot["protocol_order"] as? [String])?.first
                 LabeledContent("首选协议", value: first.map(ControlContract.protocolLabel) ?? "待核对")
@@ -90,7 +93,7 @@ struct DashboardView: View {
                 Label("配置状态", systemImage: "doc.text").font(.headline)
                 LabeledContent("本机文件", value: saved.map { $0 ? "已保存" : "未保存" } ?? "未知")
                 LabeledContent("配置版本", value: model.confirmed ? (model.snapshot["generation"] as? NSNumber)?.stringValue ?? "未确认" : "未确认")
-                LabeledContent("系统接管", value: model.connected ? "已确认" : "未确认")
+                LabeledContent("系统 VPN", value: model.connected ? "已连接" : "未连接")
                 if let fake = model.snapshot["fake_ip"] as? [String: Any] {
                     LabeledContent("FakeIP", value: "\(fake["used"] ?? "未知") / \(fake["capacity"] ?? "未知") · \(fake["state"] ?? "未知")")
                 }

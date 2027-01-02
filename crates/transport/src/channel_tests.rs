@@ -57,7 +57,6 @@ async fn loopback(carrier: crate::Carrier) -> Loopback {
     let stop = CancellationToken::new();
     let (incoming, requests) = mpsc::channel(1);
     let gateway = crate::Gateway {
-        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
@@ -68,7 +67,7 @@ async fn loopback(carrier: crate::Carrier) -> Loopback {
             })
         }),
         capabilities: Arc::new(|_| Bytes::new()),
-        incoming,
+        incoming: incoming.into(),
     };
     let (address, serving) = if carrier == crate::Carrier::H2 {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

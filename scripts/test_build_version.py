@@ -14,6 +14,54 @@ import package_luci
 ROOT = Path(__file__).resolve().parents[1]
 
 class BuildVersionTest(unittest.TestCase):
+    def test_vps_update_query_is_read_only_and_uses_highest_stable_build(self):
+        import shutil
+        shell = shutil.which('bash')
+        if not shell or (os.name == 'nt' and 'system32' in shell.lower()):
+            self.skipTest('native bash required')
+        def release(n, **flags):
+            return dict(dict(draft=False, prerelease=False,
+                             tag_name=f'vps-v0.2.0-r{n:06}-2027-01-02-aabc1234'), **flags)
+        # Use the full installer with only discovery mocked. No privileges,
+        # package manager, public network or release download are required.
+        driver = r'''
+uname() { if [[ $1 == -s ]]; then echo Linux; else echo x86_64; fi; }
+python3() { python "$@"; }
+curl() {
+    local arg page=''
+    for arg in "$@"; do
+        case "$arg" in
+            'https://api.github.com/repos/sck03/passgo/releases?per_page=20&page='[12])
+                page=${arg##*=} ;;
+            https://*) return 1 ;;
+        esac
+    done
+    [[ -n $page ]] && cp "$page.json" "${!#}"
+}
+source ./install-vps.sh "$@"
+'''
+        with tempfile.TemporaryDirectory() as dest:
+            folder = Path(dest)
+            script = (ROOT / 'scripts/install-vps.sh').read_text(encoding='utf-8')
+            (folder / 'install-vps.sh').write_text(script, newline='\n', encoding='utf-8')
+            (folder / '1.json').write_text(json.dumps([release(1)] * 17 + [
+                release(25), release(1000, draft=True), release(999, prerelease=True)]))
+            def run(*args):
+                return subprocess.run([shell, '--noprofile', '--norc', '-c', driver,
+                                       'check', '--check-update', *args], cwd=folder,
+                                      capture_output=True, text=True, timeout=15)
+            (folder / '2.json').write_text(json.dumps([release(100), release(30)]))
+            before = set(folder.iterdir())
+            result = run()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), release(100)['tag_name'])
+            self.assertEqual(set(folder.iterdir()), before)
+            self.assertNotEqual(run('--version', release(25)['tag_name']).returncode, 0)
+            (folder / '2.json').write_text('invalid page')
+            self.assertNotEqual(run().returncode, 0)
+            (folder / '1.json').write_text(json.dumps([release(300, prerelease=True)]))
+            self.assertNotEqual(run().returncode, 0)
+
     def test_luci_upgrade_changes_view_module_and_style_urls(self):
         parent = ROOT / '.local/tests'
         parent.mkdir(parents=True, exist_ok=True)

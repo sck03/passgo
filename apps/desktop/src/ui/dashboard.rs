@@ -11,7 +11,11 @@ pub fn action(
 ) -> Button {
     Button::new(id)
         .label(label)
-        .disabled(view.pending || view.uncertain || command.is_none())
+        .disabled(
+            view.pending
+                || command.is_none()
+                || (view.uncertain && !matches!(command, Some(Command::Snapshot))),
+        )
         .on_click(cx.listener(move |this, _, _, cx| {
             if let Some(command) = &command {
                 this.control(command.clone(), cx);
@@ -20,6 +24,23 @@ pub fn action(
 }
 pub fn expected(view: &Desktop, make: impl FnOnce(&Snapshot) -> Command) -> Option<Command> {
     view.snapshot.as_ref().map(make)
+}
+pub(super) fn strategy<'a>(snapshot: &'a Snapshot, key: &'a str) -> &'a str {
+    snapshot
+        .strategy_catalog
+        .iter()
+        .find(|entry| entry.key == key)
+        .map_or(key, |entry| &entry.label)
+}
+
+fn route_sample(s: &Snapshot) -> String {
+    if s.flows_total == 0 {
+        return "暂无活动连接".into();
+    }
+    s.flows.first().map_or_else(
+        || "出口待核对".into(),
+        |flow| format!("连接 #{} · {} · {}", flow.id, flow.node, flow.carrier),
+    )
 }
 fn metric(dark: bool, label: &'static str, value: String, total: Option<String>) -> Div {
     let p = crate::palette::colors(dark);
@@ -36,7 +57,9 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
     let setup = s.is_none() && view.path.as_os_str().is_empty();
     let narrow = view.content_width < 620.;
     let running = s.is_some_and(|s| s.running);
-    let status = if s.is_none() {
+    let status = if view.uncertain {
+        "核心状态待核对"
+    } else if s.is_none() {
         "尚未连接核心"
     } else if running {
         "核心已确认运行"
@@ -93,7 +116,11 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                         div()
                             .text_2xl()
                             .font_semibold()
-                            .text_color(rgb(if running { p.positive } else { p.muted }))
+                            .text_color(rgb(if running && !view.uncertain {
+                                p.positive
+                            } else {
+                                p.muted
+                            }))
                             .child(status),
                     )
                     .child(
@@ -104,8 +131,10 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                                 || "导入配置后可启动独立核心".into(),
                                 |s| {
                                     format!(
-                                        "节点策略 {} · 协议策略 {}",
-                                        s.node_strategy, s.protocol_strategy
+                                        "已加载配置 {} · 节点 {} · 协议 {}",
+                                        s.generation,
+                                        strategy(s, &s.node_strategy),
+                                        strategy(s, &s.protocol_strategy)
                                     )
                                 },
                             )),
@@ -140,14 +169,16 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 ),
             ),
     );
-    let rate = view.traffic.samples.back();
+    let rate = view
+        .traffic
+        .samples
+        .back()
+        .filter(|_| running && !view.uncertain);
     let metrics = h_flex()
         .w_full()
         .gap_4()
         .justify_between()
-        .when(view.content_width < 350., |row| {
-            row.flex_col().items_start()
-        })
+        .flex_wrap()
         .child(metric(
             view.dark,
             "下载速度",
@@ -159,40 +190,52 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             "上传速度",
             rate.map_or("待采样".into(), |r| format!("{}/s", quantity(r[0]))),
             s.map(|s| format!("累计 {}", quantity(s.application_upload_bytes as f64))),
+        ))
+        .child(metric(
+            view.dark,
+            "活动连接",
+            s.map_or_else(|| "待确认".into(), |s| s.flows_total.to_string()),
+            None,
         ));
-    let samples = view
-        .traffic
-        .samples
-        .iter()
-        .copied()
-        .enumerate()
-        .collect::<Vec<_>>();
-    let chart = (samples.len() >= 2).then(|| {
-        div()
-            .h(px(
-                (view.viewport_height * 0.18).clamp(88., if narrow { 118. } else { 164. })
-            ))
-            .w_full()
-            .child(
-                AreaChart::new(samples)
-                    .x(|point: &(usize, [f64; 2])| point.0.to_string())
-                    .y(|point| point.1[1])
-                    .linear()
-                    .name("下载")
-                    .stroke(rgb(p.accent))
-                    .fill(rgb(p.chart_fill))
-                    .y(|point| point.1[0])
-                    .linear()
-                    .name("上传")
-                    .stroke(rgb(p.upload))
-                    .fill(rgb(p.surface))
-                    .interactive(false)
-                    .x_axis(false)
-                    .y_tick_format(quantity),
-            )
-            .into_any_element()
-    });
+    let chart = (rate.is_some() && view.traffic.samples.len() >= 2 && view.traffic.has_traffic())
+        .then(|| {
+            let samples = view
+                .traffic
+                .samples
+                .iter()
+                .copied()
+                .enumerate()
+                .collect::<Vec<_>>();
+            div()
+                .h(px(
+                    (view.viewport_height * 0.18).clamp(88., if narrow { 118. } else { 164. })
+                ))
+                .w_full()
+                .child(
+                    AreaChart::new(samples)
+                        .x(|point: &(usize, [f64; 2])| point.0.to_string())
+                        .y(|point| point.1[1])
+                        .linear()
+                        .name("下载")
+                        .stroke(rgb(p.accent))
+                        .fill(rgb(p.chart_fill))
+                        .y(|point| point.1[0])
+                        .linear()
+                        .name("上传")
+                        .stroke(rgb(p.upload))
+                        .fill(rgb(p.surface))
+                        .interactive(false)
+                        .x_axis(false)
+                        .y_tick_format(quantity),
+                )
+                .into_any_element()
+        });
     let nodes = s.into_iter().flat_map(|s| s.nodes.iter());
+    let manual = s.is_some_and(|s| {
+        s.strategy_catalog
+            .iter()
+            .any(|entry| entry.key == "manual" && entry.unavailable.is_none())
+    });
     let choices =
         h_flex()
             .flex_wrap()
@@ -202,7 +245,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     view,
                     id("node", name),
                     name.clone(),
-                    expected(view, |s| Command::SelectNode {
+                    s.filter(|_| manual).map(|s| Command::SelectNode {
                         expected_instance: s.instance.clone(),
                         expected_generation: s.generation,
                         name: name.clone(),
@@ -212,7 +255,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 )
                 .max_w_full()
                 .min_w_0()
-                .tooltip(name.clone())
+                .tooltip(format!("固定新连接的首选节点为 {name}"))
                 .selected(
                     s.is_some_and(|s| s.node_strategy == "manual" && s.nodes.first() == Some(name)),
                 )
@@ -222,6 +265,22 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .flex_1()
         .gap_3()
         .justify_between()
+        .children(s.and_then(|s| {
+            let group = s.proxy_groups.first()?;
+            let selected = group
+                .selected_index
+                .and_then(|index| s.nodes.get(index as usize));
+            let value = selected.map_or_else(
+                || strategy(s, &group.strategy).to_owned(),
+                |node| format!("已选 {node}"),
+            );
+            Some(
+                div()
+                    .text_sm()
+                    .text_ellipsis()
+                    .child(format!("{} · {value}", group.name)),
+            )
+        }))
         .when_else(
             empty,
             |body| {
@@ -248,6 +307,7 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
         .flex_1()
         .justify_between()
         .gap_3()
+        .children(s.map(|s| div().text_sm().text_ellipsis().child(route_sample(s))))
         .child(div().text_sm().child(s.map_or_else(
             || "连接核心后可读取资源与路径详情".into(),
             |s| {
@@ -295,8 +355,8 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                 .items_stretch()
                 .gap_3()
                 .when(narrow, |row| row.flex_col())
-                .child(panel(card(view.dark, "节点选择", node_cards)))
-                .child(panel(card(view.dark, "运行信息", diagnostic))),
+                .child(panel(card(view.dark, "策略组与首选节点", node_cards)))
+                .child(panel(card(view.dark, "出口样本与运行信息", diagnostic))),
         )
         .child(card(
             view.dark,
@@ -304,4 +364,27 @@ pub fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
             v_flex().gap_2().child(metrics).children(chart),
         ))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Snapshot, route_sample};
+
+    #[test]
+    fn an_exit_sample_comes_only_from_reported_flows() {
+        let mut s = Snapshot {
+            nodes: vec!["preferred".into()].into(),
+            ..Snapshot::default()
+        };
+        assert_eq!(route_sample(&s), "暂无活动连接");
+        s.flows_total = 2;
+        assert_eq!(route_sample(&s), "出口待核对");
+        s.flows.push(passgo_control::FlowView {
+            id: 8,
+            node: "reported".into(),
+            carrier: "h3".into(),
+            ..Default::default()
+        });
+        assert_eq!(route_sample(&s), "连接 #8 · reported · h3");
+    }
 }

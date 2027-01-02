@@ -9,6 +9,11 @@ impl Desktop {
             }
             return;
         }
+        if self.flow_stale && matches!(command, Command::CloseFlow { .. }) {
+            self.notice = "连接详情尚未重新确认，请只读刷新".into();
+            cx.notify();
+            return;
+        }
         let limit = if let Command::UploadLimit {
             bytes_per_second, ..
         } = &command
@@ -45,6 +50,10 @@ impl Desktop {
     pub fn navigate(&mut self, page: Page, cx: &mut Context<Self>) {
         if self.page == page {
             return;
+        }
+        if self.page == Page::Connections || page == Page::Connections {
+            self.flow_stale = true;
+            self.selected_flow = None;
         }
         self.page = page;
         self.controller.flow_visible.store(
@@ -146,6 +155,7 @@ impl Desktop {
         self.measuring = false;
         self.selected_node = None;
         self.selected_flow = None;
+        self.flow_stale = true;
         self.snapshot = None;
         self.uncertain = false;
         self.traffic.reset();

@@ -1,6 +1,57 @@
 //! Input validation must match the types actually consumed by TLS and the control editor.
 use passgo_core::config::{ClientConfig, Device, ServerConfig};
 use passgo_protocol::Protocol;
+#[path = "../../../tests/support/scratch.rs"]
+mod scratch;
+
+#[test]
+fn device_overrides_are_literal_in_both_document_formats() {
+    let root = scratch::Scratch::new();
+    let path = root.path().join("server");
+    let a = "12".repeat(32);
+    let b = "34".repeat(32);
+    for text in [
+        format!(
+            "listen: ['127.0.0.1:7443']\ncertificate: cert\nprivate-key: key\n\
+             devices:\n  - {{id: my-router, token-sha256: '{a}'}}\n  - {{id: my_router, token-sha256: '{b}'}}\n\
+             resources:\n  device-overrides: {{my-router: 3, my_router: 7}}\n"
+        ),
+        format!(
+            "listen=['127.0.0.1:7443']\ncertificate='cert'\nprivate_key='key'\n\
+             devices=[{{id='my-router', token_sha256='{a}'}}, {{id='my_router', token_sha256='{b}'}}]\n\
+             [resources.device_overrides]\nmy-router=3\nmy_router=7\n"
+        ),
+    ] {
+        std::fs::write(&path, text.replace("my-router", "unknown-id")).expect("fixture");
+        let config = ServerConfig::load(&path).expect("two independent devices");
+        assert_eq!(config.resources.device_overrides["unknown-id"], 3);
+        assert_eq!(config.resources.device_overrides["my_router"], 7);
+        let unknown = text
+            .replacen("my-router", "other", 1)
+            .replace(", my_router: 7", "")
+            .replace("my_router=7", "");
+        std::fs::write(&path, unknown).expect("fixture");
+        assert!(
+            ServerConfig::load(&path).is_err(),
+            "unknown override accepted"
+        );
+        std::fs::write(&path, &text).expect("fixture");
+        let config = ServerConfig::load(&path).expect("distinct punctuation");
+        assert_eq!(config.resources.device_overrides["my-router"], 3);
+        assert_eq!(config.resources.device_overrides["my_router"], 7);
+        for encoded in [
+            toml::to_string(&config).expect("TOML"),
+            serde_yaml_ng::to_string(&config).expect("YAML"),
+        ] {
+            std::fs::write(&path, encoded).expect("round trip");
+            let restored = ServerConfig::load(&path).expect("reload");
+            assert_eq!(
+                restored.resources.device_overrides,
+                config.resources.device_overrides
+            );
+        }
+    }
+}
 
 fn client() -> ClientConfig {
     toml::from_str("listen=['127.0.0.1:1080']\n[[nodes]]\nname='fixture'\nhost='127.0.0.1'\nport=443\nserver_name='localhost'\ntoken_env='TOKEN'\n").expect("config")

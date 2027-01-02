@@ -9,6 +9,9 @@ var explanations={
     'Startup configuration check failed':'启动检查未通过，请检查节点、认证信息与网络设置。'
 };
 var components=new Set(['ip','nft','flock','ubus','uci','jsonfilter','sha256sum','fw4','passgo']);
+var results={opened:'随后已建立连接，结束状态未知',completed:'连接已正常结束',cancelled:'连接已取消',
+    'open-failed':'建立连接失败','forward-failed':'转发失败',unknown:'结果未知'};
+function trace(value){return /^[a-f0-9]{32}$/.test(value) && !/^0+$/.test(value)?'trace:'+value:null;}
 function own(map,key){return Object.prototype.hasOwnProperty.call(map,key);}
 function exitCode(value){return /^\d{1,3}$/.test(value || '') && Number(value)<=255;}
 function exportText(items){
@@ -53,6 +56,7 @@ function entry(raw){
         GATEWAY_BLOCKED:'核心已停止，所选设备按故障策略保持阻断',GATEWAY_RECOVERY_FAILED:'网络或配置恢复未完成，已保留恢复记录，请查看失败阶段',
         MISSING_DEPENDENCY:'缺少运行组件',FW4_NOT_READY:'系统防火墙未就绪',UNSUPPORTED_OPENWRT:'系统版本不受支持',
         CONFIGURATION_CHECK_FAILED:'配置检查失败',INTERFACE_NOT_FOUND:'接管接口不可用',
+        INTERFACE_CHANGED:'接管入口发生变化，正在核对网络并按故障策略恢复',
         GATEWAY_CONFIGURATION_INVALID:'接管方案生成失败',CORE_EXITED:'核心提前退出，请核对核心启动错误',
         CORE_READY_TIMEOUT:'核心或 TUN 未在 60 秒内就绪',CORE_UNAVAILABLE:'核心程序缺失或不可执行',MONITOR_EXITED:'网络监视器已退出',
         GATEWAY_CLIENTS_REQUIRED:'尚未选择接管设备，请在网关设置中添加设备',TUN_IPV6_REQUIRED:'TUN 缺少 IPv6 配置，请核对入站与 TUN 设置',
@@ -82,7 +86,7 @@ function entry(raw){
     var missingFakeIp='Fake-IP 映射缺失，无法还原目标域名。请让终端重新解析域名。“保存 Fake-IP 缓存”可在重启后保留已有映射。';
     var forwardFailure=fields.route==='PROXY' && (!fields.cause || fields.cause==='DIAL')
         ?'代理连接在收发数据时中断，请用请求编号核对 VPS 日志。':'连接在收发数据时中断。';
-    if(code==='DIAL' && fields.kind==='TCP'){
+    if(['DIAL','TRANSPORT_IO','FORWARD_IO'].includes(code) && fields.kind==='TCP'){
         var transfer={'broken-pipe':'写入 TCP 数据时连接已关闭，未完成传输。','connection-reset':'TCP 连接在传输中被重置。'};
         if(own(transfer,fields.cause)){
             forwardFailure=transfer[fields.cause];
@@ -90,15 +94,6 @@ function entry(raw){
         }
     }
     if(fields.kind==='UDP')forwardFailure='UDP 数据转发失败。';
-    // Setup events carry the same carrier and stage in the event and its log context.
-    if(code==='SETUP_TIMEOUT' || code==='SETUP_UNAVAILABLE'){
-        var seen=new Set();
-        message=message.replace(/\s+(?:carrier|stage)=\S+/g,function(part){
-            var key=part.trim();
-            if(seen.has(key))return '';
-            seen.add(key);return part;
-        });
-    }
     var openFailure={'target-open':'服务端连接目标失败，可用请求编号核对服务端日志。','node-connect':'连接代理节点失败，请检查节点和网络状态。',
         'download-bind':'下行通道绑定失败，请查看技术详情。'};
     var faults={OPEN_LIMIT:'可用连接资源不足。',OPEN_DENIED:'目标被出口规则拒绝。',
@@ -110,6 +105,7 @@ function entry(raw){
         OPEN_TRANSPORT_CLOSED:'开流期间承载连接中断。',TRANSPORT_CLOSED:'传输连接已结束。',
         OPEN_TIMEOUT:'开流超时，请检查节点链路。',OPEN_TLS:'节点证书验证失败。',OPEN_AUTH:'节点认证失败。',
         SETUP_TIMEOUT:'准备节点连接超时。',SETUP_UNAVAILABLE:'节点连接不可用。',
+        FLOW_AFTER_SETUP:'节点连接准备曾失败。',FORWARD_IO:forwardFailure,TRANSPORT_IO:forwardFailure,TRANSPORT_FAILED:'转发承载不可用。',
         DIAL:forwardFailure,TIMEOUT:'连接无进展，已超时。',EXPIRED:pg.expiry('EXPIRED',fields),OPEN_EXPIRED:pg.expiry('OPEN_EXPIRED',fields),
         ANCHOR_REATTACHED:'原连接已恢复。',LOG_CAPACITY:'日志事件较多，已合并或丢弃超额事件。',
         RULE_UPDATE_FAILED:'规则更新失败，继续使用当前规则。',RULES_UPDATED:'规则更新完成，新连接使用新规则。'};
@@ -133,7 +129,7 @@ function entry(raw){
         'gateway-policy':'检查接管策略','listener-bind':'绑定监听端口',runtime:'运行任务',dependencies:'检查运行组件',
         'server-bind':'绑定监听端口','proxy-listener':'运行本机代理入口','dns-listener':'运行 DNS 服务','control-listener':'运行本机控制服务',
         'tun-start':'启动虚拟网卡','tasks-started':'运行核心服务',
-        'interface-resolve':'识别接管接口','network-plan':'生成双栈接管方案',activation:'准备配置变更',
+        'interface-resolve':'识别接管接口','interface-wait':'等待所选入口就绪','network-plan':'生成双栈接管方案',activation:'准备配置变更',
         preflight:'启动检查','ownership-check':'检查网络所有权','core-ready':'等待核心与 TUN 就绪',
         'capture-install':'安装自有接管规则','capture-verify':'核验接管规则','capture-active':'接管已启用',
         confirmation:'确认配置','startup-failed':'启动失败恢复','confirmation-expired':'确认超时恢复',
@@ -146,7 +142,11 @@ function entry(raw){
         .replace(/carrier=(H2|H3|local|unknown)/g,(_,v)=>'承载：'+(({local:'本机套接字',unknown:'尚未选定'})[v] || v))
         .replace(/\b(stage|setup_origin)=([a-z-]+)/g,(_,key,v)=>(key==='stage'?'阶段：':'发起操作：')+(own(stages,v)?stages[v]:'未知阶段'))
         .replace(/setup_budget_ms=(\d+)/g,'准备期限：$1 毫秒')
-        .replace(/setup_trial=(true|false)/g,(_,v)=>v==='true'?'短时承载试探':'正常承载准备')
+        .replace(/setup_trial=(true|false)/g,(_,v)=>v==='true'?'承载试选':'正式准备')
+        .replace(/setup_source=(budget|transport)/g,(_,v)=>v==='budget'?'准备期限已到':'承载返回的错误')
+        .replace(/setup_elapsed_ms=(\d+)/g,'本次准备耗时：$1 ms')
+        .replace(/setup_failures=(\d+)/g,'准备失败次数：$1')
+        .replace(/outcome=([a-z-]+)/g,(_,v)=>v==='unknown'?'':own(results,v)?results[v]:'结果未知')
         .replace(/node=(\d+|unknown|local)/g,(_,v)=>v==='unknown'?'节点尚未选定':v==='local'?'本机直连':'节点 #'+v)
         .replace(/config_generation=\d+\s*/g,'').replace(/last_event=\d+\s*/g,'')
         .replace(/occurrences=(\d+)/g,(_,v)=>Number(v)>1?'发生次数：'+v:'')
@@ -157,7 +157,7 @@ function entry(raw){
         .replace(/cause=([A-Za-z_-]+)/g,(_,v)=>'原因：'+(({'connection-refused':'目标拒绝连接','connection-reset':'连接被重置','network-unreachable':'网络不可达',
             'host-unreachable':'目标不可达',timeout:'超时','permission-denied':'权限不足','broken-pipe':'连接已关闭','connection-aborted':'连接已中止',io:'读写失败',truncated:'响应不完整'})[v] || v))
         .replace(/\b(trace|setup_trace)=([a-f0-9]{32})/g,(_,key,v)=>(key==='trace'?'请求编号：':'准备请求编号：')+v).replace(/target_port=(\d+)/g,'目标端口：$1')
-        .replace(/elapsed_ms=(\d+)/g,'耗时：$1 ms').replace(/exit_status=(\d+)/g,'退出码：$1')
+        .replace(/\belapsed_ms=(\d+)/g,'请求总耗时：$1 ms').replace(/exit_status=(\d+)/g,'退出码：$1')
         .replace(/os_error=([\w-]+)/g,(_,v)=>v==='unknown'?'':'系统错误码：'+v).trim();
     var reasons={io:'系统读写操作失败，请检查权限与监听设置',config:'配置校验失败，请检查配置',config_field:'配置项无效，请检查对应设置',
         rules_invalid:'规则文件无效，请检查或重新更新规则',tls_certificate_or_key_invalid:'证书或私钥无效，请检查证书设置',
@@ -191,23 +191,38 @@ function entry(raw){
     if(components.has(fields.component))safeFields.push('component='+fields.component);
     for(var key of ['supervisor_exit_status','core_exit_status'])if(exitCode(fields[key]))safeFields.push(key+'='+fields[key]);
     if(/^-?\d{1,10}$/.test(fields.os_code || ''))safeFields.push('os_code='+fields.os_code);
-    var request=null;
+    var request=null,setupRequest=null;
     if(!fields.occurrences || fields.occurrences==='1'){
-        if(/^[a-f0-9]{32}$/.test(fields.trace) && !/^0+$/.test(fields.trace))request='trace:'+fields.trace;
+        request=trace(fields.trace);
+        if(request)setupRequest=trace(fields.setup_trace);
         else if(!fields.trace && /^[1-9]\d{0,19}$/.test(fields.flow_id))request='flow:'+fields.flow_id;
     }
-    return {key:raw,code:code,request:request,time:time,order:Number.isFinite(parsed.getTime())?parsed.getTime():0,level:level,
+    var outcome=own(results,fields.outcome)?fields.outcome:'unknown';
+    if(outcome!=='unknown')safeMessage+=' '+results[outcome];
+    return {key:raw,code:code,request:request,setupRequest:setupRequest,outcome:outcome,time:time,order:Number.isFinite(parsed.getTime())?parsed.getTime():0,level:level,
         source:tag==='passgo-supervisor' || own(explanations,parts[4])?'管理':tag==='passgo-core'?'核心':'程序',message:message,
         technical:(code || Object.keys(fields).length)?original.slice(0,4096):'',safeMessage:safeMessage,safeFields:safeFields};
 }
 // Records are newest first. Never infer a request from timing, node or target.
 function byRequest(records){
-    var outcomes=new Map(),result=[];
-    var terminal=new Set(['EXPIRED','TIMEOUT','CANCELLED','DIAL','COMPLETED','TRANSPORT_CLOSED','ANCHOR_REATTACHED','AUTH','DENIED','LIMIT']);
+    var outcomes=new Map(),prepared=new Map(),result=[];
+    var terminal=new Set(['EXPIRED','TIMEOUT','CANCELLED','DIAL','COMPLETED','TRANSPORT_CLOSED','TRANSPORT_IO','FORWARD_IO','TRANSPORT_FAILED','ANCHOR_REATTACHED','AUTH','DENIED','LIMIT']);
     for(var item of records){
-        if(['DAEMON_STARTED','DAEMON_STOPPED','DAEMON_READY'].includes(item.code))outcomes.clear();
+        if(['DAEMON_STARTED','DAEMON_STOPPED','DAEMON_READY'].includes(item.code)){outcomes.clear();prepared.clear();}
+        if(item.code==='SETUP_TIMEOUT' || item.code==='SETUP_UNAVAILABLE'){
+            var follow=item.request && prepared.get(item.source+':'+item.request) || 'unknown';
+            item.message+='（'+results[follow]+'）';
+            item.safeMessage+='（'+results[follow]+'）';
+            item.key+='\n'+follow;
+        }
         if(item.request){
             var key=item.source+':'+item.request;
+            if(item.outcome!=='unknown'){
+                for(var id of [item.request,item.setupRequest]){
+                    var related=item.source+':'+id;
+                    if(id && !prepared.has(related))prepared.set(related,item.outcome);
+                }
+            }
             if(item.code.startsWith('ANCHOR_RECOVERY_') && outcomes.has(key)){
                 var row=outcomes.get(key);
                 if(!row.recovered){
@@ -219,7 +234,7 @@ function byRequest(records){
                 row.key+='\n'+item.key;
                 continue;
             }
-            if(terminal.has(item.code))outcomes.set(key,item);
+            if(terminal.has(item.code) || item.code==='FLOW_AFTER_SETUP' && item.outcome!=='opened')outcomes.set(key,item);
             else if(item.code==='OPENED')outcomes.delete(key);
         }
         result.push(item);
@@ -228,31 +243,41 @@ function byRequest(records){
 }
 
 return view.extend({
-    load:function(){return pg.call('logs').catch(function(){return {ok:false};});},
+    load:function(){return pg.call('logs',['read','','0'],['scope','before','current']).catch(function(){return {ok:false};});},
     render:function(data){
         var output=E('div',{'class':'pg-log-view','aria-label':'PassGo 运行日志',role:'log','aria-live':'off'});
         var status=E('p',{'class':'pg-log-status',role:'status'}),count=E('p',{'class':'pg-help'}),pending=false,paused=false,lastText='',management='',startupReport='';
+        var truncated=false,scope='read',current=false,before='',next='',pageOffset=0,moreLocal=false,revision=0;
         var parsedInput=[],parsedLines=[],visible=[],rendered=null,rows=new Map(),table,body;
         var level=pg.select([['','全部级别'],['info','信息'],['warning','警告'],['error','错误'],['debug','调试']],'');
         level.setAttribute('aria-label','日志级别');
-        var source=pg.select([['','全部来源'],['管理','启动与管理'],['核心','核心'],['程序','程序']],'');
+        var source=pg.select([['','全部来源'],['管理','启动与管理'],['核心','核心'],['本次','本次核心启动'],['程序','程序']],'');
         source.setAttribute('aria-label','日志来源');
+        var older=pg.button('读取更早记录',function(){
+            if(moreLocal){pageOffset+=120;output.scrollTop=0;draw(lastText);return;}
+            return refresh(true,next);
+        },'pg-action',()=>!pending && (moreLocal || !!next));
         function details(value){
             if(value.ok===false)throw new Error('日志存储读取失败');
+            truncated=value.truncated===true;
+            next=truncated && /^[0-9a-f]{72}$/.test(value.next_before || '')?value.next_before:'';
             management=value.management_text || '';startupReport=value.startup_report || '';
             status.textContent='更新时间：'+new Date().toLocaleTimeString()+
                 (value.core_log_available===false?'；核心日志暂不可读取，显示独立管理日志':'；核心日志最多保留 '+(value.retention_hours || 24)+' 小时；占用 '+pg.bytes(value.used_bytes)+' / '+pg.bytes(value.capacity_bytes))+
                 '；管理日志最多 80 条，重启设备后清空'+
                 '；最近清理：'+(value.last_cleanup?new Date(value.last_cleanup*1000).toLocaleString('zh-CN',{hour12:false}):'尚无记录')+
-                (value.dropped?'；丢弃 '+value.dropped+' 条':'')+(value.write_failed?'；存储失败 '+value.write_failed+' 次':'');
+                (value.dropped?'；丢弃 '+value.dropped+' 条':'')+(value.write_failed?'；存储失败 '+value.write_failed+' 次':'')+
+                (value.cleanup_failed?'；自动清理失败 '+value.cleanup_failed+' 次':'')+
+                (value.last_cleanup_error?'；最近失败 '+(value.last_cleanup_error.utc?new Date(value.last_cleanup_error.utc*1000).toLocaleString('zh-CN',{hour12:false}):'时间未知')+
+                    ' · '+({permission:'目录或文件权限不足',invalid_store:'日志存储格式异常',busy:'日志存储正忙',no_space:'存储空间不足'}[value.last_cleanup_error.kind]||'存储读写失败'):'');
         }
         function draw(text){
             lastText=text || '';
             var input=[lastText,management,startupReport];
             if(input.some((value,index)=>value!==parsedInput[index])){
                 parsedInput=input;
-                parsedLines=byRequest([lastText,management].flatMap(text=>text.split(/\r?\n/).filter(Boolean).slice(-120).map(entry).filter(Boolean))
-                    .sort((a,b)=>a.order-b.order).slice(-120).reverse());
+                parsedLines=byRequest([lastText,management].flatMap(text=>text.split(/\r?\n/).filter(Boolean).map(entry).filter(Boolean))
+                    .sort((a,b)=>a.order-b.order).reverse());
                 try{var report=JSON.parse(startupReport);if(report.ready===false || report.ok===false){
                     var record=entry('2000-01-01T00:00:00Z user.error passgo-supervisor: '+report.code+' stage=preflight'+(components.has(report.component)?' component='+report.component:''));
                     parsedLines.unshift({key:'startup:'+startupReport,time:'最近启动检查',order:0,level:'error',source:'管理',
@@ -260,8 +285,15 @@ return view.extend({
                 }}catch(_){}
                 var occurrences=new Map();parsedLines.forEach(item=>{var index=occurrences.get(item.key) || 0;occurrences.set(item.key,index+1);item.key+='\n'+index;});
             }
-            visible=parsedLines.filter(item=>(!level.value || item.level===level.value || level.value==='warning' && item.recovered) && (!source.value || item.source===source.value));
-            count.textContent='显示 '+visible.length+' 条；最近 120 条运行与管理日志按请求合并恢复告警，另含最近启动检查，筛选与导出均针对当前范围。';
+            var selected=source.value==='本次'?'核心':source.value;
+            var matches=parsedLines.filter(item=>(!level.value || item.level===level.value || level.value==='warning' && item.recovered) && (!selected || item.source===selected));
+            visible=matches.slice(pageOffset,pageOffset+120);
+            moreLocal=pageOffset+visible.length<matches.length;
+            older.hidden=!!selected && selected!=='核心';
+            older.pgSync();
+            count.textContent='本次读取匹配 '+matches.length+' 条，显示 '+visible.length+' 条。'+
+                (truncated?'核心还有更早记录。':'')+(before || pageOffset?'正在查看较早记录，已暂停跟进。':'')+
+                (current?'已核对本次核心启动。':'')+'每页最多显示 120 条，导出仅含当前显示的脱敏摘要。';
             if(rendered && visible.length===rendered.length && visible.every((item,index)=>item.key===rendered[index]))return;
             rendered=visible.map(item=>item.key);
             var scroll=output.scrollTop || 0,pinned=scroll<=2,anchor,offset;
@@ -295,20 +327,38 @@ return view.extend({
             for(var [key,row] of rows)if(!keep.has(key)){row.remove();rows.delete(key);}
             output.scrollTop=pinned?0:anchor && anchor.parentNode===body?scroll+anchor.getBoundingClientRect().top-offset:scroll;
         }
-        level.onchange=()=>draw(lastText);
-        source.onchange=()=>draw(lastText);
-        async function refresh(force){
-            if(pending || document.hidden || paused && force!==true)return;
-            pending=true;
-            try{var value=await pg.call('logs');details(value);draw(value.text);}
-            catch(error){status.textContent='日志读取失败：'+error.message;}
-            finally{pending=false;}
+        function wantedScope(){
+            return ['warning','error','info'].includes(level.value) && (truncated || scope!=='read')?level.value:'read';
+        }
+        level.onchange=source.onchange=function(){
+            ++revision;
+            pageOffset=0;
+            if(before || current!==(source.value==='本次') || scope!==wantedScope())return refresh(true,'');
+            draw(lastText);
+        };
+        async function refresh(force,cursor){
+            if(pending || document.hidden || (paused || before || pageOffset) && force!==true)return;
+            pending=true;older.pgSync();
+            var target=wantedScope(),live=source.value==='本次',ticket=revision;
+            try{
+                var value=await pg.call('logs',[target,cursor || '',live?'1':'0'],['scope','before','current']);
+                if(ticket===revision){
+                    if(live && value.start_confirmed!==true)throw new Error('无法核对本次核心启动。');
+                    details(value);scope=target;current=live;before=cursor || '';pageOffset=0;
+                    if(force)output.scrollTop=0;
+                    draw(value.text);
+                }
+            } catch(error){
+                if(ticket===revision)status.textContent='日志读取失败，仍显示上次确认的结果。'+(cursor?'记录可能已轮换，请回到最新日志。':error.message);
+            }
+            finally{pending=false;older.pgSync();}
+            if(ticket!==revision)return refresh(true,'');
         }
         try{details(data);draw(data.text);}catch(error){status.textContent=error.message;output.textContent='日志状态未知，请重试读取。';}poll.add(()=>refresh(false),5);
         var pause=pg.button('暂停刷新',function(){paused=!paused;pause.textContent=paused?'继续刷新':'暂停刷新';},'pg-action');
         return pg.page('运行日志',null,[pg.section('运行日志','核心未就绪时仍可查看启动阶段与具体失败原因。导出仅含当前筛选的摘要及受控错误码，原始日志保留在本机。',[
             E('div',{'class':'pg-actions'},[level,source,pg.button('刷新日志',()=>refresh(true),'pg-action pg-refresh'),pause,
-                pg.button('回到最新日志',()=>{output.scrollTop=0;},'pg-action pg-up'),pg.button('导出脱敏摘要',()=>downloadSummary(visible),'pg-action')]),status,count,output
+                older,pg.button('回到最新日志',()=>refresh(true,''),'pg-action pg-up'),pg.button('导出脱敏摘要',()=>downloadSummary(visible),'pg-action')]),status,count,output
         ])]);
     },handleSave:null,handleSaveApply:null,handleReset:null
 });

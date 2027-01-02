@@ -5,6 +5,30 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 
+/** The published tree is immutable. Only copy the map whose keys will change. */
+internal fun JSONObject.copyFields(): JSONObject {
+    val copy = JSONObject()
+    keys().forEach { key -> copy.put(key, get(key)) }
+    return copy
+}
+
+/** Keep the byte totals and both rates from one confirmed core sample. */
+internal fun JSONObject.withCounters(health: JSONObject): JSONObject? {
+    var update: JSONObject? = null
+    fun count(source: String, key: String = source, optional: Boolean = false) {
+        val value = if (optional && health.isNull(source)) null else health.getLong(source)
+        if (value == (opt(key) as? Number)?.toLong()) return
+        val target = update ?: copyFields().also { update = it }
+        target.put(key, value ?: JSONObject.NULL)
+    }
+    count("active_flows", "flows_total")
+    count("application_upload_bytes")
+    count("application_download_bytes")
+    count("application_upload_rate", optional = true)
+    count("application_download_rate", optional = true)
+    return update
+}
+
 /** Bounded independent reads/probes; mutations still serialize and retain CAS. */
 internal interface ControlTransport {
     suspend fun request(command: JSONObject): JSONObject
@@ -62,18 +86,6 @@ internal class CoreControl : ControlTransport {
             health.opt(it) != current.opt(it)
         }
         if (changed) return request(JSONObject().put("type", "snapshot"))
-        // Copy just the top-level map when counters change. Never mutate
-        // a published snapshot or reparse its nested connection pages.
-        var update: JSONObject? = null
-        fun count(source: String, key: String = source) {
-            val value = health.opt(source) as? Number ?: return
-            if (value.toLong() == current.optLong(key, -1)) return
-            if (update == null) update = JSONObject(current, current.keys().asSequence().toList().toTypedArray())
-            update.put(key, value)
-        }
-        count("active_flows", "flows_total")
-        count("application_upload_bytes")
-        count("application_download_bytes")
-        return update
+        return current.withCounters(health)
     }
 }

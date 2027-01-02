@@ -64,7 +64,6 @@ mod tests {
             let token = "a".repeat(64);
             let expected = token.clone();
             let gateway = Gateway {
-                pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
                 reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
                 authenticate: Arc::new(move |token| {
                     (token == expected).then(|| Identity {
@@ -74,7 +73,7 @@ mod tests {
                 }),
                 capabilities: Arc::new(|_| Bytes::new()),
                 download: None,
-                incoming,
+                incoming: incoming.into(),
                 path: "/passgo".into(),
             };
             let cancel = CancellationToken::new();

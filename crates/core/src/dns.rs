@@ -35,6 +35,17 @@ pub struct DnsConfig {
     pub rules: Vec<DnsRule>,
 }
 impl DnsConfig {
+    /// Explicit DNS answers can allocate even when the default is off.
+    /// An opened journal can also retain mappings for clients with cached DNS.
+    pub(crate) fn uses_fake_ip(&self) -> bool {
+        self.fake_ip
+            || self.fake_ip_store.is_some()
+            || self
+                .rules
+                .iter()
+                .any(|rule| rule.answer == Some(rules::AnswerMode::FakeIp))
+    }
+
     pub fn validate(&self) -> Result<()> {
         FakeIp::validate_range(self.fake_ip_range)?;
         if self.cache_capacity > 512 {

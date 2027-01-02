@@ -56,11 +56,10 @@ async fn only_valid_h3_capabilities_enter_the_pool_and_reuse_extends_retention()
     let stop = CancellationToken::new();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
-        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
-        incoming,
+        incoming: incoming.into(),
         authenticate: Arc::new(|t| {
             (t == "ab".repeat(32)).then(|| Identity {
                 id: "test".into(),
@@ -244,11 +243,10 @@ async fn random_pool_reuse_follows_the_selected_port() {
     .unwrap();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
-        pending: Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
-        incoming,
+        incoming: incoming.into(),
         authenticate: Arc::new(|token| {
             (token == "ab".repeat(32)).then(|| Identity {
                 id: "test".into(),
@@ -341,11 +339,10 @@ async fn native_request_skips_more_than_32_full_quic_peers_before_any_submission
     let count = gets.clone();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
-        pending: Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
-        incoming,
+        incoming: incoming.into(),
         authenticate: Arc::new(|t| {
             (t == "ab".repeat(32)).then(|| Identity {
                 id: "test".into(),
@@ -577,7 +574,6 @@ async fn native_response_before_open_ok_is_quarantined_until_control_validation(
     let serving = tokio::spawn(passgo_transport::serve_h3(
         endpoint,
         Gateway {
-            pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
             reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
             download: None,
             authenticate: Arc::new(|token| {
@@ -587,7 +583,7 @@ async fn native_response_before_open_ok_is_quarantined_until_control_validation(
                 })
             }),
             capabilities: Arc::new(|_| bytes::Bytes::new()),
-            incoming,
+            incoming: incoming.into(),
             path: "/passgo".into(),
         },
         stop.clone(),

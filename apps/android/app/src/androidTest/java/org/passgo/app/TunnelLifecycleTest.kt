@@ -17,6 +17,12 @@ import java.net.Socket
 
 @RunWith(AndroidJUnit4::class)
 class TunnelLifecycleTest {
+    @Test fun permissionReturnRequiresAStillCurrentGrant() {
+        assertFalse(vpnPermissionCurrent(false) { error("cancel must not request authorization") })
+        assertFalse(vpnPermissionCurrent(true) { android.content.Intent() })
+        assertTrue(vpnPermissionCurrent(true) { null })
+    }
+
     @Test fun controlReplyVersionMismatchFailsClosed() {
         val request = CoreControl.encode(JSONObject().put("type", "snapshot"))
         val reply = JSONObject().put("version", CoreControl.VERSION)

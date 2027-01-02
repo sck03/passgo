@@ -14,6 +14,14 @@ impl Lifecycle {
         log.stage("process");
         log
     }
+    pub(crate) fn writer(&self) -> Option<Writer> {
+        self.writer.clone()
+    }
+    pub(crate) async fn maintenance(&self, enabled: bool) {
+        if let Some(writer) = &self.writer {
+            writer.maintenance(enabled).await;
+        }
+    }
     pub(crate) fn stage(&self, stage: &'static str) {
         if let Ok(mut current) = self.stage.lock() {
             *current = stage;

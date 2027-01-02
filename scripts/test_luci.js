@@ -21,11 +21,15 @@ function schema(profile) {
   profile.fields=profile.fields.map(field=>({...field,section:field.key.split('.')[0],sensitive:field.input==='password',removable:field.boolean===true && field.key.endsWith('.enabled')}));
   return profile;
 }
-let current={instance:'a'.repeat(32),generation:1,running:false,node_strategy:'fallback',protocol_strategy:'urltest',nodes:['one'],protocol_order:['quota'],protocol_catalog:['anchor','quota','folio','weave','mosaic'].map(key=>({key,label:key.toUpperCase(),selection:{enabled:key==='quota',selectable:key!=='weave',reason:key==='weave'?'PROTOCOL_PORTS_REQUIRED':null}})),flows:[],events:[]};
+let current={instance:'a'.repeat(32),generation:1,network_generation:1,sequence:1,running:false,node_strategy:'fallback',protocol_strategy:'urltest',nodes:['one'],protocol_order:['quota'],protocol_catalog:['anchor','quota','folio','weave','mosaic'].map(key=>({key,label:key.toUpperCase(),selection:{enabled:key==='quota',selectable:key!=='weave',reason:key==='weave'?'PROTOCOL_PORTS_REQUIRED':null}})),flows:[],events:[]};
 current.strategy_catalog=[['manual','手动选择'],['fallback','按顺序回退'],['urltest','延迟优选','请先配置 URLTest'],['auto','自动选择']].map(([key,label,unavailable])=>({key,label,unavailable}));
 current.upload_rates=[{unit:'Mbps',value:'20',scale:125000},{unit:'KiB/s',value:'2441.40625',scale:1024}];
 let failStatus=false;
-function flowPageReply(core,args=[]) {return {health:{...core,active_flows:core.flows_total ?? core.flows?.length ?? 0},
+function flowPageReply(core,args=[]) {return {health:{instance:core.instance,generation:core.generation,
+    network_generation:core.network_generation,sequence:core.sequence,running:core.running,
+    application_upload_bytes:core.application_upload_bytes ?? 0,application_download_bytes:core.application_download_bytes ?? 0,
+    application_upload_rate:core.application_upload_rate ?? null,application_download_rate:core.application_download_rate ?? null,
+    active_flows:core.flows_total ?? core.flows?.length ?? 0},
   flows:core.flows || [],after:args[0]==null || args[0]===''?null:Number(args[0]),next:core.flows_next ?? null};}
 const rpc={declare:({method,params=[]})=>(...args)=>{calls.push({method,params,args});const read=['summary','status','dashboard'].includes(method);if(read&&failStatus)return Promise.reject(new Error('offline'));return Promise.resolve(method==='flow_page'?flowPageReply(current,args):read?{core:current}:current);}};
 const ui={addNotification:()=>{}};
@@ -123,13 +127,14 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
       return row.children[3].textContent;
     }
     for(const [stage,label] of [['pool-wait','等待连接池'],['reuse','复用连接'],['capabilities','首次协商节点能力'],['capabilities-refresh','刷新节点能力']]){
-      const reason='SETUP_TIMEOUT carrier=H2 stage='+stage+' side=client trace='+'a'.repeat(32)+
+      const reason='SETUP_TIMEOUT side=client trace='+'a'.repeat(32)+
         ' kind=TCP route=PROXY carrier=H2 stage='+stage+' setup_trace='+'b'.repeat(32)+
-        ' setup_origin=download-bind setup_budget_ms=10000 setup_trial=false';
+        ' setup_origin=download-bind setup_budget_ms=6000 setup_trial=false setup_elapsed_ms=6001 elapsed_ms=8180 outcome=unknown';
       const row=failure(reason);
       assert.match(row,/超时/);
       assert.ok(row.includes(label),row);
       assert.match(row,/下行通道绑定/);
+      assert.match(row,/本次准备耗时：6001 ms.*请求总耗时：8180 ms.*结果未知/);
       assert.match(row,/请求编号：a{32}.*准备请求编号：b{32}/);
       assert.equal(row.match(/承载：H2/g)?.length,1);
       assert.equal(row.match(/阶段：/g)?.length,1);
@@ -221,6 +226,20 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
     const common=diagnosticLogs.render({text:commonCodes.map(code=>'2026-12-29T02:01:40Z daemon.info passgo-core: '+code).join('\n')});
     assert.ok(walk(common,n=>n.tagName==='TBODY').children.every(row=>/[\u4e00-\u9fff]/.test(row.children[3].textContent)),'common core failures have readable summaries');
     const trace='c'.repeat(32);
+    const trial='d'.repeat(32);
+    const prepared=diagnosticLogs.render({text:[
+      'SETUP_TIMEOUT trace='+trial+' outcome=unknown',
+      'DAEMON_STARTED',
+      'SETUP_TIMEOUT trace='+trial+' outcome=unknown',
+      'SETUP_TIMEOUT trace='+trace+' setup_trace='+trial+' outcome=unknown',
+      'FLOW_AFTER_SETUP trace='+trace+' setup_trace='+trial+' outcome=opened',
+      'FLOW_AFTER_SETUP trace='+trace+' setup_trace='+trial+' outcome=completed'
+    ].map((m,i)=>'2026-12-29T02:01:4'+i+'Z daemon.'+(m.startsWith('SETUP_')?'err':'info')+' passgo-core: '+m).join('\n')});
+    const errors=walk(prepared,n=>n.attrs['aria-label']==='日志级别');
+    errors.value='error';errors.onchange();
+    const attempts=walk(prepared,n=>n.tagName==='TBODY').children;
+    assert.equal(attempts.length,3);
+    [/已正常结束/,/已正常结束/,/结果未知/].forEach((re,i)=>assert.match(attempts[i].children[3].textContent,re));
     const paired=diagnosticLogs.render({text:[
       'ANCHOR_RECOVERY_TIMEOUT trace='+trace, 'EXPIRED stage=probe flow_id=2', 'EXPIRED stage=recovery trace='+trace,
       'OPEN_EXPIRED stage=target-open','EXPIRED stage=cancelled','EXPIRED'
@@ -249,7 +268,8 @@ function walk(node,match){if(match(node))return node;for(const c of node.childre
   const gatewayRpc={...pg,call:async(name,args)=>{
     assert.notEqual(name,'gateway','never rebase existing controls on an independently fetched revision');
     if(args.at(-1)!==stored)throw Error('GATEWAY_CONFLICT');
-    if(name==='preview_gateway'){if(hold)await hold;return {revision:stored,preview:'candidate from planner'};}
+    if(name==='preview_gateway'){if(hold)await hold;return {revision:stored,preview:'candidate from planner',candidate:'d'.repeat(64)};}
+    assert.equal(args[2],'d'.repeat(64),'bind the actual preview, including the resolved entrance');
     assert.equal(name,'save_gateway');saves++;stored=foreign;return {revision:receipt,code:'SAVED'};
   }};
   const gatewayEditor=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/gateway.js','utf8'))(view,poll,gatewayRpc,E);
@@ -350,6 +370,14 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
   assert.equal(cell(overviewPage,'节点凭据文件'),'状态未知');
   assert.equal(cell(overviewPage,'设备配置文件'),'状态未知');
   failStatus=false;await poll.tick();assert.equal(running.textContent,'运行中','retain cell identity after recovery');
+  assert.equal(cell(overviewPage,'下载速度'),'待采样');
+  current={...current,application_upload_rate:921,application_download_rate:0};
+  await poll.tick();
+  assert.equal(cell(overviewPage,'上传速度'),'921 B/s');
+  assert.equal(cell(overviewPage,'下载速度'),'0 B/s');
+  document.hidden=true;await poll.tick();document.hidden=false;await poll.tick();
+  assert.equal(cell(overviewPage,'上传速度'),'待采样');
+  current={...current,application_upload_rate:null,application_download_rate:null};
   assert.deepEqual(external,[],'page load and polling must never issue public requests');
   {
     const replies=['192.0.2.1','当前 IP：192.0.2.1 来自于：测试地区',
@@ -403,6 +431,12 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
   const firstBoot=overview.render({core:null,gateway:{phase:'uninitialized',confirmation:'none'}});
   assert.equal(walk(firstBoot,n=>n.tagName==='BUTTON' && n.textContent==='启动').disabled,false);
   assert.equal(cell(firstBoot,'核心状态'),'尚未初始化');
+  for (const blocked of [true,false]) {
+    const waiting=overview.render({core:null,gateway:{phase:'preparing',confirmation:'none',interface_waiting:true,failure_blocked:blocked}});
+    assert.equal(cell(waiting,'网络接管'),blocked?'阻断中，等待入口':'等待入口就绪');
+    assert.equal(walk(waiting,n=>n.tagName==='BUTTON' && n.textContent==='启动').disabled,true);
+    assert.equal(walk(waiting,n=>n.tagName==='BUTTON' && n.textContent==='停止并恢复网络').disabled,false);
+  }
   const blocked=overview.render({core:{...current,running:false},gateway:{phase:'blocked',confirmation:'none',configured:true}});
   assert.equal(walk(blocked,n=>n.attrs.class==='pg-service-card').attrs['data-state'],'fault');
   const blockedGuidance=walk(blocked,n=>n.attrs.class==='pg-service-guidance');
@@ -433,6 +467,7 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
       ['TUN_IPV6_REQUIRED','入站与 TUN','/profiles#tun'],
       ['GATEWAY_DNS_REQUIRED','DNS 设置','/profiles#dns'],
       ['FAKE_IP_STORE_INVALID','DNS 设置','/profiles#dns'],
+      ['FAKE_IP_STORE_BUSY','DNS 设置','/profiles#dns'],
       ['MISSING_DEPENDENCY','更新与依赖','/maintenance/status'],
       ['MISSING_CREDENTIAL','配置节点','/profiles#nodes']
     ]){
@@ -772,6 +807,18 @@ assert.equal(nodeStrategy.children.find(item=>item.value==='urltest').attrs.disa
     assert.equal(!!walk(probePage,n=>n.textContent==='25 ms'),scenario==='success');
   }
   const connections=new Function('view','poll','pg','E',fs.readFileSync('platforms/openwrt/resources/view/passgo/connections.js','utf8'))(view,poll,pg,E);
+  {
+    const vectors=JSON.parse(fs.readFileSync('crates/control/tests/fixtures/flow-pages.json','utf8'));
+    const original=pg.call;
+    try {
+      for(const item of vectors.cases) {
+        const flows=item.ids.map(id=>item.redacted?{id}:{id,endpoints:{}});
+        pg.call=async()=>({...item,health:{...vectors.base,...item.health},flows});
+        const result=await connections.readPage({core:vectors.base},vectors.requested).then(()=>true,()=>false);
+        assert.equal(result,item.valid,item.name);
+      }
+    } finally {pg.call=original;}
+  }
   const flow={id:1,node:'one',protocol:'quota',carrier:'h2',node_family:'ipv4',target_family:'unverified',endpoints:{network:'tcp',ingress:'tun',target:{host:'example.test',port:443},source:{host:'192.0.2.10',port:51234}},application_upload_bytes:1,application_download_bytes:2};
   current={...current,flows:[flow]};
   const beforeConnectionLoad=calls.length,loadedConnections=await connections.load();

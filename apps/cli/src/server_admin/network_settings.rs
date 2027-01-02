@@ -117,6 +117,7 @@ pub fn run(manager: &Manager) -> Result<()> {
                 "RESTORE",
                 "删除自有持久设置；只恢复仍等于模块所设值的运行参数，保留人工修改。",
             )? {
+                let _lock = manager.lock()?;
                 show(managed(manager, |managed, system| {
                     managed.restore(&system, false)
                 })?)?;
@@ -151,6 +152,7 @@ pub fn run(manager: &Manager) -> Result<()> {
             "APPLY",
             "立即写入全 VPS 网络参数并建立独立持久配置；不会重启 PassGo。",
         )? {
+            let _lock = manager.lock()?;
             show(managed(manager, |managed, system| {
                 managed.apply(&system, request, false)
             })?)?;

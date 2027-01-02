@@ -104,6 +104,7 @@ async fn udp_long_path_does_not_pay_for_late_cancellation_records() {
     .await
     .unwrap();
     flow.close().await;
+    assert!(!relaying.is_finished(), "relay exited: {}", stats.view());
     relaying.abort();
     fixture.server.shutdown().await;
 }
@@ -223,6 +224,7 @@ async fn folio_tcp_survives_real_packet_loss_and_live_path_reads_send_no_applica
     })
     .await
     .unwrap();
+    assert!(!relaying.is_finished(), "relay exited: {}", stats.view());
     drop(client);
     fixture.server.shutdown().await;
     relaying.abort();

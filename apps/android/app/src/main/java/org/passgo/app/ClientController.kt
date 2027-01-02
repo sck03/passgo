@@ -12,6 +12,18 @@ internal class ClientController(
     private val operationKind: (String) -> Int = { Native.controlKind(it.toByteArray()) }
 ) {
     var state by mutableStateOf<JSONObject?>(null); private set
+    var connectionPage by mutableStateOf<JSONObject?>(null); private set
+    var connectionNotice by mutableStateOf(""); private set
+    private var connectionsVisible = false
+    private var pageRevision = 0L
+    fun showConnections(visible: Boolean) {
+        if (connectionsVisible == visible) return
+        connectionsVisible = visible
+        pageRevision++
+        waiting.remove("flow_page")
+        connectionPage = null
+        connectionNotice = ""
+    }
     var fresh by mutableStateOf(false); private set
     var error by mutableStateOf("")
     var pending by mutableStateOf(false); private set
@@ -22,11 +34,11 @@ internal class ClientController(
     private val waiting = linkedMapOf<String, () -> Unit>()
     private fun requestRead(kind: String, action: () -> Unit) {
         val ticket = revision.capture(handle())
-        val instance = state?.optString("instance")
-        val generation = state?.optLong("generation")
+        val base = state ?: return
+        val view = pageRevision
         waiting[kind] = {
-            if (!pending && revision.belongsToWrite(ticket, handle()) &&
-                instance == state?.optString("instance") && generation == state?.optLong("generation")) action()
+            if (!pending && view == pageRevision && revision.belongsToWrite(ticket, handle()) &&
+                ConnectionPage.sameScope(state, base)) action()
         }
     }
     private fun finishRead() {
@@ -41,47 +53,82 @@ internal class ClientController(
     fun disconnected() {
         waiting.clear()
         state = null
+        connectionPage = null
+        connectionNotice = ""
         fresh = false
         revision.advance()
     }
-    private fun publish(next: JSONObject): Boolean {
+    private fun publish(next: JSONObject, page: JSONObject? = null): Boolean {
         val previous = state
         if (previous != null && previous.optString("instance") == next.optString("instance") &&
             next.optLong("sequence") < previous.optLong("sequence")) return false
-        if (previous != null && listOf("instance", "generation", "network_generation").all { previous.opt(it) == next.opt(it) }) {
+        if (previous != null && ConnectionPage.sameScope(previous, next)) {
             if (next.isNull("backpressure") && !previous.isNull("backpressure")) {
                 next.put("backpressure", previous.getJSONObject("backpressure"))
                 val remote = previous.optJSONObject("resources")?.optJSONObject("remote")
-                if (remote != null) next.optJSONObject("resources")?.put("remote", remote)
+                if (remote != null) next.optJSONObject("resources")?.let {
+                    next.put("resources", it.copyFields().put("remote", remote))
+                }
             }
             if (!next.has("last_probe") && previous.has("last_probe"))
                 next.put("last_probe", previous.getJSONObject("last_probe"))
         }
-        state = next
+        state = if (!fresh || !ConnectionPage.sameScope(previous, next)) {
+            // Do not show a rate from before foregrounding or switching networks.
+            next.copyFields().apply {
+                remove("application_upload_rate")
+                remove("application_download_rate")
+            }
+        } else next
+        connectionPage = page
         fresh = true
         if (previous != null && previous.optString("instance") != next.optString("instance")) revision.advance()
         else revision.published()
         return true
     }
-    private fun flowPage(page: JSONObject): JSONObject {
-        val previous = state ?: error("连接状态未知，请重新读取")
-        val health = page.getJSONObject("health")
-        check(listOf("instance", "generation", "network_generation", "running").all { previous.opt(it) == health.opt(it) }
-            && health.getLong("sequence") >= previous.optLong("sequence")) { "连接状态已变化，请重新读取" }
-        return JSONObject(previous, previous.keys().asSequence().toList().toTypedArray())
-            .put("sequence", health.getLong("sequence"))
-            .put("application_upload_bytes", health.getLong("application_upload_bytes"))
-            .put("application_download_bytes", health.getLong("application_download_bytes"))
-            .put("flows_total", health.getLong("active_flows"))
-            .put("flows", page.getJSONArray("flows"))
-            .put("flows_after", page.opt("after") ?: JSONObject.NULL)
-            .put("flows_next", page.opt("next") ?: JSONObject.NULL)
+    // Publish the complete configuration and its explicit endpoint page together.
+    // A missing follow-up reply must never cause a second close request.
+    private suspend fun display(base: JSONObject, ticket: ControlRevision.Ticket,
+        page: JSONObject? = null, requested: Any? = null, acceptedClose: Boolean = false): Boolean {
+        if (!revision.isCurrent(ticket, handle())) return false
+        if (!connectionsVisible) return page == null && publish(base)
+        val view = pageRevision
+        val previous = state
+        if (previous != null && previous.optString("instance") == base.optString("instance") &&
+            base.getLong("sequence") < previous.getLong("sequence")) return false
+        if (!ConnectionPage.sameScope(previous, base)) connectionPage = null
+        val after = if (page != null) requested else connectionPage?.opt("after")
+        try {
+            val detail = page ?: control.request(ConnectionPage.request(base, after))
+            if (!revision.isCurrent(ticket, handle()) || view != pageRevision) return false
+            if (!ConnectionPage.sameScope(base, detail.getJSONObject("health"))) connectionPage = null
+            val next = ConnectionPage.merge(base, detail, after)
+            if (!publish(next, detail)) return false
+            connectionNotice = when {
+                !detail.isNull("after") && detail.getJSONArray("flows").length() == 0 -> "本页连接已结束，可返回首页"
+                acceptedClose -> "关闭请求已受理，连接以最新列表为准"
+                else -> ""
+            }
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            if (revision.isCurrent(ticket, handle()) && view == pageRevision) {
+                fresh = false
+                revision.advance()
+                connectionNotice = (if (acceptedClose) "关闭请求已受理。" else "") +
+                    "连接详情未确认，请只读核对"
+            }
+            return false
+        }
     }
     fun send(type: String, values: Map<String, Any> = emptyMap(), confirmed: () -> Unit = {}) {
         if (!fresh) { error="核心状态未知待核对；保留当前表单，请先只读刷新"; return }
         val kind = operationKind(type)
         val probe = kind == 2
         val read = kind == 1
+        val pageRead = type == "flow_page"
+        if ((pageRead || type == "close_flow") && (!connectionsVisible || connectionPage == null)) return
         if (pending || (probe && measuring)) return
         if (read && reading) {
             requestRead(type) { send(type, values, confirmed) }
@@ -95,19 +142,28 @@ internal class ClientController(
         val instance = state?.optString("instance") ?: ""
         val generation = state?.optLong("generation") ?: 0
         val ticket = revision.capture(handle())
+        val view = pageRevision
         scope.launch {
+            var accepted = false
             try {
                 val command = JSONObject().put("type", type).put("expected_instance", instance).put("expected_generation", generation)
                 values.forEach { (key, value) -> command.put(key, value) }
                 val reply = control.request(command)
-                val next = if (type == "flow_page") flowPage(reply) else reply
                 if (!revision.belongsToWrite(ticket, handle()) || state?.optString("instance") != instance) return@launch
-                if (probe && (pending || state?.optLong("generation") != generation || next.optLong("generation") != generation || state?.optLong("network_generation") != next.optLong("network_generation"))) return@launch
-                if (publish(next)) { confirmed(); error = "" }
+                if (pageRead && view != pageRevision) return@launch
+                if (probe && (pending || state?.optLong("generation") != generation || !ConnectionPage.sameScope(state, reply))) return@launch
+                if (!read && !probe) {
+                    accepted = true
+                    confirmed()
+                    error = ""
+                }
+                val shown = if (pageRead) display(state ?: return@launch, ticket, reply, values["after"])
+                    else display(reply, revision.capture(handle()), acceptedClose = type == "close_flow")
+                if (shown && !accepted) { confirmed(); error = "" }
             } catch (e: CancellationException) {
                 if (!read && !probe && revision.belongsToWrite(ticket, handle())) {
                     fresh = false
-                    error = "操作等待已取消，结果未知；请只读核对，勿重复操作"
+                    error = if (accepted) "操作已受理，请只读核对最新状态" else "操作等待已取消，结果未知；请只读核对，勿重复操作"
                     revision.advance()
                 }
                 throw e
@@ -115,14 +171,14 @@ internal class ClientController(
                 // A newer display does not acknowledge this particular mutation.
                 val current = if (!read && !probe) revision.belongsToWrite(ticket, handle())
                     else revision.isCurrent(ticket, handle())
-                if (current) {
+                if (current && (!pageRead || view == pageRevision)) {
                     error = e.message ?: "操作未确认，请核对当前状态"
                     fresh = false
                     revision.advance()
                     val refresh = revision.capture(ticket.handle)
                     try {
                         val snapshot = control.request(JSONObject().put("type", "snapshot"))
-                        if (revision.isCurrent(refresh, handle())) publish(snapshot)
+                        display(snapshot, refresh)
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -132,7 +188,8 @@ internal class ClientController(
             } finally { if (read) finishRead() else if (probe) measuring = false else pending = false }
         }
     }
-    suspend fun refresh(full: Boolean, manual: Boolean = false, connections: Boolean = false) {
+    suspend fun refresh(full: Boolean, manual: Boolean = false, connections: Boolean = connectionsVisible) {
+        showConnections(connections)
         if (pending || handle() <= 0) return
         if (reading) {
             if (manual) requestRead("snapshot") {
@@ -143,17 +200,9 @@ internal class ClientController(
         val ticket = revision.capture(handle())
         reading = true
         try {
-            val current = state?.takeIf { fresh && (connections || it.isNull("flows_after")) }
-            val next = if (connections && current != null) {
-                control.request(JSONObject().put("type", "flow_page")
-                    .put("after", current.opt("flows_after") ?: JSONObject.NULL)
-                    .put("expected_instance", current.getString("instance"))
-                    .put("expected_generation", current.getLong("generation")))
-            } else control.poll(current, full)
-            if (revision.isCurrent(ticket, handle()) && next != null) {
-                publish(if (connections && current != null) flowPage(next) else next)
-                if (manual) error = ""
-            }
+            val current = state?.takeIf { fresh }
+            val next = if (connections && !full && current != null) current else control.poll(current, full)
+            if (next != null && display(next, ticket) && manual) error = ""
         } catch (e: CancellationException) {
             throw e
         } catch (_: Exception) {

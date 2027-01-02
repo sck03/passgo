@@ -28,6 +28,7 @@ class Confirmation(unittest.TestCase):
             self.script = self.script.replace(prefix, self.path + prefix)
         # No privileged networking or host filesystem changes are possible here.
         self.script += '\nflock() { :; }\nsync() { :; }\nuci() { echo disabled > "$STATE/disabled"; }\n'
+        self.script += '\nCORE=core\ncore() { [ "$*" = "openwrt check-interfaces" ] && [ ! -f "$STATE/moved" ]; }\n'
         (self.root / 'proc/uptime').write_text('1000.00 0.00\n', newline='\n')
         (self.root / 'proc/sys/kernel/random/boot_id').write_text('test-boot\n', newline='\n')
         (self.root / 'proc/sys/kernel/random/uuid').write_text('a' * 32 + '\n', newline='\n')
@@ -65,6 +66,13 @@ sync() {{ step; }}
         self.run_shell('commit_confirmed ' + 'a' * 32, 1)
         self.run_shell('commit_confirmed ' + 'b' * 32)
         self.run_shell('commit_confirmed ' + 'b' * 32, 1)
+
+    def test_rebinding_during_confirmation_never_publishes_stale_generation(self):
+        self.candidate('moved')
+        self.run_shell('touch "$STATE/moved"; commit_confirmed "$(cat "$STATE/activation")"', 1)
+        self.assertFalse((self.root / 'var/run/passgo-owned/confirmed').exists())
+        self.run_shell('restore_confirmed')
+        self.assertEqual((self.root / 'etc/config/passgo').read_text(), 'old-uci')
 
     def test_confirmation_interrupted_at_every_io_boundary(self):
         # Two copies, two flushes, atomic pointer rename, final flush.

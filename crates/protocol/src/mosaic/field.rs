@@ -21,11 +21,40 @@ const fn tables() -> ([u8; 512], [u8; 256]) {
 }
 const TABLES: ([u8; 512], [u8; 256]) = tables();
 
-pub(super) fn multiply(a: u8, b: u8) -> u8 {
+pub(super) const fn multiply(a: u8, b: u8) -> u8 {
     if a == 0 || b == 0 {
         return 0;
     }
     TABLES.0[TABLES.1[a as usize] as usize + TABLES.1[b as usize] as usize]
+}
+// The weighted row only uses coefficients 1..=SOURCES. One read per byte,
+// and no multiplication or table lookup for the XOR row.
+static COEFFICIENTS: [[u8; 256]; super::SOURCES] = {
+    let mut products = [[0; 256]; super::SOURCES];
+    let mut index = 0;
+    while index < super::SOURCES {
+        let mut value = 0;
+        while value < 256 {
+            products[index][value] = multiply(value as u8, (index + 1) as u8);
+            value += 1;
+        }
+        index += 1;
+    }
+    products
+};
+
+pub(super) fn accumulate(output: &mut [u8], input: &[u8], index: usize) {
+    let targets = output[..input.len()].iter_mut().zip(input);
+    if index == 0 {
+        for (out, byte) in targets {
+            *out ^= *byte;
+        }
+    } else {
+        let products = &COEFFICIENTS[index];
+        for (out, byte) in targets {
+            *out ^= products[*byte as usize];
+        }
+    }
 }
 pub(super) fn inverse(value: u8) -> u8 {
     if value == 0 {
@@ -54,6 +83,18 @@ mod tests {
     }
     #[test]
     fn every_wire_coefficient_matches_polynomial_arithmetic() {
+        for index in 0..super::super::SOURCES {
+            let bytes: Vec<u8> = (0..=255).collect();
+            let mut encoded = [0x5a; 257];
+            accumulate(&mut encoded, &bytes, index);
+            for &byte in &bytes {
+                assert_eq!(
+                    encoded[byte as usize],
+                    0x5a ^ polynomial_product(byte, (index + 1) as u8)
+                );
+            }
+            assert_eq!(encoded[256], 0x5a);
+        }
         for a in 0..=u8::MAX {
             for b in 0..=u8::MAX {
                 assert_eq!(multiply(a, b), polynomial_product(a, b));

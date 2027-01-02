@@ -61,7 +61,7 @@ impl Client {
         carrier: Carrier,
         family: Family,
         mode: ConnectionMode<'_>,
-        log: Option<super::super::telemetry::LogContext>,
+        log: Option<super::SetupLog<'_>>,
     ) -> Result<(Arc<ClientConnection>, Capabilities)> {
         let setup = &Setup::new(self, carrier, mode).context(log);
         let epoch = self.pool_epoch.load(Ordering::Acquire);

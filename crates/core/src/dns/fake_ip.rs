@@ -192,36 +192,95 @@ impl FakeIp {
     ) -> Result<Self> {
         Self::open_persistent(capacity, path, range, true)
     }
+    fn options(path: &std::path::Path) -> Result<std::fs::OpenOptions> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(Error::Config("FakeIP journal must be a regular file"));
+            }
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+            _ => {}
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        Ok(options)
+    }
+
+    /// Leave missing stores to activation. Never read across a writer's append.
+    #[cfg(feature = "client")]
+    pub(crate) fn check_persistent(
+        capacity: u32,
+        path: &std::path::Path,
+        range: ipnet::Ipv4Net,
+    ) -> Result<bool> {
+        let mut file = match Self::options(path)?.open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+            Err(error) => return Err(error.into()),
+        };
+        match file.try_lock_shared() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        Self::read_journal(&mut file, capacity, range)?;
+        Ok(true)
+    }
+
     fn open_persistent(
         capacity: u32,
         path: &std::path::Path,
         range: ipnet::Ipv4Net,
         append: bool,
     ) -> Result<Self> {
-        use std::io::Read;
-        if let Some(parent) = path.parent() {
+        Self::validate_range(range)?;
+        if append && let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if std::fs::symlink_metadata(path).is_ok_and(|m| !m.is_file()) {
+        let mut file = Self::options(path)?
+            .create(append)
+            .write(true)
+            .append(append)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(Error::Config("FakeIP journal is already in use"));
+            }
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let mut map = Self::read_journal(&mut file, capacity, range)?;
+        if append && file.metadata()?.len() == 0 {
+            use std::io::Write;
+            writeln!(file, "PGFAKE1 {}", map.range)?;
+            file.sync_data()?;
+        }
+        map.journal.get_mut().map_err(|_| Error::Cancelled)?.file = Some(file);
+        Ok(map)
+    }
+
+    fn read_journal(
+        file: &mut std::fs::File,
+        capacity: u32,
+        range: ipnet::Ipv4Net,
+    ) -> Result<Self> {
+        use std::io::Read;
+        if !file.metadata()?.is_file() {
             return Err(Error::Config("FakeIP journal must be a regular file"));
         }
-        let mut options = std::fs::OpenOptions::new();
-        options.create(append).read(true).write(true).append(append);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(path)?;
-        file.try_lock()
-            .map_err(|_| Error::Config("FakeIP journal is already in use"))?;
         let mut map = Self::with_range(capacity, range)?;
         let max = u64::from(map.capacity) * 270 + 128;
         if file.metadata()?.len() > max {
             return Err(Error::Config("FakeIP journal is too large"));
         }
         let mut contents = String::new();
-        (&mut file).take(max + 1).read_to_string(&mut contents)?;
+        file.take(max + 1).read_to_string(&mut contents)?;
         if contents.len() as u64 > max {
             return Err(Error::Config("FakeIP journal is too large"));
         }
@@ -261,12 +320,6 @@ impl FakeIp {
             maps.reverse.insert(id, host);
             journal.next += 1;
         }
-        if contents.is_empty() && append {
-            use std::io::Write;
-            writeln!(file, "PGFAKE1 {}", map.range)?;
-            file.sync_data()?;
-        }
-        journal.file = Some(file);
         Ok(map)
     }
     /// Only a stopped, exclusively owned and valid journal can be reset.

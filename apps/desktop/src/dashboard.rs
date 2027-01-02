@@ -1,4 +1,4 @@
-//! Presentation-only samples. Rate is a delta of application bytes per monotonic second.
+//! Keep a bounded history of the core's monotonic application-rate samples.
 use passgo_control::Snapshot;
 use std::{
     collections::VecDeque,
@@ -15,8 +15,11 @@ impl Traffic {
     pub fn update(&mut self, now: Instant, s: &Snapshot, same_instance: bool) -> bool {
         let (up, down) = (s.application_upload_bytes, s.application_download_bytes);
         let mut dirty = false;
-        if !same_instance {
+        if !same_instance || !s.running {
             dirty = self.reset();
+        }
+        if !s.running {
+            return dirty;
         }
         if let Some((then, last_up, last_down)) = self.baseline {
             let dt = now.saturating_duration_since(then);
@@ -24,11 +27,10 @@ impl Traffic {
                 dirty |= self.reset();
             } else if dt < Duration::from_millis(500) {
                 return dirty;
-            } else {
-                let sample = [
-                    (up - last_up) as f64 / dt.as_secs_f64(),
-                    (down - last_down) as f64 / dt.as_secs_f64(),
-                ];
+            } else if let (Some(up), Some(down)) =
+                (s.application_upload_rate, s.application_download_rate)
+            {
+                let sample = [up as f64, down as f64];
                 if self.samples.len() == 32 {
                     dirty |= self.samples.iter().any(|&v| v != sample);
                     self.samples.pop_front();
@@ -36,6 +38,8 @@ impl Traffic {
                     dirty |= sample != [0.0; 2] || self.has_traffic();
                 }
                 self.samples.push_back(sample);
+            } else {
+                dirty |= self.reset();
             }
         }
         self.baseline = Some((now, up, down));
@@ -80,19 +84,26 @@ mod tests {
         assert_eq!(quantity(f64::NAN), "状态未知");
     }
     #[test]
-    fn rates_use_elapsed_time_and_reset_on_restart_gap_or_counter_rollback() {
+    fn rates_use_the_core_sample_and_reset_on_restart_gap_or_counter_rollback() {
         let at = Instant::now();
         let mut traffic = Traffic::default();
-        let mut s = Snapshot::default();
+        let mut s = Snapshot {
+            running: true,
+            ..Default::default()
+        };
         traffic.update(at, &s, false);
         s.application_upload_bytes = 300;
         s.application_download_bytes = 150;
+        s.application_upload_rate = Some(111);
+        s.application_download_rate = Some(42);
         traffic.update(at + Duration::from_millis(100), &s, true);
         assert!(traffic.samples.is_empty());
         traffic.update(at + Duration::from_secs(3), &s, true);
-        assert_eq!(traffic.samples.back(), Some(&[100., 50.]));
+        assert_eq!(traffic.samples.back(), Some(&[111., 42.]));
         traffic.update(at + Duration::from_secs(4), &s, false);
         assert!(traffic.samples.is_empty());
+        s.application_upload_rate = Some(0);
+        s.application_download_rate = Some(0);
         traffic.update(at + Duration::from_secs(5), &s, true);
         assert_eq!(traffic.samples.back(), Some(&[0., 0.]));
         traffic.update(at + Duration::from_secs(30), &s, true);
@@ -105,20 +116,28 @@ mod tests {
     fn idle_chart_stays_clean_and_last_activity_scrolls_off() {
         let at = Instant::now();
         let mut traffic = Traffic::default();
-        let mut s = Snapshot::default();
+        let mut s = Snapshot {
+            running: true,
+            application_upload_rate: Some(0),
+            application_download_rate: Some(0),
+            ..Default::default()
+        };
         let time = |i| at + Duration::from_secs(i);
         for i in 0..40 {
             assert!(!traffic.update(time(i), &s, i != 0));
         }
         s.application_download_bytes = 100;
         for i in 40..=72 {
+            s.application_download_rate = Some(if i == 40 { 100 } else { 0 });
             assert!(traffic.update(time(i), &s, true));
         }
         assert!(!traffic.has_traffic());
         assert!(!traffic.update(time(73), &s, true));
         s.application_upload_bytes = 10;
+        s.application_upload_rate = Some(10);
         assert!(traffic.update(time(74), &s, true));
         assert!(traffic.update(time(75), &s, false));
+        s.application_upload_rate = Some(0);
         assert!(!traffic.update(time(76), &s, true));
     }
 }

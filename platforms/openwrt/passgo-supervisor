@@ -136,6 +136,8 @@ commit_confirmed() {
     sync || return 1
     printf '%s\n' "$next" > /etc/passgo/confirmed.slot.new || return 1
     sync || return 1
+    # The logical network can change while the user is checking connectivity.
+    "$CORE" openwrt check-interfaces || return 1
     owner && [ "$tag" = "$confirmation_owner" ] && [ "$(cat "$STATE/phase")" = active ] || return 1
     [ ! -f "$STATE/stop" ] && [ "$staged" = "$(digest)" ] || return 1
     pending_activation "$1" || return 1
@@ -274,6 +276,46 @@ recover() {
         rm -f "$STATE/owner" || { recovery_failed recovery-state; return 1; }
     fi
 }
+resolve_ingress() {
+    local directory="$1" tag="$2" action="$3" delay=1 started now remaining
+    startup_stage=interface-resolve
+    if [ "$action" = run ]; then started=$(monotonic_seconds) || return 1; fi
+    while :; do
+        startup_failure=GATEWAY_CONFIGURATION_INVALID
+        "$CORE" router-plan --resolve --network "$directory/network.json" --settings "$directory/settings.json" --owner "$tag" > "$directory/plan.json" || return 1
+        if [ -n "$(jsonfilter -i "$directory/plan.json" -e '@.interfaces[0]' 2>/dev/null || :)" ]; then
+            if [ "$action" = run ] && [ "$delay" != 1 ]; then : > "$STATE/preparing" || return 1; fi
+            return 0
+        fi
+        # A pending preview deliberately has neither an active nor a blocked table.
+        [ -n "$(jsonfilter -i "$directory/plan.json" -e '@.waiting[0]' 2>/dev/null || :)" ] || return 1
+        startup_failure=INTERFACE_NOT_FOUND
+        case "$action" in
+            preview) return 0 ;;
+            run)
+                [ ! -f "$STATE/stop" ] && [ "$startup_digest" = "$(digest)" ] || return 1
+                now=$(monotonic_seconds) || return 1
+                # Do not exhaust procd's restart allowance during a slow boot.
+                # A changed, unconfirmed pair still has bounded failure recovery.
+                if [ "$startup_pending" = 1 ] && [ $((now-started)) -ge 30 ]; then break; fi
+                if [ "$delay" = 1 ]; then
+                    printf 'ingress\n' > "$STATE/preparing" || return 1
+                    management_event info GATEWAY_STAGE interface-wait || true
+                fi
+                remaining=$delay
+                while [ "$remaining" -gt 0 ]; do
+                    sleep 1
+                    [ ! -f "$STATE/stop" ] || return 1
+                    remaining=$((remaining-1))
+                done
+                [ "$delay" -ge 8 ] || delay=$((delay*2))
+                ;;
+            *) break ;;
+        esac
+    done
+    echo 'LAN interface unavailable' >&2
+    return 1
+}
 prepare() {
     startup_stage=dependencies
     startup_failure=MISSING_DEPENDENCY
@@ -294,27 +336,16 @@ prepare() {
     command -v "$CORE" >/dev/null 2>&1 || { startup_component=passgo; return 1; }
     startup_failure=CONFIGURATION_CHECK_FAILED
     "$CORE" check client --config "$CONFIG" >/dev/null
-    startup_stage=interface-resolve
-    startup_failure=INTERFACE_NOT_FOUND
+    startup_stage=configuration-check
+    startup_failure=GATEWAY_CONFIGURATION_INVALID
     if [ -n "${3:-}" ]; then cp "$3" "$1/settings.json"; else ubus -t 5 call uci get '{"config":"passgo"}' > "$1/settings.json"; fi
-    # Empty selection means the actual LAN device, not a guessed interface name.
-    if [ -z "$(jsonfilter -i "$1/settings.json" -e '@.values.main.interfaces[*]' || :)" ]; then
-        lan_status=$(ubus -t 5 call network.interface.lan status) || return 1
-        lan_device=$(printf '%s' "$lan_status" | jsonfilter -e '@.l3_device')
-        valid_device "$lan_device" && ip link show dev "$lan_device" >/dev/null || { echo 'LAN interface unavailable' >&2; return 1; }
-        json_load "$(cat "$1/settings.json")"
-        json_select values; json_select main
-        json_add_array interfaces; json_add_string '' "$lan_device"; json_close_array
-        json_select ..; json_select ..; json_dump > "$1/settings.json"
-    fi
     dns=$(jsonfilter -i "$1/settings.json" -e '@.values.main.dns' || :)
     startup_stage=network-plan
-    startup_failure=GATEWAY_CONFIGURATION_INVALID
     "$CORE" network-plan --config "$CONFIG" --gateway-dns "${dns:-hijack}" > "$1/network.json"
-    "$CORE" router-plan --network "$1/network.json" --settings "$1/settings.json" --owner "$2" > "$1/plan.json"
+    resolve_ingress "$1" "$2" "${4:-run}" || return 1
+    [ "${4:-run}" != preview ] || return 0
     jsonfilter -i "$1/plan.json" -e '@.nft' > "$1/active.nft"
     jsonfilter -i "$1/plan.json" -e '@.blocked_nft' > "$1/blocked.nft"
-    for lan in $(jsonfilter -i "$1/plan.json" -e '@.interfaces[*]'); do ip link show dev "$lan" >/dev/null; done
 }
 restore_confirmed() {
     if confirmed_pair; then
@@ -408,17 +439,23 @@ finish_run() {
     return "$result"
 }
 case "${1:-}" in
+interface-event)
+    # An edge notification carries no policy and cannot start a disabled service.
+    if [ ! -L "$STATE" ] && [ -f "$STATE/owner" ] && [ ! -f "$STATE/stop" ]; then
+        mkdir "$STATE/ingress-changed" 2>/dev/null || true
+    fi
+    exit 0 ;;
 remaining)
     confirmation_remaining 2>/dev/null || echo 0
     exit 0 ;;
 rules-intact)
     "$CORE" openwrt policy
     exit $? ;;
-validate|preview)
+validate|preview|review)
     tmp=$(mktemp -d /var/run/passgo-validate.XXXXXX)
     trap 'rm -f "$tmp/network.json" "$tmp/settings.json" "$tmp/plan.json" "$tmp/active.nft" "$tmp/blocked.nft"; rmdir "$tmp"' EXIT
-    prepare "$tmp" passgo-00000000000000000000000000000000 "${2:-}"
-    if [ "$1" = preview ]; then jsonfilter -i "$tmp/plan.json" -e '@.preview'; fi
+    prepare "$tmp" passgo-00000000000000000000000000000000 "${2:-}" "$1"
+    if [ "$1" != validate ]; then jsonfilter -i "$tmp/plan.json" -e '@.preview'; fi
     # nft check runs separately during installation tests and before capture.
     exit 0 ;;
 confirm)
@@ -500,6 +537,8 @@ startup_failure=CORE_READY_TIMEOUT
 startup_step capture-install
 link_indices > "$STATE/links.new" || exit 1
 mv "$STATE/links.new" "$STATE/links"
+rmdir "$STATE/ingress-changed" 2>/dev/null || true
+"$CORE" openwrt check-interfaces || { startup_failure=INTERFACE_CHANGED; exit 1; }
 capture_batch "$STATE/active.nft" > "$STATE/transition.nft"
 cp "$STATE/transition.nft" "$STATE/install.nft"
 printf 'insert rule inet fw4 forward meta mark & 0xff000000 == 0x39000000 oifname "%s" accept comment "%s"\n' "$tun" "$tag" >> "$STATE/install.nft"
@@ -513,13 +552,14 @@ done
 nft -f "$STATE/install.nft"
 startup_step capture-verify
 "$CORE" openwrt verify
+"$CORE" openwrt check-interfaces || { startup_failure=INTERFACE_CHANGED; exit 1; }
 [ "$startup_digest" = "$(digest)" ] || exit 1
 start_confirmation
 jsonfilter -i "$STATE/plan.json" -e '@.failure' > "$STATE/failure"
 echo active > "$STATE/phase"
 startup_step log-maintenance
 require_core_alive || exit 1
-/usr/libexec/passgo-log-cron install
+/usr/libexec/passgo-log-cron remove
 require_core_alive || exit 1
 management_event info GATEWAY_READY capture-active || true
 startup_stage=runtime
@@ -544,6 +584,9 @@ while kill -0 "$child" 2>/dev/null; do
         exit 0
     fi
     if ! kill -0 "$monitor_pid" 2>/dev/null; then startup_failure=MONITOR_EXITED; exit 1; fi
+    if [ -d "$STATE/ingress-changed" ] && rmdir "$STATE/ingress-changed" 2>/dev/null; then
+        "$CORE" openwrt check-interfaces || { startup_failure=INTERFACE_CHANGED; exit 1; }
+    fi
     sleep 2
 done
 collect_core_exit

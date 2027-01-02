@@ -5,18 +5,30 @@ tag=''
 menu=1
 verify=''
 archive=''
+check=0
+upgrade_from=''
 while (($#)); do
     case "$1" in
         --version) tag=${2:?release tag required}; shift 2 ;;
         --no-menu) menu=0; shift ;;
+        --check-update) check=1; menu=0; shift ;;
+        --upgrade-from) upgrade_from=${2:?installed commit required}; shift 2 ;;
         --verify-archive) verify=${2:?archive required}; menu=0; shift 2 ;;
         --archive) archive=${2:?archive required}; shift 2 ;;
-        --help|-h) echo 'Usage: bash install-vps.sh [--version <release tag>] [--archive <local archive>] [--no-menu]'; exit 0 ;;
-        *) echo 'Usage: bash install-vps.sh [--version <release tag>] [--archive <local archive>] [--no-menu]' >&2; exit 2 ;;
+        --help|-h) echo 'Usage: bash install-vps.sh --check-update | [--version <release tag>] [--archive <local archive> | --verify-archive <file>] [--no-menu]'; exit 0 ;;
+        *) echo 'Unknown installer option. See --help.' >&2; exit 2 ;;
     esac
 done
 [[ $(uname -s) == Linux ]] || { echo 'Requires Linux' >&2; exit 1; }
-if [[ -z $verify ]]; then
+install_args=()
+if [[ -n $upgrade_from ]]; then
+    [[ $upgrade_from =~ ^[a-f0-9]{40}$ && -n $tag && -z $verify$archive ]] || exit 2
+    install_args=(--upgrade-from "$upgrade_from")
+fi
+if ((check)); then
+    [[ -z $tag$archive$verify$upgrade_from ]] || exit 2
+    command -v curl >/dev/null && command -v python3 >/dev/null || { echo 'Checking releases requires curl and python3.' >&2; exit 1; }
+elif [[ -z $verify ]]; then
 [[ $EUID == 0 && -d /run/systemd/system ]] || {
     echo 'Requires Linux VPS, root and systemd (OpenWrt has a separate installer).' >&2; exit 1;
 }
@@ -93,6 +105,7 @@ PY
     printf '%s\n' "$tag"
 }
 tag=$(release_tag "$tag")
+if ((check)); then printf '%s\n' "$tag"; exit 0; fi
 asset="passgo-vps-$arch.tar.gz"
 url="https://github.com/sck03/passgo/releases/download/$tag"
 local_archive=${verify:-$archive}
@@ -122,7 +135,7 @@ grep -Eq '"commit": "'"$revision"'[a-f0-9]{'"$tail_length"'}"' "$work/package/BU
 chmod 755 "$work/package/passgo"
 "$work/package/passgo" server-admin verify-package --package "$work/package"
 if [[ -n $verify ]]; then exit 0; fi
-"$work/package/passgo" server-admin install --package "$work/package"
+"$work/package/passgo" server-admin install --package "$work/package" "${install_args[@]}"
 echo "PassGo $tag installed. Shortcut: sudo pg"
 if ((menu)); then
     if [[ ! -s /etc/passgo-server/current ]]; then

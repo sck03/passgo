@@ -49,7 +49,6 @@ async fn downstream_erasure_with(modes: &[bool], delay_pair: bool, count: usize,
         let expected = fixture.token.clone();
         let stop = CancellationToken::new();
         let gateway = Gateway {
-            pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
             reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
             authenticate: Arc::new(move |token| {
                 (token == expected).then(|| Identity {
@@ -59,7 +58,7 @@ async fn downstream_erasure_with(modes: &[bool], delay_pair: bool, count: usize,
             }),
             capabilities: Arc::new(move |_| caps.clone()),
             download: None,
-            incoming,
+            incoming: incoming.into(),
             path: "/passgo".into(),
         };
         let serving = tokio::spawn(serve_h3(endpoint, gateway, stop.clone()));

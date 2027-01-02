@@ -40,7 +40,13 @@ impl Receiver {
                 self.validate(&source.meta)?;
                 let cost = source.data.len() + META_COST;
                 cost + if self.kind == Kind::Tcp {
-                    cost
+                    // Only a future offset can create a second, pending copy.
+                    // In-order and overlapping prefixes drain directly.
+                    if source.meta.message > self.next {
+                        cost
+                    } else {
+                        0
+                    }
                 } else if !self.assemblies.contains_key(&source.meta.message)
                     && !self.retired.contains(source.meta.message)
                 {
@@ -78,12 +84,14 @@ impl Receiver {
     }
 
     pub(super) fn remove_code(&mut self, window: Window) -> usize {
+        self.take_code(window).rows.iter().flatten().count()
+    }
+    pub(super) fn take_code(&mut self, window: Window) -> Coding {
         let code = self.coding.remove(&window).expect("active code");
         self.coding_order.remove(&(code.at, window));
         self.ready.remove(&window);
-        let rows = code.rows.iter().flatten();
-        self.cache_bytes -= self.row_cost(window, rows.clone().map(Bytes::len).sum());
-        rows.count()
+        self.cache_bytes -= self.row_cost(window, code.rows.iter().flatten().map(Bytes::len).sum());
+        code
     }
 
     fn forget_oldest(&mut self) {

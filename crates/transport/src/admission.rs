@@ -1,23 +1,72 @@
 //! A peer cannot retain a transport slot indefinitely without authenticating.
-use crate::{Carrier, ConnectionReservation, Error, Gateway, Identity, Result};
-use std::{future::Future, time::Duration};
+use crate::{
+    Carrier, ConnectionReservation, Error, Gateway, Identity, Incoming, Parameters, Result,
+};
+use std::{future::Future, sync::Arc, time::Duration};
+use tokio::sync::mpsc;
 use tokio::time::Instant;
+
+pub enum ConnectionPhase {
+    Handshake,
+    /// The immutable settings actually advertised in this connection's handshake.
+    Authenticated(Carrier, Parameters),
+}
+
+pub(crate) type Slot = Box<dyn FnOnce(Incoming) + Send + Sync>;
+
+/// Reserve before confirming CONNECT. The core supplies the credit and keeps
+/// it through handoff, including while the request is waiting to be scheduled.
+#[derive(Clone)]
+pub struct RequestQueue(Arc<dyn Fn() -> Option<Slot> + Send + Sync>);
+impl RequestQueue {
+    pub fn charged<T: Send + Sync + 'static>(
+        reserve: impl Fn() -> Option<T> + Send + Sync + 'static,
+    ) -> (Self, mpsc::UnboundedReceiver<(Incoming, T)>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let queue = Self(Arc::new(move || {
+            if tx.is_closed() {
+                return None;
+            }
+            let permit = reserve()?;
+            let tx = tx.clone();
+            Some(Box::new(move |request| {
+                let _ = tx.send((request, permit));
+            }))
+        }));
+        (queue, rx)
+    }
+    pub(crate) fn try_reserve(&self) -> Option<Slot> {
+        (self.0)()
+    }
+}
+impl From<mpsc::Sender<Incoming>> for RequestQueue {
+    fn from(tx: mpsc::Sender<Incoming>) -> Self {
+        Self(Arc::new(move || {
+            let slot = tx.clone().try_reserve_owned().ok()?;
+            Some(Box::new(move |request| {
+                slot.send(request);
+            }))
+        }))
+    }
+}
 
 pub(crate) struct Admission {
     deadline: Instant,
     authenticated: bool,
     rejected: u8,
-    pending: Option<tokio::sync::OwnedSemaphorePermit>,
+    pending: Option<ConnectionReservation>,
+    parameters: Parameters,
     reservation: Option<ConnectionReservation>,
     revoked: Option<tokio_util::sync::CancellationToken>,
 }
 impl Admission {
-    pub fn new(pending: tokio::sync::OwnedSemaphorePermit) -> Self {
+    pub fn new(pending: ConnectionReservation, parameters: Parameters) -> Self {
         Self {
             deadline: Instant::now() + Duration::from_secs(5),
             authenticated: false,
             rejected: 0,
             pending: Some(pending),
+            parameters,
             reservation: None,
             revoked: None,
         }
@@ -47,7 +96,8 @@ impl Admission {
         let identity = gateway.authorize(headers);
         if identity.is_some() {
             if !self.authenticated {
-                self.reservation = Some((gateway.reserve_connection)(carrier).ok_or(Error::Busy)?);
+                let phase = ConnectionPhase::Authenticated(carrier, self.parameters);
+                self.reservation = Some((gateway.reserve_connection)(phase).ok_or(Error::Busy)?);
                 self.revoked = identity.as_ref().map(|identity| identity.cancel.clone());
                 self.pending.take();
             }

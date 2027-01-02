@@ -26,7 +26,6 @@ async fn stalled_open_does_not_lock_settings_or_poison_the_next_request() {
     let token = "a".repeat(64);
     let expected = token.clone();
     let gateway = Gateway {
-        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
@@ -37,7 +36,7 @@ async fn stalled_open_does_not_lock_settings_or_poison_the_next_request() {
             })
         }),
         capabilities: Arc::new(|_| Bytes::from_static(b"fresh")),
-        incoming,
+        incoming: incoming.into(),
     };
     let serving = tokio::spawn(super::serve(endpoint, gateway, stop.clone()));
     let client = ClientConnection::connect(address, "localhost", Some(pem.as_bytes()), Carrier::H3)
@@ -111,7 +110,6 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
     let authorized = Arc::new(tokio::sync::Notify::new());
     let observed = authorized.clone();
     let gateway = Gateway {
-        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         path: "/passgo".into(),
@@ -125,7 +123,7 @@ async fn an_authenticated_control_reader_cannot_hold_the_h3_accept_loop() {
             observed.notify_one();
             Bytes::from_static(b"bounded")
         }),
-        incoming,
+        incoming: incoming.into(),
     };
     let serving = tokio::spawn(super::serve(endpoint, gateway, stop.clone()));
     let tls = crate::tls::client(Some(cert.cert.pem().as_bytes()), b"h3").unwrap();

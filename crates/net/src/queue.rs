@@ -2,6 +2,31 @@
 use passgo_core::client::{Client, IngressDrop, QueueBudget, QueueLease};
 use tokio::sync::mpsc;
 
+/// The virtual stack's progress handoffs are prepaid with its scratch space.
+/// Further storage comes from the same pool as external packet queues.
+pub(super) struct StackBudget(pub QueueBudget);
+impl netstack_smoltcp::PacketBudget for StackBudget {
+    fn try_reserve(&self, size: usize) -> Option<netstack_smoltcp::PacketLease> {
+        let lease = self
+            .0
+            .try_reserve(size.saturating_add(size_of::<Vec<u8>>()))
+            .ok()?;
+        Some(Box::new(lease))
+    }
+    fn reserve(
+        &self,
+        size: usize,
+    ) -> futures_util::future::BoxFuture<'_, netstack_smoltcp::PacketLease> {
+        Box::pin(async move {
+            let lease = self
+                .0
+                .reserve(size.saturating_add(size_of::<Vec<u8>>()))
+                .await;
+            Box::new(lease) as netstack_smoltcp::PacketLease
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct PacketSender<T> {
     tx: mpsc::UnboundedSender<(T, QueueLease)>,

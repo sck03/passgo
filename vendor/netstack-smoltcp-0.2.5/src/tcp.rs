@@ -30,7 +30,8 @@ use tracing::{error, trace};
 
 use crate::{
     device::VirtualDevice,
-    packet::{AnyIpPktFrame, IpPacket},
+    packet::IpPacket,
+    packet_queue::{Receiver as PacketReceiver, Sender as PacketSender},
     Runner,
 };
 
@@ -71,9 +72,9 @@ impl TcpListenerRunner {
     fn create(
         device: VirtualDevice,
         iface: Interface,
-        iface_ingress_tx: Sender<Vec<u8>>,
+        iface_ingress_tx: PacketSender,
         iface_ingress_tx_avail: Arc<AtomicBool>,
-        tcp_rx: Receiver<AnyIpPktFrame>,
+        tcp_rx: PacketReceiver,
         stream_tx: Sender<TcpStream>,
         sockets: HashMap<SocketHandle, SharedControl>,
         tcp_recv_buffer_size: u32,
@@ -96,9 +97,9 @@ impl TcpListenerRunner {
     #[allow(clippy::too_many_arguments)]
     async fn handle_packet(
         notify: SharedNotify,
-        iface_ingress_tx: Sender<Vec<u8>>,
+        iface_ingress_tx: PacketSender,
         iface_ingress_tx_avail: Arc<AtomicBool>,
-        mut tcp_rx: Receiver<AnyIpPktFrame>,
+        mut tcp_rx: PacketReceiver,
         stream_tx: Sender<TcpStream>,
         socket_tx: Sender<TcpSocketCreation>,
         tcp_recv_buffer_size: u32,
@@ -106,7 +107,7 @@ impl TcpListenerRunner {
         reserve_tcp: Option<ReserveBuffers>,
     ) -> std::io::Result<()> {
         // Duplicate SYNs feed the existing socket without a second charge.
-        let mut sweep_at = stream_tx.max_capacity();
+        let mut sweep_at = if reserve_tcp.is_some() { 1 } else { STANDALONE_SOCKETS };
         let mut live: HashMap<(SocketAddr, SocketAddr), Weak<SpinMutex<TcpSocketControl>>> = HashMap::new();
         while let Some(frame) = tcp_rx.recv().await {
             let packet = match IpPacket::new_checked(frame.as_slice()) {
@@ -153,7 +154,7 @@ impl TcpListenerRunner {
                         let c = c.lock(); c.recv_state != TcpSocketState::Closed || c.send_state != TcpSocketState::Closed
                     }));
                     if reserve_tcp.is_some() {
-                        sweep_at = (live.len() * 2).max(stream_tx.max_capacity());
+                        sweep_at = live.len().saturating_mul(2).max(1);
                     }
                 }
                 let (rx, tx, handoff, reservation) = match &reserve_tcp {
@@ -444,8 +445,8 @@ pub struct TcpListener {
 
 impl TcpListener {
     pub(super) fn new(
-        tcp_rx: Receiver<AnyIpPktFrame>,
-        stack_tx: Sender<AnyIpPktFrame>,
+        tcp_rx: PacketReceiver,
+        stack_tx: PacketSender,
         mtu: usize,
         tcp_recv_buffer_size: u32,
         tcp_send_buffer_size: u32,
@@ -455,7 +456,10 @@ impl TcpListener {
             VirtualDevice::new(stack_tx, mtu);
         let iface = Self::create_interface(&mut device)?;
 
-        let slots = if reserve_tcp.is_some() { tcp_rx.max_capacity() } else { STANDALONE_SOCKETS };
+        // Both handoff entries share the SYN's live reservation. Tokio allocates
+        // its queue in blocks as items arrive. Only its representational bound
+        // applies here; packet queue depth must not become a socket limit.
+        let slots = if reserve_tcp.is_some() { tokio::sync::Semaphore::MAX_PERMITS } else { STANDALONE_SOCKETS };
         let (stream_tx, stream_rx) = channel(slots);
 
         let runner = TcpListenerRunner::create(

@@ -59,6 +59,10 @@ private struct ContentView: View {
         .fullScreenCover(isPresented: $showConnections) {
             ConnectionsView(model: model, flowFilter: $flowFilter, inspectedFlow: $inspectedFlow)
         }
+        .onChange(of: showConnections) { visible in
+            model.showConnections(visible)
+            if !visible { inspectedFlow = nil }
+        }
         .formStyle(.grouped)
         .tint(.indigo)
         .task { await model.load() }
@@ -386,16 +390,26 @@ private struct ConnectionsView: View {
 
     private func connectionList(_ visible: [Connection], split: Bool) -> some View {
         List {
-            Text("本页 \(visible.count) 条，共 \(model.snapshot["flows_total"] ?? "未知") 条；筛选作用于本页")
+            if !model.connectionNotice.isEmpty { Text(model.connectionNotice) }
+            if !model.error.isEmpty { Text(model.error).foregroundColor(.red) }
+            if !model.confirmed || model.connectionPage == nil {
+                Text(model.connectionPage == nil ? "连接详情待核对" : "上次确认的连接详情，操作已暂停")
+                Button("只读核对") { Task { await model.command("snapshot") } }.disabled(model.busy)
+            }
+            if let page = model.connectionPage {
+                Text("本页 \(page.rows.count) 条，匹配 \(visible.count) 条，共 \(model.snapshot["flows_total"] ?? "未知") 条")
+                    .monospacedDigit()
+            }
             HStack {
                 Button("首页") { Task { await model.command("flow_page", values: ["after": NSNull()]) } }
                 Button("下一页") {
-                    let cursor = model.snapshot["flows_next"]
-                    Task { await model.command("flow_page", values: ["after": cursor ?? NSNull()]) }
-                }.disabled(!(model.snapshot["flows_next"] is NSNumber))
-            }.buttonStyle(.borderless).disabled(!model.confirmed || model.busy)
-            if !model.confirmed { Text("核心状态待核对") }
-            else if visible.isEmpty { Text(flowFilter.isEmpty ? "暂无活动连接" : "无匹配连接") }
+                    guard let cursor = model.connectionPage?.next else { return }
+                    Task { await model.command("flow_page", values: ["after": cursor]) }
+                }.disabled(model.connectionPage?.next == nil)
+            }.buttonStyle(.borderless).disabled(!model.confirmed || model.busy || model.connectionPage == nil)
+            if model.confirmed && model.connectionPage != nil && visible.isEmpty {
+                Text(flowFilter.isEmpty ? "本页暂无活动连接" : "本页没有匹配的连接")
+            }
             ForEach(visible) { item in
                 if split {
                     Button { inspectedFlow = item.id } label: {
@@ -429,22 +443,21 @@ private struct ConnectionsView: View {
     }
 
     private struct Connection: Identifiable {
-        let instance: String
+        let scope: ConnectionPage.Scope
         let number: UInt64
         let flow: [String: Any]
-        var id: String { "\(instance):\(number)" }
+        var id: String { "\(scope.instance):\(scope.generation):\(scope.network):\(scope.running):\(number)" }
     }
     private var flows: [Connection] {
-        guard let instance = model.snapshot["instance"] as? String else { return [] }
-        let records = model.snapshot["flows"] as? [[String: Any]] ?? []
-        return records.compactMap { flow in
+        guard let page = model.connectionPage else { return [] }
+        return page.rows.compactMap { flow in
             guard let number = (flow["id"] as? NSNumber)?.uint64Value else { return nil }
             let path = flow["selection_reason"] as? String == "DIRECT_RULE" ? "直连 direct" : "代理 proxy"
             let fields = ["node", "protocol", "carrier", "mode", "node_family", "target_family"].compactMap { flow[$0] as? String }
             let endpoints = flow["endpoints"] as? [String: Any]
             let addresses = [target(flow), source(flow), endpoints?["connected_peer"] as? String ?? ""]
             guard flowFilter.isEmpty || ([path, String(number)] + fields + addresses).contains(where: { $0.localizedCaseInsensitiveContains(flowFilter) }) else { return nil }
-            return Connection(instance: instance, number: number, flow: flow)
+            return Connection(scope: page.scope, number: number, flow: flow)
         }
     }
     private func endpoint(_ value: Any?) -> String? {
@@ -494,7 +507,8 @@ private struct ConnectionsView: View {
         let rows = LiveDiagnostics.packets(flow)
         ForEach(rows.indices, id: \.self) { index in Text(rows[index]).monospacedDigit() }
         Button("关闭连接") { Task {
-            guard model.snapshot["instance"] as? String == item.instance else { return }
+            guard let page = model.connectionPage, page.scope == item.scope,
+                  page.rows.contains(where: { ($0["id"] as? NSNumber)?.uint64Value == item.number }) else { return }
             await model.command("close_flow", values: ["flow_id": item.number])
         }}.disabled(!model.confirmed || model.busy).accessibilityLabel("关闭连接 \(item.number)：" + description(flow))
     }
@@ -566,10 +580,10 @@ private extension ToolsView {
             DisclosureGroup("资源占用") {
                 Text("等待连接 \(r["pending_used"] ?? "未知")/\(r["pending_limit"] ?? "未知")；底层承载 \(r["connections_used"] ?? "未知") 条（含建立中），单条复用 \((r["streams_per_connection"] as? Int).map { "\($0) 条业务" } ?? "协商额度")")
                 if let remote = r["remote"] as? [String:Any], let c = remote["capacity"] as? [String:Any] {
-                    let global = c["global_limit"] as? Int ?? 0
                     let pressure = model.snapshot["backpressure"] as? [String:Any]
                     Text("上次诊断 · \(pressure?["sampled_at"] ?? "未知")").font(.caption)
-                    Text("远端 \(remote["node"] ?? "未知") / \(remote["carrier"] ?? "未知")，业务 \(c["global_used"] ?? "未知") 条（配额 \(global > 0 ? String(global) : "未设置")），当前身份 \(c["device_used"] ?? "未知") 条（配额 \((c["device_limit"] as? Int).map(String.init) ?? "未设置")）")
+                    Text("远端 \(remote["node"] ?? "未知") / \(remote["carrier"] ?? "未知")")
+                    Text(LiveDiagnostics.capacity(c))
                     Text("缓冲预留 \(trafficText(c,"buffer_used")) / \(trafficText(c,"buffer_limit"))，其中承载 \(trafficText(c,"connection_buffer_used"))（读取时样本年龄 \(remote["age_ms"] ?? "未知") ms，非实时）")
                 } else { Text("远端容量尚未采样") }
                 if let memory=r["memory"] as? [String:Any] {
@@ -581,8 +595,9 @@ private extension ToolsView {
                     ForEach(capabilities.keys.sorted(), id: \.self) { key in Text(capabilities[key] ?? "") }
                 }
                 if let d = r["udp_ingress"] as? [String: Any] {
-                    Text("包入口拒绝分类：\(String(describing: d["packet_rejections"] ?? "无"))")
-                    Text("本机 UDP 入口丢弃 \(d["packets"] ?? 0) 包 / \(d["bytes"] ?? 0) B；队列满 \(d["queue_full"] ?? 0)，队列关闭 \(d["queue_closed"] ?? 0)，关联缓冲不足 \(d["flow_limit"] ?? 0)，DNS 名额 \(d["dns_limit"] ?? 0)")
+                    Text("入口丢弃合计 \(d["packets"] ?? "未知") 次 / \(d["bytes"] ?? "未知") B")
+                    Text("队列满 \(d["queue_full"] ?? "未知")，队列关闭 \(d["queue_closed"] ?? "未知")，关联缓冲不足 \(d["flow_limit"] ?? "未知")，DNS 名额 \(d["dns_limit"] ?? "未知")")
+                    Text("入口解析拒绝（传输层可能未知）· \(LiveDiagnostics.rejections(d["packet_rejections"]))")
                 }
                 let flowQuota = r["flows_limit"] as? Int ?? 0
                 Text("资源占用：业务 \(r["flows_used"] ?? 0) 条（含建连，可选配额 \(flowQuota > 0 ? String(flowQuota) : "未设置")），缓冲预留 \(trafficText(r,"flow_buffer_used")) / \(trafficText(r,"flow_buffer_limit"))（独立于 RSS），测速 \(r["measurements_used"] ?? 0)/\(r["measurements_limit"] ?? 0)，配置操作 \(r["commands_used"] ?? 0)/\(r["commands_limit"] ?? 0)")

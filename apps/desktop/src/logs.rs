@@ -25,11 +25,36 @@ impl Row {
 struct Records {
     rows: Vec<(String, String)>,
     outcomes: HashMap<String, usize>,
+    prepared: HashMap<String, &'static str>,
 }
 impl Records {
     fn push(&mut self, prefix: &str, message: &str, detail: &str, request: Option<String>) {
         let code = message.split_whitespace().next().unwrap_or_default();
+        if matches!(code, "DAEMON_STARTED" | "DAEMON_READY" | "DAEMON_STOPPED") {
+            self.outcomes.clear();
+            self.prepared.clear();
+        }
+        let mut summary = passgo_control::diagnostics::summary(message);
+        if matches!(code, "SETUP_TIMEOUT" | "SETUP_UNAVAILABLE") {
+            let result = request.as_ref().and_then(|key| self.prepared.get(key));
+            summary.push_str(" · ");
+            summary.push_str(result.copied().unwrap_or("结果未知"));
+        }
         if let Some(key) = request {
+            let outcome = match field(message, "outcome=") {
+                Some("opened") => Some("随后已建立，结束状态未知"),
+                Some("completed") => Some("连接已正常结束"),
+                Some("cancelled") => Some("连接已取消"),
+                Some("open-failed") => Some("建立连接失败"),
+                Some("forward-failed") => Some("转发失败"),
+                _ => None,
+            };
+            if let Some(result) = outcome {
+                self.prepared.entry(key.clone()).or_insert(result);
+                if let Some(setup) = trace(message, "setup_trace=") {
+                    self.prepared.entry(setup).or_insert(result);
+                }
+            }
             if code.starts_with("ANCHOR_RECOVERY_") {
                 if let Some(index) = self.outcomes.remove(&key) {
                     let (summary, raw) = &mut self.rows[index];
@@ -46,15 +71,19 @@ impl Records {
                     | "DIAL"
                     | "COMPLETED"
                     | "TRANSPORT_CLOSED"
+                    | "FORWARD_IO"
+                    | "TRANSPORT_IO"
+                    | "TRANSPORT_FAILED"
                     | "ANCHOR_REATTACHED"
                     | "AUTH"
                     | "DENIED"
                     | "LIMIT"
-            ) {
+            ) || code == "FLOW_AFTER_SETUP"
+                && field(message, "outcome=") != Some("opened")
+            {
                 self.outcomes.insert(key, self.rows.len());
             }
         }
-        let summary = passgo_control::diagnostics::summary(message);
         self.rows
             .push((format!("{prefix}{summary}"), detail.into()));
     }
@@ -66,11 +95,18 @@ impl Records {
             .collect()
     }
 }
-fn request_id(message: &str) -> Option<String> {
-    let trace = message
+fn field<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {
+    message
         .split_whitespace()
-        .find_map(|part| part.strip_prefix("trace="))?;
-    (trace.len() == 32 && trace.bytes().all(|b| b.is_ascii_hexdigit())).then(|| trace.to_owned())
+        .find_map(|part| part.strip_prefix(prefix))
+}
+fn trace(message: &str, prefix: &str) -> Option<String> {
+    if field(message, "occurrences=").is_some_and(|n| n != "1") {
+        return None;
+    }
+    let id = field(message, prefix)?;
+    (id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()) && id.bytes().any(|b| b != b'0'))
+        .then(|| id.to_owned())
 }
 
 #[derive(Default)]
@@ -95,7 +131,7 @@ impl Logs {
                 .map_or((String::new(), detail.as_str()), |(prefix, message)| {
                     (format!("{prefix}] · "), message)
                 });
-            records.push(&prefix, message, &detail, request_id(message));
+            records.push(&prefix, message, &detail, trace(message, "trace="));
         }
         let lines = records.finish();
         if self.lines != lines {
@@ -177,6 +213,19 @@ mod tests {
         assert_eq!(logs.visible().len(), 1);
     }
 
+    #[test]
+    fn failed_preparations_keep_raw_counts_and_match_only_confirmed_results() {
+        let mut logs = Logs::default();
+        let setup = "f".repeat(32);
+        let trace = "a".repeat(32);
+        let failed = format!("SETUP_TIMEOUT trace={setup} stage=handshake");
+        logs.set_text(&format!("{failed}\nDAEMON_READY\n{failed} occurrences=2\n{failed}\nFLOW_AFTER_SETUP trace={trace} setup_trace={setup} outcome=opened\nFLOW_AFTER_SETUP trace={trace} setup_trace={setup} outcome=completed"));
+        logs.set_filter("SETUP_TIMEOUT");
+        let rows = logs.visible();
+        assert_eq!(rows.len(), 3);
+        assert!(rows[0].summary.contains("正常结束"));
+        assert!(rows[1..].iter().all(|row| row.summary.contains("结果未知")));
+    }
     #[test]
     fn recovery_only_joins_a_matching_outcome_and_keeps_both_lines() {
         let mut logs = Logs::default();

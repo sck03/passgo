@@ -111,11 +111,25 @@ async fn download_setup_timeout_retains_the_open_trace_and_does_not_redial_the_t
     let mut packet = [0; 2048];
     assert!(silent_udp.try_recv_from(&mut packet).unwrap().0 >= 1200);
     let setup = logs.try_recv().unwrap().reason;
-    assert!(setup.starts_with("SETUP_TIMEOUT carrier=H3 stage=handshake"));
+    assert!(setup.starts_with("SETUP_TIMEOUT ") && setup.contains(" stage=handshake "));
+    assert_eq!(setup.matches(" carrier=").count(), 1);
+    assert_eq!(setup.matches(" stage=").count(), 1);
+    assert!(setup.contains("setup_trial=true") && setup.contains("setup_budget_ms=2000"));
+    assert!(setup.contains("setup_elapsed_ms=") && setup.contains("outcome=unknown"));
+    assert!(setup.contains("setup_source=budget"));
     assert!(setup.contains("setup_origin=download-bind"));
     assert!(setup.contains("protocol=Weave carrier=H3"));
     assert!(setup.contains(" trace=") && setup.contains(" setup_trace="));
     assert!(!setup.contains(&fixture.token) && !setup.contains("127.0.0.1"));
+    let opened = logs.try_recv().unwrap();
+    assert_eq!(opened.log_level(), Some("info"));
+    assert_eq!(opened.flow_id, Some(tunnel.flow_id()));
+    assert!(opened.reason.contains("outcome=opened") && opened.reason.contains("carrier=H2"));
+    let trace = setup
+        .split_whitespace()
+        .find(|p| p.starts_with("trace="))
+        .unwrap();
+    assert!(opened.reason.contains(trace));
     let mut socket = target.accept().await.unwrap().0;
     let (mut app, io) = tokio::io::duplex(32);
     let forward = tokio::spawn(tunnel.forward_io(Box::new(io)));
@@ -128,6 +142,12 @@ async fn download_setup_timeout_retains_the_open_trace_and_does_not_redial_the_t
     })
     .await
     .unwrap();
+    let completed = logs.try_recv().unwrap();
+    assert_eq!(completed.flow_id, opened.flow_id);
+    assert!(completed.reason.starts_with("FLOW_AFTER_SETUP "));
+    assert!(completed.reason.contains("outcome=completed"));
+    assert!(completed.reason.contains(trace));
+    assert!(logs.try_recv().is_err());
     assert!(
         timeout(Duration::from_millis(100), target.accept())
             .await

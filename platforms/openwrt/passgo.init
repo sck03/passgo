@@ -16,7 +16,13 @@ start_service() {
     procd_set_param stderr 1
     procd_close_instance
 }
-service_triggers() { procd_add_reload_trigger passgo; }
+service_triggers() {
+    procd_add_reload_trigger passgo
+    # Coalesce netifd changes. The supervisor compares its *active* bindings
+    # before doing anything, including after unrelated WAN renewals.
+    procd_add_raw_trigger 'interface.*' 1000 /usr/libexec/passgo-supervisor interface-event
+    procd_add_config_trigger config.change firewall /usr/libexec/passgo-supervisor interface-event
+}
 stop_service() {
     [ ! -d /var/run/passgo-owned ] || touch /var/run/passgo-owned/stop
     /usr/libexec/passgo-log-cron remove

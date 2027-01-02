@@ -4,6 +4,7 @@ mod acme_dns;
 mod connection;
 mod files;
 mod listener_plan;
+mod log_view;
 mod logs;
 mod manager;
 mod menu;
@@ -14,14 +15,14 @@ mod settings;
 mod subscription;
 #[cfg(test)]
 mod tests;
+mod transaction;
+mod upgrade;
 
 use crate::Result;
 use clap::{Subcommand, ValueEnum};
 use manager::Manager;
 use std::{
-    fs::OpenOptions,
     io::{self, BufRead, IsTerminal, Read, Write},
-    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     process::Command,
 };
@@ -40,13 +41,20 @@ pub enum Action {
     Install {
         #[arg(long)]
         package: PathBuf,
+        #[arg(long)]
+        upgrade_from: Option<String>,
     },
     Status,
     Check,
+    Changes,
+    CertificateStatus,
+    SyncCertificateTimer,
     Configure,
     Edit,
     /// Interactive common settings; keeps credentials and uses the owned draft transaction.
     Settings,
+    /// Inspect authorized device IDs and edit explicit concurrency and queue limits.
+    Devices,
     /// Inspect and manage owned Linux TCP congestion control and MTU probing.
     Network,
     /// Configure or replace TLS through the owned draft transaction.
@@ -65,9 +73,21 @@ pub enum Action {
     RenewCertificate,
     Save,
     DiscardDraft,
+    /// Start without restarting a running instance or changing boot policy.
     Start,
+    Restart,
     Stop,
+    /// Change boot policy without starting the service.
+    Enable,
+    Disable,
+    Logs {
+        #[arg(value_enum, default_value = "current")]
+        source: log_view::Source,
+    },
+    PruneLogs,
     Rules,
+    /// Check the stable VPS release without installing it or changing service state.
+    CheckUpdate,
     Update,
     /// Stop and remove owned service entries; retain private configuration and data.
     Uninstall,
@@ -106,69 +126,74 @@ fn confirm(word: &str, label: &str) -> Result<bool> {
 fn confirmation(input: &str, word: &str) -> bool {
     input.trim().eq_ignore_ascii_case(word)
 }
-fn status(manager: &Manager) -> Result<()> {
-    println!("版本: {}", crate::BUILD_LABEL);
-    println!("系统: Linux · 架构: {}", std::env::consts::ARCH);
+fn status(manager: &Manager, detailed: bool) -> Result<()> {
+    let state = manager.platform.info()?;
+    service::ownership(&manager.unit, manager.installed()?, &state)?;
+    let autostart = match state.get("UnitFileState").map(String::as_str) {
+        Some("enabled") => "开启",
+        Some("disabled") => "关闭",
+        _ => "待核对",
+    };
+    let current = files::pointer(&manager.config.join("current"))?;
+    let release = files::pointer(&manager.base.join("current"))?;
+    let draft = manager.config.join("draft").try_exists()?;
     println!(
-        "程序文件: {}",
-        if manager.binary()?.is_file() {
-            "已安装"
+        "程序 {} · {} · {} · 开机自启{autostart}",
+        crate::BUILD_LABEL,
+        release.as_deref().map_or("未安装", |id| &id[..8]),
+        service::description(&state)
+    );
+    let config = if current.is_none() {
+        "尚未创建，请进入配置向导"
+    } else if service::startup_failed(&state) {
+        match service::failure_hint(&manager.platform, &state) {
+            Ok(Some(hint)) => println!("{hint}"),
+            Ok(None) => println!("本次启动原因未确认，请到“服务与诊断 → 日志”查看系统服务记录。"),
+            Err(_) => println!("启动日志读取失败，请核对系统服务和日志权限。"),
+        }
+        "已保存，本次启动失败"
+    } else if state.get("ActiveState").is_some_and(|s| s == "active") {
+        match manager.ready() {
+            Ok(true) => "已加载，TCP/UDP 监听已确认",
+            Ok(false) => "已保存，未确认核心加载当前文件或程序",
+            Err(_) => "已保存，运行身份或监听核对失败",
+        }
+    } else if state.get("ActiveState").is_some_and(|s| s == "inactive") {
+        "已保存，核心已停止"
+    } else {
+        "已保存，运行状态待核对"
+    };
+    println!(
+        "配置 {} · {config} · {}",
+        current.as_deref().map_or("—", |id| &id[..8]),
+        if draft {
+            "有未提交草稿"
         } else {
-            "尚未安装"
+            "无草稿"
         }
     );
-    let state = service::info()?;
-    service::ownership(&manager.unit, manager.installed()?, &state)?;
-    println!("系统服务: {}", service::description(&state));
-    if manager.active()?.is_none() {
-        println!("配置阶段: 尚未创建");
-    } else if state.get("ActiveState").is_none_or(|s| s != "active") {
-        if service::startup_failed(&state) {
-            println!("配置阶段: 文件已保存；核心启动失败。");
-            match service::failure_hint(&manager.platform, &state) {
-                Ok(Some(hint)) => println!("启动原因: {hint}"),
-                Ok(None) => println!(
-                    "启动原因: 尚无核心错误记录；进入“服务启停与状态 → 查看日志” 查看系统服务日志。"
-                ),
-                Err(_) => println!(
-                    "启动原因: 日志读取失败；进入“服务启停与状态 → 查看日志” 手动查看，不要重复盲目启动。"
-                ),
-            }
-        } else {
-            match state.get("ActiveState").map(String::as_str) {
-                Some("inactive") => {
-                    println!("配置阶段: 文件已保存；核心未运行。进入“服务启停与状态”启动。")
-                }
-                Some("activating") => {
-                    println!("配置阶段: 文件已保存；正在启动。稍后进入“服务启停与状态” 刷新状态。")
-                }
-                Some("deactivating") => {
-                    println!("配置阶段: 文件已保存；正在停止。稍后进入“服务启停与状态” 刷新状态。")
-                }
-                _ => println!(
-                    "配置阶段: 文件已保存；核心状态未知。进入“服务启停与状态” 重新读取或 7 查看日志。"
-                ),
-            }
-        }
-    } else {
-        match manager.ready() {
-            Ok(true) => println!("配置阶段: 核心已加载当前文件；本机 TCP/UDP 监听已确认"),
-            Ok(false) => println!("配置阶段: 尚未确认核心加载当前文件/程序；可能需要重启"),
-            Err(_) => println!("配置阶段: 结果未知待核对；使用配置检查和本地日志"),
-        }
-    }
-    println!("公网可达性、云安全组和 WAN PMTU 仍需实际验证。");
-    if manager.config.join("draft").exists() {
+    log_view::summary(manager, &state);
+    if detailed {
         println!(
-            "有尚未保存的修改；进入“配置向导与参数”继续编辑、检查、保存或放弃。运行中的配置不会自动改变。"
+            "Linux {} · 公网可达性、云安全组和 WAN PMTU 需独立验证。",
+            std::env::consts::ARCH
         );
+        connection::summary(manager)?;
     }
-    connection::summary(manager)?;
     Ok(())
 }
+
+fn save(manager: &Manager) -> Result<()> {
+    manager.save()?;
+    certificate_timer(manager).map_err(|e| {
+        format!("配置已保存，草稿已清理。证书计划设置失败，请检查证书，勿重复保存。{e}")
+    })?;
+    connection::summary(manager).map_err(|e| format!("配置已保存，连接摘要读取失败。{e}").into())
+}
 async fn configure(manager: &Manager) -> Result<()> {
+    let expected = manager.revision()?;
     if manager.active()?.is_some() {
-        return Err("配置已存在；请进入“配置向导与参数”修改参数或编辑配置，保留原设备身份".into());
+        return Err("配置已存在，请进入“配置”修改常用参数或继续编辑草稿，保留原设备身份".into());
     }
     let host = prompt("客户端用于证书校验的域名或 IP: ")?;
     if host.is_empty()
@@ -219,6 +244,10 @@ async fn configure(manager: &Manager) -> Result<()> {
     if !confirm("YES", "保存并检查配置。")? {
         return Ok(());
     }
+    let lock = manager.begin(&expected)?;
+    if manager.config.join("draft").try_exists()? {
+        return Err("已有草稿，请先处理".into());
+    }
     let issued_acme = if let Some(settings) = &acme_settings {
         Some(acme::issue(manager, &host, settings).await?)
     } else {
@@ -258,11 +287,9 @@ async fn configure(manager: &Manager) -> Result<()> {
     if !manager.data.join("rules").exists() {
         manager.update_rules().await?;
     }
-    manager.save()?;
-    certificate_timer(manager)?;
-    println!("\n配置已完成并保存。");
-    connection::summary(manager)?;
-    println!("进入“订阅链接与客户端 → 查看连接资料”复制客户端配置与设备令牌。");
+    save(manager)?;
+    drop(lock);
+    println!("进入“订阅与客户端 → 查看连接资料”复制客户端配置与设备令牌。");
     offer_restart(manager)
 }
 fn acme_settings(domain: &str) -> Result<acme::Settings> {
@@ -322,7 +349,8 @@ fn acme_settings(domain: &str) -> Result<acme::Settings> {
     })
 }
 async fn certificate(manager: &Manager) -> Result<()> {
-    if manager.config.join("draft").exists() {
+    let expected = manager.revision()?;
+    if manager.config.join("draft").try_exists()? {
         return Err("已有未保存的配置副本，请先处理以避免覆盖".into());
     }
     let profile = manager.active()?.ok_or("先完成首次配置")?;
@@ -355,6 +383,7 @@ async fn certificate(manager: &Manager) -> Result<()> {
             if !confirm("YES", "申请公信证书，同意 Let's Encrypt 服务条款。")? {
                 return Ok(());
             }
+            let _lock = manager.begin(&expected)?;
             let (cert, key) = acme::issue(manager, &host, &settings).await?;
             (cert, key, false, Some(settings))
         }
@@ -364,13 +393,8 @@ async fn certificate(manager: &Manager) -> Result<()> {
     if !confirm("SAVE", "保留设备身份，保存证书候选。")? {
         return Ok(());
     }
-    let before = files::pointer(&manager.config.join("current"))?;
+    let lock = manager.begin(&expected)?;
     let draft = manager.draft(false)?;
-    if manager.active()?.as_ref() != Some(&profile)
-        || before != files::pointer(&manager.config.join("current"))?
-    {
-        return Err("配置冲突；未保存的配置副本保留".into());
-    }
     files::atomic(&draft.join("server.pem"), certificate.as_bytes(), 0o600)?;
     files::atomic(&draft.join("server-key.pem"), key.as_bytes(), 0o600)?;
     connection::write(
@@ -386,13 +410,57 @@ async fn certificate(manager: &Manager) -> Result<()> {
             acme: acme_settings,
         },
     )?;
-    manager.save()?;
-    certificate_timer(manager)?;
-    connection::summary(manager)?;
+    save(manager)?;
+    drop(lock);
     offer_restart(manager)
 }
 const CERTIFICATE_SERVICE: &str = "# PassGo certificate renewal v1\n[Unit]\nDescription=PassGo owned ACME renewal\nAfter=network-online.target\n[Service]\nType=oneshot\nEnvironmentFile=-/etc/passgo-server/acme/environment\nExecStart=/usr/local/bin/pg renew-certificate\nUMask=0077\nTimeoutStartSec=360\n";
 const CERTIFICATE_TIMER: &str = "# PassGo certificate renewal v1\n[Unit]\nDescription=PassGo daily certificate check\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=3600\nPersistent=true\n[Install]\nWantedBy=timers.target\n";
+fn certificate_status(manager: &Manager) -> Result<()> {
+    let profile = manager.active()?.ok_or("请先完成配置")?;
+    let settings = connection::read(&profile)?.ok_or("没有证书记录")?;
+    if settings.acme.is_none() {
+        println!("当前配置使用手动管理的证书。");
+    } else {
+        let next = settings.issued_at.saturating_add(60 * 86400);
+        let date = time::OffsetDateTime::from_unix_timestamp(i64::try_from(next)?)?
+            .format(&time::format_description::well_known::Rfc3339)?;
+        println!("ACME 续期窗口自 {date} 开始，实际执行时间由证书计划决定。");
+    }
+    let output = manager.platform.run(
+        Command::new("systemctl").args([
+            "show",
+            "passgo-certificate.timer",
+            "--property=LoadState,UnitFileState,ActiveState,NextElapseUSecRealtime,LastTriggerUSec",
+        ]),
+        5,
+    )?;
+    if !output.status.success() {
+        return Err("证书计划状态不可读取".into());
+    }
+    let fields: std::collections::BTreeMap<_, _> = std::str::from_utf8(&output.stdout)?
+        .lines()
+        .filter_map(|line| line.split_once('='))
+        .collect();
+    for (name, label) in [
+        ("LoadState", "安装状态"),
+        ("UnitFileState", "开机启用"),
+        ("ActiveState", "运行状态"),
+        ("LastTriggerUSec", "上次触发"),
+        ("NextElapseUSecRealtime", "下次触发"),
+    ] {
+        println!(
+            "{label} · {}",
+            fields
+                .get(name)
+                .copied()
+                .filter(|s| !s.is_empty())
+                .unwrap_or("未确认")
+        );
+    }
+    Ok(())
+}
+
 fn certificate_timer(manager: &Manager) -> Result<()> {
     let Some(profile) = manager.active()? else {
         return Ok(());
@@ -468,7 +536,7 @@ async fn renew_certificate(manager: &Manager) -> Result<()> {
         println!("证书尚未到续期窗口；没有发起申请。");
         return Ok(());
     }
-    if manager.config.join("draft").exists() {
+    if manager.config.join("draft").try_exists()? {
         return Err("已有未保存的配置副本，续期保留当前证书，待下次检查".into());
     }
     let running = manager.ready()?;
@@ -483,23 +551,32 @@ async fn renew_certificate(manager: &Manager) -> Result<()> {
     connection::write(&draft, &settings)?;
     manager.save()?;
     if running {
-        manager.start(false)?;
+        manager.apply_saved()?;
     }
     Ok(())
 }
 fn offer_restart(manager: &Manager) -> Result<()> {
-    if io::stdin().is_terminal()
-        && prompt("现在启动/重启并设开机启动？[y/N]: ")?.eq_ignore_ascii_case("y")
+    if !io::stdin().is_terminal() {
+        return Ok(());
+    }
+    let expected = manager.revision()?;
+    if prompt("现在加载已保存配置？运行中的服务将重启，开机设置保持不变 [y/N] ")
+        .map_err(|_| "配置已保存，未收到重启选择")?
+        .eq_ignore_ascii_case("y")
     {
-        manager.start(true)?;
+        let _lock = manager.begin(&expected)?;
+        manager.apply_saved()?;
     }
     Ok(())
 }
 fn edit(manager: &Manager) -> Result<()> {
+    let lock = manager.lock()?;
     let draft = manager.config.join("draft");
-    if !draft.exists() {
+    if !draft.try_exists()? {
         manager.draft(false)?;
     }
+    let editing = manager.draft_lock()?;
+    drop(lock);
     let editor = std::env::var_os("VISUAL")
         .or_else(|| std::env::var_os("EDITOR"))
         .unwrap_or_else(|| "vi".into());
@@ -513,26 +590,55 @@ fn edit(manager: &Manager) -> Result<()> {
     println!(
         "正在编辑尚未保存的配置副本。监听/端口、证书、设备授权、出口规则均需要重启才生效。证书与私钥放到该副本目录的 server.pem/server-key.pem。"
     );
-    if confirm("SAVE", "检查并保存；其他输入保留本次修改，稍后可继续编辑。")?
-    {
-        manager.save()?;
+    let expected = manager.revision()?;
+    if confirm("SAVE", "检查并保存。其他输入保留草稿，稍后可继续编辑。")? {
+        let _lock = manager.begin(&expected)?;
+        drop(editing);
+        save(manager)?;
     }
     Ok(())
 }
-fn update(manager: &Manager) -> Result<()> {
-    use std::os::unix::process::CommandExt;
-    let script = manager
-        .binary()?
-        .parent()
-        .ok_or("release parent")?
-        .join("install-vps.sh");
-    Err(Command::new("/bin/bash")
-        .arg(script)
-        .arg("--no-menu")
-        .exec()
-        .into())
-}
 async fn execute(manager: &Manager, action: Action) -> Result<()> {
+    execute_at(manager, action, None).await
+}
+async fn execute_at(
+    manager: &Manager,
+    action: Action,
+    observed: Option<&transaction::Revision>,
+) -> Result<()> {
+    // Interactive flows acquire their own lock after the final confirmation.
+    let _lock = match &action {
+        Action::VerifyPackage { .. }
+        | Action::Status
+        | Action::ConnectionInfo { .. }
+        | Action::Logs { .. }
+        | Action::Check
+        | Action::Configure
+        | Action::Edit
+        | Action::Settings
+        | Action::Devices
+        | Action::Network
+        | Action::Certificate
+        | Action::Subscription { .. }
+        | Action::CheckUpdate
+        | Action::Update => None,
+        Action::Uninstall => {
+            let revision = manager.revision()?;
+            if !confirm(
+                "UNINSTALL",
+                "停止并移除 PassGo 服务入口。保留私有配置、密钥和规则。",
+            )? {
+                return Ok(());
+            }
+            Some(manager.begin(&revision)?)
+        }
+        Action::Install { .. } => Some(manager.lock()?),
+        _ => Some(if let Some(expected) = observed {
+            manager.begin(expected)?
+        } else {
+            manager.lock()?
+        }),
+    };
     match action {
         Action::VerifyPackage { package } => {
             println!(
@@ -541,8 +647,19 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
             );
             Ok(())
         }
-        Action::Install { package } => manager.install(&package),
-        Action::Status => status(manager),
+        Action::Install {
+            package,
+            upgrade_from,
+        } => {
+            if let Some(commit) = upgrade_from {
+                upgrade::check_previous(manager, &commit)?;
+            }
+            manager.install(&package)
+        }
+        Action::Status => status(manager, true),
+        Action::Changes => manager.changes(),
+        Action::CertificateStatus => certificate_status(manager),
+        Action::SyncCertificateTimer => certificate_timer(manager),
         Action::Check => {
             let draft = manager.config.join("draft");
             let candidate = if draft.try_exists()? {
@@ -560,30 +677,25 @@ async fn execute(manager: &Manager, action: Action) -> Result<()> {
         Action::Configure => configure(manager).await,
         Action::Edit => edit(manager),
         Action::Settings => settings::run(manager),
+        Action::Devices => settings::devices(manager),
         Action::Network => network_settings::run(manager),
         Action::Certificate => certificate(manager).await,
         Action::ConnectionInfo { show_token } => connection::show(manager, show_token),
-        Action::Subscription { action } => subscription::run(manager, action).await,
+        Action::Subscription { action } => subscription::run(manager, action),
         Action::RenewCertificate => renew_certificate(manager).await,
-        Action::Save => {
-            manager.save()?;
-            certificate_timer(manager)?;
-            connection::summary(manager)
-        }
+        Action::Save => save(manager),
         Action::DiscardDraft => manager.discard(),
-        Action::Start => manager.start(true),
+        Action::Start => manager.start(),
+        Action::Restart => manager.restart(),
         Action::Stop => manager.stop(),
+        Action::Enable => manager.autostart(true),
+        Action::Disable => manager.autostart(false),
+        Action::Logs { source } => log_view::show(manager, source),
+        Action::PruneLogs => log_view::prune(manager),
         Action::Rules => manager.update_rules().await,
-        Action::Update => update(manager),
-        Action::Uninstall => {
-            if confirm(
-                "UNINSTALL",
-                "停止并移除 PassGo 服务入口；私有配置、密钥和规则保留。",
-            )? {
-                manager.uninstall()?;
-            }
-            Ok(())
-        }
+        Action::CheckUpdate => upgrade::run(manager, upgrade::Mode::Check),
+        Action::Update => upgrade::run(manager, upgrade::Mode::Apply),
+        Action::Uninstall => manager.uninstall(),
         Action::Backup { path } => manager.backup(&path),
         Action::Restore { path } => manager.restore(&path),
         Action::Rollback { kind } => manager.rollback(matches!(kind, Rollback::Program)),
@@ -607,27 +719,13 @@ pub async fn run(action: Option<Action>) -> Result<()> {
     {
         return Err("需要 root 和 systemd；请执行 sudo pg。OpenWrt 使用独立安装器。".into());
     }
-    let lock_path = Path::new("/run/lock/passgo-vps.lock");
-    if lock_path.is_symlink() {
-        return Err("lock symlink refused".into());
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(lock_path)?;
-    lock.try_lock().map_err(|_| "另一个 pg 操作正在进行")?;
     let manager = Manager::new(Path::new("/"));
     if !matches!(action, Some(Action::Install { .. })) && !manager.installed()? {
         return Err("请先安装已校验的 VPS 包".into());
     }
-    let result = if let Some(action) = action {
+    if let Some(action) = action {
         execute(&manager, action).await
     } else {
         menu(&manager).await
-    };
-    drop(lock);
-    result
+    }
 }

@@ -1,5 +1,6 @@
 //! OpenWrt host adaptation. Only reads owned state; procd/supervisor own recovery.
 mod configuration;
+pub(crate) mod interfaces;
 mod kernel;
 mod network;
 mod read_cache;
@@ -15,6 +16,13 @@ pub(super) enum Action {
     Summary,
     /// Read display metadata without preparing routing datasets or checking startup.
     Configuration,
+    /// Bounded LAN network and device choices for the gateway editor.
+    Interfaces,
+    /// Check the active selectors against netifd and the recorded link identities.
+    CheckInterfaces {
+        #[arg(long, hide = true, default_value = "/var/run/passgo-owned")]
+        state: PathBuf,
+    },
     /// Serve bounded configuration reads with a content-revision cache.
     Profile,
     /// Read saved configuration and credential readiness without starting networking.
@@ -57,6 +65,8 @@ pub(super) async fn run(action: Action) -> super::Result<()> {
     match action {
         Action::Preflight => configuration::print(),
         Action::Configuration => configuration::info(),
+        Action::Interfaces => interfaces::print().await,
+        Action::CheckInterfaces { state } => interfaces::check(&state).await,
         Action::Profile => read_cache::print(),
         Action::SaveCredentials => configuration::save(),
         Action::Status | Action::Summary => {

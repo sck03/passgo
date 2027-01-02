@@ -70,9 +70,31 @@ fn packet_queues_follow_the_budget_and_release_their_charge() {
     let (port, runner) = packet_port(small.clone(), 1500).unwrap();
     let reserved = small.snapshot().resources.flow_buffer_used;
     let other = packet_port(large.clone(), 1500).unwrap();
-    assert!(large.snapshot().resources.flow_buffer_used > reserved);
+    assert_eq!(large.snapshot().resources.flow_buffer_used, reserved);
+    // Both runners are stalled. Idle adapters prepay the same progress
+    // storage, then borrow in proportion to the traffic they actually hold.
+    for n in 0..8192 {
+        let packet: &[u8] = match n % 4 {
+            0 => &[],
+            1 => &[1],
+            2 => &[2; 320],
+            _ => &[3; 1500],
+        };
+        port.input.enqueue_packet(&small, packet);
+        other.0.input.enqueue_packet(&large, packet);
+    }
+    let pressured = small.snapshot().resources;
+    let growing = large.snapshot().resources;
+    assert!(pressured.udp_ingress.queue_full > 0);
+    assert!(pressured.flow_buffer_used > reserved);
+    assert!(pressured.flow_buffer_used <= 2 << 20);
+    assert_eq!(growing.udp_ingress.queue_full, 0);
+    assert!(growing.flow_buffer_used > pressured.flow_buffer_used);
     drop(other);
     assert_eq!(large.snapshot().resources.flow_buffer_used, 0);
+    drop((port, runner));
+    assert_eq!(small.snapshot().resources.flow_buffer_used, 0);
+    let (port, runner) = packet_port(small.clone(), 1500).unwrap();
     let mut adapters = Vec::new();
     loop {
         let before = small.snapshot().resources.flow_buffer_used;

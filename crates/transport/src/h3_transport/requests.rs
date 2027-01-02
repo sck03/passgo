@@ -3,17 +3,17 @@
 use super::*;
 use crate::admission::Admission;
 
-pub(super) enum Reply<'a> {
+pub(super) enum Reply {
     Status(u16),
     Body(http::Response<()>, Bytes),
-    Tunnel(mpsc::Permit<'a, Incoming>, Identity, Protocol, TraceId),
+    Tunnel(crate::admission::Slot, Identity, Protocol, TraceId),
 }
 
-pub(super) fn prepare<'a>(
+pub(super) fn prepare(
     request: http::Request<()>,
-    gateway: &'a Gateway,
+    gateway: &Gateway,
     admission: &mut Admission,
-) -> Result<Reply<'a>> {
+) -> Result<Reply> {
     if request.method() == http::Method::GET
         && let Some(body) = gateway
             .download
@@ -47,7 +47,7 @@ pub(super) fn prepare<'a>(
     let Ok(trace) = crate::trace::read(request.headers()) else {
         return Ok(Reply::Status(400));
     };
-    let Ok(slot) = gateway.incoming.try_reserve() else {
+    let Some(slot) = gateway.incoming.try_reserve() else {
         return Ok(Reply::Status(429));
     };
     Ok(Reply::Tunnel(slot, identity, protocol, trace))
@@ -56,7 +56,7 @@ pub(super) fn prepare<'a>(
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn respond(
     mut stream: h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    reply: Reply<'_>,
+    reply: Reply,
     conn: &quinn::Connection,
     routes: &Routes,
     native: bool,
@@ -108,7 +108,7 @@ pub(super) async fn respond(
         let mut stream = bridge!(stream, conn.clone(), routes.clone(), native, peer);
         stream.activity = Some(active);
         stream.trace = trace;
-        slot.send(Incoming {
+        slot(Incoming {
             local_port,
             identity,
             protocol,

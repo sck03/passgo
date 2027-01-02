@@ -20,7 +20,8 @@ pub(super) fn read(profile: &Path) -> Result<Option<Settings>> {
     if !path.try_exists()? {
         return Ok(None);
     }
-    let settings: Settings = toml::from_str(&files::text(&path, 8192)?)?;
+    let settings: Settings = toml::from_str(&files::text(&path, 8192)?)
+        .map_err(|_| "连接设置文件无法解析，请核对字段和格式")?;
     passgo_protocol::Target::new(settings.host.clone(), 1)?;
     if settings.server_name.is_empty() || settings.server_name.len() > 253 {
         return Err("无效 TLS 名称".into());
@@ -65,6 +66,11 @@ pub(super) fn summary(manager: &Manager) -> Result<()> {
         return Ok(());
     };
     let config = passgo_core::config::ServerConfig::load(&profile.join("server.toml"))?;
+    print_summary(&config, read(&profile)?.as_ref());
+    Ok(())
+}
+
+fn print_summary(config: &passgo_core::config::ServerConfig, settings: Option<&Settings>) {
     println!(
         "监听: {}",
         config
@@ -84,8 +90,8 @@ pub(super) fn summary(manager: &Manager) -> Result<()> {
             .join(" / "),
         config.path
     );
-    show_protocol_ports(&config);
-    if let Some(settings) = read(&profile)? {
+    show_protocol_ports(config);
+    if let Some(settings) = settings {
         println!(
             "连接地址: {} · TLS 名称: {}",
             settings.host, settings.server_name
@@ -102,47 +108,58 @@ pub(super) fn summary(manager: &Manager) -> Result<()> {
         );
     }
     println!(
-        "共享上行: {} · 配置文件已保存（配置向导与参数 → 手动编辑）",
+        "共享上行: {} · 配置文件已保存（配置 → 手动编辑或继续草稿）",
         passgo_control::rate::describe(config.upload_bytes_per_second)
     );
     println!(
-        "订阅: {}（订阅链接与客户端）",
+        "订阅: {}（订阅与客户端）",
         if config.subscription.is_some() {
             "已启用"
         } else {
             "尚未发布"
         }
     );
-    Ok(())
 }
 
-pub(super) fn profile(manager: &Manager) -> Result<String> {
-    let directory = manager.active()?.ok_or("先完成配置")?;
-    let settings = read(&directory)?.ok_or("旧配置缺少连接名称；请使用证书/连接向导补充")?;
-    let server = passgo_core::config::ServerConfig::load(&directory.join("server.toml"))?;
-    let node = super::subscription::template::node(&server, &settings)?;
-    let config: passgo_core::config::ClientConfig = serde_json::from_value(serde_json::json!({
-        "listen": ["127.0.0.1:1080"], "nodes": [node], "path": server.path,
-        "protocols": server.protocols, "carriers": ["h2", "h3"],
-        "routing": {"profile": "proxy-all"}
-    }))?;
-    config.validate()?;
-    Ok(passgo_core::config::document::encode(&config)?)
+pub(super) struct Saved {
+    pub server: passgo_core::config::ServerConfig,
+    pub settings: Settings,
+    pub device_token: String,
+}
+
+impl Saved {
+    /// Read the identity, trust and address from one selected revision. An
+    /// intervening activation must never mix a new token with an older node.
+    pub fn load(profile: &Path) -> Result<Self> {
+        let server = Manager::check(profile)?;
+        let settings = read(profile)?.ok_or("缺少连接设置，请先核对证书和连接名称")?;
+        super::subscription::check_source_certificate(profile, &settings)
+            .map_err(|_| "证书内容、名称或有效期检查失败")?;
+        let device_token = files::text(&profile.join("device-token.hex"), 64)?;
+        super::subscription::authorized_device(&server, &device_token)?;
+        Ok(Self {
+            server,
+            settings,
+            device_token,
+        })
+    }
+
+    pub fn basic(&self) -> Result<String> {
+        let config = super::subscription::template::basic(&self.server, &self.settings)?;
+        Ok(passgo_core::config::document::encode(&config)?)
+    }
 }
 
 pub(super) fn show(manager: &Manager, show_token: bool) -> Result<()> {
-    summary(manager)?;
+    let profile = manager.active()?.ok_or("先完成配置")?;
+    let saved = Saved::load(&profile)?;
+    let yaml = saved.basic()?;
+    print_summary(&saved.server, Some(&saved.settings));
     println!(
-        "\n以下配置可导入 PassGo 客户端（普通本机混合代理入口）：\n{}",
-        profile(manager)?
+        "\n前台客户端示例，仅启用本机混合代理入口。桌面、移动端和 OpenWrt 请选“订阅与客户端”里的平台模板。\n{yaml}"
     );
-    let directory = manager.active()?.ok_or("先完成配置")?;
     if show_token {
-        let token = files::text(&directory.join("device-token.hex"), 64)?;
-        if hex::decode(token.trim()).map_or(true, |v| v.len() != 32) {
-            return Err("设备令牌无效".into());
-        }
-        println!("设备令牌（仅交给自己的客户端）: {}", token.trim());
+        println!("设备令牌（仅交给自己的客户端）: {}", saved.device_token);
     }
     println!(
         "凭据名称: PASSGO_TOKEN。移动端/路由器填入自己的私有凭据入口；Windows 设置同名环境变量。自签证书已内嵌，不需要上传证书文件。服务端私钥不要交给客户端。"

@@ -1,5 +1,6 @@
 //! TLS 1.3 HTTP/2 and HTTP/3 extended CONNECT, request-scoped channels.
 mod admission;
+pub use admission::{ConnectionPhase, RequestQueue};
 #[cfg(test)]
 mod admission_tests;
 mod channel;
@@ -12,7 +13,7 @@ mod h2_transport;
 mod h3_transport;
 mod lifecycle;
 mod parameters;
-pub use parameters::{Congestion, Parameters};
+pub use parameters::{Congestion, ListenerSettings, Parameters};
 #[cfg(test)]
 mod probes;
 mod socket;
@@ -118,20 +119,19 @@ pub struct Incoming {
 }
 #[derive(Clone)]
 pub struct Gateway {
-    /// One preparation budget across every listener and carrier in the process.
-    pub pending: Arc<tokio::sync::Semaphore>,
-    /// Core-owned memory reservation, acquired once after successful authentication.
+    /// Replace temporary handshake storage with authenticated connection storage.
     pub reserve_connection: ConnectionAdmission,
     pub authenticate: Authenticator,
     pub capabilities: Arc<dyn Fn(&Identity) -> Bytes + Send + Sync>,
     /// Owner-authorized, bounded YAML exports; no proxy identity or target allocation.
     pub download: Option<Downloader>,
-    pub incoming: mpsc::Sender<Incoming>,
+    pub incoming: RequestQueue,
     pub path: String,
 }
 pub type Authenticator = Arc<dyn Fn(&str) -> Option<Identity> + Send + Sync>;
 pub type ConnectionReservation = Box<dyn Send + Sync>;
-pub type ConnectionAdmission = Arc<dyn Fn(Carrier) -> Option<ConnectionReservation> + Send + Sync>;
+pub type ConnectionAdmission =
+    Arc<dyn Fn(ConnectionPhase) -> Option<ConnectionReservation> + Send + Sync>;
 pub type Downloader = Arc<dyn Fn(&str) -> Option<Bytes> + Send + Sync>;
 fn download_response(length: usize) -> http::Response<()> {
     http::Response::builder()

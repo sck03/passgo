@@ -5317,6 +5317,7 @@ dependencies = [
 name = "passgo"
 version = "0.2.0"
 dependencies = [
+ "aws-lc-rs",
  "bytes",
  "clap",
  "hex",

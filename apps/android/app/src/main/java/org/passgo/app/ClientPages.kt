@@ -91,7 +91,7 @@ internal fun ClientScaffold(connectionsOpen: Boolean, showConnections: (Boolean)
         },
         bottomBar = { if (!wide && !connectionsOpen) ClientNavigation(tab, false) { tab = it } }
     ) { padding ->
-        Row(Modifier.fillMaxSize().padding(padding)) {
+        Row(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
             if (wide && !connectionsOpen) ClientNavigation(tab, true) { tab = it }
             Column(Modifier.weight(1f).fillMaxHeight(), horizontalAlignment = Alignment.CenterHorizontally) {
                 if (page in tools) Box(Modifier.widthIn(max = 760.dp).padding(horizontal = 16.dp)) {
@@ -250,18 +250,18 @@ private fun NodeList(state: JSONObject?, nodes: List<String>, enabled: Boolean, 
     }
 }
 
-internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit: (String) -> Unit,
-    enabled: Boolean, page: (Long?) -> Unit, close: (String, Long) -> Unit) {
+internal fun LazyListScope.connections(state: JSONObject?, detail: JSONObject?, filter: String, edit: (String) -> Unit,
+    enabled: Boolean, page: (Long?) -> Unit, close: (Long) -> Unit) {
     item { OutlinedTextField(filter, edit, label = { Text("筛选目标、来源、节点或协议") },
         modifier = Modifier.fillMaxWidth(), singleLine = true) }
-    val flows = state?.optJSONArray("flows")
+    val flows = detail?.optJSONArray("flows")
     val instance = state?.optString("instance").orEmpty()
     val visible = List(flows?.length() ?: 0) { flows!!.getJSONObject(it) }.filter { Diagnostics.matches(it, filter) }
     item {
-        Text("本页 ${flows?.length() ?: 0} 条，共 ${state?.opt("flows_total") ?: "未知"} 条；筛选作用于本页")
+        if (flows != null) Text("本页 ${flows.length()} 条，匹配 ${visible.size} 条，共 ${state?.opt("flows_total") ?: "未知"} 条")
         Row {
             TextButton(onClick = { page(null) }, enabled = enabled) { Text("首页") }
-            TextButton(onClick = { page(state!!.getLong("flows_next")) }, enabled = enabled && state != null && !state.isNull("flows_next")) { Text("下一页") }
+            TextButton(onClick = { detail?.getLong("next")?.let(page) }, enabled = enabled && detail != null && !detail.isNull("next")) { Text("下一页") }
         }
     }
     if (visible.isEmpty()) item { Text(when {
@@ -270,11 +270,12 @@ internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit:
         else -> "没有匹配的连接"
     }) }
     if (visible.isNotEmpty()) item(key = "flows") {
-        val revision = "$instance:${state?.opt("generation")}:${state?.opt("flows_after")}"
+        val revision = "$instance:${state?.opt("generation")}:${state?.opt("network_generation")}:${state?.opt("running")}:${detail?.opt("after")}"
         var inspected by rememberSaveable(revision) { mutableStateOf<Long?>(null) }
         BoxWithConstraints(Modifier.fillMaxWidth()) {
             val wide = maxWidth >= (620 * LocalDensity.current.fontScale.coerceAtLeast(1f)).dp
             val selected = visible.firstOrNull { it.getLong("id") == inspected } ?: visible.firstOrNull().takeIf { wide }
+            BackHandler(!wide && selected != null) { inspected = null }
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(16.dp)) {
                 Column(Modifier.weight(1f)) {
                     visible.forEach { flow ->
@@ -291,14 +292,14 @@ internal fun LazyListScope.connections(state: JSONObject?, filter: String, edit:
                                         Text(if (chosen) { if (wide) "已选" else "收起" } else "详情")
                                     }
                                 })
-                            if (!wide && chosen) ConnectionDetail(state, flow, enabled) { close(instance, id) }
+                            if (!wide && chosen) ConnectionDetail(state, flow, enabled) { close(id) }
                             HorizontalDivider()
                         }
                     }
                 }
                 if (wide && selected != null) {
                     Column(Modifier.weight(1.1f)) {
-                        ConnectionDetail(state, selected, enabled) { close(instance, selected.getLong("id")) }
+                        ConnectionDetail(state, selected, enabled) { close(selected.getLong("id")) }
                     }
                 }
             }

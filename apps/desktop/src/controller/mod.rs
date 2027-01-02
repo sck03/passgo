@@ -22,7 +22,15 @@ pub enum Work {
     Import(std::path::PathBuf, crate::profile::ImportSource, u64),
     Logs(u64),
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PageUpdate {
+    None,
+    Confirmed,
+    Stale,
+    Reset,
+}
 pub struct Reply {
+    pub page: PageUpdate,
     pub reconcile: bool,
     pub operation: bool,
     pub measurement: bool,
@@ -194,7 +202,8 @@ fn run_with_page(
             let mut last_snapshot: Option<passgo_control::Snapshot> = None;
             let mut idle_stamp: Option<(String, u64, u64, u64, bool)> = None;
             let mut last_full = std::time::Instant::now();
-            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            let period = Duration::from_secs(2);
+            let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 if refresh && !busy[Kind::Read as usize] {
@@ -203,12 +212,17 @@ fn run_with_page(
                     let endpoint = endpoint.clone();
                     let explicit = pending_reads.next();
                     let passive = explicit.is_none();
-                    let command = explicit.or_else(|| (flow_visible.load(std::sync::atomic::Ordering::Acquire) && last_full.elapsed() < Duration::from_secs(6)).then(|| flow_page.clone()).flatten()).unwrap_or_else(|| if idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6) { Command::Health } else { Command::Snapshot });
-                    let complete_page = matches!(&command, Command::Snapshot) && flow_visible.load(std::sync::atomic::Ordering::Acquire);
+                    let show_flows = flow_visible.load(std::sync::atomic::Ordering::Acquire);
+                    let current = idle_stamp.is_some() && last_full.elapsed() < Duration::from_secs(6);
+                    let command = explicit.unwrap_or_else(|| {
+                        if !current { Command::Snapshot }
+                        else if show_flows { flow_page.clone().unwrap_or(Command::Snapshot) }
+                        else { Command::Health }
+                    });
                     let cursor = last_snapshot.as_ref().map(pages::Cursor::from_snapshot);
                     jobs.spawn(async move {
-                        let result = if complete_page { pages::snapshot(&endpoint, cursor).await } else { request(&endpoint, command).await };
-                        (Kind::Read, revision, passive, result)
+                        let (page, result) = pages::fetch(&endpoint, command, show_flows, cursor).await;
+                        (Kind::Read, revision, passive, page, result)
                     });
                 }
                 let work = tokio::select! {
@@ -218,7 +232,7 @@ fn run_with_page(
                         continue;
                     }
                     result = jobs.join_next(), if !jobs.is_empty() => {
-                        if let Some(Ok((kind, observed, passive, mut result))) = result {
+                        if let Some(Ok((kind, observed, passive, mut page, mut result))) = result {
                             busy[kind as usize] = false;
                             if kind==Kind::Read && pending_reads.pending() {refresh=true;}
                             if kind == Kind::Operation {
@@ -229,38 +243,68 @@ fn run_with_page(
                             // A read begun before a completed mutation may describe
                             // the old daemon instance. Reconcile instead of publishing it.
                             if !matches!(kind, Kind::Read | Kind::Reconcile) || observed == revision {
+                                let visible = flow_visible.load(std::sync::atomic::Ordering::Acquire);
                                 if let Ok(response) = &mut result {
                                     let paged = response.flow_page.is_some();
-                                    if let Some(page) = response.flow_page.take() {
-                                        if let Some(snapshot) = &mut last_snapshot && page.apply_to(snapshot) {
+                                    if let Some(data) = response.flow_page.take() {
+                                        if let Some(snapshot) = &mut last_snapshot && data.apply_to(snapshot) {
                                             response.snapshot = Some(snapshot.clone());
                                         } else {
                                             idle_stamp = None;
                                             flow_page = None;
                                             refresh = true;
-                                            if !passive { publish(&tx, Err("连接分页所属实例或配置已变化，请重新读取".into()), kind, false); }
+                                            publish_page(&tx, Err("连接上下文已变化，正在重新读取".into()), kind, passive, PageUpdate::Reset);
                                             continue;
                                         }
                                     }
                                     if let Some(health) = &response.health && passive {
                                         let stamp = (health.instance.clone(), health.generation, health.network_generation, health.sequence, health.running);
-                                        if idle_stamp.as_ref() != Some(&stamp) { idle_stamp = None; refresh = true; }
-                                        else { publish(&tx, result, kind, true); }
+                                        if last_snapshot.is_none() || idle_stamp.as_ref() != Some(&stamp) {
+                                            idle_stamp = None;
+                                            refresh = true;
+                                        } else { publish(&tx, result, kind, true); }
                                         continue;
                                     }
-                                    if let Some(snapshot) = &response.snapshot {
-                                        flow_page = Some(Command::FlowPage { expected_instance: snapshot.instance.clone(), expected_generation: snapshot.generation, after: snapshot.flows_after });
+                                    if let Some(snapshot) = &mut response.snapshot {
+                                        if visible && page != PageUpdate::Confirmed {
+                                            // A mutation is a receipt, not an endpoint read.
+                                            // Retain details only within the same scope, disable
+                                            // row actions, then request the confirmed page.
+                                            pages::retain(snapshot, last_snapshot.as_ref());
+                                            if page == PageUpdate::None {
+                                                refresh = true;
+                                                page = PageUpdate::Stale;
+                                            }
+                                        }
+                                        if last_snapshot.as_ref().is_some_and(|old| old.instance == snapshot.instance && old.sequence > snapshot.sequence) {
+                                            idle_stamp = None;
+                                            flow_page = None;
+                                            refresh = true;
+                                            if !passive { publish(&tx, Err("已有更新的核心状态，请核对操作结果".into()), kind, false); }
+                                            continue;
+                                        }
                                         if !paged { last_full = std::time::Instant::now(); }
-                                        last_snapshot = Some(snapshot.clone());
+                                        flow_page = visible.then(|| Command::FlowPage {
+                                            expected_instance: snapshot.instance.clone(),
+                                            expected_generation: snapshot.generation,
+                                            after: snapshot.flows_after,
+                                        });
                                         idle_stamp = Some((snapshot.instance.clone(), snapshot.generation, snapshot.network_generation, snapshot.sequence, snapshot.running));
+                                        last_snapshot = Some(snapshot.clone());
                                     } else {
-                                        idle_stamp = None; flow_page = None;
+                                        idle_stamp = None;
+                                        flow_page = None;
                                         if matches!(response.error.as_deref(), Some("INSTANCE_CONFLICT" | "CONFLICT")) {
+                                            page = PageUpdate::Reset;
                                             refresh = true;
                                         }
                                     }
-                                } else { idle_stamp = None; flow_page = None; }
-                                publish(&tx, result, kind, passive);
+                                } else {
+                                    idle_stamp = None;
+                                    flow_page = None;
+                                }
+                                if page == PageUpdate::Reset { last_snapshot = None; }
+                                publish_page(&tx, result, kind, passive, page);
                             } else {
                                 if !passive { publish(&tx, Err("读取期间配置或实例已变化，请重新读取".into()), kind, false); }
                                 refresh = true;
@@ -297,7 +341,7 @@ fn run_with_page(
                         if busy[Kind::Operation as usize] { publish(&tx, Err("控制任务繁忙".into()), Kind::Operation, false); continue; }
                         busy[Kind::Operation as usize] = true;
                         let endpoint = endpoint.clone();
-                        jobs.spawn(async move { (Kind::Operation, revision, false, launch(&endpoint, &path).await) });
+                        jobs.spawn(async move { (Kind::Operation, revision, false, PageUpdate::None, launch(&endpoint, &path).await) });
                         continue;
                     }
                     Work::Reconcile => (Command::Snapshot, Kind::Reconcile),
@@ -318,7 +362,12 @@ fn run_with_page(
                 busy[kind as usize] = true;
                 let endpoint = endpoint.clone();
                 let passive = kind == Kind::Read && passive_read(&command);
-                jobs.spawn(async move { (kind, revision, passive, request(&endpoint, command).await) });
+                let visible = flow_visible.load(std::sync::atomic::Ordering::Acquire);
+                let cursor = last_snapshot.as_ref().map(pages::Cursor::from_snapshot);
+                jobs.spawn(async move {
+                    let (page, result) = pages::fetch(&endpoint, command, visible, cursor).await;
+                    (kind, revision, passive, page, result)
+                });
             }
         });
     });
@@ -431,9 +480,19 @@ async fn request(endpoint: &str, command: Command) -> Result<Response, String> {
     Ok(response)
 }
 fn publish(tx: &outbox::Sender, result: Result<Response, String>, kind: Kind, passive: bool) {
+    publish_page(tx, result, kind, passive, PageUpdate::None);
+}
+fn publish_page(
+    tx: &outbox::Sender,
+    result: Result<Response, String>,
+    kind: Kind,
+    passive: bool,
+    page: PageUpdate,
+) {
     notify(
         tx,
         Event::Core(Box::new(Reply {
+            page,
             reconcile: kind == Kind::Reconcile,
             operation: kind == Kind::Operation,
             measurement: kind == Kind::Measurement,
@@ -535,6 +594,8 @@ mod tests {
                             active_flows: 0,
                             application_upload_bytes: 0,
                             application_download_bytes: 0,
+                            application_upload_rate: None,
+                            application_download_rate: None,
                             saved_file_matches: None,
                         },
                         flows: Vec::new(),
@@ -707,6 +768,8 @@ mod tests {
                                 active_flows: 8,
                                 application_upload_bytes: 0,
                                 application_download_bytes: 0,
+                                application_upload_rate: None,
+                                application_download_rate: None,
                                 saved_file_matches: None,
                             },
                             flows: ids
@@ -867,6 +930,8 @@ mod tests {
                             active_flows: 0,
                             application_upload_bytes: 0,
                             application_download_bytes: 0,
+                            application_upload_rate: None,
+                            application_download_rate: None,
                             saved_file_matches: None,
                         }),
                     };

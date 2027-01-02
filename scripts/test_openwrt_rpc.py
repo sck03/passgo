@@ -30,10 +30,12 @@ CORE=core
         script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
         cases = [
             ('selected-client mode requires at least one IP/CIDR or MAC', 'GATEWAY_CLIENTS_REQUIRED', '设备控制'),
-            ('select 1..8 distinct LAN devices, excluding loopback/TUN', 'INTERFACE_NOT_FOUND', 'LAN 接口'),
+            ('invalid LAN selector', 'INTERFACE_NOT_FOUND', 'LAN 接口'),
+            ('LAN selection ambiguous', 'INTERFACE_NOT_FOUND', '手动选择'),
             ('managed capture requires IPv6 configuration', 'TUN_IPV6_REQUIRED', '入站与 TUN'),
             ('managed capture requires DNS interception and usable dual-stack peers', 'GATEWAY_DNS_REQUIRED', 'DNS 设置'),
             ('unsupported Fake-IP journal format', 'FAKE_IP_STORE_INVALID', '持久化文件'),
+            ('FAKE_IP_STORE_BUSY', 'FAKE_IP_STORE_BUSY', '持有它的核心'),
             ('Fake-IP range changed; stop the core and clear the saved cache', 'FAKE_IP_STORE_INVALID', 'DNS 设置'),
             ('Missing dependency: nft', 'MISSING_DEPENDENCY', '运行组件'),
             ('Missing dependency: private-component-fixture', 'MISSING_DEPENDENCY', '运行组件'),
@@ -76,64 +78,36 @@ CORE=core
             if os.name == 'nt': local = '/' + local[0].lower() + local[2:]
             source = source.replace('/etc/crontabs', local+'/crontabs').replace('/var/lock', local+'/locks')
             source = source.replace('/var/run/passgo-owned', local+'/state')
-            source = source.replace('exec /usr/bin/passgo logs --role client prune', 'printf "PRUNED\\n"')
-            mocks = r'''
-kill() { [ "$*" = '-0 101' ] && [ "$CORE_ALIVE" = 1 ]; }
-readlink() { [ "$1" = /proc/101/exe ] && printf '%s\n' "$CORE_EXE"; }
-awk() {
-    if [ "${2:-}" = /proc/101/stat ]; then
-        case "$1" in '{print $22}') echo "$CORE_BIRTH" ;; '{print $3}') echo "$CORE_STATE" ;; *) return 98 ;; esac
-    else command awk "$@"; fi
-}
-'''
-            source = mocks + source
             if os.name == 'nt': source = source.replace('flock -w 5 9', ': # flock is exercised on Linux')
             root = Path(directory)/'crontabs/root'
             root.parent.mkdir()
             state = Path(directory)/'state'
             state.mkdir()
-            (state/'phase').write_bytes(b'active\n')
-            (state/'child').write_bytes(b'101 202\n')
+            marker = state/'log-maintenance-enabled'
+            def run(action):
+                return subprocess.run([BASH,'--noprofile','--norc','-s','--',action], input=source,
+                    text=True, encoding='utf-8', capture_output=True, timeout=5)
             foreign = '5 * * * * /usr/bin/other-service\n'
-            root.write_text(foreign, encoding='utf-8')
-            def run(action, **values):
-                settings = dict(CORE_ALIVE='1', CORE_EXE='/usr/bin/passgo', CORE_BIRTH='202', CORE_STATE='S')
-                settings.update(values)
-                return subprocess.run([BASH,'--noprofile','--norc','-s','--',action],input=source,
-                    text=True,encoding='utf-8',capture_output=True,timeout=5,
-                    env=dict(os.environ, **settings))
-            for _ in range(2):
-                result = run('install')
-                self.assertEqual(result.returncode,0,result.stderr)
-            text = root.read_text(encoding='utf-8')
-            self.assertEqual(text.count('# PassGo logs v1'),1)
-            self.assertTrue(text.startswith(foreign))
-            self.assertIn('/usr/libexec/passgo-log-cron run', text)
-            self.assertEqual(run('run').stdout.strip(), 'PRUNED')
-            self.assertEqual(run('remove').returncode,0)
-            self.assertEqual(root.read_text(encoding='utf-8'),foreign)
             legacy = '* * * * * /usr/bin/passgo logs --role client prune >/dev/null 2>&1 # PassGo logs v1\n'
-            root.write_bytes((foreign+legacy).encode())
-            self.assertEqual(run('install').returncode, 0)
-            self.assertNotIn(legacy, root.read_text(encoding='utf-8'))
-            (state/'stop').touch()
+            recent = '* * * * * /usr/libexec/passgo-log-cron run >/dev/null 2>&1 # PassGo logs v1\n'
+            self.assertEqual(run('remove').returncode, 0)
+            self.assertFalse(root.exists())
             self.assertNotEqual(run('install').returncode, 0)
-            self.assertNotIn('PRUNED', run('run').stdout)
-            self.assertEqual(root.read_text(encoding='utf-8'), foreign)
-            (state/'stop').unlink()
-            for key, value in [('CORE_ALIVE','0'), ('CORE_EXE','/usr/bin/foreign'), ('CORE_BIRTH','203'), ('CORE_STATE','Z')]:
-                with self.subTest(inactive=key):
-                    self.assertEqual(run('install').returncode, 0)
-                    self.assertNotEqual(run('install', **{key:value}).returncode, 0)
-                    result = run('run', **{key:value})
-                    self.assertEqual(result.returncode, 0, result.stderr)
-                    self.assertNotIn('PRUNED', result.stdout)
-                    self.assertEqual(root.read_text(encoding='utf-8'), foreign)
-                    self.assertFalse((state/'log-maintenance-enabled').exists())
+            for action in ('remove', 'run'):
+                marker.touch()
+                root.write_bytes((legacy+foreign+recent+recent).encode())
+                result = run(action)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, '')
+                self.assertFalse(marker.exists())
+                self.assertEqual(root.read_bytes(), foreign.encode())
+                modified = root.stat().st_mtime_ns
+                self.assertEqual(run(action).returncode, 0)
+                self.assertEqual(modified, root.stat().st_mtime_ns)
             conflict = foreign+'* * * * * /usr/bin/other-command # PassGo logs v1\n'
-            root.write_text(conflict,encoding='utf-8')
-            self.assertNotEqual(run('install').returncode,0)
-            self.assertEqual(root.read_text(encoding='utf-8'),conflict)
+            root.write_bytes((recent+conflict).encode())
+            self.assertNotEqual(run('remove').returncode, 0)
+            self.assertEqual(root.read_bytes(), (recent+conflict).encode())
 
     def test_profile_download_returns_a_job_and_polling_never_stops_the_core(self):
         script = (ROOT / 'platforms/openwrt/passgo.rpc').read_text(encoding='utf-8').replace('. /usr/share/libubox/jshn.sh', ':')
@@ -202,7 +176,18 @@ CORE=core
         mocks = r'''
 reply() { printf '%s' "$2"; }
 logread() { echo forbidden >&2; return 97; }
-core() { [ "$*" = 'logs --role client read' ] || return 98; [ "$CORE_FAIL" = 0 ] || return 1; cat "$LOG_FIXTURE"; }
+load_input() { :; }
+json_get_var() {
+    case "$2" in
+        scope) printf -v "$1" '%s' "$LOG_SCOPE" ;;
+        before) printf -v "$1" '%s' "$LOG_BEFORE" ;;
+        current) printf -v "$1" '%s' "$LOG_CURRENT" ;;
+        start_confirmed) printf -v "$1" '%s' "$CONFIRMED" ;;
+        *) return 1 ;;
+    esac
+}
+log_identity() { printf '99:123'; }
+core() { [ "$*" = "$EXPECTED_ARGS" ] || return 98; [ "$CORE_FAIL" = 0 ] || return 1; cat "$LOG_FIXTURE"; }
 json_load() { json_value=$1; }
 json_init() { json_value='{}'; }
 json_add_string() { json_value=$(printf '%s' "$json_value" | python -c 'import json,sys; v=json.load(sys.stdin); v[sys.argv[1]]=sys.argv[2]; print(json.dumps(v))' "$1" "$2"); }
@@ -221,16 +206,32 @@ CORE=core
             script = script.replace('/var/run', local.rsplit('/', 1)[0])
             (Path(directory) / 'passgo-management.log').write_text('CORE_EXITED stage=core-ready', encoding='utf-8')
             (Path(directory) / 'passgo-startup.json').write_text('{"ready":false,"code":"INTERFACE_NOT_FOUND"}', encoding='utf-8')
-            for failed in ('0', '1'):
+            for scope, failed, before, current, confirmed, error in (
+                    ('', '0', '', '', '', ''), ('warning', '0', '', '', '', ''),
+                    ('read', '1', '', '', '', ''), ('other', '0', '', '', '', 'INVALID_LOG_SCOPE'),
+                    ('error', '0', 'a'*72, '', '', ''), ('read', '0', '../'*24, '', '', 'INVALID_LOG_CURSOR'),
+                    ('read', '1', 'c'*72, '', '', 'LOG_PAGE_UNAVAILABLE'),
+                    ('info', '0', '', '1', '1', ''), ('error', '0', '', '1', '0', 'LOG_INSTANCE_UNAVAILABLE')):
+                args = 'logs --role client read --level ' + (scope if scope not in ('', 'read') else 'all')
+                if before: args += ' --before ' + before
+                if current: args += ' --pid 99'
                 result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', 'logs'],
                     input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
-                    env=dict(os.environ, LOG_FIXTURE=local, CORE_FAIL=failed))
+                    env=dict(os.environ, LOG_FIXTURE=local, CORE_FAIL=failed, LOG_SCOPE=scope, LOG_BEFORE=before,
+                             LOG_CURRENT=current, CONFIRMED=confirmed, EXPECTED_ARGS=args))
                 self.assertEqual(result.returncode, 0, result.stderr)
+                if error:
+                    self.assertEqual(result.stdout, error)
+                    continue
                 report = __import__('json').loads(result.stdout)
                 self.assertTrue(report['ok'])
                 self.assertEqual(report['core_log_available'], failed == '0')
-                self.assertIn('CORE_EXITED', report['management_text'])
-                self.assertIn('INTERFACE_NOT_FOUND', report['startup_report'])
+                if before or current:
+                    self.assertNotIn('management_text', report)
+                    self.assertNotIn('startup_report', report)
+                else:
+                    self.assertIn('CORE_EXITED', report['management_text'])
+                    self.assertIn('INTERFACE_NOT_FOUND', report['startup_report'])
                 if failed == '0':
                     self.assertEqual(report['text'], 'passgo-core: OPEN_DIAL')
                     self.assertEqual(report['retention_hours'], 24)
@@ -280,22 +281,41 @@ CORE=core
             mocks = r'''
 flock() { [[ "$*" != '-n 7' || -z "$BUSY_COMMIT" ]]; }
 load_input() { :; }
-json_get_var() { case "$2" in output) printf -v "$1" %s "";; type) printf -v "$1" %s save;; revision) printf -v "$1" %s "$BASE";; apply) printf -v "$1" true;; *) printf -v "$1" fixture;; esac; }
+json_get_var() { case "$2" in output) printf -v "$1" %s "";; type) printf -v "$1" %s save;; revision) printf -v "$1" %s "$BASE";; apply) printf -v "$1" %s "$APPLY";; candidate) printf -v "$1" %s "$PLAN";; *) printf -v "$1" fixture;; esac; }
 json_init() { :; }; json_dump() { :; }; json_load() { :; }; json_select() { :; }; json_get_keys() { keys=''; }
+json_get_type() {
+    case "$2" in
+        scope|dns|ipv6|failure) kind=string ;;
+        interfaces) kind="$SCHEMA" ;;
+        *) kind=array ;;
+    esac
+}
 json_add_string() { printf '%s=%s\n' "$1" "$2"; }; json_add_boolean() { json_add_string "$@"; }
-supervisor() { if [ "$1" = preview ]; then printf planned; fi; }
+supervisor() { case "$1" in preview|review) printf %s "$MAPPING";; *) return 1;; esac; }
 uci() { if [[ "$*" == *'commit passgo' ]]; then printf candidate > "$2/passgo"; fi; }
 restart() { printf later > "$LIVE"; return 1; }
 '''
             script = script.replace('case "${1:-}" in', mocks + '\ncase "${1:-}" in', 1)
-            def request(method, content, busy=False):
+            def request(method, content, busy=False, mapping='planned', apply=True, schema='array'):
+                revision = hashlib.sha256(content).hexdigest()
+                candidate = hashlib.sha256((revision+'\nfixture\nplanned').encode()).hexdigest()
                 result = subprocess.run([BASH, '--noprofile', '--norc', '-s', '--', 'call', method],
                     input=script, text=True, encoding='utf-8', capture_output=True, timeout=10,
-                    env=dict(os.environ, BASE=hashlib.sha256(content).hexdigest(), LIVE=local + '/passgo',
-                             BUSY_COMMIT='1' if busy else ''))
+                    env=dict(os.environ, BASE=revision, PLAN=candidate, MAPPING=mapping, APPLY=str(apply).lower(), LIVE=local + '/passgo',
+                             SCHEMA=schema, BUSY_COMMIT='1' if busy else ''))
                 self.assertEqual(result.returncode, 0, result.stderr)
                 return dict(line.split('=', 1) for line in result.stdout.splitlines())
-            self.assertEqual(request('preview_gateway', b'original')['preview'], 'planned')
+            preview = request('preview_gateway', b'original')
+            self.assertEqual(preview['preview'], 'planned')
+            self.assertEqual(preview['candidate'], hashlib.sha256(
+                (preview['revision']+'\nfixture\nplanned').encode()).hexdigest())
+            for apply in [False, True]:
+                self.assertEqual(request('save_gateway', b'original', mapping='moved', apply=apply)['code'], 'GATEWAY_PLAN_CHANGED')
+                self.assertEqual(live.read_bytes(), b'original')
+            for method in ['preview_gateway', 'save_gateway']:
+                for schema in ['string','object','']:
+                    self.assertEqual(request(method,b'original',schema=schema)['code'], 'GATEWAY_CONFIGURATION_INVALID')
+                    self.assertEqual(live.read_bytes(), b'original')
             self.assertEqual(request('save_gateway', b'original', busy=True)['code'], 'BUSY')
             intent = directory / 'etc-passgo' / 'restore.pending'
             intent.parent.mkdir()

@@ -1,6 +1,44 @@
 //! Outbound socket ownership belongs to the platform, not wire protocols.
 pub mod identity;
 pub mod memory;
+
+/// File identity and change time for validating optional on-disk indexes.
+/// The stable Windows MetadataExt API exposes neither field yet.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn file_version(file: &std::fs::File) -> Option<[u64; 6]> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_BASIC_INFO, FileBasicInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
+    };
+    let mut id = BY_HANDLE_FILE_INFORMATION::default();
+    let mut times = FILE_BASIC_INFO::default();
+    let handle = file.as_raw_handle();
+    // SAFETY: the borrowed File keeps the handle alive. Both output buffers
+    // have the layout and length specified for the corresponding Win32 call.
+    let valid = unsafe {
+        GetFileInformationByHandle(handle, &mut id) != 0
+            && GetFileInformationByHandleEx(
+                handle,
+                FileBasicInfo,
+                (&raw mut times).cast(),
+                size_of::<FILE_BASIC_INFO>() as u32,
+            ) != 0
+    };
+    let index = (u64::from(id.nFileIndexHigh) << 32) | u64::from(id.nFileIndexLow);
+    if !valid || index == 0 || times.ChangeTime <= 0 || times.ChangeTime % 10_000_000 == 0 {
+        return None;
+    }
+    Some([
+        u64::from(id.dwVolumeSerialNumber),
+        index,
+        (u64::from(id.nFileSizeHigh) << 32) | u64::from(id.nFileSizeLow),
+        times.CreationTime as u64,
+        times.LastWriteTime as u64,
+        times.ChangeTime as u64,
+    ])
+}
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{io, net::SocketAddr, sync::OnceLock};
 static POLICY: OnceLock<u32> = OnceLock::new();

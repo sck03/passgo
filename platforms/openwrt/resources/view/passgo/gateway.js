@@ -4,7 +4,7 @@
 'require network';
 'require passgo as pg';
 
-function suggestions(page,selected,feedback) {
+function suggestions(page) {
     function options(name, items, limit){
         var list=E('datalist',{id:'pg-hints-'+name});
         items.slice(0,limit).forEach(function(pair){
@@ -14,12 +14,6 @@ function suggestions(page,selected,feedback) {
     }
     // Optional LuCI context; an unavailable hints service must not block editing.
     if(typeof network==='undefined')return;
-    network.getDevices?.().then(devices=>{
-        var names=devices.map(d=>d.getName()).filter(n=>n!=='lo');
-        options('interfaces',names.map(n=>[n]),64);
-        var missing=selected.filter(n=>!names.includes(n));
-        feedback.textContent=missing.length?'接口当前不存在：'+missing.join('、')+'。请核对 LAN 接口。':'';
-    }).catch(()=>{feedback.textContent='未能读取当前设备；保留已保存接口，请手动核对。';});
     network.getHostHints?.().then(hosts=>{
         options('ip',hosts.getIPHints(),256);
         options('mac',hosts.getMACHints(),128);
@@ -27,7 +21,7 @@ function suggestions(page,selected,feedback) {
 }
 
 // Each row contributes to exactly one UCI list. IP and MAC are independent matches.
-function entries(settings, title, kinds, limit, compact) {
+function entries(settings, title, kinds, limit, compact, changed) {
     var rows=[], body=E(compact?'div':'tbody'), count=E('span',{'class':'pg-count',role:'status'});
     var empty=E('p',{'class':'pg-empty'},'暂无'+title);
     var feedback=E('small',{'class':'pg-error',role:'alert'});
@@ -39,14 +33,15 @@ function entries(settings, title, kinds, limit, compact) {
         var totals=kinds.map(pair=>rows.filter(r=>r.key()===pair[0] && r.input.value.trim()).length);
         count.textContent=totals.reduce((n,v)=>n+v,0)+' 条';
         feedback.textContent=totals.some(n=>n>limit)?'每类最多 '+limit+' 项。':'';
+        if(changed)changed(rows.map(r=>r.input.value.trim()).filter(Boolean));
     }
     function insert(key, value, batch=false){
         var type=kinds.length>1?pg.select(kinds,key):null;
         var input=E('input',{type:'text',value:value,spellcheck:'false',autocomplete:'off','aria-label':title+'地址'});
         function hint(){
             var mac=type && type.value.endsWith('_mac');
-            input.placeholder=compact?'br-lan':mac?'00:11:22:33:44:55':'192.0.2.10 或 2001:db8::/64';
-            if(compact || type)input.setAttribute('list','pg-hints-'+(compact?'interfaces':mac?'mac':'ip'));
+            input.placeholder=compact?'@lan 或 br-lan.20':mac?'00:11:22:33:44:55':'192.0.2.10 或 2001:db8::/64';
+            if(type)input.setAttribute('list','pg-hints-'+(mac?'mac':'ip'));
         }
         if(type){type.setAttribute('aria-label',title+'类型');type.onchange=function(){hint();update();};}
         if(compact)input.setAttribute('aria-label','接管入口接口');
@@ -77,7 +72,7 @@ function entries(settings, title, kinds, limit, compact) {
     }
     kinds.forEach(function(pair){
         var values=settings[pair[0]] || [];
-        if(!Array.isArray(values))values=[values];
+        if(!Array.isArray(values))throw new Error(title+'列表格式不正确，请核对 UCI 的 list 配置。');
         if(values.length>limit)throw new Error(title+'超出 '+limit+' 项，未截断配置。');
         values.forEach(v=>insert(pair[0],v,true));
     });
@@ -88,7 +83,13 @@ function entries(settings, title, kinds, limit, compact) {
     var element=compact?E('div',{'class':'pg-interfaces'},[body,add,feedback]):
         E('div',{'class':'pg-entries'},[header,E('table',{'class':'pg-addresses','aria-label':title},[
             E('thead',{},E('tr',{},labels.map(s=>E('th',{scope:'col'},s)))),body]),empty,feedback]);
-    return {element:element,read:function(main){
+    return {element:element,pick:function(value){
+        if(!value || rows.some(r=>r.input.value.trim()===value))return;
+        var empty=rows.find(r=>!r.input.value.trim());
+        if(empty){empty.input.value=value;update();}
+        else if(!add.disabled)insert(kinds[0][0],value);
+        else feedback.textContent='每类最多 '+limit+' 项。';
+    },read:function(main){
         kinds.forEach(pair=>{main[pair[0]]=[];});
         rows.forEach(function(row){
             var value=row.input.value.trim();
@@ -98,8 +99,57 @@ function entries(settings, title, kinds, limit, compact) {
     }};
 }
 
+function ingress(settings, inventory) {
+    var status=E('p',{'class':'pg-status-note',role:'status'});
+    var choices=E('select',{'aria-label':'从已识别的入口添加','class':'pg-ingress-options'});
+    var mode=pg.select([['auto','自动识别 LAN（推荐）'],['manual','指定逻辑网络或设备']],settings.interfaces?.length?'manual':'auto');
+    mode.setAttribute('aria-label','LAN 接口选择');
+    var labels=new Map(), values=[];
+    var kindNames=new Map([['bridge','网桥'],['bridge-port','桥端口'],['vlan','VLAN'],['wifi','无线'],
+        ['device','网络设备'],['point-to-point','点对点'],['tunnel','隧道'],['bond','链路聚合'],['static','静态地址']]);
+    function describe() {
+        if(!inventory){status.textContent='无法读取接口列表。草稿已保留，可以手动填写并重新核对。';return;}
+        status.textContent=(mode.value==='auto'?inventory.automatic:values.map(value=>labels.get(value) || value+' · 未核对').join('，'))+
+            (inventory.netifd===false?' · 暂时读不到逻辑网络。':'')+(inventory.zones===false?' · 暂时读不到防火墙分区。':'')+
+            (inventory.truncated?' · 候选列表未全部展示，可按名称输入。':'');
+    }
+    var list=entries(settings,'接口',[['interfaces']],inventory?.limit || 128,true,rows=>{values=rows;describe();});
+    function update(next) {
+        inventory=next;labels.clear();choices.replaceChildren(E('option',{value:''},'从已识别的入口添加…'));
+        var networks=E('optgroup',{label:'逻辑网络（跟随设备变更）'}), devices=E('optgroup',{label:'具体设备'});
+        for(const item of next?.options || []) {
+            var detail=item.device && item.device!==item.value?' → '+item.device:'';
+            var link=item.ready?(item.carrier===false?' · 已启用，当前无载波':' · 已就绪'):' · 未就绪';
+            var label=item.value+detail+' · '+(kindNames.get(item.kind) || item.kind)+link+
+                (item.bridge?' · 属于网桥 '+item.bridge:'')+(item.uplink?' · 上联，请核对方向':'');
+            labels.set(item.value,label);
+            (item.value.startsWith('@')?networks:devices).appendChild(E('option',{value:item.value},label));
+        }
+        if(networks.children.length)choices.appendChild(networks);
+        if(devices.children.length)choices.appendChild(devices);
+        choices.disabled=!labels.size;
+        describe();
+    }
+    var refresh=pg.button('刷新接口',async()=>update(await pg.call('interfaces').catch(()=>null)),'pg-action pg-refresh');
+    choices.onchange=function(){list.pick(choices.value);choices.value='';};
+    mode.onchange=function(){choices.hidden=list.element.hidden=mode.value==='auto';describe();};
+    update(inventory);mode.onchange();
+    return {
+        elements:[pg.setting('LAN 接口',mode,'用 @lan、@guest 跟随逻辑网络，或填写具体设备名。多个入口可以混选。未全部就绪时可只保存。'),
+            choices,list.element,status,refresh],
+        read:function(main){
+            if(mode.value==='auto'){main.interfaces=[];return;}
+            list.read(main);
+            if(!main.interfaces.length)throw new Error('请至少选择一个入口，或明确切换到自动识别 LAN。');
+        }
+    };
+}
+
 return view.extend({
-    load:function(){return pg.call('gateway');},
+    load:async function(){
+        var [data,inventory]=await Promise.all([pg.call('gateway'),pg.call('interfaces').catch(()=>null)]);
+        return Object.assign({},data,{inventory:inventory});
+    },
     render:function(data){
         var settings=(data.values || {}).main || {}, fields={};
         function select(key,label,values,fallback,hint){
@@ -107,12 +157,7 @@ return view.extend({
             control.id='pg-'+key;
             return pg.setting(label,control,hint);
         }
-        var interfaces=entries(settings,'接口',[['interfaces']],8,true),interfaceStatus=E('p',{'class':'pg-status-note',role:'status'});
-        var savedInterfaces=Array.isArray(settings.interfaces)?settings.interfaces:settings.interfaces?[settings.interfaces]:[];
-        var interfaceMode=pg.select([['auto','自动识别 LAN（推荐）'],['manual','手动指定接口']],savedInterfaces.length?'manual':'auto');
-        interfaceMode.setAttribute('aria-label','LAN 接口选择');
-        function interfaceVisibility(){interfaces.element.hidden=interfaceMode.value==='auto';}
-        interfaceMode.onchange=interfaceVisibility;interfaceVisibility();
+        var interfaces=ingress(settings,data.inventory);
         function devices(kind,title){return entries(settings,title,[[kind+'_ip','IP / 网段'],[kind+'_mac','MAC 地址']],128);}
         var include=devices('include','接管设备'), exclude=devices('exclude','排除设备');
         var bypass=entries(settings,'目的地址',[['bypass_destination']],128);
@@ -139,13 +184,13 @@ return view.extend({
             var main={};
             Object.keys(fields).forEach(key=>{main[key]=fields[key].value;});
             [include,exclude,bypass].forEach(list=>list.read(main));
-            if(interfaceMode.value==='auto')main.interfaces=[];else interfaces.read(main);
+            interfaces.read(main);
             return JSON.stringify({values:{main:main}});
         };
         this.revision=data.revision;
         var page=pg.page('网关设置',null,[
             pg.section('局域网接管','接管经过本路由器并匹配设备范围的流量。',[
-                pg.setting('LAN 接口',interfaceMode,data.lan_device?'当前接口：'+data.lan_device:null),interfaces.element,interfaceStatus,
+                ...interfaces.elements,
                 pg.setting('仅接管指定设备',modes,'按 IP、网段或 MAC 地址匹配设备。排除列表始终生效。'),
                 E('div',{'class':'pg-device-grid'},[include.element,exclude.element]),...dns]),
             pg.section('路由器本机',null,[
@@ -157,7 +202,7 @@ return view.extend({
             gate.button('保存并应用',()=>this.save(true),'cbi-button-apply pg-primary'),
             gate.button('只保存',()=>this.save(false),'cbi-button-save')
         ]));
-        suggestions(page,Array.isArray(settings.interfaces)?settings.interfaces:settings.interfaces?[settings.interfaces]:[],interfaceStatus);
+        suggestions(page);
         return page;
     },
     save:async function(apply){
@@ -168,16 +213,17 @@ return view.extend({
         this.saving=true;
         try {
             var plan=await pg.call('preview_gateway',[text,revision],['text','revision']);
-            if(plan.revision!==revision || typeof plan.preview!=='string' || !plan.preview) throw new Error('未取得候选网关计划，未提交。');
+            if(plan.revision!==revision || !/^[a-f0-9]{64}$/.test(plan.candidate || '') || typeof plan.preview!=='string' || !plan.preview) throw new Error('未取得候选网关计划，未提交。');
             if(this.gate.blocked() || this.fields!==fields || this.revision!==revision || draft()!==text) throw new Error('草稿已改变，请重新预览；未提交。');
             if(!window.confirm(plan.preview+'\n\n'+(apply?'保存并请求启动？启动后仍须确认接管。':'只保存配置，不改变当前接管？'))) return;
-            var result=await pg.call('save_gateway',[text,String(apply),revision],['text','apply','revision']);
+            var result=await pg.call('save_gateway',[text,String(apply),plan.candidate,revision],['text','apply','candidate','revision']);
             if(!/^[a-f0-9]{64}$/.test(result.revision || '')) throw new Error('未取得本次保存的版本，请重新读取核对，不要重复提交。');
             if(this.fields===fields && this.revision===revision) this.revision=result.revision;
             if(apply){this.confirmation.update({phase:'starting'});await this.confirmation.refresh();}
             pg.notice(result.code==='SAVED_RESTART_FAILED'?'配置文件已保存，但启动请求失败；请核对网关状态。':apply?'文件已保存并已请求启动；核验网络后请在 90 秒内确认。':'网关文件已保存；运行中的接管设置保持到下次应用。');
         } catch(e) {
             if(e.message==='GATEWAY_CONFLICT') throw new Error('网关配置已被其他编辑者更改；草稿保留，请核对后重新载入，未覆盖新版本。');
+            if(e.message==='GATEWAY_PLAN_CHANGED') throw new Error('入口映射或接管方案已变化，未保存。请刷新接口后重新预览。');
             throw e;
         } finally { this.saving=false; }
     },

@@ -6,8 +6,7 @@ use std::{
 
 use futures::{Sink, Stream};
 use smoltcp::wire::IpProtocol;
-use tokio::sync::mpsc::{channel, Receiver};
-use tokio_util::sync::PollSender;
+use crate::packet_queue::{channel, Factory, Receiver, Writer};
 use tracing::{debug, trace};
 
 use crate::{
@@ -31,6 +30,7 @@ pub struct StackBuilder {
     tcp_recv_buffer_size: u32,
     tcp_send_buffer_size: u32,
     reserve_tcp: Option<ReserveBuffers>,
+    packet_budget: Option<Factory>,
     mtu: usize,
     ip_filters: IpFilters<'static>,
 }
@@ -53,6 +53,7 @@ impl Default for StackBuilder {
             tcp_recv_buffer_size: 0x3FFF * 20,
             tcp_send_buffer_size: 0x3FFF * 20,
             reserve_tcp: None,
+            packet_budget: None,
             mtu: 1504, // 1500 for Ethernet + 4 for VLAN
             ip_filters: IpFilters::with_non_broadcast(),
         }
@@ -88,6 +89,16 @@ impl StackBuilder {
 
     pub fn tcp_buffer_size(mut self, size: usize) -> Self {
         self.tcp_buffer_size = size;
+        self
+    }
+
+    /// The application prepays one in-progress packet per internal queue.
+    /// Each additional packet owns a per-queue lease until it is consumed.
+    pub fn reserve_packet_buffers(
+        mut self,
+        factory: impl Fn() -> Box<dyn crate::PacketBudget> + Send + Sync + 'static,
+    ) -> Self {
+        self.packet_budget = Some(std::sync::Arc::new(factory));
         self
     }
 
@@ -151,18 +162,22 @@ impl StackBuilder {
         Option<UdpSocket>,
         Option<TcpListener>,
     )> {
-        let (stack_tx, stack_rx) = channel(self.stack_buffer_size);
+        let queues = |slots| {
+            let initial = if self.packet_budget.is_some() { 1 } else { slots };
+            channel(initial, self.packet_budget.clone())
+        };
+        let (stack_tx, stack_rx) = queues(self.stack_buffer_size);
 
         let (udp_tx, udp_rx) = if self.enable_udp {
-            let (udp_tx, udp_rx) = channel(self.udp_buffer_size);
-            (Some(PollSender::new(udp_tx)), Some(udp_rx))
+            let (udp_tx, udp_rx) = queues(self.udp_buffer_size);
+            (Some(Writer::new(udp_tx)), Some(udp_rx))
         } else {
             (None, None)
         };
 
         let (tcp_tx, tcp_rx) = if self.enable_tcp {
-            let (tcp_tx, tcp_rx) = channel(self.tcp_buffer_size);
-            (Some(PollSender::new(tcp_tx)), Some(tcp_rx))
+            let (tcp_tx, tcp_rx) = queues(self.tcp_buffer_size);
+            (Some(Writer::new(tcp_tx)), Some(tcp_rx))
         } else {
             (None, None)
         };
@@ -211,10 +226,10 @@ impl StackBuilder {
 pub struct Stack {
     ip_filters: IpFilters<'static>,
     sink_buf: Option<(AnyIpPktFrame, IpProtocol)>,
-    udp_tx: Option<PollSender<AnyIpPktFrame>>,
-    tcp_tx: Option<PollSender<AnyIpPktFrame>>,
-    icmp_tx: Option<PollSender<AnyIpPktFrame>>,
-    stack_rx: Receiver<AnyIpPktFrame>,
+    udp_tx: Option<Writer>,
+    tcp_tx: Option<Writer>,
+    icmp_tx: Option<Writer>,
+    stack_rx: Receiver,
 }
 
 impl Stack {
@@ -235,17 +250,10 @@ impl Stack {
             return Poll::Ready(Ok(()));
         };
 
-        match tx.poll_reserve(cx) {
-            Poll::Pending => {
-                self.sink_buf = Some((item, proto));
-                Poll::Pending
-            }
-            Poll::Ready(Err(_)) => Poll::Ready(Err(channel_closed_err("channel is closed"))),
-            Poll::Ready(Ok(_)) => match tx.send_item(item) {
-                Ok(()) => Poll::Ready(Ok(())),
-                Err(_) => Poll::Ready(Err(channel_closed_err("channel is closed"))),
-            },
-        }
+        let mut pending = Some(item);
+        let result = tx.poll_send(cx, &mut pending);
+        self.sink_buf = pending.map(|frame| (frame, proto));
+        result
     }
 }
 
@@ -268,7 +276,7 @@ impl Sink<AnyIpPktFrame> for Stack {
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         // If a buffered item exists, try to flush it first. This also properly
-        // registers the waker via poll_reserve so we get woken when the channel
+        // registers the waker so we get woken when the channel
         // has capacity. Without this, returning Pending here with _cx unused
         // means the task never gets rescheduled.
         if self.sink_buf.is_some() {
@@ -314,18 +322,12 @@ impl Sink<AnyIpPktFrame> for Stack {
 
     fn poll_close(
         mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        cx: &mut Context<'_>,
     ) -> Poll<Result<(), Self::Error>> {
+        ready!(self.poll_send(cx))?;
         self.stack_rx.close();
         Poll::Ready(Ok(()))
     }
-}
-
-fn channel_closed_err<E>(err: E) -> std::io::Error
-where
-    E: Into<Box<dyn std::error::Error + Send + Sync>>,
-{
-    std::io::Error::new(std::io::ErrorKind::BrokenPipe, err)
 }
 
 #[cfg(test)]

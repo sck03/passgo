@@ -39,7 +39,6 @@ pub async fn harness_on(
     .unwrap();
     let (incoming, mut requests) = mpsc::channel(1);
     let gateway = Gateway {
-        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         authenticate: Arc::new(|_| {
@@ -49,7 +48,7 @@ pub async fn harness_on(
             })
         }),
         capabilities: Arc::new(|_| Bytes::new()),
-        incoming,
+        incoming: incoming.into(),
         path: "/passgo".into(),
     };
     let stop = CancellationToken::new();

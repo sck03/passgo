@@ -107,7 +107,7 @@ impl Budget {
                 .schedule
                 .lock()
                 .expect("exit scheduler")
-                .0
+                .devices
                 .iter()
                 .flat_map(|d| &d.queues)
                 .map(VecDeque::len)

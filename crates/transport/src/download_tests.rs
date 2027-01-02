@@ -16,7 +16,6 @@ async fn downloads_are_bounded_private_and_work_on_both_existing_carriers() {
         let expected = Bytes::from(vec![b'x'; 16 * 1024]);
         let bytes = expected.clone();
         let gateway = Gateway {
-            pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
             reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
             authenticate: Arc::new(|_| None),
             capabilities: Arc::new(|_| panic!("download must not query proxy capabilities")),
@@ -25,7 +24,7 @@ async fn downloads_are_bounded_private_and_work_on_both_existing_carriers() {
                 "/private/oversized.yaml" => Some(Bytes::from(vec![0; 16 * 1024 + 1])),
                 _ => None,
             })),
-            incoming,
+            incoming: incoming.into(),
             path: "/passgo".into(),
         };
         let cancel = CancellationToken::new();

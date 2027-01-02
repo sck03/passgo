@@ -43,11 +43,31 @@ enum LiveDiagnostics {
         }
     }
 
+    private static func count(_ record: Record, _ key: String) -> String {
+        (record[key] as? NSNumber)?.stringValue ?? "未知"
+    }
+
+    static func capacity(_ record: Record) -> String {
+        func limit(_ key: String, zero: String) -> String {
+            guard let value = record[key] as? NSNumber else { return "未知" }
+            return value.uint64Value == 0 ? zero : value.stringValue
+        }
+        let device = record["device_limit"] is NSNull ? "共享" : count(record, "device_limit")
+        return [
+            "业务 \(count(record,"global_used")) 条（配额 \(limit("global_limit", zero: "未设置"))），当前身份 \(count(record,"device_used")) 条（配额 \(device)）",
+            "本设备 · 建立中 \(count(record,"opening")) · TCP \(count(record,"tcp")) · UDP \(count(record,"udp")) · 分离 \(count(record,"detached"))",
+            "远端待处理 · 全局 \(count(record,"pending_used")) / \(limit("pending_limit", zero: "不排队")) · 本设备 \(count(record,"device_pending_used")) / \(limit("device_pending_limit", zero: "不排队"))"
+        ].joined(separator: "\n")
+    }
+
+    static func rejections(_ value: Any?) -> String {
+        guard let reasons = value as? Record else { return "未采集" }
+        if reasons.isEmpty { return "暂无记录" }
+        return reasons.keys.sorted().map { "\($0) \(count(reasons, $0)) 次" }.joined(separator: "，")
+    }
+
     static func packets(_ flow: Record) -> [String] {
         var rows: [String] = []
-        func count(_ record: Record, _ key: String) -> String {
-            (record[key] as? NSNumber)?.stringValue ?? "未知"
-        }
         if let u = flow["udp"] as? Record {
             rows.append("UDP 业务包 · 提交 \(count(u, "sent")) · 回包入队 \(count(u, "received")) · 回包丢弃 \(count(u, "dropped"))（含公平份额 \(count(u, "fair_share_dropped"))）· 旧路径丢弃 \(count(u, "stale_dropped"))")
             rows.append("出站等待 \(count(u, "send_waits")) 次 · 出站 / 回包占用 \(count(u, "send_queue_bytes")) / \(count(u, "reply_queue_bytes")) B · 峰值 \(count(u, "send_peak_bytes")) / \(count(u, "reply_peak_bytes")) B")
@@ -75,10 +95,16 @@ enum LiveDiagnostics {
 
     private static let outcomes: Set<String> = [
         "EXPIRED", "TIMEOUT", "CANCELLED", "DIAL", "COMPLETED", "TRANSPORT_CLOSED",
-        "ANCHOR_REATTACHED", "AUTH", "DENIED", "LIMIT"
+        "TRANSPORT_IO", "FORWARD_IO", "TRANSPORT_FAILED", "ANCHOR_REATTACHED", "AUTH", "DENIED", "LIMIT"
     ]
     private static func title(_ code: String, _ fields: Set<Substring>) -> String {
-        guard code == "EXPIRED" || code == "OPEN_EXPIRED" else { return "" }
+        switch code {
+        case "SETUP_TIMEOUT", "SETUP_UNAVAILABLE": return "节点准备失败，后续结果未知 · "
+        case "TRANSPORT_IO", "TRANSPORT_FAILED", "TRANSPORT_CLOSED": return "转发承载中断 · "
+        case "FORWARD_IO", "DIAL": return "转发读写失败 · "
+        case "EXPIRED", "OPEN_EXPIRED": break
+        default: return ""
+        }
         if !fields.isDisjoint(with: ["cause=cancelled", "stage=cancel", "stage=cancelled"]) { return "请求已取消 · " }
         if fields.contains("stage=recovery") { return "连接恢复期限已过 · " }
         if !fields.isDisjoint(with: ["stage=probe", "stage=url-test"]) { return "探测期限已过 · " }

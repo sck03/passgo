@@ -6,6 +6,7 @@ use serde_json::Value;
 pub(super) mod bounded;
 pub(super) mod editing;
 mod rules;
+mod yaml;
 
 fn invalid() -> Error {
     Error::Config("invalid client configuration")
@@ -18,14 +19,19 @@ pub(super) fn keys(value: Value, yaml: bool, depth: usize) -> Result<Value> {
         Value::Object(map) => {
             let mut out = serde_json::Map::new();
             for (key, value) in map {
+                // Only schema field names change spelling. These maps contain
+                // literal filenames and device IDs, with scalar values.
+                let literals = depth == 1
+                    && matches!(
+                        key.as_str(),
+                        "profiles" | "device-overrides" | "device_overrides"
+                    );
                 let key = if yaml {
                     key.replace('_', "-")
                 } else {
                     key.replace('-', "_")
                 };
-                // The entries in subscription.profiles are literal HTTPS filenames,
-                // not field names. Published::validate checks the exact set.
-                let value = if depth == 1 && key == "profiles" {
+                let value = if literals {
                     value
                 } else {
                     keys(value, yaml, depth + 1)?
@@ -46,10 +52,9 @@ pub(super) fn keys(value: Value, yaml: bool, depth: usize) -> Result<Value> {
     })
 }
 pub fn decode(bytes: &[u8]) -> Result<ClientConfig> {
-    if bytes.len() > MAX_CONFIG {
-        return Err(Error::Config("configuration too large"));
-    }
-    let mut raw = raw(bytes)?;
+    decode_value(raw(bytes)?)
+}
+fn decode_value(mut raw: Value) -> Result<ClientConfig> {
     let object = raw.as_object_mut().ok_or_else(invalid)?;
     if let Some(nodes) = object.remove("proxies")
         && object.insert("nodes".into(), nodes).is_some()
@@ -74,8 +79,27 @@ pub fn encode(config: &ClientConfig) -> Result<String> {
 }
 /// Node-only subscriptions use the same canonical YAML field spelling.
 pub fn encode_nodes(nodes: &[super::Node]) -> Result<String> {
-    let raw = serde_json::json!({"proxies": nodes});
-    serde_yaml_ng::to_string(&keys(raw, true, 0)?).map_err(|_| invalid())
+    if nodes
+        .iter()
+        .any(|node| node.token.is_some() || node.ca_file.is_some() || node.ca_pem.is_some())
+    {
+        return Err(Error::Config(
+            "node feeds must not contain credentials or trust material",
+        ));
+    }
+    let mut raw = serde_json::json!({"nodes": nodes});
+    omit_defaults(&mut raw)?;
+    let items = raw
+        .as_object_mut()
+        .and_then(|obj| obj.remove("nodes"))
+        .ok_or_else(invalid)?;
+    raw["proxies"] = items;
+    prune(&mut raw);
+    let text = yaml::render(&keys(raw, true, 0)?)?;
+    if self::nodes(text.as_bytes())? != nodes {
+        return Err(Error::Config("node export changed semantics"));
+    }
+    Ok(text)
 }
 /// Remember an explicitly downloaded full-profile source without enabling a scheduler.
 pub fn with_source(bytes: &[u8], url: &str) -> Result<String> {
@@ -107,7 +131,7 @@ pub fn encode_for_path(path: &std::path::Path, config: &ClientConfig) -> Result<
     {
         toml::to_string_pretty(&raw).map_err(|_| invalid())?
     } else {
-        serde_yaml_ng::to_string(&raw).map_err(|_| invalid())?
+        yaml::render(&raw)?
     };
     if text.len() > MAX_CONFIG {
         return Err(Error::Config("configuration too large"));
@@ -129,19 +153,43 @@ pub(super) fn verify(restored: &ClientConfig, expected: &ClientConfig) -> Result
 fn omit_defaults(raw: &mut Value) -> Result<()> {
     static DEFAULTS: std::sync::LazyLock<Option<Value>> = std::sync::LazyLock::new(|| {
         let model: ClientConfig = serde_json::from_value(serde_json::json!({
-            "listen": [], "nodes": [{"name":"","host":"","port":0,"server_name":""}]
+            "listen": [], "nodes": [{"name":"","host":"","port":0,"server_name":""}],
+            "dns": {"listen":"127.0.0.1:0","direct_resolver":"127.0.0.1:0","proxy_resolver":"127.0.0.1:0"}
         }))
         .ok()?;
-        serde_json::to_value(model).ok()
+        let mut value = serde_json::to_value(model).ok()?;
+        value["requirements"] = serde_json::to_value(crate::route::Requirements::default()).ok()?;
+        Some(value)
     });
     let defaults = DEFAULTS.as_ref().ok_or_else(invalid)?;
     let fields = raw.as_object_mut().ok_or_else(invalid)?;
     fields.retain(|key, value| {
-        matches!(key.as_str(), "listen" | "nodes") || defaults.get(key) != Some(value)
+        matches!(key.as_str(), "listen" | "nodes" | "dns") || defaults.get(key) != Some(value)
     });
     for section in ["resources", "routing"] {
         if let Some(Value::Object(map)) = fields.get_mut(section) {
             map.retain(|key, value| defaults[section].get(key) != Some(value));
+        }
+    }
+    if let Some(updates) = fields
+        .get_mut("routing")
+        .and_then(|r| r.get_mut("updates"))
+        .and_then(Value::as_object_mut)
+    {
+        updates.retain(|k, v| defaults["routing"]["updates"].get(k) != Some(v));
+    }
+    if let Some(dns) = fields.get_mut("dns").and_then(Value::as_object_mut) {
+        dns.retain(|k, v| {
+            matches!(k.as_str(), "listen" | "direct_resolver" | "proxy_resolver")
+                || defaults["dns"].get(k) != Some(v)
+        });
+    }
+    if let Some(rules) = fields.get_mut("rules").and_then(Value::as_array_mut) {
+        for rule in rules {
+            if let Some(requirements) = rule.get_mut("requirements").and_then(Value::as_object_mut)
+            {
+                requirements.retain(|k, v| defaults["requirements"].get(k) != Some(v));
+            }
         }
     }
     if let Some(Value::Array(nodes)) = fields.get_mut("nodes") {
@@ -159,21 +207,40 @@ fn omit_defaults(raw: &mut Value) -> Result<()> {
 
 /// Node-only feeds are strict; full profiles may contribute nodes, never policy.
 pub fn nodes(bytes: &[u8]) -> Result<Vec<super::Node>> {
-    if let Ok(profile) = decode(bytes) {
-        return Ok(profile.nodes);
-    }
-    if bytes.len() > MAX_CONFIG {
-        return Err(invalid());
-    }
+    subscription_nodes(bytes, &[])
+}
+
+/// An omitted credential reference belongs to the local node, even if that
+/// user selected a non-default vault key after importing a private profile.
+pub(crate) fn subscription_nodes(bytes: &[u8], local: &[super::Node]) -> Result<Vec<super::Node>> {
     let mut raw = raw(bytes)?;
     let map = raw.as_object_mut().ok_or_else(invalid)?;
-    if map.len() != 1 {
-        return Err(invalid());
-    }
-    let nodes = map
-        .remove("proxies")
-        .or_else(|| map.remove("nodes"))
+    let key = if map.contains_key("proxies") {
+        "proxies"
+    } else {
+        "nodes"
+    };
+    let rows = map
+        .get_mut(key)
+        .and_then(Value::as_array_mut)
         .ok_or_else(invalid)?;
+    if rows.is_empty() || rows.len() > 16 {
+        return Err(Error::Config("invalid subscription nodes"));
+    }
+    if !local.is_empty() {
+        for row in rows {
+            if row.get("token_env").is_none()
+                && let Some(name) = row["name"].as_str()
+                && let Some(node) = local.iter().find(|node| node.name == name)
+            {
+                row["token_env"] = Value::String(node.token_env.clone());
+            }
+        }
+    }
+    if map.len() != 1 {
+        return Ok(decode_value(raw)?.nodes);
+    }
+    let nodes = map.remove(key).ok_or_else(invalid)?;
     serde_json::from_value(nodes).map_err(|_| invalid())
 }
 

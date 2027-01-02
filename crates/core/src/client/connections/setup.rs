@@ -20,11 +20,12 @@ impl Drop for ConnectionCount {
 pub(super) struct Setup<'a> {
     client: &'a Client,
     carrier: Carrier,
+    started: Instant,
     pub dial_by: Instant,
     finish_by: Instant,
     secure: AtomicBool,
     http_ready: AtomicBool,
-    log: Option<super::super::telemetry::LogContext>,
+    log: Option<super::SetupLog<'a>>,
 }
 
 impl<'a> Setup<'a> {
@@ -41,6 +42,7 @@ impl<'a> Setup<'a> {
         Self {
             client,
             carrier,
+            started,
             dial_by,
             finish_by,
             secure: AtomicBool::new(false),
@@ -49,16 +51,19 @@ impl<'a> Setup<'a> {
         }
     }
 
-    pub fn context(mut self, log: Option<super::super::telemetry::LogContext>) -> Self {
+    pub fn context(mut self, log: Option<super::SetupLog<'a>>) -> Self {
         self.log = log;
         self
     }
 
-    fn report(&self, reason: &'static str, stage: &'static str) {
+    fn report(&self, reason: &'static str, stage: &'static str, source: &'static str) {
         let carrier = self.carrier;
-        let log = self.log.map(|mut log| {
+        let short = format!("{reason} carrier={carrier:?} stage={stage}");
+        if let Some(attempt) = self.log {
+            let mut log = attempt.context;
+            log.setup_failures = attempt.failures.fetch_add(1, Ordering::Relaxed) + 1;
             log.carrier = Some(carrier);
-            log.setup_origin = Some(log.stage);
+            let origin = log.stage;
             log.stage = stage;
             let trial = self.dial_by != self.finish_by;
             let deadline = if matches!(stage, "capabilities" | "capabilities-refresh") || !trial {
@@ -66,14 +71,16 @@ impl<'a> Setup<'a> {
             } else {
                 CARRIER_TRIAL
             };
-            log.setup_budget = Some((deadline.as_millis() as u64, trial));
-            log
-        });
-        self.client.event_context(
-            None,
-            &format!("{reason} carrier={carrier:?} stage={stage}"),
-            log,
-        );
+            let detail = format!(
+                "setup_origin={origin} setup_budget_ms={} setup_trial={trial} setup_elapsed_ms={} setup_source={source} outcome=unknown",
+                deadline.as_millis(),
+                self.started.elapsed().as_millis()
+            );
+            self.client
+                .event_detail(None, &short, Some(log), reason, &detail);
+        } else {
+            self.client.event(None, &short);
+        }
     }
 
     pub async fn wait<F: Future>(&self, stage: &'static str, work: F) -> Result<F::Output, Reject> {
@@ -96,7 +103,7 @@ impl<'a> Setup<'a> {
         work: F,
     ) -> Result<F::Output, Reject> {
         timeout_at(by, work).await.map_err(|_| {
-            self.report("SETUP_TIMEOUT", stage);
+            self.report("SETUP_TIMEOUT", stage, "budget");
             Reject::Timeout
         })
     }
@@ -167,14 +174,14 @@ impl<'a> Setup<'a> {
             "handshake"
         };
         match error {
-            Error::Protocol(Reject::Timeout)
-            | Error::Transport(passgo_transport::Error::Timeout) => {
-                self.report("SETUP_TIMEOUT", stage);
+            Error::Protocol(Reject::Timeout) => self.report("SETUP_TIMEOUT", stage, "budget"),
+            Error::Transport(passgo_transport::Error::Timeout) => {
+                self.report("SETUP_TIMEOUT", stage, "transport");
             }
             // A peer that never enables extended CONNECT can be silent or
             // explicitly lack support. Neither proves a network timeout.
             Error::Transport(passgo_transport::Error::Capability) => {
-                self.report("SETUP_UNAVAILABLE", stage);
+                self.report("SETUP_UNAVAILABLE", stage, "transport");
             }
             _ => {}
         }

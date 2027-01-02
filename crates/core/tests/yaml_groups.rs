@@ -48,6 +48,13 @@ fn readable_rules_are_exact_and_roundtrip_without_losing_groups() {
     assert!(!config.rules[0].matches(&sub));
     let output = document::encode(&config).unwrap();
     assert!(output.contains("type: select"));
+    assert!(output.starts_with("listen:"));
+    assert!(output.contains("proxies:\n- name: VPS-A\n  host:"));
+    assert!(output.find("\nproxy-groups:").unwrap() < output.find("\nrules:").unwrap());
+    let nodes = document::encode_nodes(&config.nodes).unwrap();
+    assert!(nodes.starts_with("proxies:\n- name:"));
+    assert!(!nodes.contains(": null"));
+    assert!(document::nodes(nodes.as_bytes()).unwrap() == config.nodes);
     assert!(output.contains("RULE-SET,sites:icloud,DIRECT"));
     let restored = document::decode(output.as_bytes()).unwrap();
     assert_eq!(restored.proxy_groups[1].selected.as_deref(), Some("VPS-B"));
@@ -56,6 +63,60 @@ fn readable_rules_are_exact_and_roundtrip_without_losing_groups() {
         serde_json::to_value(&restored.rules).unwrap()
     );
 }
+#[test]
+fn export_omits_nested_defaults_and_keeps_explicit_limits_and_named_rules() {
+    let mut config = document::decode(
+        br#"
+listen: ["127.0.0.1:1080"]
+proxies: [{ name: example, host: 192.0.2.1, server-name: example.invalid, port: 443 }]
+resources: { pending: 0 }
+rules:
+  - name: named
+    action: direct
+    match: { domain: [private.example] }
+  - name: voice
+    action: proxy
+    requirements: { native-udp: true, udp-queue-ms: 90 }
+  - IP-CIDR6,2001:db8::/32,DIRECT
+dns:
+  listen: 127.0.0.1:1053
+  direct-resolver: 192.0.2.2:53
+  proxy-resolver: 192.0.2.3:53
+  fake-ip: true
+"#,
+    )
+    .unwrap();
+    let text = document::encode(&config).unwrap();
+    assert!(text.contains("pending: 0") && text.contains("IP-CIDR6,2001:db8::/32,DIRECT"));
+    assert_eq!(text.matches("requirements:").count(), 1);
+    assert!(
+        text.contains("name: named")
+            && text.contains("native-udp: true")
+            && text.contains("udp-queue-ms: 90")
+    );
+    for key in [
+        "cache-capacity:",
+        "fake-ip-range:",
+        "resumable:",
+        "udp-min-packet:",
+        "token-env:",
+        "port-strategy:",
+    ] {
+        assert!(!text.contains(key), "{key}");
+    }
+    let dns = config.dns.as_mut().unwrap();
+    dns.fake_ip_range = "198.18.0.0/16".parse().unwrap();
+    dns.cache_capacity = 12;
+    for path in ["copy.yaml", "copy.toml"] {
+        let copy = document::encode_for_path(std::path::Path::new(path), &config).unwrap();
+        let back = document::decode(copy.as_bytes()).unwrap();
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            serde_json::to_value(&back).unwrap()
+        );
+    }
+}
+
 #[test]
 fn invalid_yaml_expansion_rules_and_groups_fail_before_runtime() {
     for text in [

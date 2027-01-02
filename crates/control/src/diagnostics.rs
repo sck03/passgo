@@ -139,7 +139,16 @@ pub fn summary(message: &str) -> String {
         "OPEN_CAPABILITY" | "CAPABILITY" => "当前节点不支持所需的连接方式，请检查节点配置".into(),
         "SETUP_TIMEOUT" => format!("{}超时", setup_stage(message)),
         "SETUP_UNAVAILABLE" => format!("节点连接不可用，失败阶段为{}", setup_stage(message)),
-        "DIAL" => transfer_failure(message).into(),
+        "DIAL" | "FORWARD_IO" | "TRANSPORT_IO" | "TRANSPORT_FAILED" => {
+            transfer_failure(message).into()
+        }
+        "FLOW_AFTER_SETUP" => match field(message, "outcome") {
+            Some("opened") => "准备曾失败，连接随后已建立",
+            Some("completed") => "准备曾失败，连接已正常结束",
+            Some("cancelled") => "准备曾失败，连接已取消",
+            _ => "准备曾失败，结果未知",
+        }
+        .into(),
         "OPEN_DIAL" => match (field(message, "stage"), field(message, "cause")) {
             (Some("download-bind"), _) => "下行通道绑定失败，请查看技术详情".into(),
             (Some("node-connect"), _) => "连接代理节点失败，请检查节点和网络状态".into(),

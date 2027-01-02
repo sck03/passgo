@@ -21,6 +21,10 @@ import androidx.lifecycle.repeatOnLifecycle
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
+// The activity result can arrive after a different VPN has become the owner.
+internal fun vpnPermissionCurrent(accepted: Boolean, prepare: () -> Intent?): Boolean =
+    accepted && prepare() == null
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -57,19 +61,20 @@ class MainActivity : ComponentActivity() {
                 if (type == "upload_limit" && (uploadLimit to uploadUnit) == submitted) { uploadLimit="";limitBase="" }
             }
         }
-        suspend fun refresh(full: Boolean, manual: Boolean = false) = controller.refresh(full, manual)
-        LaunchedEffect(owner) {
+        LaunchedEffect(owner, connectionsOpen) {
             owner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
-                controller.foreground()
+                controller.showConnections(connectionsOpen)
                 var ticks = 0
-                while (isActive) {
-                    if (!controller.pending) {
-                        if (TunnelService.handle > 0) {
-                            val visible = connectionsOpen
-                            controller.refresh(ticks++ % 5 == 0 || visible, connections = visible)
-                        } else if (controller.state != null) controller.disconnected()
+                try {
+                    while (isActive) {
+                        if (!controller.pending) {
+                            if (TunnelService.handle > 0) controller.refresh(ticks++ % 5 == 0)
+                            else if (controller.state != null) controller.disconnected()
+                        }
+                        delay(1000)
                     }
-                    delay(1000)
+                } finally {
+                    if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) controller.foreground()
                 }
             }
         }
@@ -82,10 +87,15 @@ class MainActivity : ComponentActivity() {
             try { startForegroundService(intent) } catch (error: Exception) { launchFailure(error) }
         }
         val permission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
-            if (it.resultCode == RESULT_OK) launchTunnel(Intent(this, TunnelService::class.java))
-            else {
-                LifecycleDiagnostics.record(Native.lifecycleBegin(), LifecycleDiagnostics.VPN_PERMISSION_DENIED)
-                controller.error = "VPN 授权未通过，请在工具的日志中查看详情"
+            try {
+                if (vpnPermissionCurrent(it.resultCode == RESULT_OK) { VpnService.prepare(this@MainActivity) }) {
+                    launchTunnel(Intent(this, TunnelService::class.java))
+                } else {
+                    LifecycleDiagnostics.record(Native.lifecycleBegin(), LifecycleDiagnostics.VPN_PERMISSION_DENIED)
+                    controller.error = "VPN 授权未通过或已失效，请重新确认系统授权"
+                }
+            } catch (error: Exception) {
+                launchFailure(error)
             }
         }
         val writable = fresh && !pending && state != null
@@ -93,7 +103,9 @@ class MainActivity : ComponentActivity() {
         fun toggleTunnel() {
             val intent = Intent(this@MainActivity, TunnelService::class.java)
             if (TunnelService.handle > 0 || service == "正在连接") {
-                startService(intent.setAction("stop"))
+                try { startService(intent.setAction("stop")) }
+                catch (_: IllegalStateException) { controller.error = "系统未接受断开请求，请核对 VPN 状态" }
+                catch (_: SecurityException) { controller.error = "系统拒绝断开请求，请核对 VPN 权限" }
             } else {
                 try {
                     val request = VpnService.prepare(this@MainActivity)
@@ -101,10 +113,10 @@ class MainActivity : ComponentActivity() {
                 } catch (error: Exception) { launchFailure(error) }
             }
         }
-        ClientScaffold(connectionsOpen, { connectionsOpen = it }) { page, openConnections ->
+        ClientScaffold(connectionsOpen, { controller.showConnections(it); connectionsOpen = it }) { page, openConnections ->
             if (!fresh && TunnelService.handle > 0) item(key = "reconcile") {
                 Text("核心状态未知待核对；保留上次确认的数据与草稿。", modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                TextButton(onClick = { scope.launch { refresh(true, true) } }, enabled = !pending) { Text("只读核对") }
+                TextButton(onClick = { scope.launch { controller.refresh(true, true) } }, enabled = !pending) { Text("只读核对") }
             }
             if (error.isNotEmpty()) item(key = "feedback") {
                 Text(error, color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
@@ -224,10 +236,16 @@ class MainActivity : ComponentActivity() {
                     item(key = "recent-events") { DiagnosticGroup("最近请求与结果") { Diagnostics.events(state) } }
                     item(key = "lifecycle-log") { LifecycleLog() }
                 }
-                ClientPage.CONNECTIONS -> connections(state, connectionFilter, {
-                    if (it.length <= 128) connectionFilter = it
-                }, writable, { after -> send("flow_page", mapOf("after" to (after ?: JSONObject.NULL))) }) { instance, id ->
-                    if (instance == state?.optString("instance")) send("close_flow", mapOf("flow_id" to id))
+                ClientPage.CONNECTIONS -> {
+                    if (controller.connectionNotice.isNotEmpty()) item(key = "connection-notice") {
+                        Text(controller.connectionNotice, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    }
+                    val detail = controller.connectionPage
+                    connections(state, detail, connectionFilter, {
+                        if (it.length <= 128) connectionFilter = it
+                    }, writable && detail != null, { after -> send("flow_page", mapOf("after" to (after ?: JSONObject.NULL))) }) { id ->
+                        if (detail === controller.connectionPage) send("close_flow", mapOf("flow_id" to id))
+                    }
                 }
             }
         }

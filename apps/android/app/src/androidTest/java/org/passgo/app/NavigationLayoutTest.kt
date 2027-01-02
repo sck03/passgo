@@ -9,6 +9,15 @@ import org.junit.Test
 class NavigationLayoutTest {
     @get:Rule val compose = createAndroidComposeRule<MainActivity>()
 
+    @Test fun filterAndPageSurviveActivityRecreation() {
+        compose.onNodeWithText("活动连接", substring = true).performScrollTo().performClick()
+        compose.onNode(hasSetTextAction()).performScrollTo().performClick().performTextInput("vlan-guest")
+        compose.activityRule.scenario.recreate()
+        compose.onNode(hasSetTextAction()).performScrollTo().assertIsDisplayed().assertTextContains("vlan-guest")
+        compose.onNodeWithContentDescription("返回").performClick()
+        compose.onNodeWithText("客户端 v${BuildConfig.VERSION_NAME}").performScrollTo().assertIsDisplayed()
+    }
+
     @Test fun nativeNavigationAndBuildIdentityRemainAccessible() {
         val version = compose.onNodeWithText("客户端 v${BuildConfig.VERSION_NAME}")
         version.performScrollTo().assertIsDisplayed()

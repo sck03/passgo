@@ -1,27 +1,35 @@
 //! Bounded flow accounting. Endpoint details stay out of routine diagnostics and logs.
 use super::*;
+use crate::diagnostics::code;
 
 #[derive(Default)]
 pub(super) struct RateMeter {
     previous: Option<(Instant, [u64; 2])>,
     rate: Option<[u64; 2]>,
+    scope: Option<(u64, u64)>,
 }
 impl RateMeter {
-    pub fn sample(&mut self, now: Instant, bytes: [u64; 2], running: bool) -> Option<[u64; 2]> {
-        if !running {
-            self.previous = None;
+    pub fn sample(
+        &mut self,
+        now: Instant,
+        bytes: [u64; 2],
+        scope: Option<(u64, u64)>,
+    ) -> Option<[u64; 2]> {
+        if scope != self.scope || scope.is_none() {
+            self.previous = scope.map(|_| (now, bytes));
+            self.scope = scope;
             self.rate = None;
             return None;
         }
         if let Some((at, previous)) = self.previous {
             let interval = now.saturating_duration_since(at);
-            if interval < Duration::from_millis(250) {
-                return self.rate;
-            }
             self.rate = if interval > Duration::from_secs(10)
+                || now < at
                 || bytes.iter().zip(previous).any(|(a, b)| *a < b)
             {
                 None
+            } else if interval < Duration::from_millis(250) {
+                return self.rate;
             } else {
                 Some(std::array::from_fn(|i| {
                     ((bytes[i] - previous[i]) as u128 * 1_000_000_000 / interval.as_nanos())
@@ -45,11 +53,10 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub(super) struct LogContext {
     pub trace: passgo_transport::TraceId,
     pub setup_trace: Option<passgo_transport::TraceId>,
-    pub setup_origin: Option<&'static str>,
-    pub setup_budget: Option<(u64, bool)>,
+    pub setup_failures: usize,
     pub target_port: u16,
     pub source_tag: Option<[u8; 8]>,
-    pub started: Instant,
+    pub started: tokio::time::Instant,
     pub kind: Kind,
     pub route: &'static str,
     pub rule: Option<usize>,
@@ -65,11 +72,10 @@ impl LogContext {
         Self {
             trace: passgo_transport::TraceId::new(),
             setup_trace: None,
-            setup_origin: None,
-            setup_budget: None,
+            setup_failures: 0,
             target_port: 0,
             source_tag: None,
-            started: Instant::now(),
+            started: tokio::time::Instant::now(),
             kind,
             route: "UNKNOWN",
             rule: None,
@@ -133,11 +139,8 @@ impl LogContext {
         if let Some(trace) = self.setup_trace {
             summary.push_str(&format!(" setup_trace={}", trace.text()));
         }
-        if let Some(origin) = self.setup_origin {
-            summary.push_str(&format!(" setup_origin={origin}"));
-        }
-        if let Some((millis, trial)) = self.setup_budget {
-            summary.push_str(&format!(" setup_budget_ms={millis} setup_trial={trial}"));
+        if self.setup_failures != 0 {
+            summary.push_str(&format!(" setup_failures={}", self.setup_failures));
         }
         summary
     }
@@ -285,6 +288,34 @@ impl Client {
         reason: &str,
         context: Option<LogContext>,
     ) {
+        self.event_detail(flow_id, reason, context, reason, "");
+    }
+    pub(super) fn flow_event(&self, id: u64, reason: &str, context: LogContext) {
+        let outcome = match reason {
+            "OPENED" => "outcome=opened",
+            "COMPLETED" => "outcome=completed",
+            "CANCELLED" => "outcome=cancelled",
+            _ => "outcome=forward-failed",
+        };
+        // Only promote routine lifecycle events for requests with a failed
+        // preparation. Completion says nothing about individual UDP receipts.
+        let process = if context.setup_failures != 0
+            && matches!(reason, "OPENED" | "COMPLETED" | "CANCELLED")
+        {
+            "FLOW_AFTER_SETUP"
+        } else {
+            reason
+        };
+        self.event_detail(Some(id), reason, Some(context), process, outcome);
+    }
+    pub(super) fn event_detail(
+        &self,
+        flow_id: Option<u64>,
+        reason: &str,
+        context: Option<LogContext>,
+        process: &str,
+        detail: &str,
+    ) {
         // Sample admission pressure before taking the event lock. Keep these
         // details in the process log, outside the bounded control event ring.
         let capacity = context
@@ -301,12 +332,21 @@ impl Client {
             flow_id,
             reason: reason.into(),
         };
-        if event.log_level().is_some()
+        if (process != reason || event.log_level().is_some())
             && let Some(logger) = &diagnostics.logger
         {
-            let mut logged = event.clone();
+            let mut logged = passgo_control::EventView {
+                id,
+                flow_id,
+                reason: process.into(),
+            };
             if let Some(context) = context {
-                logged.reason = format!("{reason} {}", context.summary());
+                logged.reason.push(' ');
+                logged.reason.push_str(&context.summary());
+            }
+            if !detail.is_empty() {
+                logged.reason.push(' ');
+                logged.reason.push_str(detail);
             }
             if let Some(capacity) = capacity {
                 logged.reason.push_str(&format!(
@@ -349,27 +389,12 @@ impl Client {
             {
                 "FAKE_IP_MISSING".into()
             } else {
-                code(error)
+                code(error, false)
             };
-            self.event_context(
-                None,
-                &format!("OPEN_{reason} {}", crate::diagnostics::facts(error)),
-                Some(context),
-            );
+            let short = format!("OPEN_{reason} {}", crate::diagnostics::facts(error));
+            self.event_detail(None, &short, Some(context), &short, "outcome=open-failed");
         }
         result
-    }
-}
-pub(super) fn code(error: &Error) -> String {
-    match error {
-        Error::Cancelled => "CANCELLED".into(),
-        Error::Transport(passgo_transport::Error::Tls) => "TLS".into(),
-        Error::Transport(passgo_transport::Error::Auth) => "AUTH".into(),
-        Error::Transport(passgo_transport::Error::Timeout) => "TIMEOUT".into(),
-        Error::Transport(passgo_transport::Error::Closed | passgo_transport::Error::Eof) => {
-            "TRANSPORT_CLOSED".into()
-        }
-        _ => session::reason(error).to_string(),
     }
 }
 impl FlowGuard {
@@ -383,7 +408,7 @@ impl FlowGuard {
             .stream
             .connection_failure_reason()
             .map(str::to_owned)
-            .unwrap_or_else(|| code(error));
+            .unwrap_or_else(|| code(error, true));
         self.client.event_context(
             Some(self.id),
             &format!("ANCHOR_RECOVERY_{reason}"),
@@ -434,9 +459,9 @@ impl FlowGuard {
                 Error::Io(_)
                 | Error::Dial(_)
                 | Error::Transport(passgo_transport::Error::Io(_)) => {
-                    format!("{} {}", code(error), crate::diagnostics::facts(error))
+                    format!("{} {}", code(error, true), crate::diagnostics::facts(error))
                 }
-                _ => code(error),
+                _ => code(error, true),
             },
             |_| "COMPLETED".into(),
         ));
@@ -593,29 +618,45 @@ mod rate_tests {
     fn rates_require_fresh_monotonic_samples_and_reset_when_stopped() {
         let mut meter = RateMeter::default();
         let at = Instant::now();
-        assert_eq!(meter.sample(at, [0, 0], true), None);
+        let active = Some((1, 1));
+        assert_eq!(meter.sample(at, [0, 0], active), None);
         assert_eq!(
-            meter.sample(at + Duration::from_secs(2), [2000, 4000], true),
+            meter.sample(at + Duration::from_secs(2), [2000, 4000], active),
             Some([1000, 2000])
         );
         assert_eq!(
-            meter.sample(at + Duration::from_millis(2100), [2000, 4000], true),
+            meter.sample(at + Duration::from_millis(2100), [2000, 4000], active),
             Some([1000, 2000])
         );
         assert_eq!(
-            meter.sample(at + Duration::from_secs(20), [2000, 4000], true),
+            meter.sample(at + Duration::from_secs(20), [2000, 4000], active),
             None
         );
         assert_eq!(
-            meter.sample(at + Duration::from_secs(21), [2000, 4000], true),
+            meter.sample(at + Duration::from_secs(21), [2000, 4000], active),
             Some([0, 0])
         );
         assert_eq!(
-            meter.sample(at + Duration::from_secs(21), [2000, 4000], false),
+            meter.sample(at + Duration::from_secs(21), [2000, 4000], None),
             None
         );
         assert_eq!(
-            meter.sample(at + Duration::from_secs(22), [2000, 4000], true),
+            meter.sample(at + Duration::from_secs(22), [2000, 4000], active),
+            None
+        );
+        let at = at + Duration::from_secs(23);
+        assert_eq!(meter.sample(at, [2100, 4030], active), Some([100, 30]));
+        assert_eq!(meter.sample(at, [1, 1], active), None);
+        assert_eq!(
+            meter.sample(at + Duration::from_secs(1), [2, 3], active),
+            Some([1, 2])
+        );
+        assert_eq!(
+            meter.sample(at + Duration::from_secs(2), [4, 5], Some((1, 2))),
+            None
+        );
+        assert_eq!(
+            meter.sample(at + Duration::from_secs(3), [9, 9], Some((2, 2))),
             None
         );
     }

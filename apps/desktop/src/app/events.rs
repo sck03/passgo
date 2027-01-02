@@ -11,11 +11,28 @@ impl Desktop {
                 self.pending = false;
                 self.measuring = false;
                 self.submitted_limit = None;
+                self.flow_stale = true;
                 self.uncertain = true;
                 self.notice = "回执积压，结果须只读核对；草稿保留".into();
                 let _ = self.controller.send(Work::Reconcile);
             }
             Event::Core(reply) => {
+                use crate::controller::PageUpdate;
+                let was_stale = self.flow_stale;
+                match reply.page {
+                    PageUpdate::Confirmed => self.flow_stale = false,
+                    PageUpdate::Stale => self.flow_stale = true,
+                    PageUpdate::Reset => {
+                        self.flow_stale = true;
+                        self.selected_flow = None;
+                        if let Some(snapshot) = &mut self.snapshot {
+                            snapshot.flows.clear();
+                            snapshot.flows_after = None;
+                            snapshot.flows_next = None;
+                        }
+                    }
+                    PageUpdate::None => {}
+                }
                 let confirmed_limit = if reply.operation {
                     self.pending = false;
                     self.submitted_limit.take()
@@ -27,24 +44,15 @@ impl Desktop {
                 }
                 match reply.result {
                     Ok(response) if response.error.is_none() => {
+                        if response.health.is_some() && self.snapshot.is_none() {
+                            let _ = self.controller.send(Work::Wake);
+                            return false;
+                        }
                         if let Some(health) = response.health
                             && let Some(next) = self.snapshot.as_mut()
-                            && health.instance == next.instance
-                            && health.generation == next.generation
-                            && health.network_generation == next.network_generation
-                            && health.sequence == next.sequence
-                            && health.running == next.running
+                            && let Some(changed) = health.refresh(next)
                         {
-                            let mut changed = next.application_upload_bytes
-                                != health.application_upload_bytes
-                                || next.application_download_bytes
-                                    != health.application_download_bytes
-                                || next.flows_total != health.active_flows;
-                            next.application_upload_bytes = health.application_upload_bytes;
-                            next.application_download_bytes = health.application_download_bytes;
-                            next.flows_total = health.active_flows;
-                            changed |= self.traffic.update(Instant::now(), next, true);
-                            return changed;
+                            return self.traffic.update(Instant::now(), next, true) || changed;
                         }
                         if let Some(mut next) = response.snapshot {
                             if reply.reconcile {
@@ -61,6 +69,7 @@ impl Desktop {
                                 old.instance == next.instance
                                     && old.generation == next.generation
                                     && old.network_generation == next.network_generation
+                                    && old.running == next.running
                             });
                             if reply.measurement && !same {
                                 self.notice = "测量期间上下文已变化，结果未发布".into();
@@ -77,10 +86,15 @@ impl Desktop {
                                     .and_then(|old| old.backpressure.clone());
                             }
                             let sample_changed = self.traffic.update(Instant::now(), &next, same);
-                            if !same {
+                            if !same
+                                || self
+                                    .selected_flow
+                                    .is_some_and(|id| !next.flows.iter().any(|flow| flow.id == id))
+                            {
                                 self.selected_flow = None;
                             }
-                            let changed = sample_changed
+                            let changed = was_stale != self.flow_stale
+                                || sample_changed
                                 || self.snapshot.as_ref().is_none_or(|old| old != &next);
                             if confirmed_limit == Some(next.upload_bytes_per_second)
                                 && self
@@ -124,7 +138,11 @@ impl Desktop {
                                 return true;
                             }
                             if reply.operation {
-                                self.notice = "核心已确认本次操作".into();
+                                self.notice = if self.page == Page::Connections {
+                                    "核心已接收操作，连接是否退出以最新详情为准".into()
+                                } else {
+                                    "核心已确认本次操作".into()
+                                };
                                 return true;
                             }
                             if !reply.passive {
@@ -149,7 +167,7 @@ impl Desktop {
                         }
                     }
                     Err(error) => {
-                        if reply.passive {
+                        if reply.passive && reply.page == PageUpdate::None {
                             let disconnected = self.snapshot.take().is_some();
                             if disconnected {
                                 self.traffic.reset();

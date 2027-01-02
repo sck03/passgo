@@ -133,7 +133,13 @@ async fn send(write: &mut (impl AsyncWrite + Unpin)) {
 async fn receive(read: &mut (impl AsyncRead + Unpin)) {
     let mut bytes = vec![0; CHUNK];
     for i in 0..payload() / CHUNK {
-        read.read_exact(&mut bytes).await.unwrap();
+        if let Err(error) = read.read_exact(&mut bytes).await {
+            panic!(
+                "payload read failed after {} verified bytes of {}: {error:?}",
+                i * CHUNK,
+                payload()
+            );
+        }
         assert!(bytes.iter().all(|b| *b == i as u8));
     }
     assert_eq!(read.read(&mut [0]).await.unwrap(), 0);
@@ -275,7 +281,13 @@ async fn run_group(
     if let Some((stats, before)) = stats.zip(relay_before) {
         let after = stats.view();
         assert_eq!(after["queue_overflows"], 0);
-        for key in ["forwarded", "delay_micros", "queue_overflows"] {
+        for key in [
+            "forwarded",
+            "returned",
+            "client_port_resets",
+            "delay_micros",
+            "queue_overflows",
+        ] {
             group["relay"][key] =
                 json!(after[key].as_u64().unwrap() - before[key].as_u64().unwrap());
         }
@@ -330,7 +342,10 @@ async fn run_case(
     config.resources.window_bytes = ceiling;
     config.resources.buffer_bytes = trial.pool;
     let mut case = json!({"carrier":format!("{carrier:?}"),"configured_window_bytes":ceiling,
-        "set":trial.set,"mode":trial.mode,"cycle":trial.round+1,"pool":trial.pool});
+        "set":trial.set,"mode":trial.mode,"cycle":trial.round+1,"pool":trial.pool,
+        "target_family":"ipv4","ingress_family":"ipv4",
+        "client_quinn":(carrier == Carrier::H3).then_some(config.resources.congestion),
+        "server_quinn":(carrier == Carrier::H3).then_some(fixture.server_config.resources.congestion)});
     let mut relay = None;
     let mut stats = None;
     if carrier == Carrier::H2 {
@@ -396,38 +411,128 @@ async fn run_case(
         .collect();
     let token = fixture.token.clone();
     let client = Client::with_credentials(config, Arc::new(move |_| Some(token.clone()))).unwrap();
-    for direction in [Direction::Echo, Direction::Upload, Direction::Download] {
-        if trial.set == "pair" && direction != Direction::Download {
-            continue;
-        }
-        if trial.set != "large" || trial.round == 0 {
-            for single in flows.chunks(1) {
+    let measure = async {
+        for direction in [Direction::Echo, Direction::Upload, Direction::Download] {
+            if trial.set == "pair" && direction != Direction::Download {
+                continue;
+            }
+            if trial.set != "large" || trial.round == 0 {
+                for single in flows.chunks(1) {
+                    run_group(
+                        &fixture,
+                        &client,
+                        &case,
+                        single,
+                        direction,
+                        stats.as_deref(),
+                    )
+                    .await;
+                }
+            }
+            if matches!(trial.set, "" | "full" | "large" | "path") {
                 run_group(
                     &fixture,
                     &client,
                     &case,
-                    single,
+                    &flows,
                     direction,
                     stats.as_deref(),
                 )
                 .await;
             }
         }
-        if matches!(trial.set, "" | "full" | "large" | "path") {
-            run_group(
-                &fixture,
-                &client,
-                &case,
-                &flows,
-                direction,
-                stats.as_deref(),
-            )
-            .await;
+    };
+    if let Some(relay) = relay.as_mut() {
+        tokio::select! {
+            biased;
+            result = &mut relay.task => panic!("relay exited before completion: {result:?} case={case} progress={:?}", stats.as_deref().map(relay::Stats::view)),
+            () = measure => {}
         }
+        assert!(
+            !relay.task.is_finished(),
+            "relay exited: {case} {:?}",
+            stats.as_deref().map(relay::Stats::view)
+        );
+    } else {
+        measure.await;
     }
     drop(client);
     drop(relay);
     fixture.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn late_reply_to_closed_client_does_not_terminate_the_next_path() {
+    use tokio::net::UdpSocket;
+    timeout(Duration::from_secs(4), async {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let address = socket.local_addr().unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let stats = Arc::new(relay::Stats::default());
+        let task = tokio::spawn(relay::run(
+            socket,
+            server.local_addr().unwrap(),
+            stats.clone(),
+            relay::Path {
+                delay: Duration::from_millis(5),
+                ..Default::default()
+            },
+        ));
+        let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        first.send_to(b"first", address).await.unwrap();
+        let mut bytes = [0; 32];
+        let (n, sender) = server.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(&bytes[..n], b"first");
+        drop(first);
+        server.send_to(b"late", sender).await.unwrap();
+        while stats.view()["returned"] == 0 {
+            assert!(!task.is_finished(), "{}", stats.view());
+            tokio::task::yield_now().await;
+        }
+        second.send_to(b"second", address).await.unwrap();
+        let (n, other) = server.recv_from(&mut bytes).await.unwrap();
+        assert_ne!(sender, other);
+        assert_eq!(&bytes[..n], b"second");
+        server.send_to(b"exact", other).await.unwrap();
+        let (n, from) = second.recv_from(&mut bytes).await.unwrap();
+        assert_eq!(from, address);
+        assert_eq!(&bytes[..n], b"exact");
+        let view = stats.view();
+        assert_eq!(view["received"], json!([2, 2]));
+        assert_eq!(view["forwarded"], 4);
+        assert!(view["first_error"].is_null());
+        assert!(!task.is_finished());
+        task.abort();
+        eprintln!("closed client relay {view}");
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn relay_returns_a_real_socket_error_without_waiting_for_the_business_timeout() {
+    use tokio::net::UdpSocket;
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let stats = Arc::new(relay::Stats::default());
+    // The fixture's upstream socket is IPv4. An IPv6 peer must fail at connect.
+    let task = tokio::spawn(relay::run(
+        socket,
+        "[::1]:443".parse().unwrap(),
+        stats.clone(),
+        Default::default(),
+    ));
+    let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    client.send_to(b"one", address).await.unwrap();
+    timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    let view = stats.view();
+    assert_eq!(view["first_error"]["stage"], "connect-server-path");
+    assert!(view["first_error"]["os_code"].is_number());
+    assert_eq!(view["forwarded"], 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

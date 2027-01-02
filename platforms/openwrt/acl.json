@@ -11,6 +11,7 @@
           "preflight",
           "logs",
           "gateway",
+          "interfaces",
           "diagnostics",
           "core_diagnostics",
           "flow_page"

@@ -18,6 +18,14 @@ pub(super) fn pool_key(
 }
 use crate::dial::terminal_rejection;
 use crate::selector::{Objective, Sample};
+/// Lives only during OPEN and optional downstream binding. No per-flow trace
+/// table or heap allocation is needed to correlate failed preparations.
+#[derive(Clone, Copy)]
+pub(super) struct SetupLog<'a> {
+    context: super::telemetry::LogContext,
+    failures: &'a std::sync::atomic::AtomicUsize,
+}
+
 #[derive(Clone, Copy)]
 pub(super) enum ConnectionMode<'a> {
     Normal,
@@ -93,6 +101,17 @@ impl Client {
         log: &mut super::telemetry::LogContext,
     ) -> Result<Ready> {
         log.stage = "node-connect";
+        let failures = std::sync::atomic::AtomicUsize::new(0);
+        let attempt = |context| {
+            Some(SetupLog {
+                context,
+                failures: &failures,
+            })
+        };
+        let prepared = self
+            .prepare(state, &options, node, p, true, attempt(*log))
+            .await;
+        log.setup_failures = failures.load(Ordering::Relaxed);
         let Prepared {
             conn,
             caps,
@@ -104,9 +123,7 @@ impl Client {
             node_opening,
             path_opening,
             token,
-        } = self
-            .prepare(state, &options, node, p, true, Some(*log))
-            .await?;
+        } = prepared?;
         log.setup_trace = Some(log.trace);
         log.protocol = Some(p);
         log.node = state
@@ -129,10 +146,13 @@ impl Client {
                 token: &token,
                 protocol: p,
                 options: &options,
-                log: Some(*log),
+                log: attempt(*log),
             };
-            self.bind_download(&plan, conn.clone(), &caps, &mut link)
-                .await?;
+            let bound = self
+                .bind_download(&plan, conn.clone(), &caps, &mut link)
+                .await;
+            log.setup_failures = failures.load(Ordering::Relaxed);
+            bound?;
         }
         let node_key = scope.node(node.index);
         let elapsed = started.elapsed();
@@ -207,7 +227,7 @@ impl Client {
         node_filter: Option<&str>,
         protocol_filter: Option<Protocol>,
         new_flow: bool,
-        log: Option<super::telemetry::LogContext>,
+        log: Option<SetupLog<'_>>,
     ) -> Result<Prepared> {
         let config = &state.config;
         let group =
@@ -393,8 +413,8 @@ impl Client {
                 };
                 let key = pool_key(state, node, carrier, p);
                 let log = log.map(|mut log| {
-                    log.protocol = Some(p);
-                    log.node = config
+                    log.context.protocol = Some(p);
+                    log.context.node = config
                         .nodes
                         .iter()
                         .position(|candidate| candidate.name == node.name);

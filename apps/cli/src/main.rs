@@ -59,6 +59,8 @@ enum Command {
         directory: Option<PathBuf>,
         #[arg(value_enum, default_value = "read")]
         action: log_store::Action,
+        #[command(flatten)]
+        filter: log_store::Filter,
     },
     /// Manage the owned Linux VPS service; no action opens the numeric menu.
     #[cfg(target_os = "linux")]
@@ -118,6 +120,9 @@ enum Command {
         settings: PathBuf,
         #[arg(long)]
         owner: String,
+        /// Resolve netifd networks and check live devices. Pending plans cannot be installed.
+        #[arg(long)]
+        resolve: bool,
     },
     /// Emit validated, non-secret settings for an explicitly enabled host supervisor.
     #[cfg(feature = "client")]
@@ -330,9 +335,10 @@ fn main() -> ExitCode {
         role,
         directory,
         action,
+        filter,
     } = args.command
     {
-        return match log_store::run(role, directory, action) {
+        return match log_store::run(role, directory, action, filter) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("log operation failed: {error}");
@@ -433,7 +439,8 @@ async fn run(command: Command, lifecycle: Option<&log_store::Lifecycle>) -> Resu
             network,
             settings,
             owner,
-        } => router::run(&network, &settings, &owner),
+            resolve,
+        } => router::run(&network, &settings, &owner, resolve).await,
         #[cfg(feature = "client")]
         Command::NetworkPlan {
             config,

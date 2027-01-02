@@ -16,16 +16,40 @@ where
 }
 
 pub(super) fn write_candidate(path: &std::path::Path, config: &ServerConfig) -> Result<()> {
-    let text = toml::to_string_pretty(config)?;
-    if text.len() > 1024 * 1024 {
-        return Err("配置候选超过 1 MiB".into());
+    let text = toml::to_string_pretty(config).map_err(|_| "服务配置无法写为 TOML")?;
+    let restored = ServerConfig::decode(text.as_bytes())
+        .map_err(|_| "配置候选回读失败，请检查字段和 1 MiB 大小限制")?;
+    if serde_json::to_value(&restored)? != serde_json::to_value(config)? {
+        return Err("配置候选回读不一致，未写入".into());
     }
     files::atomic(path, text.as_bytes(), 0o600)
 }
 
+mod limits;
+
+fn candidate(manager: &Manager) -> Result<(super::transaction::Revision, ServerConfig)> {
+    let expected = manager.revision()?;
+    let draft = manager.config.join("draft");
+    let source = if draft.try_exists()? {
+        draft
+    } else {
+        manager.active()?.ok_or("请先创建配置")?
+    };
+    Ok((expected, Manager::document(&source)?))
+}
+
+pub(super) fn devices(manager: &Manager) -> Result<()> {
+    let (revision, mut config) = candidate(manager)?;
+    if limits::edit(&mut config, prompt)? {
+        limits::overview(&config);
+        submit(manager, &revision, &config, None)?;
+    }
+    Ok(())
+}
+
 pub(super) fn run(manager: &Manager) -> Result<()> {
     if manager.active()?.is_none() && !manager.config.join("draft").exists() {
-        return Err("先选择 1 完成首次配置".into());
+        return Err("请到“配置 → 首次配置向导”创建配置".into());
     }
     loop {
         println!(
@@ -46,17 +70,12 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
             println!("请选择 0-9");
             continue;
         }
-        let draft = if manager.config.join("draft").exists() {
-            manager.config.join("draft")
-        } else {
-            manager.draft(false)?
-        };
-        let path = draft.join("server.toml");
-        let mut config: ServerConfig = toml::from_str(&files::text(&path, 1024 * 1024)?)?;
+        let (expected, mut config) = candidate(manager)?;
+        let mut certificate_change = None;
         let first_port = config
             .listen
             .first()
-            .ok_or("未保存的配置副本缺少监听；请用高级编辑修复或丢弃未保存的配置副本")?
+            .ok_or("未保存的配置副本缺少监听；请用手动编辑修复或丢弃未保存的配置副本")?
             .port();
         println!(
             "当前监听：{:?}；共享上行 {}；路径 {}",
@@ -75,7 +94,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                     .map_or(0, |p| p.port());
                 let backup = value("备用端口（空保留，0 关闭）: ", old_backup)?;
                 let text =
-                    prompt("主备端口启用 IPv6？[y/n，空保留绑定；自定义地址请用高级编辑]: ")?;
+                    prompt("主备端口启用 IPv6？[y/n，空保留绑定；自定义地址请用手动编辑]: ")?;
                 let dual = match text.to_ascii_lowercase().as_str() {
                     "" => None,
                     "y" => Some(true),
@@ -119,20 +138,14 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                 if !confirm("YES", "把证书和私钥写入私有未保存的配置副本。")? {
                     continue;
                 }
-                files::atomic(&draft.join("server.pem"), &certificate, 0o600)?;
-                files::atomic(&draft.join("server-key.pem"), &key, 0o600)?;
-                if let Some(mut settings) = super::connection::read(&draft)? {
-                    settings.acme = None;
-                    settings.private_ca =
-                        prompt("该证书是自签/私有 CA？[y/N]: ")?.eq_ignore_ascii_case("y");
-                    settings.issued_at = super::acme::now()?;
-                    super::connection::write(&draft, &settings)?;
-                }
+                passgo_transport::tls::server(&certificate, &key, b"h2")?;
+                let private_ca = prompt("该证书是自签/私有 CA？[y/N] ")?.eq_ignore_ascii_case("y");
+                certificate_change = Some((certificate, key, private_ca));
             }
             "5" => {
                 if !config.protocol_ports.is_empty() {
                     println!(
-                        "已有协议专用端口组，请选 8 编辑；新增监听请使用高级编辑，或先在选项 8 清空所有专用组恢复共享。"
+                        "已有协议专用端口组，请选 8 编辑；新增监听请使用手动编辑，或先在选项 8 清空所有专用组恢复共享。"
                     );
                     continue;
                 }
@@ -142,7 +155,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                     .any(|address| !address.ip().is_unspecified())
                 {
                     println!(
-                        "当前含具体 IP 地址绑定，请在高级编辑中修改端口组并保留地址；此处不会改成通配监听。"
+                        "当前含具体 IP 地址绑定，请在手动编辑中修改端口组并保留地址；此处不会改成通配监听。"
                     );
                     continue;
                 }
@@ -206,7 +219,7 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
                             let group = passgo_core::config::parse_ports(&text)?;
                             if group.is_empty() || group.iter().any(|port| !ports.contains(port)) {
                                 return Err(
-                                    "协议组只能使用现有监听端口；新增监听请使用高级编辑".into()
+                                    "协议组只能使用现有监听端口；新增监听请使用手动编辑".into()
                                 );
                             }
                             config.protocol_ports.insert(descriptor.id, group);
@@ -217,8 +230,6 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
             }
             _ => unreachable!(),
         }
-        // Validation failure keeps the typed candidate as a private draft, never live state.
-        write_candidate(&path, &config)?;
         println!(
             "候选监听：{:?}；共享上行 {}；路径 {}。节点端口/路径/证书变化须同步客户端。",
             config.listen,
@@ -226,11 +237,42 @@ pub(super) fn run(manager: &Manager) -> Result<()> {
             config.path
         );
         super::connection::show_protocol_ports(&config);
-        if confirm("SAVE", "检查并保存候选；其他输入保留未保存的配置副本。")?
-        {
-            manager.save()?;
-            super::certificate_timer(manager)?;
-            offer_restart(manager)?;
+        submit(manager, &expected, &config, certificate_change)?;
+    }
+}
+
+fn submit(
+    manager: &Manager,
+    expected: &super::transaction::Revision,
+    config: &ServerConfig,
+    certificate_change: Option<(Vec<u8>, Vec<u8>, bool)>,
+) -> Result<()> {
+    let lock = manager.begin(expected)?;
+    let draft = if manager.config.join("draft").try_exists()? {
+        manager.config.join("draft")
+    } else {
+        manager.draft(false)?
+    };
+    let editing = manager.draft_lock()?;
+    if let Some((certificate, key, private_ca)) = certificate_change {
+        files::atomic(&draft.join("server.pem"), &certificate, 0o600)?;
+        files::atomic(&draft.join("server-key.pem"), &key, 0o600)?;
+        if let Some(mut settings) = super::connection::read(&draft)? {
+            settings.acme = None;
+            settings.private_ca = private_ca;
+            settings.issued_at = super::acme::now()?;
+            super::connection::write(&draft, &settings)?;
         }
     }
+    write_candidate(&draft.join("server.toml"), config)?;
+    let candidate = manager.revision()?;
+    drop(editing);
+    drop(lock);
+    if confirm("SAVE", "检查并保存候选；其他输入保留未保存的配置副本。")? {
+        let lock = manager.begin(&candidate)?;
+        super::save(manager)?;
+        drop(lock);
+        offer_restart(manager)?;
+    }
+    Ok(())
 }

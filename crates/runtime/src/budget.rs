@@ -63,8 +63,21 @@ struct Device {
     cursor: usize,
     bulk_deferred: bool,
 }
-#[derive(Default)]
-struct Schedule(VecDeque<Device>);
+struct Schedule {
+    devices: VecDeque<Device>,
+    total: Pacer,
+    bulk: Pacer,
+}
+impl Default for Schedule {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self {
+            devices: VecDeque::new(),
+            total: Pacer::new(now),
+            bulk: Pacer::new(now),
+        }
+    }
+}
 // A payment is part of the live flow/handshake's prepaid task metadata.
 // The caller cannot enqueue more work while awaiting its own payment. Dropping
 // the future unlinks its job even when the exit is asleep at a very low rate.
@@ -83,16 +96,37 @@ impl Drop for Payment<'_> {
     }
 }
 impl Schedule {
+    /// A complete uncontested turn needs neither a job allocation nor a wakeup.
+    /// Use the same two service clocks as the driver, under the same lock.
+    fn pay_now(&mut self, n: usize, class: Traffic, rate: u64, bulk_rate: u64) -> bool {
+        let bulk = matches!(class, Traffic::Bulk);
+        let turn = quantum(if bulk { rate.min(bulk_rate) } else { rate });
+        if !self.devices.is_empty() || n > turn {
+            return false;
+        }
+        let now = Instant::now();
+        let wait = self.total.refresh(now, rate);
+        let bulk_wait = self.bulk.refresh(now, bulk_rate);
+        if !wait.is_zero() || bulk && bulk_rate < rate && !bulk_wait.is_zero() {
+            return false;
+        }
+        self.total.charge(n);
+        if bulk {
+            self.bulk.charge(n);
+        }
+        true
+    }
     fn prune(&mut self) {
-        for device in &mut self.0 {
+        for device in &mut self.devices {
             for queue in &mut device.queues {
                 queue.retain(|job| !job.done.is_closed());
             }
         }
-        self.0.retain(|d| d.queues.iter().any(|q| !q.is_empty()));
+        self.devices
+            .retain(|d| d.queues.iter().any(|q| !q.is_empty()));
     }
     fn push(&mut self, job: Job) {
-        if let Some(device) = self.0.iter_mut().find(|d| d.owner == job.owner) {
+        if let Some(device) = self.devices.iter_mut().find(|d| d.owner == job.owner) {
             device.queues[job.class].push_back(job);
         } else {
             let mut device = Device {
@@ -103,7 +137,7 @@ impl Schedule {
                 bulk_deferred: false,
             };
             device.queues[job.class].push_back(job);
-            self.0.push_back(device);
+            self.devices.push_back(device);
         }
     }
     #[cfg(test)]
@@ -113,15 +147,15 @@ impl Schedule {
     fn charge_with_quantum(&mut self, bulk_allowed: bool, quantum: usize) -> (usize, bool) {
         if !bulk_allowed {
             let Some(index) = self
-                .0
+                .devices
                 .iter()
                 .position(|d| d.queues[1..].iter().any(|q| !q.is_empty()))
             else {
                 return (0, false);
             };
-            self.0.rotate_left(index);
+            self.devices.rotate_left(index);
         }
-        let Some(mut device) = self.0.pop_front() else {
+        let Some(mut device) = self.devices.pop_front() else {
             return (0, false);
         };
         // Rotate devices every byte quantum. Opening more streams or requesting
@@ -159,7 +193,7 @@ impl Schedule {
                 }
             }
             if device.queues.iter().any(|q| !q.is_empty()) {
-                self.0.push_back(device);
+                self.devices.push_back(device);
             }
             return (n, i == 0);
         }
@@ -299,24 +333,21 @@ impl Budget {
             let bulk_rate = self.bulk_rate.clone();
             let queue = self.schedule.clone();
             tokio::spawn(async move {
-                let mut total = Pacer::new(Instant::now());
-                let mut bulk = Pacer::new(Instant::now());
                 let mut turns = 0;
                 loop {
-                    let now = Instant::now();
-                    let limit = rate.load(Ordering::Relaxed);
-                    let bulk_limit = bulk_rate.load(Ordering::Relaxed);
-                    let mut wait = total.refresh(now, limit);
-                    let bulk_wait = bulk.refresh(now, bulk_limit);
-                    let bulk_allowed = bulk_limit >= limit || bulk_wait.is_zero();
-                    let idle = {
+                    let (idle, now, wait) = {
                         let mut schedule = queue.lock().expect("exit scheduler");
-                        if schedule.0.is_empty() {
-                            true
-                        } else {
+                        let now = Instant::now();
+                        let limit = rate.load(Ordering::Relaxed);
+                        let bulk_limit = bulk_rate.load(Ordering::Relaxed);
+                        let mut wait = schedule.total.refresh(now, limit);
+                        let bulk_wait = schedule.bulk.refresh(now, bulk_limit);
+                        let bulk_allowed = bulk_limit >= limit || bulk_wait.is_zero();
+                        let idle = schedule.devices.is_empty();
+                        if !idle {
                             if !bulk_allowed
                                 && !schedule
-                                    .0
+                                    .devices
                                     .iter()
                                     .any(|d| d.queues[1..].iter().any(|q| !q.is_empty()))
                             {
@@ -324,18 +355,18 @@ impl Budget {
                             }
                             if wait.is_zero() {
                                 let competing = bulk_limit < limit
-                                    && schedule.0.iter().any(|d| !d.queues[0].is_empty());
+                                    && schedule.devices.iter().any(|d| !d.queues[0].is_empty());
                                 let chunk = quantum(if competing { bulk_limit } else { limit });
                                 let (n, is_bulk) =
                                     schedule.charge_with_quantum(bulk_allowed, chunk);
-                                total.charge(n);
+                                schedule.total.charge(n);
                                 if is_bulk {
-                                    bulk.charge(n);
+                                    schedule.bulk.charge(n);
                                 }
                                 charged.fetch_add(n as u64, Ordering::Relaxed);
                             }
-                            false
                         }
+                        (idle, now, wait)
                     };
                     if idle {
                         turns = 0;
@@ -369,19 +400,32 @@ impl Budget {
             return;
         }
         let _wait = self.wait_for_budget();
+        let wait = {
+            let mut schedule = self.schedule.lock().expect("exit scheduler");
+            if schedule.pay_now(
+                n,
+                class,
+                self.rate.load(Ordering::Relaxed),
+                self.bulk_rate.load(Ordering::Relaxed),
+            ) {
+                self.charged.fetch_add(n as u64, Ordering::Relaxed);
+                return;
+            }
+            let (done, wait) = oneshot::channel();
+            schedule.push(Job {
+                owner,
+                class: class as usize,
+                remaining: n,
+                done,
+            });
+            wait
+        };
         self.start_driver();
-        let (done, wait) = oneshot::channel();
         let mut payment = Payment {
             schedule: &self.schedule,
             wait,
             paid: false,
         };
-        self.schedule.lock().expect("exit scheduler").push(Job {
-            owner,
-            class: class as usize,
-            remaining: n,
-            done,
-        });
         self.changed.notify_one();
         payment.paid = (&mut payment.wait).await.is_ok();
     }
@@ -450,16 +494,24 @@ mod tests {
         for _ in 0..10 {
             assert_eq!(s.charge(true).0, QUANTUM);
         }
-        let a = s.0.iter().find(|d| d.owner.as_ref() == "a").expect("a");
+        let a = s
+            .devices
+            .iter()
+            .find(|d| d.owner.as_ref() == "a")
+            .expect("a");
         assert_eq!(a.queues[0][0].remaining, 15 * QUANTUM);
         assert_eq!(a.queues[2][0].remaining, 12 * QUANTUM);
-        let b = s.0.iter().find(|d| d.owner.as_ref() == "b").expect("b");
+        let b = s
+            .devices
+            .iter()
+            .find(|d| d.owner.as_ref() == "b")
+            .expect("b");
         assert_eq!(b.queues[1][0].remaining, 27 * QUANTUM);
         let (cancelled, wait) = job("cancel", Traffic::Control, QUANTUM);
         s.push(cancelled);
         drop(wait);
         s.prune();
-        assert_eq!(s.0.len(), 2);
+        assert_eq!(s.devices.len(), 2);
     }
     #[tokio::test(start_paused = true)]
     async fn earned_credit_does_not_wait_for_another_timer_tick() {
@@ -470,6 +522,24 @@ mod tests {
         budget.acquire(1).await;
         assert_eq!(now.elapsed(), Duration::ZERO);
         assert_eq!(budget.charged.load(Ordering::Relaxed), 2);
+        assert!(budget.driver.get().is_none());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn fast_payment_shares_debt_and_never_overtakes_waiting_peers() {
+        let mut s = Schedule::default();
+        assert!(s.pay_now(5, Traffic::Bulk, 1000, 100));
+        assert!(!s.pay_now(1, Traffic::Control, 1000, 100));
+        tokio::time::advance(Duration::from_millis(5)).await;
+        assert!(!s.pay_now(1, Traffic::Bulk, 1000, 100));
+        assert!(s.pay_now(1, Traffic::Control, 1000, 100));
+        let (job, mut ack) = job("other", Traffic::Normal, 5);
+        s.push(job);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(!s.pay_now(1, Traffic::Interactive, 1000, 100));
+        assert_eq!(s.charge(true), (5, false));
+        assert!(ack.try_recv().is_ok());
+        assert!(!s.pay_now(quantum(1000) + 1, Traffic::Normal, 1000, 100));
+        assert!(s.pay_now(5, Traffic::Bulk, 1000, 100));
     }
     #[tokio::test(start_paused = true)]
     async fn pacing_rate_update_and_cancel_do_not_leak_budget() {

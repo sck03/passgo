@@ -5,6 +5,8 @@ pub use runner::Runner;
 
 mod packet;
 pub use packet::AnyIpPktFrame;
+mod packet_queue;
+pub use packet_queue::{PacketBudget, PacketLease};
 
 mod filter;
 pub use filter::{IpFilter, IpFilters};

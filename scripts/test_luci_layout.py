@@ -25,7 +25,9 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
     endpoints:{target:{host:['example.test','203.0.113.20','2001:db8::20'][i],port:443},
       source:{host:i?'192.0.2.10':'2001:db8::10',port:51234+i},ingress:'tun',network:i===2?'udp':'tcp',connected_peer:i?null:'[2001:db8::20]:443'},
     application_upload_bytes:12500*(i+1),application_download_bytes:920000*(i+1)}));
-  const core={instance:'a'.repeat(32),generation:2,network_generation:1,sequence:3,running:true,nodes,flows,flows_total:3,
+  const active=Array.from({length:15},(_,i)=>i<3?flows[i]:{...flows[i%3],id:i+1,
+    endpoints:{...flows[i%3].endpoints,source:{host:'192.0.2.10',port:51234+i},target:{host:'peer'+(i+1)+'.test',port:443}}});
+  const core={instance:'a'.repeat(32),generation:2,network_generation:1,sequence:3,running:true,nodes,flows_total:active.length,
     protocol_catalog:protocols.map(key=>({key,label:key.toUpperCase(),description:key,selection:{enabled:key!==protocols[1],selectable:key!==protocols[1],reason:key===protocols[1]?'PROTOCOL_PORTS_REQUIRED':null}})),
     strategy_catalog:[['manual','手动选择'],['fallback','按顺序回退'],['urltest','延迟优选'],['auto','自动选择']].map(([key,label])=>({key,label})),
     node_strategy:'manual',protocol_order:[protocols.at(-1),protocols[0]],protocol_strategy:'manual',outbound_mode:'rule',node_family:'auto',
@@ -41,7 +43,13 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
       fresh:true,source:'HTTP',reason:'OK'}))},
     paths:flows.map((f,i)=>({...f,protocols:[f.protocol],native_udp:i>0,reliable_payload:1200,verified_seconds_ago:1,
       folio_repair:i===2,native_payload:i?1200:null,reason:'OK'}))};
-  const gateway={phase:'active',credentials:true,configured:true,confirmation:'pending',pending:75,activation:'e'.repeat(32)};
+  const gateway={phase:'active',credentials:true,configured:true,confirmation:name==='profiles'?'confirmed':'pending',pending:75,activation:'e'.repeat(32)};
+  const tasks=[],poll={add:task=>tasks.push(task)};
+  const fixture=window.fixture={core,active,calls:[],failDetail:false,samples:0,bulkLogs:false,
+    tick:async()=>{for(const task of tasks)await task();},count:method=>fixture.calls.filter(c=>c[0]===method).length};
+  function snapshot(){
+    return {...core,flows:active.slice(0,10).map(({endpoints,...flow})=>flow),flows_total:active.length};
+  }
   const revision='b'.repeat(64);
   const network={getDevices:async()=>['lo','br-lan'].map(n=>({getName:()=>n})),
     getHostHints:async()=>({getIPHints:()=>[['192.0.2.8','示例终端']],getMACHints:()=>[['02:00:00:00:00:08','示例终端']]})};
@@ -60,17 +68,31 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
     ['规则数据集','updates.verify_sha256','外部摘要核验','false']]
     .map(([group,key,label,value])=>({group,key,label,value,section:key.split('.')[0],sensitive:false,removable:key.endsWith('.enabled'),boolean:['tun.enabled','updates.verify_sha256','dns.fake_ip'].includes(key)}));
   Object.assign(fields.find(f=>f.key==='transport.congestion'),{choices:['cubic','bbr','new-reno'],hint:'仅影响本端新建 H3 发送；不是 BBRv3。'});
-  const rpc = {declare: ({method}) => async (arg) => {
+  const rpc = {declare: ({method}) => async (arg,...rest) => {
+    fixture.calls.push([method,arg,...rest]);
+    if (method==='interfaces')return {limit:128,automatic:'自动 @lan → br-lan',options:[
+      {value:'@lan',kind:'static',device:'br-lan',ready:true},
+      {value:'@guest',kind:'static',device:'br-guest.20',ready:false},
+      {value:'phy0-ap0',kind:'wifi',device:'phy0-ap0',ready:true,bridge:'br-lan',carrier:false},
+      {value:'pppoe-wan',kind:'point-to-point',device:'pppoe-wan',ready:true,uplink:true},
+      {value:'br-lan',kind:'bridge',device:'br-lan',ready:true}]};
     if (method==='gateway') return {revision,values:{main:{scope:'include',interfaces:['br-lan'],include_ip:['192.0.2.8','2001:db8::/64'],
       include_mac:['02:00:00:00:00:08'],exclude_ip:['192.0.2.100'],bypass_destination:['203.0.113.0/24']}}};
     if (method==='configuration')return {ok:true,nodes:[{index:0,name:'示例节点 A',credential_name:'PASSGO_TOKEN',credential_configured:true}],routing_profile:'bypass-cn'};
+    if (method==='logs' && fixture.bulkLogs) {
+      const warning='2026-12-21T02:01:40Z user.err passgo-core[1]: OPEN_DNS stage=target-resolve';
+      const burst=Array(120).fill('2026-12-21T02:01:44Z user.info passgo-core[1]: COMPLETED');
+      if(rest[1]==='1')return {ok:true,start_confirmed:true,text:warning};
+      if(rest[0])return {ok:true,text:'2026-12-21T02:00:01Z user.err passgo-core[1]: OPEN_TLS'};
+      return {ok:true,text:arg==='error'?warning:burst.join('\\n'),truncated:true,next_before:'a'.repeat(72)};
+    }
     if (method==='logs')return {ok:true,text:[
       'Sun Dec 20 18:00:00 2026 daemon.info passgo: PassGo 已启动',
       'Sun Dec 20 18:00:01 2026 daemon.err passgo: <img src=x onerror=alert(1)>',
-      '2026-12-21T02:01:40Z user.err passgo-core[1]: SETUP_TIMEOUT carrier=H2 stage=capabilities-refresh side=client trace='+
-        'a'.repeat(32)+' kind=TCP route=PROXY carrier=H2 stage=capabilities-refresh setup_origin=node-connect setup_budget_ms=10000 setup_trial=false'
+      '2026-12-21T02:01:40Z user.err passgo-core[1]: SETUP_TIMEOUT side=client trace='+
+        'a'.repeat(32)+' kind=TCP route=PROXY carrier=H2 stage=capabilities-refresh setup_origin=node-connect setup_budget_ms=6000 setup_trial=false'
     ].join('\\n')};
-    if (method==='diagnostics')return {phase:'active',network_verification:'verified',file_check:{...core,saved_file_matches:true},
+    if (method==='diagnostics')return {phase:'active',network_verification:'verified',file_check:{...snapshot(),saved_file_matches:true},
       dependencies:{'ip-full':true,'nftables':true},core_available:true,tun_available:true,fw4_ready:true};
     if (method==='profile_editor') {
       const a=JSON.parse(arg).action;
@@ -92,24 +114,42 @@ BOOT = '''async ({common, editor, checksSource, source, name, titles, protocols}
       if (a.type==='explain')return {version:1,explanation:{rule:'办公域名',host:a.host,action:'proxy',trace:[{path:'/rules/1',result:'yes'}]}};
     }
     if (method==='prune_logs')return {ok:true};
-    if (method==='status')return {core,gateway};
-    if (method==='flow_page')return {health:{instance:core.instance,generation:core.generation,
-      network_generation:core.network_generation,sequence:core.sequence,running:core.running,
-      active_flows:core.flows.length,application_upload_bytes:core.application_upload_bytes,
-      application_download_bytes:core.application_download_bytes},flows:core.flows,
-      after:arg?.after?Number(arg.after):null,next:null};
-    if (method==='core_diagnostics')return {...core,backpressure:{},resources:{...core.resources,remote:{node:nodes[0],carrier:'h3',age_ms:50,capacity:{global_used:3,global_limit:64,device_used:3,device_limit:null}}}};
-    if (method==='dashboard')return {core,gateway,process:{identity:'123:1',rss_bytes:22*1024*1024,cpu_ticks:10,system_ticks:100,cpu_count:4}};
+    if (method==='status')return {core:snapshot(),gateway};
+    if (method==='close_flow') {
+      const index=active.findIndex(f=>String(f.id)===arg);
+      if(index<0)throw Error('unknown flow');
+      active.splice(index,1);core.sequence++;
+      return snapshot();
+    }
+    if (method==='flow_page') {
+      if(fixture.failDetail){fixture.failDetail=false;throw Error('page unavailable');}
+      if(rest[0]!==core.instance || rest[1]!==String(core.generation))throw Error('wrong page scope');
+      const after=arg===''?null:Number(arg);
+      const remaining=active.filter(f=>f.id>(after ?? 0)),page=remaining.slice(0,7);
+      return {health:{instance:core.instance,generation:core.generation,
+        network_generation:core.network_generation,sequence:core.sequence,running:core.running,
+        active_flows:active.length,application_upload_bytes:core.application_upload_bytes,
+        application_download_bytes:core.application_download_bytes,
+        application_upload_rate:core.application_upload_rate ?? null,
+        application_download_rate:core.application_download_rate ?? null},flows:page,after,
+        next:remaining.length>page.length?page.at(-1).id:null};
+    }
+    if (method==='core_diagnostics')return {...snapshot(),backpressure:{sampled_at:++fixture.samples},
+      resources:{...core.resources,remote:{node:nodes[0],carrier:'h3',age_ms:50,capacity:{global_used:3,global_limit:64,device_used:3,device_limit:null}}}};
+    if (method==='release_memory'){core.sequence++;return snapshot();}
+    if (method==='update_rules'){core.rule_update_running=true;core.sequence++;return snapshot();}
+    if (method==='update_subscription'){core.subscription_update_running=true;core.sequence++;return snapshot();}
+    if (method==='dashboard')return {core:snapshot(),gateway,process:{identity:'123:1',rss_bytes:22*1024*1024,cpu_ticks:10,system_ticks:100,cpu_count:4}};
     if (method==='summary')return {core:{...core,resources:undefined,subscription_configured:undefined},gateway};
     throw Error('unexpected RPC: '+method);
   }};
   const ui = {addNotification:(_, msg) => {throw new Error(msg.textContent);}};
-  const pg = new Function('rpc','ui','baseclass','E','poll',common)(rpc,ui,base,E,{add(){}});
+  const pg = new Function('rpc','ui','baseclass','E','poll',common)(rpc,ui,base,E,poll);
   const form = new Function('baseclass','pg','E',editor)(base,pg,E);
   const checks = new Function('baseclass','pg','E',checksSource)(base,pg,E);
   const dom = {content:(root,items) => root.replaceChildren(...items)};
   const L={url:(...parts)=>'/cgi-bin/luci/'+parts.join('/')};
-  const view = new Function('view','poll','pg','E','ui','dom','editor','network','L','checks',source)(base,{add(){}},pg,E,ui,dom,form,network,L,checks);
+  const view = new Function('view','poll','pg','E','ui','dom','editor','network','L','checks',source)(base,poll,pg,E,ui,dom,form,network,L,checks);
   const menu=E('nav',{},Object.entries(titles).map(([key,label])=>E('span',{'aria-current':key===name},label)));
   document.body.replaceChildren(menu,view.render(await view.load()));
   window.draft=view.draft;
@@ -134,7 +174,11 @@ def exercise(page, name, index):
 
     if name == 'gateway' and index == 0:
         table = page.get_by_role('table', name='接管设备')
-        assert page.locator('#pg-hints-interfaces option').count() == 1
+        choices = page.get_by_label('从已识别的入口添加', exact=True)
+        assert choices.locator('optgroup').count() == 2
+        assert choices.locator('optgroup option').count() == 5
+        assert '无线 · 已启用，当前无载波 · 属于网桥 br-lan' in choices.inner_text()
+        assert '点对点 · 已就绪 · 上联，请核对方向' in choices.inner_text()
         assert page.locator('#pg-hints-ip option').count() == 1
         assert table.locator('select').first.bounding_box()['width'] >= 125
         field = table.get_by_label('接管设备地址').first
@@ -163,9 +207,26 @@ def exercise(page, name, index):
         assert button('确认本次网关配置').is_enabled()
     if name == 'gateway' and index == 0:
         page.get_by_label('LAN 接口选择', exact=True).select_option('auto')
+        assert not choices.is_visible()
         assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == []
         page.get_by_label('LAN 接口选择', exact=True).select_option('manual')
         assert page.evaluate('JSON.parse(draft()).values.main.interfaces') == ['br-lan']
+        selector = page.get_by_label('接管入口接口', exact=True).first
+        selector.fill('')
+        choices.select_option('@guest')
+        choices.select_option('@guest')
+        assert page.get_by_label('接管入口接口', exact=True).count() == 1
+        assert page.locator('p.pg-status-note').filter(has_text='@guest → br-guest.20 · 静态地址 · 未就绪').is_visible()
+        button('刷新接口').click()
+        assert selector.input_value() == '@guest'
+        selector.fill('')
+        assert page.evaluate("(()=>{try{draft();return false;}catch(e){return e.message.includes('选择一个入口')}})()")
+        selector.fill('@lan')
+        for _ in range(9):
+            button('添加接口').click()
+        for i in range(1, 10):
+            page.get_by_label('接管入口接口', exact=True).nth(i).fill('br-lan.'+str(i))
+        assert len(page.evaluate('JSON.parse(draft()).values.main.interfaces')) == 10
     if name == 'overview':
         assert page.locator('.pg-traffic-card').count() == 3
         assert page.get_by_label('接管与确认').is_visible()
@@ -278,6 +339,95 @@ def exercise(page, name, index):
             assert page.get_by_text('匹配', exact=True).is_visible()
 
 
+def exercise_receipts(page, name):
+    def button(label):
+        return page.get_by_role('button', name=label, exact=True)
+
+    def tab(label):
+        page.get_by_role('tab', name=label, exact=True).click()
+
+    def tick():
+        page.evaluate('fixture.tick()')
+
+    def count(method):
+        return page.evaluate('method=>fixture.count(method)', method)
+
+    if name == 'connections':
+        button('下一页').click()
+        peer = page.get_by_text('peer9.test:443', exact=True)
+        peer.wait_for()
+        for _ in range(3):
+            tick()
+            assert peer.is_visible()
+            assert page.evaluate("fixture.calls.filter(c=>c[0]==='flow_page').at(-1)[1]") == '7'
+        page.evaluate('fixture.failDetail=true')
+        button('关闭连接 8').click()
+        page.get_by_text('关闭请求已接收', exact=False).wait_for()
+        assert button('关闭连接 8').is_disabled() and peer.is_visible()
+        button('重新读取').click()
+        button('关闭连接 8').wait_for(state='detached')
+        assert peer.is_visible() and count('close_flow') == 1
+        button('关闭连接 14').click()
+        button('关闭连接 14').wait_for(state='detached')
+        assert peer.is_visible() and count('close_flow') == 2
+        page.evaluate('fixture.core.network_generation++')
+        tick()
+        assert not peer.is_visible() and page.get_by_text('example.test:443', exact=True).is_visible()
+        page.evaluate('fixture.active.length=0')
+        tick()
+        assert page.get_by_text('暂无活动连接', exact=True).is_visible()
+        page.evaluate("fixture.active.push({id:90,endpoints:{target:{host:'new.test',port:443}}})")
+        tick()
+        assert page.get_by_text('new.test:443', exact=True).is_visible()
+    if name == 'maintenance':
+        tab('使用帮助')
+        page.get_by_text('资源与背压诊断', exact=True).click()
+        for action in ('读取预算与背压', '释放空闲内存', '刷新诊断状态'):
+            button(action).click()
+            assert all(button(label).is_enabled() for label in ('读取预算与背压', '释放空闲内存', '刷新诊断状态'))
+        assert count('core_diagnostics') == 2
+        tab('规则数据集')
+        button('更新 PGR 数据集').click()
+        assert button('更新 PGR 数据集').is_disabled()
+        tab('使用帮助')
+        before = count('status')
+        tick()
+        assert count('status') == before
+        page.evaluate("Object.assign(fixture.core,{rule_update_running:false,rule_update_status:'数据集已更新'})")
+        tab('规则数据集')
+        tick()
+        assert button('更新 PGR 数据集').is_enabled()
+        assert page.get_by_text('数据集已更新', exact=True).first.is_visible()
+    if name == 'profiles':
+        tab('订阅管理')
+        assert page.get_by_text('未更新', exact=True).is_visible()
+        button('更新节点').click()
+        assert button('更新节点').is_disabled()
+        tab('节点管理')
+        before = count('status')
+        tick()
+        assert count('status') == before
+        page.evaluate("Object.assign(fixture.core,{subscription_update_running:false,subscription_update_status:'节点已更新'})")
+        tab('订阅管理')
+        tick()
+        assert button('更新节点').is_enabled() and page.get_by_text('节点已更新', exact=True).is_visible()
+    if name == 'logs':
+        page.evaluate('fixture.bulkLogs=true')
+        button('刷新日志').click()
+        assert page.locator('.pg-log-table tbody tr').count() == 120
+        page.get_by_label('日志级别').select_option('error')
+        assert page.locator('.pg-log-table tbody tr').count() == 1
+        assert page.evaluate("fixture.calls.filter(c=>c[0]==='logs').at(-1)[1]") == 'error'
+        button('读取更早记录').click()
+        assert '证书验证失败' in page.locator('.pg-log-table tbody').inner_text()
+        tick()
+        assert '证书验证失败' in page.locator('.pg-log-table tbody').inner_text()
+        button('回到最新日志').click()
+        assert '域名解析失败' in page.locator('.pg-log-table tbody').inner_text()
+        page.get_by_label('日志来源').select_option('本次')
+        assert page.get_by_text('已核对本次核心启动', exact=False).is_visible()
+
+
 def check(page, context):
     assert page.locator('.pg-section:visible').count() == 1, context
     assert page.locator('[role=tab][aria-selected=true]').count() == (1 if page.get_by_role('tab').count() else 0), context
@@ -329,7 +479,8 @@ def main():
         page.route('**/*', serve)
         page.on('pageerror', lambda error: errors.append(str(error)))
         page.on('dialog', lambda dialog: dialog.accept())
-        for width, theme in [(1280,'light'), (768,'light'), (360,'light'), (360,'dark'), (1280,'dark')]:
+        sizes = [(1280,'light'), (768,'light'), (360,'light'), (320,'light'), (360,'dark'), (1280,'dark')]
+        for width, theme in sizes:
             page.set_viewport_size({'width':width, 'height':800})
             page.emulate_media(color_scheme=theme)
             for name in views:
@@ -340,6 +491,9 @@ def main():
                     checksSource=(ASSETS/'passgo_checks.js').read_text(encoding='utf-8'),
                     source=(ASSETS/'view/passgo'/f'{name}.js').read_text(encoding='utf-8')))
                 page.wait_for_function('document.querySelector("#passgo-ui-styles").sheet !== null')
+                if name == 'overview' and width <= 360:
+                    bounds = page.locator('.pg-service-actions').bounding_box()
+                    assert bounds['y'] + bounds['height'] <= 800, (width, bounds)
                 tabs = page.get_by_role('tab')
                 assert tabs.count() == (counts[name] if counts[name]>1 else 0)
                 if tabs.count():
@@ -370,10 +524,14 @@ def main():
                     assert page.get_by_label('节点名称').input_value() == '草稿'
                 if name=='rules':
                     assert page.get_by_label('规则名称').input_value() == '草稿'
+                if width == 360 and theme == 'light':
+                    exercise_receipts(page, name)
                 assert not errors, errors
         assert 'passgo.css' in loaded and loaded <= {path.name for path in assets.values()}
         browser.close()
-    print(f'LuCI Chromium: {len(views)} views, {sum(counts.values())} sections, {sum(n for n in counts.values() if n > 1)} tabs, 5 size/theme combinations; keyboard, drafts, tables and local assets passed')
+    print(f'LuCI Chromium passed for {len(views)} views, {sum(counts.values())} sections, '
+          f'{sum(n for n in counts.values() if n > 1)} tabs and {len(sizes)} sizes/themes '
+          'including keyboard, drafts, pagination, confirmed actions and hidden pages')
 
 
 if __name__ == '__main__':

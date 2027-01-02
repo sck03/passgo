@@ -41,7 +41,6 @@ async fn main() {
         listener,
         tls,
         Gateway {
-            pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
             reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
             download: None,
             authenticate: Arc::new(|_| {
@@ -54,7 +53,7 @@ async fn main() {
                 caps_calls.fetch_add(1, Ordering::Relaxed);
                 bytes::Bytes::from_static(br#"{"wire_version":2,"instance":"11111111111111111111111111111111","generation":1,"anchor_attach":true,"folio_repair":false,"protocols":["anchor"],"tcp":true,"udp":true}"#)
             }),
-            incoming: tx,
+            incoming: tx.into(),
             path: "/passgo".into(),
         },
         stop.clone(),

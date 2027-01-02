@@ -4,7 +4,7 @@ use crate::config::{ClientConfig, Strategy};
 use crate::{Error, Result, config::MAX_CONFIG};
 use serde::{Deserialize, Serialize};
 mod published;
-pub use published::{Published, TEMPLATES};
+pub use published::{MAX_PROFILE, Published, TEMPLATES};
 
 /// The one node owned by a PassGo server's private nodes.yaml endpoint.
 pub const PUBLISHED_NODE: &str = "my-vps";
@@ -141,26 +141,28 @@ pub(crate) fn merge(current: &ClientConfig, bytes: &[u8]) -> Result<ClientConfig
     if bytes.len() > MAX_CONFIG {
         return Err(Error::Config("subscription too large"));
     }
-    let mut nodes = crate::config::document::nodes(bytes)?;
-    if nodes.is_empty() || nodes.len() > 16 {
-        return Err(Error::Config("invalid subscription nodes"));
-    }
+    let mut nodes = crate::config::document::subscription_nodes(bytes, &current.nodes)?;
     for node in &mut nodes {
-        if node.ca_file.is_some()
-            || node.ca_pem.is_some()
-            || node.token.is_some()
-            || !current.nodes.iter().any(|n| n.token_env == node.token_env)
-        {
+        let existing = current.nodes.iter().find(|n| n.name == node.name);
+        // Credentials belong to a local identity. A feed can move its address
+        // and ports, but cannot rebind that identity to another TLS name.
+        let same_identity = |n: &crate::config::Node| {
+            n.token_env == node.token_env && n.server_name.eq_ignore_ascii_case(&node.server_name)
+        };
+        let allowed = match existing {
+            Some(n) => same_identity(n),
+            None => current.nodes.iter().any(|n| {
+                same_identity(n) && n.token.is_none() && n.ca_pem.is_none() && n.ca_file.is_none()
+            }),
+        };
+        if node.ca_file.is_some() || node.ca_pem.is_some() || node.token.is_some() || !allowed {
             return Err(Error::Config(
-                "subscription cannot introduce trust files or credentials",
+                "node refresh cannot change TLS identity, trust or credentials; preview a full profile",
             ));
         }
-        let existing = current.nodes.iter().find(|n| n.name == node.name);
         node.ca_file = existing.and_then(|n| n.ca_file.clone());
         node.ca_pem = existing.and_then(|n| n.ca_pem.clone());
-        node.token = existing
-            .or_else(|| current.nodes.iter().find(|n| n.token_env == node.token_env))
-            .and_then(|n| n.token.clone());
+        node.token = existing.and_then(|n| n.token.clone());
     }
     let mut next = current.clone();
     if let Some(settings) = &current.subscription
@@ -298,6 +300,31 @@ token_env = "TOKEN"
             current.nodes[0].token.as_deref(),
             Some("12".repeat(32).as_str())
         );
+    }
+    #[test]
+    fn node_only_refresh_uses_local_name_and_never_reassigns_another_nodes_identity() {
+        let mut current = config();
+        current.nodes[0].token = Some("12".repeat(32));
+        let mut secondary = current.nodes[0].clone();
+        secondary.name = "secondary".into();
+        secondary.token_env = "SECOND".into();
+        secondary.token = Some("34".repeat(32));
+        current.nodes.push(secondary);
+        let update = feed("primary").replace("token_env = \"TOKEN\"\n", "");
+        let imported = merge(&current, update.as_bytes()).expect("local identity");
+        assert_eq!(imported.nodes[0].token_env, "TOKEN");
+        assert_eq!(imported.nodes[0].token, current.nodes[0].token);
+        for changed in [
+            feed("primary").replace("TOKEN", "SECOND"),
+            update.replace("example.com", "other.example"),
+            feed("new"),
+        ] {
+            assert!(merge(&current, changed.as_bytes()).is_err());
+        }
+        assert!(crate::config::document::encode_nodes(&current.nodes).is_err());
+        current.nodes[0].token = None;
+        current.nodes[0].ca_file = Some("private-ca.pem".into());
+        assert!(crate::config::document::encode_nodes(&current.nodes[..1]).is_err());
     }
     #[test]
     fn invalid_feeds_cannot_remove_pins_rules_or_introduce_local_files() {

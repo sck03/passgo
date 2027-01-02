@@ -101,6 +101,9 @@ async fn stalled_reset_releases_the_flow_and_revocation_preserves_its_first_erro
         config.devices[0].token_sha256 = hex::encode(rand::random::<[u8; 32]>());
         f.server.server.reload(config).unwrap();
         let reason = events.recv().await.unwrap().reason;
+        assert!(reason.starts_with("FORWARD_IO "), "{reason}");
+        assert!(reason.contains("wire_reason=DIAL outcome=forward-failed"));
+        assert!(reason.len() <= 1024);
         assert!(reason.contains("cause=connection-reset"), "{reason}");
         assert!(reason.contains("reset_result=cancelled"), "{reason}");
         assert!(!reason.contains("reset_cancel_ms=none"));
@@ -136,6 +139,8 @@ async fn one_way_interruption_reports_eof_timeout_without_holding_business_credi
         assert_eq!(before.global_used, 1);
         let event = events.recv().await.unwrap();
         for value in [
+            "FORWARD_IO ",
+            "wire_reason=DIAL",
             "cause=connection-reset",
             "stage=forward",
             "reset_result=timeout",
@@ -149,6 +154,7 @@ async fn one_way_interruption_reports_eof_timeout_without_holding_business_credi
         let after = capacity(&monitoring, &f.token).await;
         assert!(after.buffer_used < before.buffer_used);
         assert_eq!(after.global_used, 1);
+        assert!(!task.is_finished(), "relay exited: {}", stats.view());
         drop((stalled, healthy));
         task.abort();
         f.server.shutdown().await;

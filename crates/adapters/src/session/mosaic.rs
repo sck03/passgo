@@ -206,13 +206,17 @@ impl MosaicState {
         self.receiver.set_storage(INCLUDED + self.storage.bytes());
     }
     pub fn input(&mut self, frame: &Frame, link: &Link) -> Result<Effects> {
-        if frame.op == "MAP" {
-            self.receiver.announce(frame.uint(0)?)?;
-            return Ok(Effects::default());
-        }
         let now = Instant::now();
-        if let Some(sample) = link.stream.path_sample() {
+        // A TCP MAP carries the range of the whole batch. One RTT sample there
+        // avoids querying the QUIC connection lock for every source and row.
+        if (frame.op == "MAP" || link.n.kind == Kind::Udp)
+            && let Some(sample) = link.stream.path_sample()
+        {
             self.receiver.set_rtt(sample.rtt);
+        }
+        if frame.op == "MAP" {
+            self.receiver.announce(frame.uint(0)?, now)?;
+            return Ok(Effects::default());
         }
         self.receiver.expire(now);
         let wanted = self.receiver.reservation(frame)?;
@@ -291,10 +295,12 @@ impl MosaicState {
             self.encoder.observe(sample);
             self.code_gap = udp::repair_gap(Some(sample), udp::REPAIR_DELAY);
         }
-        if link.n.kind == Kind::Tcp {
-            link.send(&link.frame("MAP", vec![V::U(checked_add(message, bytes.len())?)]))
-                .await?;
-        }
+        // Validate the entire range before the first native submission.
+        let tcp_end = if link.n.kind == Kind::Tcp {
+            Some(checked_add(message, bytes.len())?)
+        } else {
+            None
+        };
         let count = bytes.len().div_ceil(payload).max(1);
         for index in 0..count {
             let start = index * payload;
@@ -319,9 +325,15 @@ impl MosaicState {
                 return Ok(());
             }
             let codes = self.encoder.codes_if(|| may_send(link, at));
-            self.send_codes(codes, link, at).await;
+            if !codes.is_empty() {
+                self.send_codes(codes, link, at).await;
+            }
         }
-        if link.n.kind == Kind::Udp && (!continuing_tail || !self.encoder.pending_udp()) {
+        // Reliable MAP closes a batch after local native submission. A blocked
+        // send cannot announce unsent originals as immediately recoverable.
+        if let Some(end) = tcp_end {
+            link.send(&link.frame("MAP", vec![V::U(end)])).await?;
+        } else if !continuing_tail || !self.encoder.pending_udp() {
             // Keep a sparse tail's original deadline. An exact boundary only
             // schedules retirement of overlap, never another coding row.
             self.udp_interval = Some(UdpInterval {
@@ -856,6 +868,79 @@ mod tests {
             vec![(0, Bytes::from_static(b"x"))]
         );
     }
+    #[tokio::test]
+    async fn tcp_never_announces_an_invalid_or_cancelled_native_batch() {
+        let mut opts = crate::session::Options::tcp();
+        opts.repair = true;
+        opts.require_repair = true;
+        let h = crate::session::test_support::harness_on(
+            passgo_protocol::Protocol::Mosaic,
+            opts,
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        h.remote.activate_datagrams();
+        let mut state = MosaicState::new(&h.link);
+        let data = Bytes::from(vec![1; 3900]);
+        let counters = &h.link.stream.datagram_counters;
+        assert!(
+            state
+                .send(u64::MAX - 3000, data.clone(), &h.link, Instant::now())
+                .await
+                .is_err()
+        );
+        assert_eq!(counters.sent.load(Ordering::Relaxed), 0);
+        assert_eq!(h.link.budget.submitted_bytes(), 0);
+
+        // A cancelled request with a blocked source must not have published
+        // the full range to a peer which could already be asking for fills.
+        h.link.budget.set_rate(1);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(100),
+                state.send(0, data, &h.link, Instant::now())
+            )
+            .await
+            .is_err()
+        );
+        let stats = h.link.budget.metrics();
+        assert_eq!(stats.pending_jobs, 0);
+        assert_eq!(stats.control_bytes, 0);
+        assert_eq!(h.link.budget.submitted_bytes(), stats.encoded_data_bytes);
+    }
+
+    #[tokio::test]
+    async fn tcp_map_write_failure_keeps_original_submission_distinct() {
+        let mut opts = crate::session::Options::tcp();
+        opts.repair = true;
+        opts.require_repair = true;
+        let mut h = crate::session::test_support::harness_on(
+            passgo_protocol::Protocol::Mosaic,
+            opts,
+            passgo_transport::Carrier::H3,
+        )
+        .await;
+        h.remote.activate_datagrams();
+        h.link.budget.set_rate(0);
+        let mut state = MosaicState::new(&h.link);
+        // Force reliable MAP rejection independently of native credit.
+        h.link.n.max_record = 1;
+        assert!(
+            state
+                .send(0, Bytes::from_static(b"first"), &h.link, Instant::now())
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            h.link.stream.datagram_counters.sent.load(Ordering::Relaxed),
+            1
+        );
+        let stats = h.link.budget.metrics();
+        assert!(stats.encoded_data_bytes > 0);
+        assert_eq!(h.link.budget.submitted_bytes(), stats.encoded_data_bytes);
+        assert_eq!(stats.pending_jobs, 0);
+    }
+
     #[tokio::test]
     async fn reliable_progress_survives_exhausted_optional_repair_storage() {
         let mut h = crate::session::test_support::harness_on(

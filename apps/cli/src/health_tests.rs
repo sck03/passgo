@@ -24,6 +24,8 @@ async fn monitor_exits_on_stopped_or_replaced_core() {
                         active_flows: 0,
                         application_upload_bytes: 0,
                         application_download_bytes: 0,
+                        application_upload_rate: None,
+                        application_download_rate: None,
                         saved_file_matches: None,
                         sequence: 1,
                         network_generation: 1,

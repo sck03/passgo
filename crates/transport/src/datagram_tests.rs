@@ -19,7 +19,6 @@ async fn authenticated_native_window_survives_delayed_consumer() {
     let serving = tokio::spawn(serve_h3(
         endpoint,
         Gateway {
-            pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
             reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
             download: None,
             authenticate: Arc::new(move |value| {
@@ -29,7 +28,7 @@ async fn authenticated_native_window_survives_delayed_consumer() {
                 })
             }),
             capabilities: Arc::new(|_| Bytes::new()),
-            incoming,
+            incoming: incoming.into(),
             path: "/passgo".into(),
         },
         stop.clone(),

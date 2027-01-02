@@ -106,9 +106,6 @@ pub fn run(command: &mut Command, seconds: u64) -> Result<Output> {
     let _ = fs::remove_file(path);
     result
 }
-pub fn info() -> Result<BTreeMap<String, String>> {
-    Platform::default().info()
-}
 pub fn failure_hint(
     platform: &Platform,
     state: &BTreeMap<String, String>,
@@ -139,9 +136,13 @@ pub fn failure_hint(
     Ok(Some(
         crate::daemon::SERVER_STARTUP_HINTS
             .iter()
-            .find(|hint| **hint == message)
+            .find(|hint| {
+                message
+                    .strip_prefix(**hint)
+                    .is_some_and(|s| s.is_empty() || s.starts_with(' '))
+            })
             .copied()
-            .unwrap_or("启动原因尚未识别。选择 7 查看本机日志中的具体错误，再选择 3 检查配置。")
+            .unwrap_or("请在“服务与诊断 → 日志”核对本次失败，再到“配置 → 检查配置”查看具体字段。")
             .to_string(),
     ))
 }

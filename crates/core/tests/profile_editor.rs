@@ -39,7 +39,7 @@ proxy_resolver="127.0.0.1:5302"
 real_ip_domains=["fixture.invalid"]
 [tun]
 name="pgtest"
-ipv4="198.19.255.1/30"
+ipv4="172.19.0.1/30"
 ipv6="fd00:7061:7373:1::1/126"
 mtu=1500
 dns_hijack=true

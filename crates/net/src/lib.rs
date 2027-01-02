@@ -16,7 +16,7 @@ mod queue;
 mod udp;
 use futures_util::{SinkExt, StreamExt};
 use passgo_core::{
-    client::{Client, FlowOptions},
+    client::{Client, FlowOptions, IngressReservation, QueueBudget},
     config::TunConfig,
     dns,
 };
@@ -36,25 +36,22 @@ pub struct PacketPort {
 pub struct PacketRunner {
     client: Arc<Client>,
     mtu: usize,
-    slots: usize,
     input: PacketOutput,
     output: PacketInput,
-    _reservation: Box<dyn Send + Sync>,
+    _reservation: IngressReservation,
 }
 pub fn packet_port(client: Arc<Client>, mtu: usize) -> io::Result<(PacketPort, PacketRunner)> {
     if !(1280..=fragments::MAX).contains(&mtu) {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    // Only the stack's non-resizable channels and normalization scratch space
-    // need startup credit. External queues and fragment keys pay on demand.
-    let packet = std::mem::size_of::<Vec<u8>>();
-    let bytes_per_slot = mtu
-        + packet
-        + 3 * (fragments::MAX + packet)
-        + 2 * std::mem::size_of::<std::net::SocketAddr>();
-    let (slots, reservation) = client
-        .reserve_packet_queues(bytes_per_slot, 2 * fragments::MAX)
-        .ok_or(io::ErrorKind::OutOfMemory)?;
+    // Prepay a progress handoff per stack queue, plus temporary frames under
+    // validation, encoding or delivery. Queue depth grows with live leases.
+    let frame = fragments::MAX + size_of::<Vec<u8>>();
+    let handoffs = 4 * QueueBudget::item_bytes(frame);
+    let scratch = 4 * frame;
+    let reservation = client
+        .reserve_ingress(handoffs + scratch)
+        .map_err(|_| io::ErrorKind::OutOfMemory)?;
     let (tx, input) = queue::channel(&client);
     let (output, rx) = queue::channel(&client);
     Ok((
@@ -67,7 +64,6 @@ pub fn packet_port(client: Arc<Client>, mtu: usize) -> io::Result<(PacketPort, P
             output,
             client,
             mtu,
-            slots,
             _reservation: reservation,
         },
     ))
@@ -76,17 +72,15 @@ impl PacketRunner {
     pub async fn run(mut self, hijack_dns: bool, cancel: CancellationToken) -> io::Result<()> {
         let mtu = self.mtu;
         let client = self.client;
-        let slots = self.slots;
         let sockets = client.clone();
+        let packets = client.clone();
         let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
             .reserve_tcp_buffers(move || sockets.reserve_tun_tcp(mtu))
+            .reserve_packet_buffers(move || Box::new(queue::StackBudget(packets.ingress_budget())))
             .enable_tcp(true)
             .enable_udp(true)
             .enable_icmp(false)
             .mtu(mtu)
-            .stack_buffer_size(slots)
-            .tcp_buffer_size(slots)
-            .udp_buffer_size(slots)
             .build()?;
         let (mut stack_tx, mut stack_rx) = stack.split();
         let mut tasks = tokio::task::JoinSet::<io::Result<()>>::new();

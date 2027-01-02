@@ -81,26 +81,13 @@ impl Client {
             .collect();
         let next = page.next().and_then(|_| flows.last().map(|flow| flow.id));
         passgo_control::FlowPage {
-            health: passgo_control::HealthView {
-                active_flows: records.len(),
-                application_upload_bytes: self.traffic.upload.load(Ordering::Relaxed),
-                application_download_bytes: self.traffic.download.load(Ordering::Relaxed),
-                instance: self.instance.clone(),
-                generation: state.generation,
-                running: state.running,
-                sequence: *self.sequence.borrow(),
-                network_generation: state.network_generation,
-                saved_file_matches: None,
-            },
+            health: self.health_for(&state, records.len()),
             flows,
             after,
             next,
         }
     }
     pub fn snapshot(&self) -> Snapshot {
-        self.snapshot_page(None, false)
-    }
-    pub(super) fn snapshot_page(&self, after: Option<u64>, endpoints: bool) -> Snapshot {
         // Keep the configuration read lock until its sequence is sampled. An old
         // configuration must never consume the sequence of a newer publication.
         let state = self.state.read().expect("state lock");
@@ -108,35 +95,16 @@ impl Client {
         let capacity = self.slots.view(None);
         let (flows, flows_total, flows_next) = {
             let records = self.flows.read().expect("flows");
-            let mut page = records.range((
-                std::ops::Bound::Excluded(after.unwrap_or(0)),
-                std::ops::Bound::Unbounded,
-            ));
+            let mut page = records.values();
             let flows: Vec<_> = page
                 .by_ref()
-                .take(if endpoints {
-                    passgo_control::FLOW_ENDPOINT_PAGE_SIZE
-                } else {
-                    passgo_control::FLOW_PAGE_SIZE
-                })
-                .map(|(_, flow)| {
-                    if endpoints {
-                        flow.endpoint_snapshot()
-                    } else {
-                        flow.snapshot()
-                    }
-                })
+                .take(passgo_control::FLOW_PAGE_SIZE)
+                .map(|flow| flow.snapshot())
                 .collect();
             let next = page.next().and_then(|_| flows.last().map(|flow| flow.id));
             (flows, records.len(), next)
         };
-        let upload = self.traffic.upload.load(Ordering::Relaxed);
-        let download = self.traffic.download.load(Ordering::Relaxed);
-        let rates = self.rates.lock().expect("rate meter").sample(
-            Instant::now(),
-            [upload, download],
-            state.running,
-        );
+        let health = self.health_for(&state, flows_total);
         Snapshot {
             profile_id: self.profile_id.clone(),
             active_revision: state.active_revision.to_string(),
@@ -176,20 +144,20 @@ impl Client {
                 .as_ref()
                 .map(|c| state.url_tests.snapshot(c)),
             system_proxy: None,
-            application_upload_rate: rates.map(|r| r[0]),
-            application_download_rate: rates.map(|r| r[1]),
+            application_upload_rate: health.application_upload_rate,
+            application_download_rate: health.application_download_rate,
             fake_ip: config
                 .dns
                 .as_ref()
-                .filter(|d| d.fake_ip)
+                .filter(|d| d.uses_fake_ip())
                 .map(|_| self.fake_ip.status()),
-            instance: self.instance.clone(),
+            instance: health.instance,
             paths: self.capability_snapshot(&state),
             cooldowns: self.cooldown_snapshot(),
             budget: self.budget.metrics(),
             egress_managed: passgo_socket::managed(),
             generation: state.generation,
-            sequence: *self.sequence.borrow(),
+            sequence: health.sequence,
             running: state.running,
             status: if state.running {
                 "运行中"
@@ -220,8 +188,8 @@ impl Client {
             persistent_configuration: self.store.is_some(),
             network_monitor_active: self.network_monitor.load(Ordering::Acquire),
             network_generation: state.network_generation,
-            application_upload_bytes: upload,
-            application_download_bytes: download,
+            application_upload_bytes: health.application_upload_bytes,
+            application_download_bytes: health.application_download_bytes,
             events: self
                 .diagnostics
                 .read()
@@ -233,7 +201,7 @@ impl Client {
             flows,
             flows_total,
             flows_next,
-            flows_after: after,
+            flows_after: None,
             reason: "节点/协议/地址族仅影响新连接；共享上限即时生效；到目标地址族未验证".into(),
             routing_profile: config.routing.profile.text().into(),
             outbound_mode: config.routing.mode.text().into(),

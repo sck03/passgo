@@ -61,7 +61,7 @@ class Observer(unittest.TestCase):
                 'health': {'instance': 'b' * 32, 'generation': 1, 'network_generation': 1,
                            'sequence': 1,
                            'running': True, 'active_flows': 0, 'application_upload_bytes': 0,
-                           'application_download_bytes': 0}}
+                           'application_download_bytes': 0, 'application_upload_rate': 12, 'application_download_rate': 0}}
     def run_peer(self, body=None, framed=True, mutate=None, chunked=False):
         if self.endpoint.exists(): self.endpoint.unlink()
         listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -98,6 +98,12 @@ class Observer(unittest.TestCase):
         fence = self.state / 'preparing'
         fence.touch()
         self.assertEqual(phase(), 'preparing')
+        fence.write_text('ingress\n')
+        (self.state / 'phase').write_text('blocked\n')
+        waiting = json.loads(subprocess.check_output([self.binary]))['gateway']
+        self.assertEqual(waiting['phase'], 'preparing')
+        self.assertTrue(waiting['interface_waiting'] and waiting['failure_blocked'])
+        fence.write_text('')
         (self.state / 'phase').write_text('stopped\n')
         self.assertEqual(phase(), 'preparing')
         (self.root / 'activation.pending').touch()

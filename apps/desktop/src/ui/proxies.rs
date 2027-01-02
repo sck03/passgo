@@ -173,11 +173,11 @@ pub(super) fn render(view: &Desktop, cx: &mut Context<Desktop>) -> AnyElement {
                     }));
             v_flex()
                 .gap_2()
-                .child(
-                    div()
-                        .font_medium()
-                        .child(format!("{} · {}", group.name, group.strategy)),
-                )
+                .child(div().font_medium().child(format!(
+                    "{} · {}",
+                    group.name,
+                    dashboard::strategy(snapshot, &group.strategy)
+                )))
                 .child(members)
         }));
     let wide = view.content_width >= 820.;

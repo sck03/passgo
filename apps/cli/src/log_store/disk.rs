@@ -1,6 +1,8 @@
+mod ranges;
+mod tail;
+
 use super::*;
 use std::{
-    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -13,15 +15,32 @@ impl Drop for Guard {
 }
 struct Segment {
     path: PathBuf,
+    handle: Option<File>,
     bytes: usize,
     age: u64,
     newest_age: u64,
     complete: bool,
 }
+impl Segment {
+    fn id(&self) -> io::Result<u128> {
+        // Names were checked by the owned-directory inventory.
+        let id = self.key().get(4..36).ok_or_else(invalid)?;
+        u128::from_str_radix(id, 16).map_err(|_| invalid())
+    }
+    fn key(&self) -> &str {
+        self.path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+    }
+}
+const STATUS_BYTES: usize = SEGMENT_BYTES / 4;
 pub(super) struct Store {
     root: PathBuf,
     role: Role,
     counters: (u64, u64),
+    cleanup_failures: u64,
+    last_cleanup_error: Option<CleanupError>,
 }
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid owned log store")
@@ -65,9 +84,8 @@ fn open(path: &Path, append: bool, new: bool) -> io::Result<File> {
     }
     Ok(file)
 }
-fn read(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+fn reader(path: &Path) -> io::Result<File> {
     regular(path)?;
-    let mut bytes = Vec::new();
     let mut o = OpenOptions::new();
     o.read(true);
     #[cfg(unix)]
@@ -75,7 +93,15 @@ fn read(path: &Path, max: usize) -> io::Result<Vec<u8>> {
         use std::os::unix::fs::OpenOptionsExt;
         o.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    o.open(path)?.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    let file = o.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(invalid());
+    }
+    Ok(file)
+}
+fn read(path: &Path, max: usize) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader(path)?.take(max as u64 + 1).read_to_end(&mut bytes)?;
     if bytes.len() > max {
         Err(invalid())
     } else {
@@ -88,10 +114,12 @@ impl Store {
             root,
             role,
             counters: (0, 0),
+            cleanup_failures: 0,
+            last_cleanup_error: None,
         }
     }
     fn guard(&self, create: bool) -> io::Result<Option<Guard>> {
-        if !self.root.try_exists()? {
+        if fs::symlink_metadata(&self.root).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             if !create {
                 return Ok(None);
             }
@@ -109,7 +137,7 @@ impl Store {
             return Err(invalid());
         }
         let lock = self.root.join(".lock");
-        let file = if lock.exists() {
+        let file = if lock.try_exists()? {
             regular(&lock)?;
             open(&lock, false, false)?
         } else {
@@ -141,7 +169,7 @@ impl Store {
         let guard = Guard(file);
         let owner = self.root.join(".owner");
         let magic = format!("PASSGO_LOGS_1 {}\n", self.role.name());
-        if !owner.exists() {
+        if !owner.try_exists()? {
             if !create
                 || fs::read_dir(&self.root)?
                     .any(|entry| entry.map_or(true, |e| e.file_name() != ".lock"))
@@ -156,6 +184,9 @@ impl Store {
         Ok(Some(guard))
     }
     fn segments(&self, now: &Stamp) -> io::Result<Vec<Segment>> {
+        self.inventory(now, None)
+    }
+    fn inventory(&self, now: &Stamp, pin: Option<&ranges::Ranges>) -> io::Result<Vec<Segment>> {
         let mut result = Vec::new();
         // Older writers created a new tiny segment on every process start.
         // Admit a bounded recovery inventory, validating it in full before any
@@ -178,20 +209,29 @@ impl Store {
                 return Err(invalid());
             }
             let path = entry.path();
-            regular(&path)?;
-            let bytes = entry.metadata()?.len() as usize;
+            let mut file = reader(&path)?;
+            let bytes = usize::try_from(file.metadata()?.len()).map_err(|_| invalid())?;
             if bytes > SEGMENT_BYTES || result.len() >= max {
                 return Err(invalid());
             }
-            let mut data = Vec::new();
-            let mut reader = OpenOptions::new();
-            reader.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                reader.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+            if let Some(ranges) = pin {
+                // A query has no eviction or append decisions. Unindexed files
+                // are scanned first, including a writer's current segment.
+                let newest_age = ranges.newest(name, &file, now).unwrap_or(0);
+                result.push(Segment {
+                    path,
+                    handle: Some(file),
+                    bytes,
+                    age: 0,
+                    newest_age,
+                    complete: false,
+                });
+                if result.len() > self.segment_limit() {
+                    return Err(invalid());
+                }
+                continue;
             }
-            let mut file = reader.open(&path)?;
+            let mut data = Vec::new();
             (&mut file).take(2048).read_to_end(&mut data)?;
             let age = data
                 .split(|b| *b == b'\n')
@@ -213,6 +253,7 @@ impl Store {
             let complete = bytes == 0 || data.last() == Some(&b'\n');
             result.push(Segment {
                 path,
+                handle: None,
                 bytes,
                 age,
                 newest_age,
@@ -232,7 +273,7 @@ impl Store {
         reserve_segment: bool,
         status: &mut Status,
     ) -> io::Result<()> {
-        let capacity = self.role.capacity() - SEGMENT_BYTES - 8192;
+        let capacity = self.role.capacity() - SEGMENT_BYTES - STATUS_BYTES - 8192;
         let limit = self.segment_limit() - usize::from(reserve_segment);
         let mut total: usize = segments.iter().map(|s| s.bytes).sum();
         let mut remove = 0;
@@ -256,19 +297,26 @@ impl Store {
             .write_failed
             .saturating_add(counters.1.saturating_sub(self.counters.1));
     }
+    pub(super) fn cleanup_failed(&mut self, now: &Stamp, kind: io::ErrorKind) {
+        self.cleanup_failures = self.cleanup_failures.saturating_add(1);
+        self.last_cleanup_error = Some(CleanupError {
+            utc: now.utc,
+            kind: kind.into(),
+        });
+    }
     fn status(&self) -> io::Result<Status> {
         let path = self.root.join(".status");
-        if !path.exists() {
+        if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
             return Ok(Status::default());
         }
-        serde_json::from_slice(&read(&path, 4096)?).map_err(|_| invalid())
+        serde_json::from_slice(&read(&path, STATUS_BYTES)?).map_err(|_| invalid())
     }
     fn replace(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
         let temp = self
             .root
             .join(format!("seg-{:032x}.jsonl", rand::random::<u128>()));
+        let mut f = open(&temp, false, true)?;
         let result = (|| {
-            let mut f = open(&temp, false, true)?;
             f.write_all(bytes)?;
             f.sync_all()?;
             drop(f);
@@ -279,21 +327,48 @@ impl Store {
         }
         result
     }
-    fn save_status(&self, status: &Status) -> io::Result<()> {
+    fn save_status(&mut self, status: &mut Status) -> io::Result<()> {
+        status.cleanup_failed = status.cleanup_failed.saturating_add(self.cleanup_failures);
+        if let Some(error) = &self.last_cleanup_error {
+            status.last_cleanup_error = Some(error.clone());
+        }
         let bytes = serde_json::to_vec(status).map_err(|_| invalid())?;
-        self.replace(&self.root.join(".status"), &bytes)
+        if bytes.len() > STATUS_BYTES {
+            return Err(invalid());
+        }
+        self.replace(&self.root.join(".status"), &bytes)?;
+        self.cleanup_failures = 0;
+        self.last_cleanup_error = None;
+        Ok(())
     }
     pub(super) fn prune(&mut self, now: &Stamp, counters: Option<(u64, u64)>) -> io::Result<()> {
         let Some(_guard) = self.guard(false)? else {
             return Ok(());
         };
         let mut status = self.status()?;
-        for segment in self.segments(now)? {
-            let bytes = read(&segment.path, SEGMENT_BYTES)?;
+        let mut ranges = ranges::Ranges::load(&status, now);
+        let mut segments = Vec::new();
+        for mut segment in self.segments(now)? {
+            let mut file = reader(&segment.path)?;
+            if ranges.newest(segment.key(), &file, now).is_some() {
+                segments.push(segment);
+                continue;
+            }
+            let mut bytes = vec![0; segment.bytes];
+            file.read_exact(&mut bytes)?;
+            if ranges.verified_newest(segment.key(), &bytes, now).is_some() {
+                segments.push(segment);
+                continue;
+            }
+            let mut summary = ranges::Summary::default();
             let mut retained = Vec::with_capacity(bytes.len());
             for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
                 match parse(line) {
                     Some(record) if record.age(now).is_some_and(|age| age < RETENTION_MS) => {
+                        if retained.is_empty() {
+                            segment.age = record.age(now).ok_or_else(invalid)?;
+                        }
+                        summary.add(&record);
                         retained.extend_from_slice(line);
                         retained.push(b'\n');
                     }
@@ -301,21 +376,29 @@ impl Store {
                     None => status.invalid = status.invalid.saturating_add(1),
                 }
             }
-            if retained.len() != bytes.len() {
-                if retained.is_empty() {
-                    fs::remove_file(&segment.path)?;
-                } else {
-                    self.replace(&segment.path, &retained)?;
-                }
+            if retained.is_empty() {
+                fs::remove_file(&segment.path)?;
+                continue;
             }
+            if retained.len() > SEGMENT_BYTES {
+                return Err(invalid());
+            }
+            if retained != bytes {
+                self.replace(&segment.path, &retained)?;
+                segment.bytes = retained.len();
+                file = reader(&segment.path)?;
+            }
+            ranges.update(segment.key(), summary, &retained, &file);
+            segments.push(segment);
         }
-        let mut segments = self.segments(now)?;
+        segments.sort_by(|a, b| b.age.cmp(&a.age).then_with(|| a.path.cmp(&b.path)));
         self.trim(&mut segments, 0, false, &mut status)?;
+        ranges.save(&segments, &mut status);
         status.last_cleanup = now.utc;
         if let Some(counters) = counters {
             self.count(&mut status, counters);
         }
-        self.save_status(&status)?;
+        self.save_status(&mut status)?;
         if let Some(counters) = counters {
             self.counters = counters;
         }
@@ -343,6 +426,7 @@ impl Store {
         }
         let mut segments = self.segments(now)?;
         let mut status = self.status()?;
+        let evicted = status.evicted;
         // Reserve one metadata slot before choosing a segment; all writers pick
         // under the same directory lock rather than retaining stale file state.
         self.trim(&mut segments, encoded.len(), true, &mut status)?;
@@ -365,76 +449,65 @@ impl Store {
             regular(&path)?;
             open(&path, true, false)?.write_all(&encoded)?;
         }
-        self.count(&mut status, counters);
-        self.save_status(&status)?;
-        self.counters = counters;
+        if counters != self.counters || self.cleanup_failures != 0 || status.evicted != evicted {
+            self.count(&mut status, counters);
+            self.save_status(&mut status)?;
+            self.counters = counters;
+        }
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn read(&self, now: &Stamp) -> io::Result<serde_json::Value> {
-        let Some(_guard) = self.guard(false)? else {
-            return Ok(
-                serde_json::json!({"ok":true,"text":"","retention_hours":24,"capacity_bytes":self.role.capacity(),"used_bytes":0}),
-            );
-        };
-        let mut segments = self.segments(now)?;
-        let total: usize = segments.iter().map(|s| s.bytes).sum();
-        let mut rows: VecDeque<(u64, String)> = VecDeque::new();
-        let mut text_bytes = 0;
-        let mut full = false;
-        segments.sort_by_key(|segment| segment.newest_age);
-        for segment in &segments {
-            for line in read(&segment.path, SEGMENT_BYTES)?
-                .split(|b| *b == b'\n')
-                .rev()
-            {
-                let Some(record) =
-                    parse(line).filter(|r| r.age(now).is_some_and(|a| a < RETENTION_MS))
-                else {
-                    continue;
-                };
-                let age = record.age(now).unwrap_or(u64::MAX);
-                if full && rows.front().is_some_and(|(oldest, _)| age >= *oldest) {
-                    // Writers stamp before waiting for the directory lock, so
-                    // a delayed older batch can follow newer records in any
-                    // segment. Skip this row without hiding earlier new rows.
-                    continue;
-                }
-                let timestamp = record
-                    .utc
-                    .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t as i64).ok())
-                    .and_then(|t| {
-                        t.format(&time::format_description::well_known::Rfc3339)
-                            .ok()
-                    })
-                    .unwrap_or_else(|| "时间未知".into());
-                let level = match record.level.as_str() {
-                    "warning" => "warn",
-                    "error" => "err",
-                    _ => "info",
-                };
-                let row = format!(
-                    "{timestamp} user.{level} passgo-core[{}]: {}\n",
-                    record.pid, record.message
-                );
-                text_bytes += row.len();
-                let position = rows
-                    .iter()
-                    .position(|(a, _)| *a <= age)
-                    .unwrap_or(rows.len());
-                rows.insert(position, (age, row));
-                while rows.len() > 120 || text_bytes > 24576 {
-                    full = true;
-                    if let Some((_, row)) = rows.pop_front() {
-                        text_bytes -= row.len();
-                    }
-                }
+        self.query(now, &Filter::default())
+    }
+
+    pub(super) fn query(&self, now: &Stamp, filter: &Filter) -> io::Result<serde_json::Value> {
+        let mut tail = tail::Tail::default();
+        let Some(guard) = self.guard(false)? else {
+            if filter.before.is_some() {
+                return Err(invalid());
             }
-        }
-        let text: String = rows.into_iter().map(|(_, row)| row).collect();
+            return Ok(tail.finish(Status::default(), self.role.capacity(), 0));
+        };
         let status = self.status()?;
-        Ok(
-            serde_json::json!({"ok":true,"text":text,"retention_hours":24,"capacity_bytes":self.role.capacity(),"used_bytes":total,"expired":status.expired,"evicted":status.evicted,"invalid":status.invalid,"dropped":status.dropped,"write_failed":status.write_failed,"last_cleanup":status.last_cleanup}),
-        )
+        let ranges = ranges::Ranges::load(&status, now);
+        let mut segments = self
+            .inventory(now, Some(&ranges))
+            .or_else(|_| self.segments(now))?;
+        let total = segments.iter().map(|s| s.bytes).sum();
+        segments.sort_by_key(|s| s.newest_age);
+        if let Some(cursor) = &filter.before {
+            tail.seek(cursor, &segments, now)?;
+        }
+        // Pin the current versions and lengths. Writers only append or replace
+        // atomically. Parsing an old view cannot hold up appends or rotation.
+        // Keep the serialized fallback for fragmented stores or scarce fds.
+        if segments.iter().all(|s| s.handle.is_some()) {
+            drop(guard);
+        }
+        let mut bytes = Vec::new();
+        for mut segment in segments {
+            if filter.pid.is_none() && segment.handle.is_some() && tail.too_old(segment.newest_age)
+            {
+                continue;
+            }
+            let file = match segment.handle.take() {
+                Some(file) => file,
+                None => reader(&segment.path)?,
+            };
+            bytes.resize(segment.bytes, 0);
+            file.take(segment.bytes as u64).read_exact(&mut bytes)?;
+            if tail.full()
+                && filter.pid.is_none()
+                && ranges
+                    .verified_newest(segment.key(), &bytes, now)
+                    .is_some_and(|age| tail.too_old(age))
+            {
+                continue;
+            }
+            tail.scan(&bytes, segment.id()?, now, filter);
+        }
+        Ok(tail.finish(status, self.role.capacity(), total))
     }
 }
 fn parse(line: &[u8]) -> Option<Record> {
@@ -468,6 +541,235 @@ mod tests {
         full.push(b'\n');
         full
     }
+    #[test]
+    fn issues_filter_before_truncation_and_use_the_current_process_start() {
+        let directory = crate::scratch::Scratch::new();
+        let mut store = Store::new(directory.path().join("server"), Role::Server);
+        let mut records = vec![
+            Record::new(stamp(0), "error", "OLD_ERROR".into()),
+            Record::new(stamp(1), "info", "STARTUP_STAGE stage=process".into()),
+            Record::new(stamp(2), "warning", "CURRENT_WARNING".into()),
+        ];
+        records.extend((3..200).map(|i| Record::new(stamp(i), "info", "DETAIL".into())));
+        for batch in records.chunks(32) {
+            store.append(batch, &stamp(200), (0, 0)).expect("append");
+        }
+        store.cleanup_failed(&stamp(200), io::ErrorKind::PermissionDenied);
+        store.prune(&stamp(201), None).expect("recovered");
+        let all = store.read(&stamp(202)).expect("read");
+        assert_eq!(all["truncated"], true);
+        assert_eq!(all["cleanup_failed"], 1);
+        assert_eq!(all["last_cleanup_error"]["kind"], "permission");
+        assert_eq!(all["last_cleanup_error"]["utc"].as_u64(), stamp(200).utc);
+        assert_eq!(all["write_failed"], 0);
+        assert!(
+            !all["text"]
+                .as_str()
+                .expect("text")
+                .contains("CURRENT_WARNING")
+        );
+        let mut filter = Filter {
+            level: Level::Issues,
+            ..Default::default()
+        };
+        let issues = store.query(&stamp(202), &filter).expect("issues");
+        assert_eq!(issues["text"].as_str().expect("text").lines().count(), 2);
+        filter.pid = Some(std::process::id());
+        let current = store.query(&stamp(202), &filter).expect("current");
+        assert_eq!(current["start_confirmed"], true);
+        assert_eq!(current["truncated"], false);
+        let text = current["text"].as_str().expect("text");
+        assert!(text.contains("CURRENT_WARNING"));
+        assert!(!text.contains("OLD_ERROR"));
+    }
+
+    #[test]
+    fn paging_filters_first_and_does_not_repeat_equal_timestamps_or_new_appends() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        let mut store = Store::new(root.clone(), Role::Client);
+        let mut records = Vec::new();
+        for id in 0..311 {
+            records.push(Record::new(stamp(10), "error", format!("FAULT_{id}")));
+            records.push(Record::new(stamp(11), "warning", "OTHER".repeat(170)));
+        }
+        for batch in records.chunks(32) {
+            store.append(batch, &stamp(20), (0, 0)).expect("append");
+        }
+        store.prune(&stamp(20), None).expect("index");
+        let mut filter = Filter {
+            level: Level::Error,
+            ..Default::default()
+        };
+        let mut ids = std::collections::BTreeSet::new();
+        let mut pages = 0;
+        let mut cursor = String::new();
+        loop {
+            let page = store.query(&stamp(21 + pages), &filter).expect("read page");
+            let text = page["text"].as_str().expect("text");
+            assert!(text.len() <= 24576 && text.lines().count() <= 120);
+            for line in text.lines() {
+                let (_, id) = line.rsplit_once("FAULT_").expect("only error records");
+                assert!(ids.insert(id.parse::<u32>().expect("number")));
+            }
+            pages += 1;
+            let Some(next) = page["next_before"].as_str() else {
+                break;
+            };
+            assert_eq!(next.len(), 72);
+            assert_eq!(page["truncated"], true);
+            if pages == 1 {
+                cursor = next.into();
+                store
+                    .append(
+                        &[Record::new(stamp(21), "error", "NEW".into())],
+                        &stamp(21),
+                        (0, 0),
+                    )
+                    .expect("new report");
+            }
+            filter.before = Some(next.into());
+        }
+        assert_eq!(pages, 3);
+        assert_eq!(ids, (0..311).collect());
+        let segment = root.join(format!("seg-{}.jsonl", &cursor[..32]));
+        let mut bad = cursor.clone();
+        bad.replace_range(71.., if bad.ends_with('0') { "1" } else { "0" });
+        for invalid in [bad, "界".repeat(24), "../".repeat(24), "a".repeat(71)] {
+            filter.before = Some(invalid);
+            assert!(store.query(&stamp(25), &filter).is_err());
+        }
+        fs::remove_file(segment).expect("simulate rotation");
+        filter.before = Some(cursor);
+        assert!(store.query(&stamp(26), &filter).is_err());
+    }
+
+    #[test]
+    fn cached_time_bounds_never_hide_modified_or_out_of_order_rows() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("server");
+        let mut store = Store::new(root.clone(), Role::Server);
+        drop(store.guard(true).expect("initialize"));
+        let segment = root.join(format!("seg-{:032x}.jsonl", 1));
+        let other = root.join(format!("seg-{:032x}.jsonl", 2));
+        let now = stamp(4000);
+        let batch = |ms| {
+            let mut data = vec![];
+            for (t, name) in [(1, "START"), (ms, "MIDDLE"), (2, "END")] {
+                serde_json::to_writer(&mut data, &Record::new(stamp(t), "error", name.into()))
+                    .expect("row");
+                data.push(b'\n');
+            }
+            data
+        };
+        fs::write(&segment, batch(1000)).expect("old");
+        fs::write(
+            &other,
+            full_segment(&Record::new(stamp(2000), "info", "REGULAR".into())),
+        )
+        .expect("new");
+        store.prune(&now, None).expect("cache bounds");
+        let before = store.read(&now).expect("before");
+        assert!(!before["text"].as_str().expect("text").contains("MIDDLE"));
+        let mtime = fs::metadata(&segment)
+            .expect("segment metadata")
+            .modified()
+            .expect("mtime");
+        fs::write(&segment, batch(3000)).expect("same size, different timestamp");
+        open(&segment, false, false)
+            .expect("file")
+            .set_modified(mtime)
+            .expect("restore mtime");
+        let after = store.read(&now).expect("modified");
+        assert!(
+            after["text"]
+                .as_str()
+                .expect("text")
+                .lines()
+                .last()
+                .expect("tail")
+                .ends_with("MIDDLE")
+        );
+        store.prune(&now, None).expect("refresh");
+        assert_eq!(store.read(&now).expect("verified")["text"], after["text"]);
+        let mut status = store.status().expect("status");
+        let mut index: serde_json::Value = serde_json::from_str(&status.ranges).expect("ranges");
+        let key = segment.file_name().expect("name").to_str().expect("ASCII");
+        index[key]["uptime"][1] = 1000.into();
+        status.ranges = index.to_string();
+        store
+            .save_status(&mut status)
+            .expect("corrupt a valid bound");
+        assert_eq!(
+            store.read(&now).expect("verify damaged bounds")["text"],
+            after["text"]
+        );
+        let rollback = stamp(2500);
+        assert!(
+            !store.read(&rollback).expect("rollback")["text"]
+                .as_str()
+                .expect("text")
+                .contains("MIDDLE")
+        );
+        status.ranges = "{bad".into();
+        store
+            .save_status(&mut status)
+            .expect("simulate damaged cache");
+        assert_eq!(store.read(&now).expect("recovered")["text"], after["text"]);
+        store
+            .prune(&stamp(RETENTION_MS + 3000), None)
+            .expect("expire");
+        assert!(store.segments(&now).expect("empty").is_empty());
+    }
+
+    #[test]
+    fn pinned_reader_keeps_a_consistent_prefix_across_append_and_rotation() {
+        let directory = crate::scratch::Scratch::new();
+        let mut store = Store::new(directory.path().join("client"), Role::Client);
+        let record = |n| Record::new(stamp(n), "info", format!("row-{n}"));
+        store
+            .append(&[record(1)], &stamp(2), (0, 0))
+            .expect("append");
+        store.prune(&stamp(2), None).expect("index");
+        let mut snapshot = store
+            .inventory(&stamp(3), Some(&ranges::Ranges::default()))
+            .expect("pin");
+        let segment = snapshot.pop().expect("one segment");
+        store
+            .append(&[record(3)], &stamp(4), (0, 0))
+            .expect("extend");
+        store
+            .prune(&stamp(RETENTION_MS + 2), None)
+            .expect("rotate while pinned");
+        let mut bytes = vec![0; segment.bytes];
+        segment
+            .handle
+            .expect("open segment")
+            .read_exact(&mut bytes)
+            .expect("old prefix");
+        let old = String::from_utf8(bytes).expect("utf8");
+        assert!(old.contains("row-1"));
+        assert!(!old.contains("row-3"));
+        let live = store.read(&stamp(RETENTION_MS + 2)).expect("new view");
+        assert!(live["text"].as_str().expect("text").contains("row-3"));
+        assert!(!live["text"].as_str().expect("text").contains("row-1"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn broken_owner_or_status_links_are_never_the_same_as_absent_files() {
+        let directory = crate::scratch::Scratch::new();
+        let root = directory.path().join("client");
+        let store = Store::new(root.clone(), Role::Client);
+        std::os::unix::fs::symlink("absent", &root).expect("link");
+        assert!(store.read(&stamp(0)).is_err());
+        fs::remove_file(&root).expect("unlink fixture");
+        drop(store.guard(true).expect("initialize"));
+        std::os::unix::fs::symlink("absent", root.join(".status")).expect("status");
+        assert!(store.read(&stamp(0)).is_err());
+        assert!(root.join(".status").is_symlink());
+    }
+
     #[test]
     fn contended_writer_waits_for_a_short_read_instead_of_losing_the_batch() {
         let directory = crate::scratch::Scratch::new();

@@ -62,10 +62,16 @@ impl QueueBudget {
         self.0.peak.load(Ordering::Relaxed)
     }
 
+    /// Account for the queue node, lease, allocation and metadata even when
+    /// a progress handoff is reserved before the first packet arrives.
+    pub const fn item_bytes(payload: usize) -> usize {
+        payload.saturating_add(128)
+    }
+
     /// Charge a payload plus the queue node, lease, allocation and metadata.
     /// Call before allocation, including for a zero-length datagram.
     pub fn try_reserve(&self, payload: usize) -> Result<QueueLease, QueuePressure> {
-        self.try_reserve_storage(payload.saturating_add(128))
+        self.try_reserve_storage(Self::item_bytes(payload))
     }
 
     pub fn try_reserve_storage(&self, bytes: usize) -> Result<QueueLease, QueuePressure> {

@@ -72,6 +72,7 @@ impl Runtime {
         client: Arc<Client>,
         listeners: Listeners,
         tun: Option<passgo_core::config::TunConfig>,
+        writer: Option<crate::log_store::Writer>,
     ) -> Self {
         let cancel = CancellationToken::new();
         let mut tasks = tokio::task::JoinSet::<Result<()>>::new();
@@ -80,7 +81,7 @@ impl Runtime {
         let log_stop = CancellationToken::new();
         let logging_stop = log_stop.clone();
         let logger = tokio::spawn(async move {
-            event_log::run(logging, events, logging_stop).await;
+            event_log::run(logging, events, writer, logging_stop).await;
         });
         let monitoring = client.clone();
         let monitor_stop = cancel.clone();
@@ -266,6 +267,7 @@ async fn change(
     current: &watch::Sender<Arc<Client>>,
     proxy: &Manager,
     file: &mut Reload,
+    log: &crate::log_store::Lifecycle,
     command: Command,
 ) -> Response {
     if let Some(response) = proxy.command(runtime.client.clone(), &command).await {
@@ -277,9 +279,10 @@ async fn change(
             Ok(next) => next,
             Err(code) => return Response::error(&code),
         };
+        log.maintenance(false).await;
         runtime.stop().await;
         *file = Reload::new(next.path);
-        *runtime = Runtime::start(next.client, next.listeners, None);
+        *runtime = Runtime::start(next.client, next.listeners, None, log.writer());
         runtime.start_updates();
         current.send_replace(runtime.client.clone());
         Response::ok(runtime.client.snapshot())
@@ -329,7 +332,7 @@ pub async fn client(
             Ok(())
         });
     }
-    let mut runtime = Runtime::start(client, listeners, config.tun);
+    let mut runtime = Runtime::start(client, listeners, config.tun, log.writer());
     log.stage("runtime");
     log.emit(
         "info",
@@ -337,6 +340,7 @@ pub async fn client(
     );
     let mut awaiting_confirmation = gateway_dns.is_some();
     if !awaiting_confirmation {
+        log.maintenance(true).await;
         runtime.start_updates();
     }
     let mut file = Reload::new(path);
@@ -351,7 +355,11 @@ pub async fn client(
                 let result = if awaiting_confirmation && !command.read_only() && !gateway_ready() {
                     Response::error("CONFIRMATION_REQUIRED")
                 } else {
-                    change(&mut runtime, &current, &proxy, &mut file, command).await
+                    let result = change(&mut runtime, &current, &proxy, &mut file, log, command).await;
+                    if !awaiting_confirmation && let Some(snapshot) = &result.snapshot {
+                        log.maintenance(snapshot.running).await;
+                    }
+                    result
                 };
                 let _ = reply.send(result);
             }
@@ -361,12 +369,14 @@ pub async fn client(
                 if awaiting_confirmation {
                     if !gateway_ready() { continue; }
                     awaiting_confirmation = false;
+                    log.maintenance(runtime.client.snapshot().running).await;
                     runtime.start_updates();
                 }
                 if reload { file.check(&runtime.client).await; }
             },
         }
     };
+    log.maintenance(false).await;
     control.shutdown().await;
     if !proxy.stop().await {
         eprintln!("system proxy restore unconfirmed; run proxy-recover");

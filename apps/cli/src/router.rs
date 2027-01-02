@@ -5,8 +5,10 @@ use passgo_core::dns::FakeIp;
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, io::Read, net::IpAddr, path::Path};
 mod destinations;
+pub(crate) mod ingress;
 use destinations::Destinations;
 
+pub(crate) const LIST_LIMIT: usize = 128;
 const MARK: &str = "0x39000000";
 const MASK: &str = "0xff000000";
 
@@ -55,8 +57,22 @@ fn read(path: &Path) -> crate::Result<Value> {
     }
     Ok(serde_json::from_slice(&bytes)?)
 }
-pub fn run(network: &Path, settings: &Path, owner: &str) -> crate::Result<()> {
-    println!("{}", plan(&read(network)?, &read(settings)?, owner)?);
+pub async fn run(network: &Path, settings: &Path, owner: &str, resolve: bool) -> crate::Result<()> {
+    let network = read(network)?;
+    let settings = read(settings)?;
+    let result = if resolve {
+        let inventory = crate::openwrt::interfaces::discover().await?;
+        let selection = inventory.resolve(
+            settings
+                .pointer("/values/main")
+                .ok_or("missing passgo.main UCI section")?,
+            text(&network, "name", "")?,
+        )?;
+        compose(&network, &settings, owner, Some(selection))?
+    } else {
+        plan(&network, &settings, owner)?
+    };
+    println!("{result}");
     Ok(())
 }
 fn text<'a>(data: &'a Value, key: &str, default: &'a str) -> crate::Result<&'a str> {
@@ -68,16 +84,14 @@ fn text<'a>(data: &'a Value, key: &str, default: &'a str) -> crate::Result<&'a s
 fn list(data: &Value, key: &str) -> crate::Result<Vec<String>> {
     let values = match data.get(key) {
         None => Vec::new(),
-        Some(Value::String(s)) if s.is_empty() => Vec::new(),
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(a)) if a.len() <= 128 => a
+        Some(Value::Array(a)) if a.len() <= LIST_LIMIT => a
             .iter()
             .map(|v| v.as_str().map(str::to_owned).ok_or("invalid list item"))
             .collect::<Result<_, _>>()?,
         _ => return Err("invalid bounded list".into()),
     };
-    if values.iter().any(|v| v.len() > 80) {
-        return Err("setting too long".into());
+    if values.iter().any(|v| v.is_empty() || v.len() > 80) {
+        return Err("invalid list item length".into());
     }
     Ok(values
         .into_iter()
@@ -137,6 +151,15 @@ fn rule(field: &str, entries: &[String], action: &str) -> String {
 }
 
 pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Result<Value> {
+    compose(network, settings, owner, None)
+}
+
+fn compose(
+    network: &Value,
+    settings: &Value,
+    owner: &str,
+    selection: Option<ingress::Selection>,
+) -> crate::Result<Value> {
     if owner.len() != 39
         || !owner.starts_with("passgo-")
         || !owner[7..].bytes().all(|b| b.is_ascii_hexdigit())
@@ -163,16 +186,26 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
     {
         return Err("invalid gateway policy".into());
     }
-    let interfaces = list(main, "interfaces")?;
+    let (interfaces, entrance, waiting) = if let Some(selection) = selection {
+        (
+            selection.devices.into_iter().collect(),
+            selection.summary,
+            selection.waiting,
+        )
+    } else {
+        let names = list(main, "interfaces")?;
+        let summary = names.join(", ");
+        (names, summary, Vec::new())
+    };
     let tun = text(network, "name", "")?;
-    if interfaces.is_empty()
-        || interfaces.len() > 8
+    if (interfaces.is_empty() && waiting.is_empty())
         || !device(tun)
+        || tun == "lo"
         || interfaces
             .iter()
             .any(|v| !device(v) || v == tun || v == "lo")
     {
-        return Err("select 1..8 distinct LAN devices, excluding loopback/TUN".into());
+        return Err("invalid LAN selector".into());
     }
     if text(network, "control", "")? != "/var/run/passgo/control.sock" {
         return Err("OpenWrt requires its private control socket".into());
@@ -204,10 +237,16 @@ pub(crate) fn plan(network: &Value, settings: &Value, owner: &str) -> crate::Res
     };
     let preview = format!(
         "入口：{}\n设备：{selected_sources}\n优先排除：{}；未选设备保持系统路径。\n地址族：{dns_policy}。\n显式内核直连目的例外：{}。接管族先处理 DNS 策略、本机和 FakeIP；内置保留范围与显式目的例外随后按系统路由，不计核心流量、流名额或上行预算。进入核心的 DIRECT 仍计数、占名额并受限速；不会把域名或进程规则转为内核例外。\n{on_failure}。此为候选计划，不是实际接管状态。",
-        interfaces.join(", "),
+        entrance,
         examples(&[&exclude4, &exclude6, &exclude_mac]),
         destinations.summary()
     );
+    if !waiting.is_empty() {
+        // Never give the supervisor a partial table, even for a preview.
+        return Ok(
+            json!({"waiting":waiting,"preview":format!("{preview}\n入口未全部就绪。可以只保存，暂不能应用。")}),
+        );
+    }
     let interfaces_nft = interfaces
         .iter()
         .map(|s| format!("\"{s}\""))
@@ -316,6 +355,58 @@ mod tests {
         )
     }
     const OWNER: &str = "passgo-00000000000000000000000000000001";
+    #[test]
+    fn a_partly_resolved_entry_set_never_compiles_a_subset_of_the_requested_policy() {
+        let (network, mut settings) = input();
+        let mut inventory = ingress::Inventory::default();
+        let mut selectors = Vec::new();
+        for id in 10..26 {
+            let name = format!("br-lan.{id}");
+            inventory.links.insert(
+                name.clone(),
+                ingress::Link {
+                    index: id,
+                    up: true,
+                    kind: "vlan",
+                    bridge: None,
+                    carrier: None,
+                },
+            );
+            selectors.push(name);
+        }
+        selectors.push("@guest".into());
+        settings["values"]["main"]["interfaces"] = json!(selectors);
+        let plan = |inventory: &ingress::Inventory| {
+            let selection = inventory
+                .resolve(&settings["values"]["main"], "passgo-tun")
+                .expect("selectors");
+            compose(&network, &settings, OWNER, Some(selection)).expect("valid settings")
+        };
+        let pending = plan(&inventory);
+        assert_eq!(pending["waiting"], json!(["@guest"]));
+        assert!(pending.get("nft").is_none() && pending.get("blocked_nft").is_none());
+        inventory.networks.insert(
+            "guest".into(),
+            ingress::Network {
+                up: true,
+                device: Some("br-lan.25".into()),
+                protocol: "static".into(),
+            },
+        );
+        let live = plan(&inventory);
+        assert_eq!(live["interfaces"].as_array().expect("bridges").len(), 16);
+        for key in ["nft", "blocked_nft"] {
+            let table = live[key].as_str().expect("table");
+            assert!(table.contains("br-lan.10") && table.contains("br-lan.25"));
+            assert!(!table.contains("@guest"));
+        }
+        assert!(
+            live["preview"]
+                .as_str()
+                .expect("summary")
+                .contains("@guest → br-lan.25")
+        );
+    }
     #[test]
     fn fail_closed_guard_covers_both_families_and_preserves_selection() {
         let (n, mut s) = input();
@@ -462,11 +553,21 @@ mod tests {
             "include_ip",
             "include_mac",
             "exclude_ip",
+            "exclude_mac",
             "bypass_destination",
         ] {
-            let mut bad = s.clone();
-            bad["values"]["main"][key] = json!(["x; flush ruleset"]);
-            assert!(plan(&n, &bad, OWNER).is_err(), "{key}");
+            for value in [
+                json!(["x; flush ruleset"]),
+                json!(""),
+                json!([""]),
+                json!("br-lan"),
+                json!(null),
+                json!({"a":"br-lan"}),
+            ] {
+                let mut bad = s.clone();
+                bad["values"]["main"][key] = value;
+                assert!(plan(&n, &bad, OWNER).is_err(), "{key}");
+            }
         }
         let mut bad = s.clone();
         bad["values"]["main"]["include_ip"] = json!([]);

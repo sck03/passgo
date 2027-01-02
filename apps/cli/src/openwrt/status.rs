@@ -102,6 +102,9 @@ pub(super) async fn collect(endpoint: &str, state: &Path, summary: bool) -> serd
     let activating = file_state(Path::new("/etc/passgo/activation.pending"));
     let restoring = file_state(Path::new("/etc/passgo/restore.pending"));
     let preparing = file_state(&state.join("preparing"));
+    let waiting = preparing == Some(true)
+        && super::read(&state.join("preparing"), 16).is_ok_and(|marker| marker.trim() == "ingress");
+    let fail_closed = phase.trim() == "blocked";
     let phase = match phase.trim() {
         _ if restoring == Some(true) => "recovering",
         _ if restoring.is_none() || preparing.is_none() || activating.is_none() => "unknown",
@@ -133,6 +136,7 @@ pub(super) async fn collect(endpoint: &str, state: &Path, summary: bool) -> serd
     let activation =
         before.filter(|id| phase == "active" && activation(state).as_ref() == Some(id));
     let gateway = json!({"version":crate::BUILD_LABEL,"phase":phase,"activation":activation,"confirmation":confirmation,"pending":pending,
+        "interface_waiting": waiting && phase=="preparing", "failure_blocked":fail_closed,
         "configured":file_state(Path::new("/etc/passgo/client.toml")),"credentials":file_state(Path::new("/etc/passgo/environment"))});
     json!({"core":core,"gateway":gateway})
 }

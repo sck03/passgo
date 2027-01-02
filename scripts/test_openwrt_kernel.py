@@ -7,6 +7,68 @@ def call(*args,timeout=15):
     if result.returncode:raise RuntimeError('fixture command failed: '+result.stderr[:2048])
     return result.stdout
 def ifindex(name):return json.loads(call('ip','-j','link','show','dev',name))[0]['ifindex']
+
+def ingress_bindings(core, state, owner):
+    """Real namespace link identities and nft compiler, deterministic netifd replies."""
+    root=state/'netifd'
+    root.mkdir()
+    tool=root/'ubus'
+    tool.write_text('#!/bin/sh\ncase "$*" in\n'
+                    '  *"network.interface dump") cat "$TEST_NETIFD" ;;\n'
+                    '''  *"uci get"*) printf '%s\\n' '{"values":{"zone":{".type":"zone","name":"lan","network":["lan"]}}}' ;;\n'''
+                    '  *) exit 2 ;;\nesac\n')
+    tool.chmod(0o700)
+    inventory=root/'net.json'
+    def report(device):
+        inventory.write_text(json.dumps({'interface':[
+            {'interface':'lan','up':True,'device':'pglan'},
+            {'interface':'guest','up':True,'l3_device':device,'device':'pglan'},
+            {'interface':'other','up':True,'l3_device':device}]}))
+    env=dict(os.environ,PATH=str(root)+':'+os.environ['PATH'],TEST_NETIFD=str(inventory))
+    def execute(*args, success=True):
+        result=subprocess.run([str(core),*args],env=env,capture_output=True,text=True,timeout=10)
+        assert (result.returncode==0)==success,(args,result.stderr)
+        return result.stdout
+    (root/'network.json').write_text(json.dumps({'name':'pgtest','control':'/var/run/passgo/control.sock',
+        'dns4':'198.19.255.2','dns6':'fd00::2'}))
+    (root/'tun').write_text('pgtest\n')
+    raw=['pgvlan.'+str(i) for i in range(10)]
+    def plan(selectors):
+        (root/'settings.json').write_text(json.dumps({'values':{'main':{'scope':'all','interfaces':selectors}}}))
+        return json.loads(execute('router-plan','--network',str(root/'network.json'),'--settings',
+            str(root/'settings.json'),'--resolve','--owner',owner))
+    report('pgdelay')
+    assert plan([])['interfaces']==['pglan']
+    for name in raw:
+        call('ip','link','add',name,'type','dummy')
+        call('ip','link','set',name,'up')
+    selectors=['@lan','@guest','@other',*raw]
+    pending=plan(selectors)
+    assert sorted(pending['waiting'])==['@guest','@other'] and 'nft' not in pending and 'blocked_nft' not in pending
+    call('ip','link','add','pgdelay','type','dummy')
+    assert 'nft' not in plan(selectors)
+    call('ip','link','set','pgdelay','up')
+    ready=plan(selectors)
+    assert ready['interfaces']==sorted(['pgdelay','pglan',*raw])
+    for key in ['nft','blocked_nft']:
+        subprocess.run(['nft','-c','-f','-'],input=ready[key],text=True,check=True,capture_output=True,timeout=8)
+    def bind():
+        (root/'links').write_text(''.join(f'{name} {ifindex(name)}\n' for name in ['pgtest',*ready['interfaces']]))
+    bind()
+    check=['openwrt','check-interfaces','--state',str(root)]
+    execute(*check)
+    report(raw[0])
+    execute(*check,success=False)
+    report('pgdelay')
+    execute(*check)
+    call('ip','link','del','pgdelay')
+    call('ip','link','add','pgdelay','type','dummy')
+    call('ip','link','set','pgdelay','up')
+    execute(*check,success=False)
+    bind()
+    execute(*check)
+    print('Twelve ingress devices, delayed link, aliases, remap, changed ifindex and both nft plans passed',flush=True)
+
 def mock_health(endpoint,hang):
     listener=socket.socket(socket.AF_UNIX);listener.bind(endpoint);listener.listen(8)
     while True:
@@ -22,7 +84,8 @@ def mock_health(endpoint,hang):
             if request!={'version':CONTROL_VERSION,'command':{'type':'health'}}:raise RuntimeError('unexpected Health request')
             response={'version':CONTROL_VERSION,'error':None,'health':{'instance':'a'*32,'generation':1,
                 'sequence':1,'network_generation':1,'running':True,'active_flows':0,
-                'application_upload_bytes':0,'application_download_bytes':0}}
+                'application_upload_bytes':0,'application_download_bytes':0,
+                'application_upload_rate':None,'application_download_rate':None}}
             peer.sendall(json.dumps(response).encode()+b'\n')
 def main():
     parser=argparse.ArgumentParser();parser.add_argument('--core',type=pathlib.Path);parser.add_argument('--collector',type=pathlib.Path);parser.add_argument('--compiler-library',type=pathlib.Path);parser.add_argument('--inside',action='store_true');parser.add_argument('--mock',nargs=2);args=parser.parse_args()
@@ -31,14 +94,20 @@ def main():
     paths=[args.core,args.collector,args.compiler_library]
     if not all(path and path.is_file()for path in paths):raise RuntimeError('core/collector/compiler-library must be real built files')
     if not args.inside:
-        prefix=['unshare','-n'] if os.geteuid()==0 else ['sudo','-n','unshare','-n']
+        # A private sysfs mount is required to observe this namespace's links.
+        prefix=[] if os.geteuid()==0 else ['sudo','-n']
+        prefix+=['unshare','-mn','--propagation','private','sh','-ec',
+                 'mount -t sysfs sysfs /sys; exec "$@"','private-sysfs']
         subprocess.run([*prefix,sys.executable,str(pathlib.Path(__file__).resolve()),'--inside','--core',str(args.core.resolve()),'--collector',str(args.collector.resolve()),'--compiler-library',str(args.compiler_library.resolve())],check=True,timeout=180);return
+    if any(os.readlink('/proc/self/ns/'+kind)==os.readlink('/proc/1/ns/'+kind) for kind in ('net','mnt')):
+        raise RuntimeError('refusing tests outside the disposable namespaces')
     call('ip','link','set','lo','up')
     for name in ['pgtest','pglan']:call('ip','link','add',name,'type','dummy');call('ip','link','set',name,'up')
     subprocess.run(['nft','-f','-'],input='table inet fw4 {\n chain forward {\n type filter hook forward priority 0; policy accept;\n counter comment "foreign-kept"\n }\n}\n',text=True,check=True,capture_output=True)
     base=ROOT/'.local/tests';base.mkdir(parents=True,exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='native-network-',dir=base)as directory:
         state=pathlib.Path(directory);owner='passgo-'+'1'*32;endpoint=str(state/'control.sock');hang=state/'hang'
+        ingress_bindings(args.core,state,owner)
         core=subprocess.Popen([sys.executable,str(pathlib.Path(__file__).resolve()),'--mock',endpoint,str(hang)],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
         monitors=[]
         try:
@@ -72,6 +141,7 @@ insert rule inet fw4 forward iifname "pgtest" ct state established,related accep
             for name in ['pgtest','pglan']:links.append(name+' '+str(ifindex(name)))
             (state/'links').write_text('\n'.join(links)+'\n');(state/'child').write_text(str(core.pid)+' '+birth+'\n')
             definitions=(ROOT/'platforms/openwrt/passgo-supervisor').read_text().split('case "${1:-}" in',1)[0].replace('. /usr/share/libubox/jshn.sh',':')
+            definitions=definitions.replace('/usr/libexec/passgo-log-cron remove',':')
             (state/'active.nft').write_text(capture[:capture.index('insert rule')])
             batch=subprocess.run(['sh','-s'],input=definitions+'\ntag='+shlex.quote(owner)+'\ncapture_batch '+shlex.quote(str(state/'active.nft'))+'\n',text=True,check=True,capture_output=True).stdout
             capture=batch+capture[capture.index('insert rule'):]

@@ -7,24 +7,22 @@ use smoltcp::{
     phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken},
     time::Instant,
 };
-use tokio::sync::mpsc::{channel, Permit, Sender, Receiver};
-
-use crate::packet::AnyIpPktFrame;
+use crate::packet_queue::{Permit, Sender, Receiver};
 
 pub(super) struct VirtualDevice {
     in_buf_avail: Arc<AtomicBool>,
-    in_buf: Receiver<Vec<u8>>,
-    out_buf: Sender<AnyIpPktFrame>,
+    in_buf: Receiver,
+    out_buf: Sender,
     mtu: usize,
 }
 
 impl VirtualDevice {
     pub(super) fn new(
-        iface_egress_tx: Sender<AnyIpPktFrame>,
+        iface_egress_tx: Sender,
         mtu: usize,
-    ) -> (Self, Sender<Vec<u8>>, Arc<AtomicBool>) {
+    ) -> (Self, Sender, Arc<AtomicBool>) {
         let iface_ingress_tx_avail = Arc::new(AtomicBool::new(false));
-        let (iface_ingress_tx, iface_ingress_rx) = channel(iface_egress_tx.max_capacity());
+        let (iface_ingress_tx, iface_ingress_rx) = iface_egress_tx.sibling();
         (
             Self {
                 in_buf_avail: iface_ingress_tx_avail.clone(),
@@ -37,7 +35,7 @@ impl VirtualDevice {
         )
     }
     pub(super) async fn writable(&self) -> std::io::Result<()> {
-        let _permit = self.out_buf.reserve().await
+        let _permit = self.out_buf.reserve(self.mtu).await
             .map_err(|_| std::io::ErrorKind::BrokenPipe)?;
         Ok(())
     }
@@ -51,7 +49,7 @@ impl Device for VirtualDevice {
         // First, we reserve space in out_buf: if it is full, we exit without touching in_buf,
         // so that the waiting packet remains in the queue and is not extracted
         // and immediately discarded, and so that in_buf_avail is not reset while it is still true.
-        let Ok(permit) = self.out_buf.try_reserve() else {
+        let Some(permit) = self.out_buf.try_reserve(self.mtu) else {
             return None;
         };
 
@@ -64,10 +62,7 @@ impl Device for VirtualDevice {
     }
 
     fn transmit(&mut self, _timestamp: Instant) -> Option<Self::TxToken<'_>> {
-        match self.out_buf.try_reserve() {
-            Ok(permit) => Some(Self::TxToken { permit }),
-            Err(_) => None,
-        }
+        self.out_buf.try_reserve(self.mtu).map(|permit| Self::TxToken { permit })
     }
 
     fn capabilities(&self) -> DeviceCapabilities {
@@ -92,7 +87,7 @@ impl RxToken for VirtualRxToken {
 }
 
 pub(super) struct VirtualTxToken<'a> {
-    permit: Permit<'a, Vec<u8>>,
+    permit: Permit<'a>,
 }
 
 impl<'a> TxToken for VirtualTxToken<'a> {
@@ -102,7 +97,7 @@ impl<'a> TxToken for VirtualTxToken<'a> {
     {
         let mut buffer = vec![0u8; len];
         let result = f(&mut buffer);
-        self.permit.send(buffer);
+        let _ = self.permit.send(buffer);
         result
     }
 }
@@ -111,21 +106,21 @@ impl<'a> TxToken for VirtualTxToken<'a> {
 mod tests {
     use super::*;
 
-    use tokio::sync::mpsc::channel;
+    use crate::packet_queue::channel;
 
     /// Regression test for the receive() ordering bug: reserving out_buf
     /// capacity before dequeuing in_buf must not lose the in_buf packet, and
     /// must not clear in_buf_avail while a real packet is still queued.
     #[test]
     fn receive_keeps_in_buf_packet_when_out_buf_is_full() {
-        let (out_tx, mut out_rx) = channel::<AnyIpPktFrame>(1);
+        let (out_tx, mut out_rx) = channel(1, None);
         let (mut device, ingress_tx, in_buf_avail) = VirtualDevice::new(out_tx.clone(), 1500);
 
         // Saturate the bounded out_buf (capacity 1) so try_reserve() fails.
-        out_tx.try_send(vec![0u8; 4]).unwrap();
+        out_tx.try_reserve(4).unwrap().send(vec![0u8; 4]).unwrap();
 
         // Queue an in_buf packet and mark it available, as handle_packet would.
-        ingress_tx.try_send(b"payload".to_vec()).unwrap();
+        ingress_tx.try_reserve(7).unwrap().send(b"payload".to_vec()).unwrap();
         in_buf_avail.store(true, Ordering::Release);
 
         // out_buf is full: receive() must yield nothing this poll...

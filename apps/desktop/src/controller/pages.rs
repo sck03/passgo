@@ -1,3 +1,4 @@
+use super::PageUpdate;
 use passgo_control::{Command, Response, Snapshot};
 
 pub(super) struct Cursor {
@@ -6,6 +7,7 @@ pub(super) struct Cursor {
     network_generation: u64,
     running: bool,
     after: Option<u64>,
+    sequence: u64,
 }
 impl Cursor {
     pub(super) fn from_snapshot(snapshot: &Snapshot) -> Self {
@@ -15,6 +17,7 @@ impl Cursor {
             network_generation: snapshot.network_generation,
             running: snapshot.running,
             after: snapshot.flows_after,
+            sequence: snapshot.sequence,
         }
     }
     fn matches(&self, snapshot: &Snapshot) -> bool {
@@ -22,34 +25,76 @@ impl Cursor {
             && self.generation == snapshot.generation
             && self.network_generation == snapshot.network_generation
             && self.running == snapshot.running
+            && self.sequence <= snapshot.sequence
     }
 }
 
-/// Keep a visible endpoint page while refreshing its complete configuration.
-pub(super) async fn snapshot(endpoint: &str, cursor: Option<Cursor>) -> Result<Response, String> {
-    let mut response = super::request(endpoint, Command::Snapshot).await?;
-    if response.error.is_some() {
-        return Ok(response);
+pub(super) fn retain(next: &mut Snapshot, old: Option<&Snapshot>) {
+    if let Some(old) = old.filter(|s| {
+        Cursor::from_snapshot(s).matches(next)
+            && s.flows.iter().all(|flow| flow.endpoints.is_some())
+    }) {
+        next.flows.clone_from(&old.flows);
+        next.flows_after = old.flows_after;
+        next.flows_next = old.flows_next;
+    } else {
+        next.flows.clear();
+        next.flows_after = None;
+        next.flows_next = None;
     }
-    let snapshot = response
-        .snapshot
-        .as_mut()
-        .ok_or("完整状态回执缺失，请重新读取")?;
-    let after = cursor
-        .filter(|cursor| cursor.matches(snapshot))
-        .and_then(|cursor| cursor.after);
-    let command = Command::FlowPage {
-        expected_instance: snapshot.instance.clone(),
-        expected_generation: snapshot.generation,
-        after,
-    };
-    let reply = super::request(endpoint, command).await?;
-    if let Some(error) = reply.error {
-        return Err(error);
+}
+
+/// The ordinary receipt stays usable even if the separate endpoint read fails.
+pub(super) async fn fetch(
+    endpoint: &str,
+    command: Command,
+    visible: bool,
+    cursor: Option<Cursor>,
+) -> (PageUpdate, Result<Response, String>) {
+    let combine = visible && matches!(command, Command::Snapshot);
+    let direct = matches!(command, Command::FlowPage { .. });
+    let mut result = super::request(endpoint, command).await;
+    let mut update = PageUpdate::None;
+    if direct {
+        update = if result.as_ref().is_ok_and(|r| r.flow_page.is_some()) {
+            PageUpdate::Confirmed
+        } else {
+            PageUpdate::Stale
+        };
+    } else if combine
+        && let Ok(response) = &mut result
+        && let Some(snapshot) = &mut response.snapshot
+    {
+        let after = cursor.filter(|c| c.matches(snapshot)).and_then(|c| c.after);
+        let command = Command::FlowPage {
+            expected_instance: snapshot.instance.clone(),
+            expected_generation: snapshot.generation,
+            after,
+        };
+        update = match super::request(endpoint, command).await {
+            Ok(reply)
+                if matches!(
+                    reply.error.as_deref(),
+                    Some("INSTANCE_CONFLICT" | "CONFLICT")
+                ) =>
+            {
+                PageUpdate::Reset
+            }
+            Ok(reply) => match reply.flow_page {
+                Some(page) => {
+                    if page.apply_to(snapshot) {
+                        PageUpdate::Confirmed
+                    } else {
+                        PageUpdate::Reset
+                    }
+                }
+                None => PageUpdate::Stale,
+            },
+            Err(_) => PageUpdate::Stale,
+        };
+        if update == PageUpdate::Reset {
+            result = Err("连接所属实例、配置或网络已变化，请重新读取".into());
+        }
     }
-    let page = reply.flow_page.ok_or("连接分页回执缺失，请重新读取")?;
-    if !page.apply_to(snapshot) {
-        return Err("连接分页所属实例或配置已变化，请重新读取".into());
-    }
-    Ok(response)
+    (update, result)
 }

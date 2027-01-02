@@ -215,7 +215,6 @@ async fn open_ack_lost_after_real_dial_is_terminal_even_with_a_healthy_fallback(
     let caps = bytes::Bytes::from(serde_json::to_vec(&f.server.server.capabilities()).unwrap());
     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
     let gateway = Gateway {
-        pending: std::sync::Arc::new(tokio::sync::Semaphore::new(64)),
         reserve_connection: std::sync::Arc::new(|_| Some(Box::new(()))),
         download: None,
         authenticate: Arc::new(move |offered| {
@@ -225,7 +224,7 @@ async fn open_ack_lost_after_real_dial_is_terminal_even_with_a_healthy_fallback(
             })
         }),
         capabilities: Arc::new(move |_| caps.clone()),
-        incoming: tx,
+        incoming: tx.into(),
         path: "/passgo".into(),
     };
     let stop = CancellationToken::new();
